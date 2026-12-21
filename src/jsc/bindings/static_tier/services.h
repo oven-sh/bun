@@ -158,6 +158,11 @@ static i64 host_kind(u64 id) {
   if (!o || !JSC::isJSArray(o)) return o && o->type() == JSC::FinalObjectType;
   return 2 * (BRIDGE.realm->isOriginalArrayStructure(o->structure()) && BRIDGE.realm->isArrayPrototypeIteratorProtocolFastAndNonObservable());
 }
+// As `Origin` in host.js.
+static i64 host_origin(u64 id) {
+  JSObject* f = BRIDGE.has_realms && BRIDGE.hosts[id] ? Binding::origin_of(BRIDGE.hosts[id].get()) : nullptr;
+  return !f ? 0 : f->structure()->realm() != BRIDGE.realm ? 1 : handler_of(f) ? 2 : 0;
+}
 // Whether the engine's code has surely not made a global variable of this name. It has to have been sent once.
 static B host_lacks_global(P key) {
   auto* known = is_connected() && (u64)key < HEAP && LEN(key) && !isASCIIDigit(str_code(key, 0)) ? BRIDGE.constants.get(P_R(key)) : nullptr;

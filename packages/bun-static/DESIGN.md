@@ -1179,6 +1179,8 @@ It hands out the usual trap only for an object that is known to inherit from the
 Plain objects and arrays say so as they cross, and that holds until any exposed object changes its prototype.
 For the same reason, a copy or a likeness has no prototype of the main realm where its object has none.
 
+The resolving functions of a thenable belong to the realm of its `then`. If that is another one, they are native functions of that realm, which pass the outcome to static code at once (`callThen`).
+
 ### What a request costs inference
 
 In an open program, whatever crosses escapes, and that is all. The rest of this section is about closed ones.

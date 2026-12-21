@@ -1401,6 +1401,8 @@ function bridge(roots, units, open) {
     },
     reject: reason => void Promise.reject(reason),
     handle: promise => void (isPromise(promise) && binding.handle(promise, () => {})),
+    originOf: binding.originOf,
+    callThen: binding.callThen,
     /** A plain promise for one of another realm or class. */
     plainPromise: x =>
       isPromise(x) ? new Promise((...both) => Reflect.apply(Promise.prototype.then, x, both)) : undefined,

@@ -307,6 +307,43 @@ function sendFollower(handle, settled, isGift) {
   follower.$$onSettled = settled;
   engine("watch", handle, follower, isGift);
 }
+/** Where a function of the engine leads, past bound functions and the proxies of other realms. */
+const Origin = { MAIN: 0, FOREIGN: 1, STATIC: 2 };
+/** The function of another realm that this one is or stands for, if any. */
+function foreignTargetOf(given) {
+  for (let f = given; typeof f === "function";)
+    if ($is(f, "host")) {
+      const origin = $c_host_origin(idOf(f) | 0);
+      if (origin !== Origin.STATIC) return origin === Origin.FOREIGN ? f : undefined;
+      f = engine("originOf", f);
+    } else f = !__open || $hasOwn(f, "$$boundTarget") ? f.$$boundTarget : undefined;
+}
+/** The last comes with the value's "then", which has been read. */
+const Outcome = { REJECTED: 0, RESOLVED: 1, INSPECTED: 2 };
+/** The engine makes the resolving functions, in the realm of the target. */
+function callForeignThen(promise, then, thenable, target) {
+  "use rare";
+  let isDone = false;
+  /** Returns true for the promise itself, and then gets an error of that realm. */
+  const take = (outcome, value, method) => {
+    if (isDone) return;
+    if (outcome === Outcome.RESOLVED && value === promise) return true;
+    isDone = true;
+    if (outcome === Outcome.REJECTED) rejectPromise(promise, value);
+    else if (outcome === Outcome.RESOLVED) resolvePromise(promise, value);
+    else if (typeof method !== "function") fulfill(promise, value);
+    else
+      $push(
+        jobs,
+        inCurrentContext(() => callThen(promise, method, value)),
+      );
+  };
+  try {
+    engine("callThen", target, then, thenable, take);
+  } catch (error) {
+    take(Outcome.REJECTED, error, undefined);
+  }
+}
 function handleFor(id, isFunction) {
   "use reserve";
   "use shared";

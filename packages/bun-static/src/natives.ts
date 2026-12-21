@@ -241,6 +241,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_serializes: native("i", T.make(T.BOOL)),
   host_is_leaf: native("i", T.make(T.BOOL)),
   host_kind: native("i", T.int(0, 2)),
+  host_origin: native("i", T.int(0, 2)),
   sys_write_bytes: native("it", T.INT32),
   sys_write_text: native("is", T.INT32),
   num_fused: native("ddd", DOUBLE),

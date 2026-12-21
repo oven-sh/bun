@@ -879,6 +879,71 @@ BINDING(apply) {
   auto* args = downcast<JSC::JSArray>(ARGUMENT(2));
   RELEASE_AND_RETURN(scope, make_request(realm, CALL_OP, 2 + args->length(), [&](u64 n) { return n > 1 ? args->getIndexQuickly(n - 2) : n ? ARGUMENT(1) : handler->getDirect(1); }));
 }
+// The part of a "then" whose realm its resolving functions have, as in the engine's realmForThenableJob. Null stands for the main one.
+static JSObject* origin_of(JSObject* f) {
+  for (JSObject* outer = nullptr;;) {
+    while (auto* bound = dynamicDowncast<JSC::JSBoundFunction>(f)) f = bound->targetFunction();
+    auto* proxy = dynamicDowncast<JSC::ProxyObject>(f);
+    if (proxy && proxy->isRevoked()) return outer;
+    if (!proxy || proxy->realm() == BRIDGE.realm) return f;
+    outer = proxy, f = proxy->target();
+  }
+}
+BINDING(originOf) { return origin_of(JSC::asObject(ARGUMENT(0))) ?: JSC::jsUndefined(); }
+// As in host.js.
+enum class Outcome { Rejected, Resolved, Inspected };
+// A resolving function of another realm. Until one of the two is called, the first has the static function that takes the outcome.
+constexpr auto TAKER = JSC::JSFunctionWithFields::Field::ResolvingPromise, FIRST_RESOLVER = JSC::JSFunctionWithFields::Field::ResolvingOther;
+static JSValue give_outcome(JSC::JSGlobalObject* realm, JSC::JSFunctionWithFields* first, Outcome outcome, JSValue value) {
+  auto& vm = realm->vm();
+  auto scope = DECLARE_THROW_SCOPE(vm);
+  JSValue taker = first->getField(TAKER), then = JSC::jsUndefined();
+  if (taker.isNull()) return JSC::jsUndefined();
+  if ((P)currentStackPointer() < (P)vm.softStackLimit() + StaticTierGuard::roomForCall) return JSC::throwStackOverflowError(realm, scope), JSValue();
+  first->setField(vm, TAKER, JSC::jsNull());
+  // An error of this read is of the function's realm too.
+  if (JSObject* o = value.getObject(); o && outcome == Outcome::Resolved && o->structure()->realm() != BRIDGE.realm && !static_id(o).isNumber()) {
+    outcome = Outcome::Inspected, then = o->get(realm, vm.propertyNames->then);
+    if (auto* exception = scope.exception()) {
+      if (!scope.tryClearException()) return {};
+      outcome = Outcome::Rejected, value = exception->value(), then = JSC::jsUndefined();
+    }
+    if (!then.isCallable()) then = JSC::jsUndefined();
+  }
+  if (is_too_long(value)) outcome = Outcome::Rejected, value = JSC::createOutOfMemoryError(realm);
+  for (;;) {
+    JSValue values[] = { taker, JSC::jsUndefined(), JSC::jsNumber((i32)outcome), value, then };
+    JSValue is_circular = make_request(BRIDGE.realm, CALL_OP, std::size(values), [&](u64 n) { return values[n]; });
+    if (scope.exception()) break;
+    if (!is_circular.isTrue()) return JSC::jsUndefined();
+    outcome = Outcome::Rejected, value = JSC::createTypeError(realm, "Cannot resolve a promise with itself"_s);
+  }
+  // Unless the script has timed out, the static stack is full.
+  if (scope.tryClearException()) first->setField(vm, TAKER, taker), JSC::throwStackOverflowError(realm, scope);
+  return {};
+}
+template<Outcome outcome> static JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES resolver(JSC::JSGlobalObject* realm, JSC::CallFrame* frame) {
+  JSValue first = uncheckedDowncast<JSC::JSFunctionWithFields>(frame->jsCallee())->getField(FIRST_RESOLVER);
+  return JSValue::encode(give_outcome(realm, uncheckedDowncast<JSC::JSFunctionWithFields>(first), outcome, ARGUMENT(0)));
+}
+// Takes a function of another realm, the "then" that leads to it, the thenable and the taker.
+BINDING(callThen) {
+  auto& vm = realm->vm();
+  auto scope = DECLARE_THROW_SCOPE(vm);
+  auto* other = (origin_of(JSC::asObject(ARGUMENT(0))) ?: realm)->realm();
+  auto make = [&](JSC::NativeFunction f) {
+    return JSC::JSFunctionWithFields::create(vm, other, vm.getHostFunction(f, JSC::ImplementationVisibility::Public, JSC::callHostFunctionAsConstructor, 1, emptyString()));
+  };
+  auto *resolve = make(resolver<Outcome::Resolved>), *reject = make(resolver<Outcome::Rejected>);
+  resolve->setField(vm, TAKER, ARGUMENT(3));
+  JSC::MarkedArgumentBuffer both;
+  for (auto* f : { resolve, reject }) f->setField(vm, FIRST_RESOLVER, resolve), both.append(f);
+  JSC::call(other, ARGUMENT(1), ARGUMENT(2), both, "|then| is not a function"_s);
+  auto* exception = scope.exception();
+  if (!exception) return JSC::jsUndefined();
+  if (!scope.tryClearException()) return {};
+  RELEASE_AND_RETURN(scope, give_outcome(other, resolve, Outcome::Rejected, exception->value()));
+}
 BINDING(give) {
   if (ARGUMENT(0).isObject()) JSC::gcProtect(BRIDGE.gift = JSC::asObject(ARGUMENT(0)));
   return ARGUMENT(0);
@@ -1024,6 +1089,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
   X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(wasmMemory) X(watchSources) X(keepsWrappers)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
+  X(originOf) X(callThen)
 #undef X
   return binding;
 }

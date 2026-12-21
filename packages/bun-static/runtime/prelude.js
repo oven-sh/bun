@@ -2552,7 +2552,13 @@ function resolvePromise(promise, value) {
   }
   const method = then;
   if (typeof method !== "function") fulfill(promise, value);
-  else $push(jobs, () => execute(promise, (resolve, reject) => $call(method, value, resolve, reject)));
+  else $push(jobs, () => callThen(promise, method, value));
+}
+/** The resolving functions belong to the realm of "then". */
+function callThen(promise, then, thenable) {
+  const target = engineLeads ? foreignTargetOf(then) : undefined;
+  if ($is(target, "host")) callForeignThen(promise, then, thenable, target);
+  else execute(promise, (resolve, reject) => $call(then, thenable, resolve, reject));
 }
 function fulfill(promise, value) {
   $store(promise, "value", value);
@@ -2605,7 +2611,7 @@ function afterFinally(promise, next, result) {
     then === Promise.prototype.then &&
     (!__open || $is(result, "host") || (isPromise(result) && result.constructor === Promise));
   const awaited = !isPlain ? newPromise() : __open && !$is(result, "host") ? result : toPromise(result);
-  if (!isPlain) execute(awaited, (resolve, reject) => $call(then, result, resolve, reject));
+  if (!isPlain) callThen(awaited, then, result);
   subscribe(awaited, () =>
     awaited.$$state === REJECTED ? rejectPromise(next, rejectionOf(awaited)) : follow(next, promise),
   );

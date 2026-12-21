@@ -292,7 +292,7 @@ function resolvePromise(promise, given) {
   else
     $push(
       jobs,
-      inCurrentContext(() => execute(promise, (resolve, reject) => $call(method, value, resolve, reject))),
+      inCurrentContext(() => callThen(promise, method, value)),
     );
 }
 function capabilityOf(C) {

@@ -522,39 +522,25 @@ export function runSetupFunction(
     if (file) indexRequest(graph, id, "");
   }
 
-  /** With 3 and 5 answered, `[[1, 2, 3], [5]]` gives `[2]`. It drops them from the lists, so they are not checked again. */
-  function newestPendingOfEach(lists: number[][]) {
-    const ids: number[] = [];
-    for (let i = 0; i < lists.length; i++) {
-      const list = lists[i];
-      while (list.length > 0 && !isPending(list[list.length - 1])) list.length--;
-      const { length } = list;
-      if (length > 0) $arrayPush(ids, list[length - 1]);
-    }
-    return ids;
-  }
-
-  /**
-   * The requests that a resolve() call can be for, in one list per graph: `[[4], [2, 3]]` is one browser request and
-   * two server requests. The build resolves for the target of a request, and lasts until that is answered.
-   */
-  function requestsToResolveFor(importer: string): number[][] {
+  /** The build resolves for the target of a request, and lasts until that is answered. */
+  function requestsToResolveFor(importer: string): number[] {
     const { pendingRequests } = self;
     let frame = $getInternalField($asyncContext, 0);
     while (frame && (frame.storage as object) !== pendingRequests) frame = frame.prev;
     const current = frame?.value as number;
-    if (isPending(current)) return [[current]];
+    if (isPending(current)) return [current];
 
-    // Called from a queue or an event listener: the requests of each graph that the call can be for.
-    const lists: number[][] = [];
+    // Called from a queue or an event listener: one request of each graph that the call can be for.
+    const ids: number[] = [];
     for (let graph = 0; graph < pendingRequests.length; graph++) {
       const requests = pendingRequests[graph];
       if (!self.requestsByFile[graph]) requests.$forEach((file, id) => indexRequest(graph, id, file));
-      const list = self.requestsByFile[graph]?.$get(importer);
-      // This check also drops the answered requests at the end of `list`.
-      if (list && newestPendingOfEach([list]).length > 0) $arrayPush(lists, list);
+      const list = self.requestsByFile[graph]?.$get(importer) ?? [];
+      while (list.length > 0 && !requests.$has(list[list.length - 1])) list.length--;
+      const { length } = list;
+      if (length > 0) $arrayPush(ids, list[length - 1]);
     }
-    if (lists.length > 0) return lists;
+    if (ids.length > 0) return ids;
     if (importer) return requestsToResolveFor("");
     throw $ERR_INVALID_STATE("resolve() can only be called while an onResolve() or onLoad() callback is running");
   }
@@ -571,7 +557,7 @@ export function runSetupFunction(
     const kindId = $ImportKindIdToLabel.indexOf((kind === "entry-point" ? "entry-point-build" : kind) as never);
     if (kindId < 0)
       throw $ERR_INVALID_ARG_VALUE("options.kind", kind, 'must be a kind of import, such as "import-statement"');
-    const callers = requestsToResolveFor(importer);
+    let ids = requestsToResolveFor(importer);
 
     const messages: Required<$Node.BundlerPlugin.Messages> = { errors: [], warnings: [] };
     let resolved: $Node.BundlerPlugin.Resolved | undefined;
@@ -595,10 +581,9 @@ export function runSetupFunction(
 
     if (!resolved && messages.errors.length === 0) {
       const resolveFor = $bindgen("bundler_plugin.bind.ts", "resolve");
-      // A side that got its first request during the `await`, such as the browser reaching a server file, is not the caller.
-      // Look at all sides again only if every possible caller has been answered.
-      let ids = newestPendingOfEach(callers);
-      if (ids.length === 0) ids = newestPendingOfEach(requestsToResolveFor(importer));
+      for (let i = 0; i < ids.length; i++) {
+        if (!isPending(ids[i])) ids = requestsToResolveFor(importer);
+      }
       let result = resolveFor(self, ids[0], path, resolveDir, kindId);
       for (let i = 1; i < ids.length; i++) {
         const first = result.resolved;

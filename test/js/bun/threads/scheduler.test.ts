@@ -3,6 +3,7 @@ import {
   bunEnv,
   bunExe,
   compileFixture,
+  isArm64,
   isASAN,
   isDebug,
   isLinux,
@@ -13,7 +14,7 @@ import {
 } from "harness";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
-import { locksEnvironment } from "../../../aot/hardened";
+import { isHardened, locksEnvironment } from "../../../aot/hardened";
 
 const fixture = join(import.meta.dir, "scheduler-fixture.js");
 
@@ -1491,7 +1492,15 @@ describe("ptr() of bun:ffi keeps its buffer", () => {
 
   afterAll(() => dir[Symbol.dispose]());
 
-  const names = ["Threads wait", "Threads are preempted", "a Thread joins its child", "Threads end in turn"];
+  const returned = "Threads wait after the function has returned";
+  const names = [
+    "Threads wait",
+    "Threads are preempted",
+    "a Thread joins its child",
+    "Threads end in turn",
+    "Threads wait after an inner function has returned",
+    returned,
+  ];
   const passes = async (cmd: string[], env: object) =>
     expect(await run(cmd, env)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
 
@@ -1504,5 +1513,19 @@ describe("ptr() of bun:ffi keeps its buffer", () => {
     test.concurrent.each(names)("%s", name =>
       passes([executable(), name], { ...moving, BUN_JSC_jsThreadCarriers: "2" }),
     );
+  });
+
+  const threadsCanMove = !locksEnvironment && !(isArm64 && isHardened);
+  test.if(threadsCanMove)("a function that has returned does not keep its Thread on a VM", async () => {
+    const result = await run([executable(), returned], {
+      BUN_JSC_useJSThreadMigration: "1",
+      BUN_JSC_jsThreadCarriers: "2",
+      BUN_JSC_jsThreadsKeptApart: "512",
+      BUN_JSC_jsThreadTimeSlice: "60000000",
+      BUN_JSC_logJSThreadScheduler: "1",
+    });
+    expect(result).toMatchObject({ stdout: "ok\n", exitCode: 0 });
+    // Each of the 64 Threads gets its own if it cannot move.
+    expect(Number(/(\d+) carriers/.exec(result.stderr)?.[1])).toBeLessThan(16);
   });
 });

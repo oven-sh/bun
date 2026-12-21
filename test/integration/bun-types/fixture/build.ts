@@ -92,6 +92,7 @@ Bun.build({
           expectType(result.success).is<boolean>();
           expectType(result.outputs).is<Bun.BuildArtifact[]>();
           expectType(result.logs).is<Array<BuildMessage | ResolveMessage>>();
+          expectType(result.logs[0].level).is<"error" | "warn" | "note" | "debug" | "verbose">();
         });
 
         build.onBeforeParse(

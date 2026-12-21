@@ -4068,3 +4068,14 @@ test.concurrent(
     expect(exitCode).toBe(0);
   },
 );
+
+test("the level of a warning in the logs of Bun.build is the one that its type lists", async () => {
+  using dir = tempDir("build-log-level", {
+    "index.js": `import * as other from "./other.js"; console.log(other.missing);`,
+    "other.js": `export const present = 1;`,
+  });
+  const { logs } = await Bun.build({ entrypoints: [join(String(dir), "index.js")] });
+  expect(logs.map(({ level, message }) => [level, message])).toEqual([
+    ["warn", expect.stringContaining(`Import "missing" will always be undefined`)],
+  ]);
+});

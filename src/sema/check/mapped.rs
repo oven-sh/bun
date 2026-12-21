@@ -4012,11 +4012,20 @@ impl<'p, 's> Checker<'p, 's> {
             if !self.check_cross_product_union(types) {
                 return TypeId::ERROR;
             }
-            return self.map_type(types[at], |checker, part| {
-                let mut with = types.to_vec();
-                with[at] = part;
-                checker.template_type(texts, &with)
-            });
+            let mut distribute = |c: &mut Self| {
+                c.map_type(types[at], |checker, part| {
+                    let mut with = types.to_vec();
+                    with[at] = part;
+                    checker.template_type(texts, &with)
+                })
+            };
+            if let [start, end] = *texts
+                && self.is_huge_union_of_strings(types)
+            {
+                let [start, end] = [start, end].map(|text| self.string_literal(text, false));
+                return self.create_huge_union_once(&[start, types[0], end], true, &mut distribute);
+            }
+            return distribute(self);
         }
         if types.contains(&TypeId::WILDCARD) {
             return TypeId::WILDCARD;

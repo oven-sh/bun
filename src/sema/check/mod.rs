@@ -230,7 +230,7 @@ macro_rules! buffered_fields {
             union_properties union_objects intersection_objects keys_of_properties never_intersections mapped_targets inferred_constraints constraints plain_global_refs
             equivalent_base_types disputed_synthetic_defaults type_param_constraints enum_values type_param_defaults
             circular_type_param_defaults conditionals
-            mapped_param_constraints distributed_constraints
+            mapped_param_constraints distributed_constraints huge_unions
             optional_discriminants discriminated_unions contextual_properties_of_unions apparent_contextual_unions
             expr_types flows_too_deep calls call_return_types call_diagnostics diagnostics_of_re_resolved_calls
             decorator_diagnostics
@@ -769,6 +769,8 @@ pub struct Program<'s> {
     /// didn't change while the type was computed, so `getConditionalType` would return the same type again.
     conditionals:
         ByKey<(FileId, TypeNodeId, MapperId), (TypeId, bool), buffered!(conditionals), &'s Session>,
+    /// See `Checker::create_huge_union_once`.
+    huge_unions: ByKey<unions::IntersectionKey, TypeId, buffered!(huge_unions), &'s Session>,
     /// See `distribute_over_constraint`.
     distributed_constraints: ByKey<
         (FileId, TypeNodeId, MapperId),
@@ -1097,6 +1099,7 @@ impl<'s> Program<'s> {
             circular_type_param_defaults: ById::new_in(session),
             conditionals: ByKey::new_in(session),
             distributed_constraints: ByKey::new_in(session),
+            huge_unions: ByKey::new_in(session),
             optional_discriminants: ByIdIndirect::new_in(session),
             discriminated_unions: ByKey::new_in(session),
             contextual_properties_of_unions: ByKey::new_in(session),
@@ -1143,6 +1146,7 @@ impl<'s> Program<'s> {
         self.diagnostics_of_re_resolved_calls = ByNodeIndirect::new_in(&no_nodes, session);
         self.key_properties = ByIdIndirect::new_in(session);
         self.distributed_intersections = ByKey::new_in(session);
+        self.huge_unions = ByKey::new_in(session);
         self.alias_instantiations = ByKey::new_in(session);
         self.member_layouts = ByKey::new_in(session);
         self.discriminated_unions = ByKey::new_in(session);
@@ -1595,6 +1599,7 @@ impl<'s> Program<'s> {
             has_variance_claim: None,
             is_contending: false,
             has_ordered_member_types: false,
+            declarations_that_escape: None,
             reported_iteration_requests: Vec::new(),
             iife_resolving: Vec::new(),
             any_signature_reads: 0,
@@ -2978,6 +2983,8 @@ pub struct Checker<'p, 's> {
     is_contending: bool,
     /// `is_asked_no_earlier` has answered from the three during the visit.
     has_ordered_member_types: bool,
+    /// `declarations_that_escape` of the file being checked, once it's needed.
+    declarations_that_escape: Option<Vec<(u32, crate::bind::SymbolId)>>,
     /// The aliases in the file being checked that were resolved by the lookup of a name that isn't a
     /// reference. `true` if `addDiagnostic` discarded the errors.
     aliases_looked_up: FxHashMap<Sym, bool>,
@@ -4707,7 +4714,7 @@ impl<'p, 's> Checker<'p, 's> {
             || matches!(q, Query::Symbol(_) | Query::Return(..))
                 && self.stack[at..].iter().any(is_parameter)
         {
-            self.task.discard();
+            self.task.discard_unless_first(|| false);
         }
     }
 
@@ -8480,8 +8487,8 @@ impl<'p, 's> Checker<'p, 's> {
     /// comparison limit (2859), for lack of native stack, or at a depth at which a query is rejected. The
     /// result then isn't a function of the question alone. How far from the limit a computation begins, and
     /// how much of it is left to do, depends on what was computed before, which for a task that sees commits
-    /// includes what it found there. Such a task is discarded. The exceptions are `refuse_cross_product_of_two_unions` and
-    /// `note_limit_for_every_caller`.
+    /// includes what it found there. Such a task is discarded. The exceptions are `refuse_cross_product_of_two_unions`,
+    /// `refuse_subtype_reduction` and `note_limit_for_every_caller`.
     #[cold]
     #[inline(never)]
     pub(super) fn note_gave_up(&self) {

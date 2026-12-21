@@ -953,7 +953,7 @@ impl OrderDependent<'_> {
 /// `constraints` isn't in the list. A task shares the base constraints of its own file's types (`store_constraint`) but
 /// keeps the comparisons it made while it resolved them. An immediate write outlives a discard, so the recheck would
 /// find those constraints resolved without the comparisons, and would compare in a different order than `tsc`.
-const RECORD_KEYED_TABLES: [&str; 34] = [
+const RECORD_KEYED_TABLES: [&str; 35] = [
     "shapes",
     "members",
     "sig_params",
@@ -971,6 +971,7 @@ const RECORD_KEYED_TABLES: [&str; 34] = [
     "alias_instantiations",
     "composed",
     "distributed_intersections",
+    "huge_unions",
     "mapped_prop_types",
     "reverse_mapped_cache",
     "reverse_mapped_prop_types",

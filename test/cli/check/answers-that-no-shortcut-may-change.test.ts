@@ -581,3 +581,22 @@ test.concurrent.each([
 ])("%s", async (_, source, expected) => {
   expect(await typeOfList(source + "\nconst n: number = [r] as const;")).toBe(`readonly [${expected}]`);
 });
+
+test.concurrent("intersections, unions and templates of hundreds of keys", async () => {
+  expect(
+    await errorsOf(`type Keys = ${Array.from({ length: 300 }, (_, i) => `"k${i}"`).join(" | ")};
+      enum Key { One = "k1" }
+      const answers: number = null! as [
+        "k1" & Keys,
+        Keys & "other",
+        Key.One & Keys,
+        Keys & ("k3" | "other" | "k2"),
+        \`a\${Keys}\` & ("ak1" | "k1a"),
+        \`\${Keys}a\` & ("ak1" | "k1a"),
+        ("a" | Keys | "") & ("a" | "ak1"),
+        Exclude<Keys | \`k1\${string}\` | \`k\${string}9\`, \`k\${2 | 3 | 4 | 5 | 6 | 7 | 8 | 9}\${string}\`>,
+      ];`),
+  ).toEqual([
+    `TS2322: Type '["k1", never, Key, "k2" | "k3", "ak1", "k1a", "a", "k0" | \`k\${string}9\` | \`k1\${string}\`]' is not assignable to type 'number'.`,
+  ]);
+});

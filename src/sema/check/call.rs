@@ -2214,6 +2214,8 @@ impl<'p, 's> Checker<'p, 's> {
                         != Some(contextual_type)
                         || self.is_contextual_type_newly_created(contextual_type)
                 };
+                // The source that all the candidates of `context` are from.
+                let mut source_of_candidates = None;
                 if !is_from_binding_pattern {
                     // `getMapperFromContext(cloneInferenceContext(outerContext, InferenceFlagsNoDefault))`
                     let instantiated_type = outer_context
@@ -2233,12 +2235,14 @@ impl<'p, 's> Checker<'p, 's> {
                         }
                         _ => instantiated_type,
                     };
+                    let was_blank = context.is_blank();
                     self.infer(
                         context,
                         inference_source_type,
                         inference_target_type,
                         PRIORITY_RETURN,
                     );
+                    source_of_candidates = was_blank.then_some(inference_source_type);
                 }
                 // `returnMapper`, which instantiates the contextual types of the arguments. At this priority its
                 // candidates are alternatives: several make a union, and the constraint removes those it rejects.
@@ -2252,6 +2256,12 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     None => contextual_type,
                 };
+                if source_of_candidates == Some(return_source_type)
+                    && self.is_large_and_repeatable(context)
+                {
+                    context.return_context = Self::clone_inferred_part_of_context(context);
+                    return;
+                }
                 self.infer(
                     &mut return_context,
                     return_source_type,

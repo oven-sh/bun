@@ -606,11 +606,46 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(known) = self.union_calls.get(hash, &call) {
             return (known, true);
         }
+        if merge_constrained && self.is_huge_union_of_strings(types) {
+            let create = &mut |c: &mut Self| c.create_union(types, true).0;
+            return (self.create_huge_union_once(types, false, create), false);
+        }
         let (union, inspected) = self.create_union(types, merge_constrained);
         if inspected == Inspected::Members {
             self.union_calls.put(hash, &call, union);
         }
         (union, inspected == Inspected::Members)
+    }
+
+    /// True if `types` have only string literal and template literal types as members, and far more than there are `types`.
+    pub(super) fn is_huge_union_of_strings(&self, types: &[TypeId]) -> bool {
+        const STRINGS: u32 = tf::STRING_LITERAL | tf::TEMPLATE_LITERAL | tf::NEVER;
+        const MIN_MEMBERS: usize = 256;
+        let members = types.iter().map(|&it| self.parts(it).len());
+        (types.iter()).all(|&it| self.types().member_flags(it) & !STRINGS == 0)
+            && members.sum::<usize>() >= MIN_MEMBERS.max(4 * types.len())
+    }
+
+    /// FOR SPEED: the constraint of each clone of a type parameter is made from the same unions, and the keys of a
+    /// program's translations are tens of thousands. `create` returns the union of `types`, or if `is_template`, the template
+    /// literal type that they make in a row.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn create_huge_union_once(
+        &mut self,
+        types: &[TypeId],
+        is_template: bool,
+        create: &mut dyn FnMut(&mut Self) -> TypeId,
+    ) -> TypeId {
+        let key: IntersectionKey = (Box::from(types), is_template, None);
+        if let Some(known) = self.p.huge_unions.get(&self.task, &key) {
+            return known;
+        }
+        let (union, stored) = self.run_undisturbed(create);
+        if let Some(stored) = stored {
+            self.p.huge_unions.insert(&self.task, key, union, stored);
+        }
+        union
     }
 
     /// `getUnionType(types, UnionReductionNone)`: `A | B | ...` with every member preserved,
@@ -1053,6 +1088,8 @@ impl<'p, 's> Checker<'p, 's> {
             // value. `isMemberOfStringMapping` requires that applying the mapping to the type
             // yields the type itself, and the mapping yields the plain literal.
             let mut is_matched_by = |pattern: TypeId| match self.data(pattern) {
+                // FOR SPEED: `string` matches whatever is between the first and the last text.
+                TypeData::Template { types, .. } if types[..] == [TypeId::STRING] => true,
                 TypeData::Template { texts, types } => self
                     .is_type_matched_by_template_literal_type(
                         literal,
@@ -1066,8 +1103,8 @@ impl<'p, 's> Checker<'p, 's> {
             let mut is_matched_at = |at: usize| {
                 let [start, end] = ends[at];
                 text.len() >= start.len() + end.len()
-                    && text.starts_with(start)
-                    && text.ends_with(end)
+                    && (start.is_empty() || text.starts_with(start))
+                    && (end.is_empty() || text.ends_with(end))
                     && is_matched_by(patterns[at])
             };
             let matched = match &by_prefix {
@@ -1319,12 +1356,17 @@ impl<'p, 's> Checker<'p, 's> {
         // all the pairs of that union again to find that they were compared takes the cube of the number of joins.
         let not_compared: Vec<usize> = (0..len).filter(|&j| !was_compared[j]).collect();
         let literals = self.literals_of_union(&members);
+        let json_forms = self.forms_of_json_objects(&members);
+        // By form: the last member that was found not to be a subtype of an object of that form.
+        let mut last_unrelated = vec![usize::MAX; json_forms.len()];
         // The places of the members that are removed here, descending: the members are gone through from the last.
         let mut removed_places: Vec<usize> = Vec::new();
         let mut units_behind_results = UnitsBehindResults {
             ways: Vec::new(),
             of_members: vec![(UnitsBehindResults::NOT_ASKED, TypeId::NEVER); len],
         };
+        // For each member, the last name that `unit_type_of_property` has answered for good, and the answer.
+        let mut units: Vec<Option<(Atom, Option<TypeId>)>> = Vec::new();
         let mut keep = vec![true; len];
         let mut count = 0usize;
         for i in (0..len).rev() {
@@ -1356,6 +1398,9 @@ impl<'p, 's> Checker<'p, 's> {
             } else {
                 None
             };
+            if key_property.is_some() {
+                units.resize(len, None);
+            }
             let mut next = 0usize;
             // The members that this one is held against. Every other member counts, and nothing else is done for it: it was
             // compared with this one earlier, or it is a literal that requires a name that this literal lacks.
@@ -1379,7 +1424,7 @@ impl<'p, 's> Checker<'p, 's> {
                         && 100_000 < count + passed
                         && (100_000 / (len - i)) * len > 1_000_000
                     {
-                        self.error_at_current_node(2590);
+                        self.refuse_subtype_reduction(&members, !json_forms.is_empty());
                         return TypeId::ERROR;
                     }
                     count += passed;
@@ -1398,19 +1443,24 @@ impl<'p, 's> Checker<'p, 's> {
                 // result is the error type.
                 if count == 100_000 && (count / (len - i)) * len > 1_000_000 {
                     cold_path();
-                    self.error_at_current_node(2590);
+                    self.refuse_subtype_reduction(&members, !json_forms.is_empty());
                     return TypeId::ERROR;
                 }
                 count += 1;
                 self.union_members_compared += 1;
-                if units_behind_results.are_known_to_differ(i, j) {
+                let form = json_forms.get(j).copied();
+                if units_behind_results.are_known_to_differ(i, j)
+                    || form.is_some_and(|form| last_unrelated[form] == i)
+                {
                     continue;
                 }
                 if let Some((name, unit)) = key_property
-                    && self.flags(target) & HAS_PROPERTIES != 0
-                    && let Some(other) = self.type_of_property(target, name)
-                    && self.is_unit(other)
-                    && self.with_freshness(other, false) != unit
+                    && let Some(other) = match units[j] {
+                        Some((known, other)) if known == name && self.is_all_settled() => other,
+                        _ if self.flags(target) & HAS_PROPERTIES == 0 => None,
+                        _ => self.unit_type_of_property(target, name, &mut units[j]),
+                    }
+                    && other != unit
                 {
                     continue;
                 }
@@ -1453,6 +1503,9 @@ impl<'p, 's> Checker<'p, 's> {
                     removed_places.push(i);
                     break;
                 }
+                if let Some(form) = form {
+                    last_unrelated[form] = i;
+                }
             }
         }
         let number_kept = keep.iter().filter(|&&k| k).count();
@@ -1476,6 +1529,66 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         reduced
+    }
+
+    /// Error 2590 of `removeSubtypes`. For a list in a JSON file it's a limit for every caller (`note_limit_for_every_caller`). If
+    /// no other file's check can get to the list, the visited file needn't wait for any, nor for the last round.
+    #[cold]
+    fn refuse_subtype_reduction(&mut self, members: &[TypeId], are_json_objects: bool) {
+        let files = self.files();
+        if are_json_objects
+            && let TypeData::Anon {
+                origin: Origin::ObjectLiteral(json, ..),
+                ..
+            } = *self.data(members[0])
+            && matches!(self.stack.last(), Some(&Query::Expr(file, _)) if file == json)
+            && let Some(visited) = self.task.file.filter(|&it| files.module(it).is_closed())
+            && !files.order.iter().any(|&it| {
+                let module = files.module(it);
+                let mut imported = module
+                    .edges
+                    .iter()
+                    .chain(module.code_edges)
+                    .chain(module.imports.values());
+                it != visited && imported.any(|&file| file == json || file == visited)
+            })
+            && self.keeps_bodies_private
+            && self.span_to_report_limit_at().is_some()
+        {
+            self.note_state_was_read();
+            self.task.commit_only_between_files();
+            return self.report_limit_at_current_node(2590, sink::Args::default());
+        }
+        self.error_at_current_node(2590);
+    }
+
+    /// FOR SPEED: a list in a JSON file has thousands of objects, each with a type of its own, in a few forms: the same names with
+    /// the same kinds of values. Returns for each of `members` the place of the first one with its form. Empty unless they are many,
+    /// and all of them objects in JSON files.
+    fn forms_of_json_objects(&self, members: &[TypeId]) -> Vec<usize> {
+        const FEW: usize = 32;
+        if members.len() <= FEW {
+            return Vec::new();
+        }
+        let mut first_with_form: FxHashMap<_, usize> = FxHashMap::default();
+        let mut forms = Vec::new();
+        for (place, &member) in members.iter().enumerate() {
+            let (hir, object, flags) = match *self.data(member) {
+                TypeData::Anon {
+                    origin: Origin::ObjectLiteral(file, object, is_js, false, _, _, is_fresh),
+                    mapper: MapperId::IDENTITY,
+                } if self.hir(file).kind == FileKind::Json => {
+                    (self.hir(file), object, [is_js, is_fresh])
+                }
+                _ => return Vec::new(),
+            };
+            let mut form = flags.map(u32::from).to_vec();
+            forms.push(match write_json_form(hir, object, 0, &mut form) {
+                true => *first_with_form.entry(form).or_insert(place),
+                false => place,
+            });
+        }
+        forms
     }
 
     /// True if the members of the union of `types`, `members`, are primitives and classes none of which stands above another
@@ -1591,6 +1704,24 @@ impl<'p, 's> Checker<'p, 's> {
         (self.unrelated_classes.classes).extend(joining.iter().map(|it| it.1));
         self.unrelated_classes.above.extend(above);
         true
+    }
+
+    /// The regular type of `ty.name`, if that's a unit type. Stores it in `memo` if asking again would have no effect.
+    fn unit_type_of_property(
+        &mut self,
+        ty: TypeId,
+        name: Atom,
+        memo: &mut Option<(Atom, Option<TypeId>)>,
+    ) -> Option<TypeId> {
+        let state = |c: &Self| (c.work, c.instantiation_count, c.non_cacheable_mark());
+        let before = state(self);
+        let unit = (self.type_of_property(ty, name))
+            .filter(|&it| self.is_unit(it))
+            .map(|it| self.with_freshness(it, false));
+        if state(self) == before && self.has_no_partial_types() {
+            *memo = Some((name, unit));
+        }
+        unit
     }
 
     /// `removeSubtypes`, keyProperty: returns the first property of `ty` whose type is a unit type, and that type.
@@ -2517,6 +2648,17 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // `X & (A | B) & (C | D)` is `X & A & C | X & A & D | X & B & C | X & B & D`.
         let size = self.checked_size_of_distribution(&set)?;
+        // FOR SPEED: `"a" & keyof T`. Every combination of two different literals is never.
+        if let [a, b] = set[..]
+            && self.has_only_regular_string_literals(a)
+            && self.has_only_regular_string_literals(b)
+            && let (&[literal], members) | (members, &[literal]) = (self.parts(a), self.parts(b))
+        {
+            return Some(match members.contains(&literal) {
+                true => literal,
+                false => TypeId::NEVER,
+            });
+        }
         // `getCrossProductIntersections`
         let mut intersections: Vec<TypeId> = Vec::with_capacity(size);
         let mut constituents = set.to_vec();
@@ -2646,7 +2788,12 @@ impl<'p, 's> Checker<'p, 's> {
         if self.types().is_without_primitive_union(ty) {
             return false;
         }
-        parts.iter().all(|&p| self.is_member_of_primitive_union(p))
+        self.has_only_regular_string_literals(ty)
+            || parts.iter().all(|&p| self.is_member_of_primitive_union(p))
+    }
+
+    fn has_only_regular_string_literals(&self, ty: TypeId) -> bool {
+        self.types().member_flags(ty) == tf::STRING_LITERAL && self.has_no_fresh_literal(ty)
     }
 
     /// It has no `TypeFlagsNotPrimitiveUnion`.
@@ -2671,7 +2818,13 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let mut common: Vec<TypeId> = Vec::new();
         let mut checked = crate::util::FxHashSet::default();
-        for &union in &unions {
+        // FOR SPEED: a string literal only matches itself there, so the shortest union has all the common members.
+        let are_literals = (unions.iter()).all(|&it| self.has_only_regular_string_literals(it));
+        let candidates = match unions.iter().min_by_key(|&&it| self.parts(it).len()) {
+            Some(shortest) if are_literals => std::slice::from_ref(shortest),
+            _ => &unions[..],
+        };
+        for &union in candidates {
             for &t in self.parts(union) {
                 if !checked.insert(t) || !self.each_union_contains(&unions, t) {
                     continue;
@@ -3940,6 +4093,30 @@ impl<'p, 's> Checker<'p, 's> {
         }
         self.binary_search_types(types, t).is_ok()
     }
+}
+
+/// Appends all that the type of the JSON value `e` depends on. False if there's an array in it or anything unusual.
+fn write_json_form(hir: &hir::File, e: ExprId, depth: u32, form: &mut Vec<u32>) -> bool {
+    const MOST_LEVELS: u32 = 8;
+    let kind = match hir[e].kind {
+        ExprKind::Null => 0,
+        ExprKind::True | ExprKind::False => 1,
+        ExprKind::Number(_) => 2,
+        ExprKind::String(_) => 3,
+        ExprKind::Object(props) if depth < MOST_LEVELS => {
+            form.push(4 + props.len() as u32);
+            return props.iter().all(|prop| match hir[prop].key {
+                PropKey::Name(name) if hir[prop].value.is_some() => {
+                    form.push(name.0);
+                    write_json_form(hir, hir[prop].value, depth + 1, form)
+                }
+                _ => false,
+            });
+        }
+        _ => return false,
+    };
+    form.push(kind);
+    true
 }
 
 #[cfg(test)]

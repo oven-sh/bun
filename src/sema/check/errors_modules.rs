@@ -748,12 +748,16 @@ impl Checker<'_, '_> {
         }
         let (hir, bound) = (self.hir(file), self.bound(file));
         let statement = statement_of_alias_declaration(hir, decl);
+        let leads_to_alias = || {
+            (files.alias_links(sym).immediate_target).is_some_and(|it| files.is_non_local_alias(it))
+        };
         // FOR SPEED: nothing stops the check of such a declaration, which reports the same errors.
         let may_have_invalid_clause = statement.is_some_and(|s| {
             matches!(hir[s].kind, StmtKind::Import(x)
                 if hir[x].phase != ImportPhase::Evaluation
                     || hir[x].type_only
-                        && (hir.is_js() || self.grammar_error_of_import_clause(file, x).is_some()))
+                        && (hir.is_js() && (!hir.is_in_jsdoc(hir[s].start) || leads_to_alias())
+                            || self.grammar_error_of_import_clause(file, x).is_some()))
         });
         let is_checked = match statement {
             Some(s) => {

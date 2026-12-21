@@ -6,6 +6,9 @@ use super::*;
 /// A walk of fewer pairs of types isn't worth the memory. A recursive conditional type makes millions, each once.
 const LEAST_PAIRS: usize = 4;
 
+/// See `is_large_and_repeatable`.
+const PAIRS_OF_LARGE_WALK: usize = 1024;
+
 /// The arguments of `inferTypes`, and what a walk reads of its context.
 #[derive(PartialEq, Eq, Hash)]
 struct InferenceCall {
@@ -66,6 +69,19 @@ impl Checker<'_, '_> {
             + self.comparisons_of_deeply_nested_types
             + self.instantiation_limit_hits
             + self.times_cut_short.get()
+    }
+
+    /// True if the walk that `n` has just made for a call is long, and the same walk for that call would find the same
+    /// candidates. From a union of n instantiations of one type to another, a walk has n * n pairs.
+    pub(in super::super) fn is_large_and_repeatable(&self, n: &Inference) -> bool {
+        n.visited.len() >= PAIRS_OF_LARGE_WALK
+            && self.is_all_settled()
+            && self.has_no_partial_types()
+            && !self.relation_too_complex
+            // Near the limit the second walk is made, because a skipped one is not counted toward it.
+            && self.instantiation_count < 5_000_000 / 2
+            // There a type stops counting as deeply nested once a type node has named it, which the walk can bring about.
+            && !self.files().is_compile_build()
     }
 
     /// The call of `inferFromTypes` in `inferTypes`.

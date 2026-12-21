@@ -273,6 +273,9 @@ pub(super) struct FlowMemo {
     types_with_facts: instantiate::Recent,
     /// `getNarrowedType`, keyed by type, candidate, `assumeTrue` and `checkDerived`.
     narrowed_types: FxHashMap<(TypeId, TypeId, bool, bool), TypeId>,
+    /// `getAssignmentReducedType`, keyed by the declared and the assigned type. Cleared when the result of a comparison
+    /// is replaced.
+    pub(super) assignment_reduced_types: FxHashMap<(TypeId, TypeId), TypeId>,
     /// `narrowTypeByEquality`, keyed by the type, the unmodified type of the other operand, whether
     /// the operator is `==`, and whether the operands are equal.
     equal_types: FxHashMap<(TypeId, TypeId, bool, bool), TypeId>,
@@ -9677,6 +9680,25 @@ impl<'p, 's> Checker<'p, 's> {
         if assigned.is_never() {
             return assigned;
         }
+        // A small union isn't worth the memory.
+        const MIN_MEMBERS: usize = 8;
+        if self.parts(declared).len() < MIN_MEMBERS || self.in_variance_computation {
+            return self.assignment_reduced_type_uncached(declared, assigned);
+        }
+        let key = (declared, assigned);
+        if let Some(&known) = self.flow_memo.assignment_reduced_types.get(&key) {
+            return known;
+        }
+        let (reduced, stored) =
+            self.run_undisturbed(|c| c.assignment_reduced_type_uncached(declared, assigned));
+        if stored.is_some() && self.is_all_settled() && self.has_no_partial_types() {
+            self.flow_memo.assignment_reduced_types.insert(key, reduced);
+        }
+        reduced
+    }
+
+    /// `getAssignmentReducedTypeWorker`
+    fn assignment_reduced_type_uncached(&mut self, declared: TypeId, assigned: TypeId) -> TypeId {
         // A fresh `true` or `false` narrows to fresh types: `var n = s` then widens it.
         let is_fresh_boolean =
             matches!(*self.data(assigned), TypeData::BoolLit { fresh: true, .. });

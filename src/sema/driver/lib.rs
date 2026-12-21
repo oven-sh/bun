@@ -1336,11 +1336,13 @@ fn first_users_of_large_libraries(
     const USERS_PER_LIBRARY: u8 = 3;
     const MOST_TIMES_COUNTED: u8 = 8;
     const MIN_COST_OF_LIBRARY: usize = 2000;
+    /// The file that imports such a library, like the client of a generated API, often just passes it on. So it counts as one too.
+    const TIMES_HEAVY_OF_HUGE_LIBRARY: usize = 32;
     let is_library = |file: &&FileId| files.module(**file).facts.kind == FileKind::Declaration;
     let mut users_left: Vec<Option<u8>> = vec![None; files.modules.len()];
     let mut times_counted = vec![0; files.modules.len()];
     let mut seen_from = vec![None; files.modules.len()];
-    let mut is_large = |library: FileId| {
+    let mut times_heavy = |library: FileId| {
         let (mut cost, mut pending) = (0, vec![library]);
         while let Some(it) = pending.pop() {
             if times_counted[it.idx()] < MOST_TIMES_COUNTED
@@ -1351,18 +1353,23 @@ fn first_users_of_large_libraries(
                 pending.extend(files.module(it).edges.iter().filter(is_library));
             }
         }
-        cost >= heavy_cost.max(MIN_COST_OF_LIBRARY)
+        cost / heavy_cost.max(MIN_COST_OF_LIBRARY)
     };
+    let mut is_huge = vec![false; files.modules.len()];
     let mut users = FxHashSet::default();
     for (index, &file) in to_check.iter().enumerate() {
-        for &library in files.module(file).edges.iter().filter(is_library) {
-            let left = users_left[library.idx()].get_or_insert_with(|| match is_large(library) {
-                true => USERS_PER_LIBRARY,
-                false => 0,
-            });
-            if *left != 0 {
+        for library in files.module(file).edges {
+            if users_left[library.idx()].is_none() && is_library(&library) {
+                let times = times_heavy(*library);
+                users_left[library.idx()] = Some(if times == 0 { 0 } else { USERS_PER_LIBRARY });
+                is_huge[library.idx()] = times >= TIMES_HEAVY_OF_HUGE_LIBRARY;
+            }
+            if let Some(left @ 1..) = &mut users_left[library.idx()] {
                 *left -= 1;
                 users.insert(index);
+                if is_huge[library.idx()] && !is_library(&&file) {
+                    users_left[file.idx()] = Some(USERS_PER_LIBRARY);
+                }
             }
         }
     }
@@ -6512,7 +6519,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 activity_has_changed.notify_one();
             }
         };
-        // Returns the first file in program order that was discarded and is worth rechecking now: its commit was
+        // Returns a file that was discarded and is worth rechecking now: its commit was
         // invalid, a commit has resolved the cycle it was discarded for, or all earlier files are done, so its task
         // will be trusted.
         //
@@ -6595,7 +6602,11 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             let candidates = candidates.filter(|&(_, &file)| can_recheck(file));
             let candidates: Vec<(usize, usize)> =
                 candidates.map(|(at, &file)| (file, at)).collect();
-            let &(file, at) = candidates.iter().min()?;
+            // Other files may be waiting for `next`. After it the heavy files go first, as in the queue.
+            let &(file, at) = candidates.iter().min_by_key(|&&(file, _)| {
+                let is_heavy = workers != 1 && file_work.is_none() && size_of(file) >= heavy_cost;
+                (file != next, Reverse(is_heavy.then(|| size_of(file))), file)
+            })?;
             visits[file].was_retried_behind_imports |=
                 is_behind_its_imports(file, &mut visits[file]);
             visits[file].was_retried_as_first |= is_next(file);

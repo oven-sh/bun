@@ -5837,6 +5837,48 @@ export const a: never = one, b: never = two, c: never = three, d: never = four;`
       expect(exitCode).toBe(1);
     });
 
+    test("a long inference from the contextual return type gives the arguments their contextual type", async () => {
+      using dir = project({
+        "a.ts": `interface Route<Name, T> { name: Name; value: T }
+type Routes<T> = ${list(40, i => `Route<${i}, T>`, " | ")};
+declare function make<T>(value: T): Routes<T>[];
+export const routes: (${list(40, i => `Route<${i}, ["a", 1]>`, " | ")})[] = make(["a", 1]);
+export const alone: never = make(["a", 1])[0].value;`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout.match(/error TS\d+/g)).toEqual(["error TS2322"]);
+      expect(reportedTypes(stdout)).toEqual(["(string | number)[]"]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("subtypes are removed from a union whose members begin with different tags", async () => {
+      using dir = project({
+        "a.ts": `interface A { x: 1; y: 2 }
+interface B { y: 2; x: 1; b: string }
+interface C { x: 2; y: 1 }
+interface D { y: 1; x: 2; d: string }
+interface E { x: 3; y: 3 }
+declare const a: A, b: B, c: C, d: D, e: E;
+export const first: never = [a, b, c, d, e];
+export const second: never = [e, d, c, b, a];`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(reportedTypes(stdout)).toEqual(["(A | C | E)[]", "(A | C | E)[]"]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("assignments narrow one large union by a fresh and by a regular literal", async () => {
+      using dir = project({
+        "a.ts": `type Wide = boolean | ${list(8, i => `${i}`, " | ")};
+declare const regular: true;
+const a: Wide = true, b: Wide = regular, c: Wide = 1, d: Wide = true;
+export const narrowed: never = { a, b, c, d };`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(reportedTypes(stdout)).toEqual(["{ a: boolean; b: true; c: 1; d: boolean; }"]);
+      expect(exitCode).toBe(1);
+    });
+
     test("a repeated inference adds a candidate again after one with a better priority", async () => {
       using dir = project({
         "a.ts": `class C { readonly a = "x"; readonly b = "x"; readonly c = "x"; d!: 1[][][][] }

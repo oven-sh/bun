@@ -235,7 +235,11 @@ impl<'s> Checker<'_, 's> {
         self.check_deferred_nodes(file);
         self.never_check_unvisited_arguments_of_import_types(file);
         self.check_names_resolved_on_demand(never_checked);
-        if self.never_checked.borrow().len() != never_checked {
+        let ranges = self.never_checked.borrow();
+        let (known, left) = ranges.split_at(never_checked);
+        // Only printing resolves what `never_check_unresolved_arguments_of_import_types` has listed. That marks names as used.
+        let is_known = |it: &(u32, u32)| known.iter().any(|all| all.0 <= it.0 && it.1 <= all.1);
+        if !left.is_empty() && (self.reports_unused() || !left.iter().all(is_known)) {
             // The check of an earlier file that refers to this one may still resolve what's left.
             (self.task).wait_for_earlier_files(self.files().module(file).is_closed());
         }

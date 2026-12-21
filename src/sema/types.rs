@@ -2935,8 +2935,18 @@ impl<'s> PrivateBodies<'s> {
         ranges.sort_by_u32(|range| range.0);
         ranges.dedup_by(|inner, outer| inner.1 <= outer.1);
         let mut bodies = (!ranges.is_empty()).then_some(PrivateBodies { trees, ranges })?;
-        // A namespace, an import or an export is an error in a body, but a signature or an importer can still reach it.
-        // `getUndefinedProperty` passes an enum member that is a name, and an accessor, on to any later object type.
+        for position in Self::exceptions(hir) {
+            if let Some(index) = bodies.index_at(position) {
+                bodies.ranges[index].1 = 0;
+            }
+        }
+        bodies.ranges.retain(|range| range.1 != 0);
+        (!bodies.ranges.is_empty()).then_some(bodies)
+    }
+
+    /// A namespace, an import or an export is an error in a body, but a signature or an importer can still reach it.
+    /// `getUndefinedProperty` passes an enum member that is a name, and an accessor, on to any later object type.
+    pub(crate) fn exceptions(hir: &crate::hir::File) -> impl Iterator<Item = u32> {
         let statements = hir.stmts.iter().filter(|it| {
             matches!(
                 it.kind,
@@ -2952,13 +2962,7 @@ impl<'s> PrivateBodies<'s> {
         });
         let accessors =
             (hir.fns.iter()).filter(|it| matches!(it.kind, FnKind::Getter | FnKind::Setter));
-        for position in (statements.map(|it| it.start)).chain(accessors.map(|it| it.start)) {
-            if let Some(index) = bodies.index_at(position) {
-                bodies.ranges[index].1 = 0;
-            }
-        }
-        bodies.ranges.retain(|range| range.1 != 0);
-        (!bodies.ranges.is_empty()).then_some(bodies)
+        (statements.map(|it| it.start)).chain(accessors.map(|it| it.start))
     }
 
     /// How much text they have.

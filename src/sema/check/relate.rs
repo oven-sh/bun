@@ -5586,9 +5586,13 @@ impl<'p, 's> Checker<'p, 's> {
     /// `relation.set(key, entry)`
     fn set_relation(&mut self, key: Key, entry: u8, stored: Stored) {
         if self.stores_relations_per_task || self.p.relations.get(&self.task, &key).is_none() {
+            if self.stores_relations_per_task {
+                self.flow_memo.assignment_reduced_types.clear();
+            }
             self.insert_relation(key, entry, stored);
         } else {
             (self.p.relations).rewrite(&self.task, key, entry, stored);
+            self.flow_memo.assignment_reduced_types.clear();
             // The failure is published already.
             if entry & SUCCEEDED != 0 && self.p.relations.get(&self.task, &key) != Some(entry) {
                 self.relations_of_this_task.insert(key, entry);

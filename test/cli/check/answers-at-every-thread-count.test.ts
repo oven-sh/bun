@@ -999,6 +999,57 @@ const narrower: Watch<never> = watch;
       `b.ts(3,7): error TS2322: Type 'Watch<"">' is not assignable to type 'Watch<never>'.`,
     ],
   },
+  ...Object.fromEntries(
+    ["this.x = false; this.x = null;", "[0].forEach(() => { this.x = false; });"].map(body => [
+      `a loop that an earlier file gets to through a property, after ${body}`,
+      {
+        files: {
+          "b.js": `import "./a";
+/** @param {C} c */
+export function get(c) { return c.x; }
+export class C {
+  constructor() { ${body} }
+  /** @returns {void} */
+  m(i = 0) {
+    // @ts-ignore
+    let a = [], b = [];
+    let v;
+    // @ts-ignore
+    while (i++) { v = a[0]; b.push(a); a.push({ p: b[0] }); }
+    this.x = () => b;
+  }
+}
+`,
+          "a.js": `import { C } from "./b";
+${statements}
+const x = new C().x;
+/** @type {string} */
+export const s = typeof x === "function" ? x()[0][0] : "";
+`,
+        },
+        options: { lib: ["es5"], skipLibCheck: true, checkJs: true, strictPropertyInitialization: false },
+        errors: [`a.js(5,14): error TS2322: Type '"" | { p: any[]; }' is not assignable to type 'string'.`],
+      },
+    ]),
+  ),
+  "a class that is only used by a type that an earlier file prints": {
+    files: {
+      "b.ts": `import "./a";\nclass L {}\n// @ts-ignore\nexport const f = (x: import("./missing").Box<L>) => x;\nclass Unused {}\n`,
+      "a.ts": `import { f } from "./b";\n${statements}\n// @ts-expect-error\nexport const s: string = f;\n`,
+    },
+    options: { lib: ["es5"], skipLibCheck: true, noUnusedLocals: true },
+    errors: ["b.ts(5,7): error TS6196: 'Unused' is declared but never used."],
+  },
+  "a misplaced export behind an @import": {
+    files: {
+      "a.js": `/** @import { B as A } from "./a" */\nif (1) export { No as B } from "./a";\n/** @type {typeof A} */ export let v;\n`,
+    },
+    options: { lib: ["es5"], skipLibCheck: true, checkJs: true },
+    errors: [
+      `a.js(2,17): error TS2305: Module '"./a"' has no exported member 'No'.`,
+      "a.js(2,8): error TS1474: An export declaration can only be used at the top level of a module.",
+    ],
+  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

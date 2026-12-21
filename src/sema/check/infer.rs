@@ -273,6 +273,14 @@ impl Inference {
         }
     }
 
+    /// True if a walk can't tell it from what `for_params` returns.
+    pub(super) fn is_blank(&self) -> bool {
+        !self.is_second_pass
+            && self.candidates.iter().all(|c| {
+                c.priority == PRIORITY_MAX as u32 && c.fixed.is_none() && c.implied_arity.is_none()
+            })
+    }
+
     /// `clearCachedInferences`
     pub(super) fn clear_cached_inferences(&self) {
         for c in self.candidates.iter() {
@@ -852,6 +860,11 @@ impl<'p, 's> Checker<'p, 's> {
             let visited: &[(InferenceKey, i32)] = &n.visited;
             n.inference_priority = n.inference_priority.min(visited[seen].1);
             return;
+        }
+        // Nothing that it would find is kept, and one inference can have hundreds of thousands of pairs.
+        if self.rejects_every_query() {
+            cold_path();
+            return self.mark_rejected_from(0);
         }
         let slot = n.visited.len();
         n.visited.push((key, PRIORITY_CIRCULARITY));

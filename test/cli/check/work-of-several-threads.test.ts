@@ -93,15 +93,74 @@ ${Array.from({ length: 30 }, (_, i) => `  list.map(it => it + ${i});`).join("\n"
 }`);
 });
 
-async function expectToBeCheckedOnce(file: string) {
+test.concurrent.each([
+  [
+    "push to an array in a loop",
+    `/** @returns {number[]} */ function g() { const a = []; for (let i = 0; i < 3; i++) a.push(i); return a; }`,
+  ],
+  [
+    "pass type arguments to an import type that isn't found",
+    `// @ts-ignore\n/** @typedef {import("./missing").Box<string>} Names */`,
+  ],
+  [
+    "look for a suggestion among the names of an @import tag",
+    `// @ts-ignore\n/** @import { misspelled } from "./missing" */\n// @ts-ignore\nmispelled;`,
+  ],
+])("JavaScript files in an import cycle that %s are checked once", async (_, statement) => {
+  const file = (i: number) => `import "./file${(i + 1) % 24}";
+/** @param {number[]} list */
+export function f(list) {
+${Array.from({ length: 30 }, (_, i) => `  list.map(it => it + ${i});`).join("\n")}
+}
+${statement}`;
+  await expectToBeCheckedOnce(file, "js");
+});
+
+test.concurrent.each(["", "constructor() { this.x = null; }"])(
+  "an earlier file decides the type of a property that a method fills in a loop: %j",
+  async member => {
+    const files = {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, checkJs: true },
+        files: ["b.js"],
+      }),
+      "a.js": `import { C } from "./b";
+${Array.from({ length: 300 }, (_, i) => `[0].map(it => it + ${i});`).join(" ")}
+/** @type {symbol} */
+export const x = new C().x?.[0];`,
+      "b.js": `import "./a";
+export class C {
+  ${member}
+  /** @returns {void} */
+  m(i = 0) {
+    const a = [], b = [];
+    let v;
+    while (i++) { v = a[0]; b.push(a); a.push({ p: b[0] }); }
+    this.x = b;
+  }
+}`,
+    };
+    const [one, several] = await Promise.all([check(files, 1), check(files, 4)]);
+    expect(one.errors).toEqual([
+      expect.stringContaining("a.js(4,14): error TS2322: Type '{ p: any[]; }[] | undefined'"),
+      expect.stringContaining("b.js(6,11): error TS7034"),
+      expect.stringContaining("b.js(8,36): error TS7005"),
+    ]);
+    expect(several.errors).toEqual(one.errors);
+  },
+);
+
+async function expectToBeCheckedOnce(file: string | ((i: number) => string), extension = "ts") {
   using dir = tempDir("check-work-of-several-threads", {
     "tsconfig.json": tsconfig,
     "box.ts": `interface Box<T> { zip<U>(other: U, own?: T): [U, T] }`,
-    ...Object.fromEntries(Array.from({ length: 24 }, (_, i) => [`file${i}.ts`, file])),
+    ...Object.fromEntries(
+      Array.from({ length: 24 }, (_, i) => [`file${i}.${extension}`, typeof file === "string" ? file : file(i)]),
+    ),
   });
   async function queries(threads: number) {
     await using proc = spawn({
-      cmd: [bunExe(), "check", "--timing", "--skipLibCheck", `--threads=${threads}`],
+      cmd: [bunExe(), "check", "--timing", "--skipLibCheck", "--checkJs", `--threads=${threads}`],
       cwd: String(dir),
       env: { ...bunEnv, NO_COLOR: "1" },
       timeout: longLimit,

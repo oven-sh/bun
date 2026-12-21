@@ -4,6 +4,7 @@
 import { FRAME_KEYS, VALUE } from "../../lower";
 import { functionOf, IS_GENERATOR, IS_SYSTEM, type IrFunction, type IrInstr } from "../ir";
 import { CAPTURES, Link } from "../lower";
+import { areForecast } from "../packing";
 import { placesOf, Scoped, type Place } from "./control";
 import {
   ALL_KINDS,
@@ -82,11 +83,11 @@ export class Summary {
   #made = new Set<number>();
   #generator: number = Local.Nothing;
 
-  /** "names" gets the texts of the keys. "observe" gets the operands that stand for the result and the first arguments of each instruction. */
+  /** "names" gets the texts of the keys. "observe" gets the operands that stand for the result and the first arguments of each instruction, and for what it stores or passes first. */
   constructor(
     fn: IrFunction,
     names?: Map<number, string>,
-    observe?: (instr: IrInstr, place: Place, result: number, operands: number[]) => void,
+    observe?: (instr: IrInstr, place: Place, result: number, operands: number[], stored?: number[]) => void,
   ) {
     this.#fn = fn;
     this.#names = names;
@@ -113,7 +114,14 @@ export class Summary {
         const operands = OBSERVED.has(instr.op)
           ? instr.args.slice(0, 2).map(register => this.#observed(register))
           : undefined;
-        if (operands) observe?.(instr, place, result, operands);
+        const values =
+          instr.op === "object"
+            ? instr.args
+            : instr.op === "set" || instr.op === "call"
+              ? instr.args.slice(2, 4)
+              : undefined;
+        const stored = areForecast ? values?.map(register => this.#observed(register)) : undefined;
+        if (operands || stored) observe?.(instr, place, result, operands ?? [], stored);
         if (instr.dst < 0 || this.#cells.has(instr.dst)) continue;
         if (this.#definitions[instr.dst]) this.#fixed[instr.dst] = result;
         else this.#assigned.set(instr.dst, place, result);

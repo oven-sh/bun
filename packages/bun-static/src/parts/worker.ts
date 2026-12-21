@@ -43,6 +43,7 @@ import { KEEP_LAYOUTS, PartEmitter, readAllFacts } from "./emit";
 import { unreachedBlocksOf, useFacts } from "./facts";
 import { Flow, type Block } from "./flow";
 import { forecast } from "./forecast";
+import { sightNodes } from "./forecast/nodes";
 import { UNUSED } from "./groups";
 import { guessHeat, heatOf, Survey, useHeat } from "./heat";
 import { forgetTexts, useParts } from "./ir";
@@ -123,6 +124,8 @@ export interface Setup {
   seesDeaths: boolean;
   collects: boolean;
   guesses: Guess[];
+  /** The guesses only come with the predictions. */
+  packsNodes: boolean;
   explains: boolean;
   checks: boolean;
   /** Whether a note says where its call is in the source. */
@@ -682,7 +685,7 @@ export const REQUESTS = {
   /** "treatments" has in ascending order four times each position, plus an index of TREATMENTS. */
   prepare(given: Setup, variables: Table, treatments: Uint32Array, counts?: Summary, trained?: Summary) {
     unseal(given.unsealed);
-    useGuesses(given.guesses, given.without);
+    useGuesses(given.guesses, given.without, given.packsNodes);
     [setup, readOutline, summary] = [given, readerOf(variables), counts];
     const treatmentAt = (position: number) =>
       TREATMENTS[treatments[lastUpTo(treatments, 4 * position + 3)] - 4 * position];
@@ -704,6 +707,8 @@ export const REQUESTS = {
   predict,
   usePredictions,
   explainPredictions,
+  sightNodes,
+  useGuesses,
   useFacts,
   guessHeat,
   useHeat,

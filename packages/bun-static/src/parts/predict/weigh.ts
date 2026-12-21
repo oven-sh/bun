@@ -33,6 +33,7 @@ interface Site {
   place: Place;
   result: number;
   operands: number[];
+  stored?: number[];
   /** That of an access, if it is a name. */
   key: number | undefined;
 }
@@ -77,10 +78,10 @@ export class Weigher {
   constructor(reader: Reader, found: FoundFunction, fn: IrFunction) {
     this.#reader = reader;
     this.#found = found;
-    new Summary(fn, undefined, (instr, place, result, operands) => {
+    new Summary(fn, undefined, (instr, place, result, operands, stored) => {
       const name = ACCESSES.has(instr.op) && instr.op !== "fields" ? fn.constants[instr.args[1]]?.x : undefined;
       const key = typeof name === "string" && isNamed(keyOf(name)) ? keyOf(name) : undefined;
-      this.#note({ instr, place, result, operands, key });
+      this.#note({ instr, place, result, operands, stored, key });
     });
   }
   #note(site: Site) {
@@ -102,7 +103,19 @@ export class Weigher {
 
   predictionOf(index: number) {
     const site = this.#sites.get(index);
-    return site && this.#predictions.getOrInsertComputed(index, () => this.#predict(site));
+    if (site && site.instr.op !== "object")
+      return this.#predictions.getOrInsertComputed(index, () => this.#predict(site));
+  }
+  usualOriginsAt(index: number) {
+    const site = this.#sites.get(index);
+    const operands = (site?.instr.op === "call" ? site.stored : site?.operands) ?? [];
+    return operands.flatMap(
+      operand => this.#sharesOf(operand, site!, OBJECTS).find(([, share]) => share > 0.5)?.[0] ?? [],
+    );
+  }
+  storedAt(index: number) {
+    const site = this.#sites.get(index);
+    return site?.stored?.map(operand => this.#kindsOf(operand, site, -1));
   }
   #predict(site: Site) {
     const { instr, operands, key } = site;

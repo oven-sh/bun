@@ -49,6 +49,7 @@ import {
   type Flow,
 } from "./flow";
 import type { Forecast } from "./forecast";
+import { nodeMadeBy, nodesAt } from "./forecast/nodes";
 import {
   awaitsStep,
   BARE_STEPS,
@@ -89,7 +90,7 @@ import {
 } from "./optimize";
 import { FIRST_FUNCTION, FOR_CALLER, INITIALIZER, positionOfId, RESUME, type Callee } from "./outline";
 import { boxesOf, FINDS_DANGLING, NO_PLAN, ownedStub, type Depth, type Plan, type Site } from "./owned";
-import { guessed, guessedAs, guessedWith, guessedWithKeys, isWholeLiteral, mayBePacked } from "./packing";
+import { areForecast, guessed, guessedAs, guessedWith, guessedWithKeys, isWholeLiteral, mayBePacked } from "./packing";
 import { PLACE, Places, type Place } from "./places";
 import {
   FINDS_CLOSURE,
@@ -376,7 +377,7 @@ const MANY_READS = 50;
 /** A use of a key tests for so many declared structs. */
 const MAX_HEADERS = 4;
 export const NEVER_THROWS =
-  /^(object|array|closure|make|row|add_row|rest|many|extend_by)\d*$|^(packed|pack|noting_made|get_rare|put_rare|final|roomy_object|list|escaped|cell|record|arguments|store|push|listed|argument_at|truthy|kind|typeof|seq|catch|create|member|drop_framed|drop_region|lend_frame|in_use|catch_up|forget|frame|box|drop_boxes|drop_frame|offer_frame|sink|own_generator|inherits_steps|inherits_return|blank_frame|guard)$/;
+  /^(object|array|closure|make|row|add_row|rest|many|extend_by)\d*$|^(packed|pack|pack_node|noting_made|get_rare|put_rare|final|roomy_object|list|escaped|cell|record|arguments|store|push|listed|argument_at|truthy|kind|typeof|seq|catch|create|member|drop_framed|drop_region|lend_frame|in_use|catch_up|forget|frame|box|drop_boxes|drop_frame|offer_frame|sink|own_generator|inherits_steps|inherits_return|blank_frame|guard)$/;
 const STUBS = new Map(
   [...FUNCTIONS].map(([name, { index }]) => [
     name.replace(/^part_/, ""),
@@ -2861,17 +2862,27 @@ export class PartEmitter {
     else if (v.type & NUMBER) need(this.#not(this.#isNumber(v)));
   }
   #useGuess(verb: string, object: Value, index: Value, value: Value | undefined, ordinarily: () => Line) {
-    if (!guessed.length) return;
-    const facts = this.#count ? this.around.profile!.factsOf(this.#instr, nameIn(index)!) : undefined;
-    const all = facts?.shape && facts.slot >= ABSENT ? [] : guessedWith(nameIn(index)!, facts);
-    if (!all.length || (!facts && this.#isWarm)) return;
+    const [{ profile }, key] = [this.around, nameIn(index)!];
+    // Without a profile, the code of the library is the same in all programs.
+    if (!guessed.length || (areForecast && !this.around.forecast)) return;
+    const facts = this.#count ? profile!.factsOf(this.#instr, key) : undefined;
+    const all = !profile
+      ? nodesAt(this.flow, this.#instr, key)
+      : facts?.shape && facts.slot >= ABSENT
+        ? []
+        : guessedWith(key, facts);
+    if (!all.length || (profile && !facts && this.#isWarm)) return;
     if (!this.#isWarm) return this.#made(this.#stub(verb + "_declared", object, index, value ?? "-"));
-    return this.#byHeader(all.slice(0, MAX_HEADERS), object, nameIn(index)!, value, ordinarily, !!facts!.shape);
+    return this.#byHeader(all.slice(0, MAX_HEADERS), object, key, value, ordinarily, !!facts?.shape);
   }
   get #mayPack() {
     const { part } = this.flow.lowering;
     const isOnHeap = !this.#owned && !this.#body.storage?.takers.has(this.#instr);
-    return part.sealed && !part.isSystem && (this.around.records || (guessed.length && this.#count && isOnHeap));
+    return (
+      part.sealed &&
+      !part.isSystem &&
+      (this.around.records || (guessed.length && (areForecast ? this.around.forecast : this.#count) && isOnHeap))
+    );
   }
   #packLiteral(i: RegInstr, values: Value[], make: () => Value): Value {
     if (!this.#mayPack || !isWholeLiteral(i)) return make();
@@ -2892,8 +2903,11 @@ export class PartEmitter {
     if (!this.#mayPack || i.x.hasTarget || this.flow.constants[i.args[0]]?.x?.name?.[0] === "p") return made;
     const f = () => this.#value(i.args[0]);
     if (this.around.records) return (this.#stub("noting_instance_made", made, f(), this.#int(MADE)), made);
-    const struct = guessedAs(this.around.profile!.factsOf(i, MADE));
-    return struct ? this.#made(this.#stub("pack", made, f(), this.#address(`D${struct.number}`))) : made;
+    const { profile } = this.around;
+    const struct = profile ? guessedAs(profile.factsOf(i, MADE)) : nodeMadeBy(this.flow, i);
+    return struct
+      ? this.#made(this.#stub(profile ? "pack" : "pack_node", made, f(), this.#address(`D${struct.number}`)))
+      : made;
   }
 
   #getProven(i: RegInstr, object: Value, key: Value): Value | undefined {

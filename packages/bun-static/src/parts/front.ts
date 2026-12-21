@@ -10,12 +10,13 @@ import { annotations, checkApplied, checkBranded, fileAt, readAnnotations, useAn
 import { CENSUS } from "./census";
 import { chunks, chunksOf, partEnds, shared, useChunks } from "./chunks";
 import { DOUBTS } from "./doubts";
+import { guessNodes } from "./forecast/nodes";
 import { UNUSED } from "./groups";
 import { distribute, Helper, PreludeCompiler } from "./helpers";
 import { idsOf, inOrder } from "./ir";
 import { likelyValues, LOWERED_KEYS } from "./lower";
 import { outliner, TREATMENTS, type Outline } from "./outline";
-import { explainGuesses, useGuesses } from "./packing";
+import { explainGuesses, PACKS_ALL, useGuesses } from "./packing";
 import { solve } from "./phases";
 import type { Needs } from "./prelude";
 import { roomFor, type Summary } from "./profile";
@@ -42,6 +43,8 @@ export interface PartOptions {
   sealed?: boolean;
   /** In a sealed program, infer records and embed them. Owned fields do without. */
   withRecords?: boolean;
+  /** In a sealed program without a profile, pack some objects too, which trades time for memory. */
+  withPacking?: boolean;
   /** Shorter pauses of the collector, for some memory and time. See static_tier/tour.h. */
   withTours?: boolean;
   /** See static_tier/pages.h. */
@@ -104,6 +107,8 @@ export class Front {
   #needs!: Needs;
   #values = new Set<string>();
   #unsealed = new Set<string>();
+  /** See forecast/nodes.ts. */
+  #packsNodes = false;
   /** See sources.ts. */
   guessedPatterns = new Set<string>();
 
@@ -225,6 +230,7 @@ export class Front {
       !DOUBTS &&
       !options.without?.includes("packing");
     const guesses = (packs && profile?.guesses) || [];
+    this.#packsNodes = !!(packs && this.predicts && (options.withPacking || PACKS_ALL));
     useGuesses(guesses, options.without);
     if (profile?.leanings && !options.without?.includes("leanings")) {
       const marked: number[] = [];
@@ -255,6 +261,7 @@ export class Front {
       quotes: !options.noFunctionSource || !!options.record,
       without: this.options.without ?? [],
       guesses,
+      packsNodes: this.#packsNodes,
       explains: !!options.explain,
       showsPrivate,
       seesDeaths,
@@ -373,6 +380,14 @@ export class Front {
     predictor.stop();
     for (const helper of helpers) helper.tell("usePredictions", results);
     progress("has the predictions");
+    if (this.#packsNodes) {
+      const batches = groups.map(ids => [ids] as [Int32Array]);
+      const sighted = await Promise.all(distribute(helpers, "sightNodes", batches, () => 0));
+      const guesses = guessNodes(sighted.flatMap(({ value }) => value));
+      useGuesses(guesses, this.options.without, true);
+      for (const helper of helpers) helper.tell("useGuesses", guesses, this.options.without, true);
+      progress(`guessed ${guesses.length} nodes`);
+    }
     const shown = process.env.BUN_STATIC_PREDICTIONS;
     if (shown)
       for (const ids of groups)

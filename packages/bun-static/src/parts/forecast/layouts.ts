@@ -50,7 +50,7 @@ export function structOf(id: number) {
   return emptyStruct(codeOf(id)!) ?? instanceOf(id).struct;
 }
 
-function familyOf(n: number): Family | undefined {
+export function familyOf(n: number): Family | undefined {
   const origin = originOf(n);
   if (origin.kind === "instance") {
     const instance = instanceOf(origin.fn);

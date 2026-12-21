@@ -893,10 +893,35 @@ function typed<T>(generic: T) { it(generic); }
       timeout,
     );
 
+    // Under ESLint all files have one type checker, so such a rule reads the type of the first title in each file. Here the
+    // type is of one run on one file, and it can be a stand-in from a run that didn't count.
+    test.concurrent(
+      "a rule that reads from a type that it kept after the file was linted is skipped",
+      async () => {
+        const reads = `(() => {
+          let kept;
+          return (services, node) => {
+            kept ??= services.getTypeAtLocation(node);
+            return kept.flags;
+          };
+        })()`;
+        const text = `declare function it(title: unknown): void;\nit(1);\nexport {};\n`;
+        const files = { ...typed(reads), "a.ts": text, "b.ts": text };
+        const { stdout, stderr, exitCode } = await lint(files, ["--threads", "1", "-f", "unix", "a.ts", "b.ts"]);
+        expect(stdout).toBe("");
+        expect(stderr).toContain(
+          "1 rule did not run in 2 files because rules that run in JavaScript cannot read this from a type: " +
+            "demo/title (Type kept after its file was linted)",
+        );
+        expect(exitCode).toBe(2);
+      },
+      timeout,
+    );
+
     // Which rows and which table a file gets depends on what rules have read in the files before it, and so on the threads. What a
     // rule reads from them doesn't. Each message is the same as under ESLint 10.17.0 with @typescript-eslint/parser 8.76.0 and
-    // TypeScript 6.0.3, which also reports " 4 string " in imported.ts, " 3 string " and " 0  " in imported-called.ts, and
-    // "17576 0  " in large.ts.
+    // TypeScript 6.0.3, which also reports " 4 string " in imported.ts, " 3 string " and " 0  " in imported-called.ts,
+    // "17576 0  " in large.ts and "16385 0  " in over.ts.
     test.concurrent(
       "a rule reads the same from the types with any number of threads, and whichever file is linted first",
       async () => {
@@ -912,6 +937,9 @@ function typed<T>(generic: T) { it(generic); }
           "imported-called.ts": `${declared}import { curried } from "./lib";\nit(curried());\nit(1);\n`,
           // 17,576 types, which is more than a rule gets.
           "large.ts": `${declared}import type { Letter } from "./lib";\ndeclare const large: ${union(letters.map(it => it.slice(1, -1)))};\nit(large);\n`,
+          // 16,384 types, which is the most that a rule gets, and one more.
+          "edge.ts": `${declared}import type { Letter } from "./lib";\ntype Eight = Exclude<Letter, ${letters.slice(8).join(" | ")}>;\ntype Sixteen = Exclude<Letter, ${letters.slice(16).join(" | ")}>;\ndeclare const edge: \`\${Eight}\${Eight}\${Sixteen}\${Sixteen}\`;\nit(edge);\n`,
+          "over.ts": `${declared}import type { Letter } from "./lib";\ntype Eight = Exclude<Letter, ${letters.slice(8).join(" | ")}>;\ntype Sixteen = Exclude<Letter, ${letters.slice(16).join(" | ")}>;\ndeclare const over: \`\${Eight}\${Eight}\${Sixteen}\${Sixteen}\` | "over";\nit(over);\n`,
           // 13,520 types each.
           "two.ts": `${declared}import type { Letter } from "./lib";\ndeclare const first: ${union(letters.slice(0, 20).map(it => it.slice(1, -1)))};\ndeclare const second: ${union(letters.slice(6).map(it => it.slice(1, -1)))};\nit(first);\nit(second);\n`,
         };
@@ -934,16 +962,18 @@ function typed<T>(generic: T) { it(generic); }
         const expected = {
           messages: [
             ["curried.ts", " 4 string ", " 1 string "],
+            ["edge.ts", "16384 0  "],
             ["imported-called.ts"],
             ["imported.ts"],
             ["large.ts"],
+            ["over.ts"],
             ["plain.ts", " 0  ", " 0  "],
             ["returns.ts", " 1  ", "2 0  "],
             ["two.ts", "13520 0  ", "13520 0  "],
             ["union.ts", "3 0  "],
           ],
           refusal:
-            "1 rule did not run in 3 files because rules that run in JavaScript cannot read this from a type: " +
+            "1 rule did not run in 4 files because rules that run in JavaScript cannot read this from a type: " +
             "demo/title (Type.getCallSignatures of a type that only a signature returns, Type.types of more than 16384 types)",
           exitCode: 2,
         };

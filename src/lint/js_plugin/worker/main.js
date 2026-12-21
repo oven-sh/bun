@@ -500,6 +500,8 @@ class FileTypes {
     this.rowCount = this.extent === 0 ? 0 : words[this.rows - 1];
     this.facts = this.rows + this.rowCount * 4;
     this.table = this.names = this.values = null;
+    // True once the run on the file is over. What is asked from then on is answered for another run.
+    this.ended = false;
     this.types = new Map();
     this.symbols = new Map();
     this.signatures = new Map();
@@ -779,22 +781,31 @@ class SignatureLike {
   }
 }
 
-const SYMBOL = refusing("Symbol");
-const SIGNATURE = refusing("Signature");
+// A look-alike of TypeScript's class `name` that belongs to a file. One that a rule has kept from a run that is over, in a variable
+// of its module, can be a stand-in, and what it would ask for now is another run's. So to read from it is refused.
+const ofFile = name => {
+  const { get } = refusing(name);
+  const stillOf = target => !target[FILE].ended || refuse(`${name} kept after its file was linted`);
+  return { get: (target, key) => (typeof key === "symbol" || stillOf(target)) && get(target, key), stillOf };
+};
+
+const SYMBOL = ofFile("Symbol");
+const SIGNATURE = ofFile("Signature");
 const TYPE = {
-  ...refusing("Type"),
+  ...ofFile("Type"),
   // Rules test with `in` whether a type has these three. Only a literal type has a `value`.
   has: (target, key) =>
-    key === "types"
+    TYPE.stillOf(target) &&
+    (key === "types"
       ? isAny(target, UNION | INTERSECTION | TEMPLATE_LITERAL)
       : key === "intrinsicName"
         ? target.intrinsicName !== undefined
         : key === "value"
           ? isAny(target, LITERAL)
-          : key in target,
+          : key in target),
 };
 
-// Of the file: `{ asked, services }`. `null` until a rule reads `parserServices`.
+// Of the file: `{ asked, services, file }`. `null` until a rule reads `parserServices`.
 let typed = null;
 
 // What typescript-eslint's parser gives with type information, as far as `types.rs` knows it. Only for a rule that has asked for
@@ -831,6 +842,7 @@ function readTypes() {
     fileSettings.languageOptions.parserOptions;
   const file = new FileTypes();
   const getTypeAtLocation = node => {
+    if (file.ended) refuse("parserServices kept after its file was linted");
     if (file.extent === 0) {
       const error = new Error("You have used a rule which requires type information.");
       typesRequest ??= { error, position: currentRule?.position ?? null };
@@ -849,6 +861,7 @@ function readTypes() {
   const toTypeScript = new WeakMap();
   // True if the record of `type` has the trait `flag`. Only for a type that is made here.
   const has = (type, flag, what) => {
+    if (file.ended) refuse("TypeChecker kept after its file was linted");
     if (type == null || file.types.get(type[OWN_ID]) !== type) refuse(`${what}(?)`);
     const record = recordOf(type);
     return record !== -1 && (file.table[record + RECORD_TRAITS] & flag) !== 0;
@@ -877,7 +890,7 @@ function readTypes() {
     getSymbolAtLocation: node => refuse(`getSymbolAtLocation(${node.type})`),
     getTypeAtLocation,
   };
-  return { asked: file.asked, services };
+  return { asked: file.asked, services, file };
 }
 
 // ------------- ESLint's `context` -------------
@@ -1652,6 +1665,7 @@ function reset() {
   nodes = [];
   groupByKey = new Map();
   groups = [];
+  if (typed !== null) typed.file.ended = true;
   currentRule = currentNode = typed = typesRequest = null;
   refusals = new Map();
   isCreating = false;

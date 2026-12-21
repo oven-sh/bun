@@ -96,24 +96,20 @@ pub(super) struct Types {
 #[derive(Default)]
 struct Symbols<'a> {
     numbers: FxHashMap<TsSymbol<'a>, u32>,
+    in_order: Vec<TsSymbol<'a>>,
 }
 
 impl<'a> Symbols<'a> {
     /// The number of `symbol`, whose name `names` gets if it's new.
     fn number_of(&mut self, symbol: TsSymbol<'a>, names: &mut Vec<u8>) -> u32 {
-        let next = self.numbers.len() as u32 + 1;
+        let next = self.in_order.len() as u32 + 1;
+        let in_order = &mut self.in_order;
         *self.numbers.entry(symbol).or_insert_with(|| {
             names.extend_from_slice(symbol.name());
             names.push(0);
+            in_order.push(symbol);
             next
         })
-    }
-
-    fn in_order(&self) -> Vec<TsSymbol<'a>> {
-        let mut numbered: Vec<(u32, TsSymbol<'a>)> =
-            self.numbers.iter().map(|it| (*it.1, *it.0)).collect();
-        numbered.sort_unstable_by_key(|it| it.0);
-        numbered.into_iter().map(|it| it.1).collect()
     }
 }
 
@@ -299,10 +295,16 @@ impl<'a> Table<'a> {
             true => members.iter().map(|it| it.index() + 1).collect(),
             false => Vec::new(),
         };
-        let traits = u32::from(ty.is_array_type()) * IS_ARRAY
-            | u32::from(ty.is_tuple_type()) * IS_TUPLE
-            | u32::from(has_signatures) * HAS_SIGNATURES
-            | u32::from(has_types) * HAS_TYPES;
+        let traits = [
+            (ty.is_array_type(), IS_ARRAY),
+            (ty.is_tuple_type(), IS_TUPLE),
+            (has_signatures, HAS_SIGNATURES),
+            (has_types, HAS_TYPES),
+        ];
+        let traits = traits
+            .iter()
+            .filter(|it| it.0)
+            .fold(0, |all, it| all | it.1);
         let [call_list, construct_list] = match has_signatures {
             true => [
                 self.signatures_of(ty.get_call_signatures().iter()),
@@ -430,7 +432,7 @@ impl Types {
             records.push(table.record(ty, at < with_signatures, &mut symbols, &mut self.names));
         }
         records.shared_sort_unstable();
-        let symbols = symbols.in_order();
+        let symbols = symbols.in_order;
         self.table.extend([
             records.len() as u32,
             symbols.len() as u32,

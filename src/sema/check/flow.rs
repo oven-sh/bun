@@ -275,6 +275,9 @@ pub(super) struct FlowMemo {
     types_with_facts: instantiate::Recent,
     /// `getNarrowedType`, keyed by type, candidate, `assumeTrue` and `checkDerived`.
     narrowed_types: FxHashMap<(TypeId, TypeId, bool, bool), TypeId>,
+    /// `getAssignmentReducedType`, keyed by the declared and the assigned type. Cleared when the result of a comparison
+    /// is replaced.
+    pub(super) assignment_reduced_types: FxHashMap<(TypeId, TypeId), TypeId>,
     /// `narrowTypeByEquality`, keyed by the type, the unmodified type of the other operand, whether
     /// the operator is `==`, and whether the operands are equal.
     equal_types: FxHashMap<(TypeId, TypeId, bool, bool), TypeId>,
@@ -1233,6 +1236,8 @@ fn fill_with_zeros(list: &mut Vec<(u32, u64)>, len: usize) {
     const FEW: usize = 1 << 16;
     if list.capacity() < len || len > FEW {
         *list = Vec::new();
+    }
+    if len > FEW {
         *list = vec![(0, 0); len];
         return;
     }
@@ -1998,6 +2003,31 @@ impl<'p, 's> Checker<'p, 's> {
         let begun = self.begin_memoizable();
         let result = work(self);
         (result, self.end_memoizable(begun))
+    }
+
+    /// `run_memoizable` for work whose result tsgo doesn't cache. It also requires that nothing `work` read was only
+    /// valid for the queries in progress, or depended on how deep they are.
+    pub(super) fn run_undisturbed<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> T,
+    ) -> (T, Option<Stored>) {
+        let marks = |c: &Self| {
+            let cuts = (
+                c.constraint_cuts.get(),
+                c.comparisons_of_deeply_nested_types,
+            );
+            (
+                c.taints,
+                c.untainting_events.get(),
+                c.in_progress_variance_reads,
+                c.interruptions(),
+                cuts,
+            )
+        };
+        let before = marks(self);
+        let (result, stored) = self.run_memoizable(work);
+        let is_undisturbed = marks(self) == before && !self.is_innermost_tainted();
+        (result, stored.filter(|_| is_undisturbed))
     }
 
     /// `run_memoizable` split in two, for work that isn't a single call. Pairs can nest.
@@ -6532,7 +6562,22 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getNarrowableTypeForReference`
+    #[inline]
     fn get_narrowable_type_for_reference(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        declared: TypeId,
+        check_mode: CheckMode,
+    ) -> TypeId {
+        match self.maybe_type_of_kind(declared, tf::INSTANTIABLE) {
+            true => self.narrowable_type_of_instantiable(file, e, declared, check_mode),
+            false => declared,
+        }
+    }
+
+    #[inline(never)]
+    fn narrowable_type_of_instantiable(
         &mut self,
         file: FileId,
         e: ExprId,
@@ -9637,6 +9682,25 @@ impl<'p, 's> Checker<'p, 's> {
         if assigned.is_never() {
             return assigned;
         }
+        // A small union isn't worth the memory.
+        const MIN_MEMBERS: usize = 8;
+        if self.parts(declared).len() < MIN_MEMBERS || self.in_variance_computation {
+            return self.assignment_reduced_type_uncached(declared, assigned);
+        }
+        let key = (declared, assigned);
+        if let Some(&known) = self.flow_memo.assignment_reduced_types.get(&key) {
+            return known;
+        }
+        let (reduced, stored) =
+            self.run_undisturbed(|c| c.assignment_reduced_type_uncached(declared, assigned));
+        if stored.is_some() && self.is_all_settled() && self.has_no_partial_types() {
+            self.flow_memo.assignment_reduced_types.insert(key, reduced);
+        }
+        reduced
+    }
+
+    /// `getAssignmentReducedTypeWorker`
+    fn assignment_reduced_type_uncached(&mut self, declared: TypeId, assigned: TypeId) -> TypeId {
         // A fresh `true` or `false` narrows to fresh types: `var n = s` then widens it.
         let is_fresh_boolean =
             matches!(*self.data(assigned), TypeData::BoolLit { fresh: true, .. });
@@ -10816,6 +10880,11 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getExplicitThisType`: the declared type of `this`. Nothing is narrowed.
     fn explicit_this_type(&mut self, file: FileId, e: ExprId) -> Option<TypeId> {
+        if let Some(function) = self.function_directly_around(file, e)
+            && let Some(this) = self.instance_this_type_in(file, function)
+        {
+            return Some(this);
+        }
         let (class, side) = match self.this_container(file, e)? {
             Err(class_container) => class_container,
             Ok(func) => {

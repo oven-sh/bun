@@ -111,7 +111,9 @@ impl crate::util::Windowed for AliasInstantiationKey {
 pub(super) struct Recent {
     /// The two key numbers, the result and a tag. Initially empty, then a power-of-two number of
     /// entries.
-    slots: Vec<[u32; 4]>,
+    slots: Box<[[u32; 4]]>,
+    /// `mark_of` the key in each slot. Most lookups miss, and these stay in the processor's cache when `slots` doesn't.
+    marks: Box<[u8]>,
     /// A hash shifted right by this amount is a slot index.
     shift: u32,
     /// Number of entries inserted since the table last grew.
@@ -128,8 +130,25 @@ impl Recent {
     }
 
     #[inline]
+    fn mark_of(a: u32, b: u32) -> u8 {
+        (a ^ b) as u8
+    }
+
+    /// Returns `slot`, unless its mark says that it has another key.
+    #[inline]
+    fn slot_with_mark(&self, a: u32, b: u32) -> Option<usize> {
+        let slot = self.slot(a, b);
+        // A miss is followed by a `put`.
+        std::hint::prefetch_read(
+            self.slots.as_ptr().wrapping_add(slot),
+            std::hint::Locality::L1,
+        );
+        (*self.marks.get(slot)? == Self::mark_of(a, b)).then_some(slot)
+    }
+
+    #[inline]
     pub(super) fn get(&self, a: u32, b: u32) -> Option<u32> {
-        match self.slots.get(self.slot(a, b)) {
+        match self.slots.get(self.slot_with_mark(a, b)?) {
             Some(&[x, y, answer, _]) if x == a && y == b => Some(answer),
             _ => None,
         }
@@ -138,7 +157,7 @@ impl Recent {
     /// Returns the result, and the tag for the caller to read and replace.
     #[inline]
     fn get_tagged(&mut self, a: u32, b: u32) -> Option<(u32, &mut u32)> {
-        let slot = self.slot(a, b);
+        let slot = self.slot_with_mark(a, b)?;
         match self.slots.get_mut(slot) {
             Some([x, y, answer, tag]) if *x == a && *y == b => Some((*answer, tag)),
             _ => None,
@@ -158,19 +177,22 @@ impl Recent {
         self.added += 1;
         let slot = self.slot(a, b);
         self.slots[slot] = [a, b, answer, tag];
+        self.marks[slot] = Self::mark_of(a, b);
     }
 
     /// Most files need few slots, and the few that need many dominate the time.
     #[cold]
     fn grow(&mut self) {
         let len = (self.slots.len() * 4).max(64);
-        let old = std::mem::replace(&mut self.slots, vec![[0; 4]; len]);
+        let old = std::mem::replace(&mut self.slots, vec![[0; 4]; len].into());
+        self.marks = vec![0; len].into();
         self.shift = 64 - len.trailing_zeros();
         self.added = 0;
         for entry @ [a, b, ..] in old {
             if (a, b) != (0, 0) {
                 let slot = self.slot(a, b);
                 self.slots[slot] = entry;
+                self.marks[slot] = Self::mark_of(a, b);
             }
         }
     }
@@ -188,6 +210,8 @@ pub(super) struct ActiveMappers {
     mappers: Vec<MapperId>,
     activations: Vec<Activation>,
     pushed: u32,
+    /// How often `find` has found one.
+    pub(super) hits: std::cell::Cell<u64>,
     recent_mapped: Recent,
 }
 
@@ -249,7 +273,13 @@ impl ActiveMappers {
     /// `findActiveMapper`
     #[inline]
     fn find(&self, mapper: MapperId) -> Option<usize> {
-        self.mappers.iter().rposition(|&m| m == mapper)
+        let at = self.mappers.iter().rposition(|&m| m == mapper)?;
+        self.hits.set(self.hits.get() + 1);
+        Some(at)
+    }
+
+    pub(super) fn all(&self) -> &[MapperId] {
+        &self.mappers
     }
 
     /// 0 if there is none.
@@ -685,7 +715,7 @@ impl<'p, 's> Checker<'p, 's> {
             pairs[at].1 = new;
         }
         let mapped = match changed {
-            true => types.mapper_of(pairs),
+            true => types.mapper_of_or(pairs, second),
             false => first,
         };
         if instantiated.is_none() {
@@ -2672,7 +2702,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
             }
-            return self.types().mapper_of(&pairs);
+            return self.types().mapper_of_or(&pairs, second);
         }
         let outer = pairs.len();
         let mut outer_mapper = None;

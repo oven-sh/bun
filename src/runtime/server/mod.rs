@@ -566,32 +566,6 @@ impl<const SSL: bool> NewServer<SSL> {
     }
 }
 
-/// gcProtect every handler callback `ServerConfig::from_js` / `Handler::from_js`
-/// stored as a raw-`JSValue` shadow, for the window between those being moved
-/// into an unscanned heap box (`init()`'s `mem::take` on serve,
-/// `self.config.websocket = Some(ws)` on reload) and the `wrap_handler_slot`
-/// writes. Returns an RAII array whose `Drop` unprotects on every exit path.
-/// `JSValue::ZERO` slots are cheap no-ops on both sides (the C++
-/// `gcProtect`/`gcUnprotect` early-return on non-cells), so there is no need
-/// to branch on `is_empty()`.
-pub(crate) fn protect_handler_shadows(config: &ServerConfig) -> [bun_jsc::js_value::Protected; 10] {
-    let ws = config.websocket.as_ref().map(|w| &w.handler);
-    let z = JSValue::ZERO;
-    [
-        config.on_request,
-        config.on_error,
-        config.on_node_http_request,
-        ws.map_or(z, |h| h.on_open),
-        ws.map_or(z, |h| h.on_message),
-        ws.map_or(z, |h| h.on_close),
-        ws.map_or(z, |h| h.on_drain),
-        ws.map_or(z, |h| h.on_error),
-        ws.map_or(z, |h| h.on_ping),
-        ws.map_or(z, |h| h.on_pong),
-    ]
-    .map(JSValue::protected)
-}
-
 /// Single point of truth for "wrap a handler callback and mirror it into the
 /// wrapper's WriteBarrier slot". If `*shadow` is unset (empty/undefined/null),
 /// normalize it to `ZERO` and clear the slot; otherwise apply the
@@ -2174,7 +2148,8 @@ impl<const SSL: bool> NewServer<SSL> {
         if !handlers.is_object() {
             return Err(global.throw_invalid_arguments(format_args!("handlers must be an object")));
         }
-        let handler = WebSocketServerHandler::from_js(global, handlers)?;
+        let mut pins = Vec::new();
+        let handler = WebSocketServerHandler::from_js(global, handlers, &mut pins)?;
         self.ws_package_handler.get_or_init(|| {
             handler.attach(app.web_sockets(), self.as_any_server());
             Self::js_gc_ws_package_handlers_set(server_js, global, handlers);

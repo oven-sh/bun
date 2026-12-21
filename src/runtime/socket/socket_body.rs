@@ -1501,13 +1501,6 @@ impl<const SSL: bool> NewSocket<SSL> {
             && !self.flags.get().intersects(exempt)
             && self.has_handlers()
             && self.socket.get().close_would_drop_output()
-            && !self.is_shared_with_child()
-    }
-
-    /// Whether a running child has the descriptor too. A close that waits shuts the connection down, also for the child.
-    fn is_shared_with_child(&self) -> bool {
-        self.flags.get().contains(Flags::FD_WAS_READ)
-            && (VirtualMachine::get().rare_data()).is_fd_of_child(self.socket.get().fd())
     }
 
     /// The `close` handler runs now. The descriptor, and with it the listener's group, stays until the peer has closed too or the wait is over.
@@ -3296,12 +3289,10 @@ impl<const SSL: bool> NewSocket<SSL> {
     pub(crate) fn get_fd<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
         // On Windows the fd is a SOCKET handle, for which `.crt()` panics.
         use bun_sys_jsc::FdJsc as _;
-        let fd = self.socket.get().fd();
-        if !self.flags.get().contains(Flags::FD_WAS_READ) {
-            self.update_flags(|f| f.insert(Flags::FD_WAS_READ));
-            VirtualMachine::get().rare_data().forget_reused_fd(fd);
-        }
-        JsLocal::new(heap, fd.to_js_without_making_crt_owned())
+        JsLocal::new(
+            heap,
+            self.socket.get().fd().to_js_without_making_crt_owned(),
+        )
     }
 
     pub(crate) fn get_bytes_written(&self) -> f64 {
@@ -3593,8 +3584,6 @@ bitflags::bitflags! {
         /// handshake that failed or that the policy refused, and by a forceful close of a
         /// detached socket.
         const REJECTED             = 1 << 10;
-        /// The program knows the descriptor, so that it can have given it to a child.
-        const FD_WAS_READ          = 1 << 21;
         /// The `close` handler has run, and the connection still waits for its peer.
         const CLOSE_REPORTED       = 1 << 20;
         /// The handle of a `net.Socket`, dialed or accepted.

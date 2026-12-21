@@ -597,8 +597,12 @@ describe("fetch() resolves Location like new URL(location, currentURL)", () => {
     const server = net.createServer(socket => {
       sockets.add(socket);
       socket.on("error", () => {});
+      let received = "";
       socket.on("data", data => {
-        const [requestLine, ...fields] = data.toString("latin1").split("\r\n\r\n")[0].split("\r\n");
+        received += data.toString("latin1");
+        if (!received.includes("\r\n\r\n")) return;
+        const [requestLine, ...fields] = received.split("\r\n\r\n")[0].split("\r\n");
+        received = "";
         if (location) {
           socket.write(`HTTP/1.1 302 Found\r\nLocation: ${location()}\r\nContent-Length: 0\r\n\r\n`);
           location = undefined;
@@ -623,8 +627,32 @@ describe("fetch() resolves Location like new URL(location, currentURL)", () => {
     };
   }
   const headers = { authorization: "Basic c2VjcmV0", cookie: "a=1", "x-custom": "1" };
+  const long = encodeURIComponent(Buffer.alloc(40_000, "\u00fc").toString());
 
   // "other" stands for the host and port of a second server.
+  async function follow(template: string) {
+    const seen: Seen[] = [];
+    using other = await listen(seen);
+    const location = template.replace("other", other.host);
+    using first = await listen(seen, () => location);
+    const start = `http://${first.host}/dir/start?q=1`;
+
+    const expected = new URL(location, start);
+    expected.hash = "";
+    const res = await fetch(start, { headers });
+    expect({ url: res.url, body: await res.text(), seen }).toEqual({
+      url: expected.href,
+      body: "ok",
+      seen: [
+        {
+          port: Number(expected.port),
+          target: expected.pathname + expected.search,
+          headers: expected.host === first.host ? ["authorization", "cookie", "x-custom"] : ["x-custom"],
+        },
+      ],
+    });
+  }
+
   it.concurrent.each([
     "://other/x",
     ":///other/x",
@@ -654,28 +682,19 @@ describe("fetch() resolves Location like new URL(location, currentURL)", () => {
     "../x",
     "x",
     "/a b",
-  ])("%j", async template => {
-    const seen: Seen[] = [];
-    using other = await listen(seen);
-    const location = template.replace("other", other.host);
-    using first = await listen(seen, () => location);
-    const start = `http://${first.host}/dir/start?q=1`;
+  ])("%j", follow);
 
-    const expected = new URL(location, start);
-    expected.hash = "";
-    const res = await fetch(start, { headers });
-    expect({ url: res.url, body: await res.text(), seen }).toEqual({
-      url: expected.href,
-      body: "ok",
-      seen: [
-        {
-          port: Number(expected.port),
-          target: expected.pathname + expected.search,
-          headers: expected.host === first.host ? ["authorization", "cookie", "x-custom"] : ["x-custom"],
-        },
-      ],
-    });
-  });
+  it.concurrent.each([
+    ["path", `/${long}`],
+    ["path after a backslash", `\\${long}`],
+    ["relative path", long],
+    ["path after http:", `http:/${long}`],
+    ["query", `?${long}`],
+    ["path of another host", `//other/${long}`],
+    ["query of another host", `//other?${long}`],
+    ["path of another URL", `http://other/${long}`],
+    ["user and password", `http://${long}:${long}@other/x`],
+  ])("a long %s", (_name, template) => follow(template));
 
   it.concurrent.each(["https:", "HTTPS:", "http://", "http:///", "http://other:x/", "//other:x/", "http://[::1/x"])(
     "%j is not a URL",
@@ -684,6 +703,21 @@ describe("fetch() resolves Location like new URL(location, currentURL)", () => {
       await expect(fetch(`http://${first.host}/`)).rejects.toMatchObject({ code: "RedirectURLInvalid" });
     },
   );
+
+  // The conversion drops soft hyphens, so only the length before it is too long.
+  const hyphens = Buffer.alloc(40_000, "\u00ad").toString();
+  it.concurrent.each([
+    ["RedirectURLInvalid", "http://\u00fc", ""],
+    ["RedirectURLInvalid", "//\u00fc", "/x"],
+    ["RedirectURLInvalid", "\\\\\u00fc", "\\x"],
+    ["RedirectURLInvalid", "https:\u00fc", "?y"],
+    ["RedirectURLInvalid", "HT\ttp:/\\user:pw@\u00fc", ":80/x"],
+    ["RedirectURLInvalid", "http://%C3%BC", "#f"],
+    ["UnsupportedRedirectProtocol", "ws://\u00fc", "/x"],
+  ])("%s for %j and a host name that is too long", async (code, start, end) => {
+    using first = await listen([], () => start + hyphens + end);
+    await expect(fetch(`http://${first.host}/`)).rejects.toMatchObject({ code });
+  });
 });
 
 it.concurrent.each([

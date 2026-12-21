@@ -506,7 +506,7 @@ function makeFileHandleClass(): $Node.FileHandleConstructor {
   class FileHandle extends EventEmitter {
     constructor(fd: number, flag?: string | number, path?: string) {
       super();
-      this[kFd] = fd ? fd : -1;
+      this[kFd] = fd ?? -1;
       this[kRefs] = 1;
       this[kClosePromise] = null;
       this[kFlag] = flag;

@@ -583,8 +583,8 @@ function findRoots(
   return { roots, stringsRetained };
 }
 
-// The list has what native addons and libraries that the program loads ask for by name. Whatever else the image exports, dyld binds
-// the system's libraries to: they call the replaced operator new and delete whatever the program does.
+// The list has what native addons and libraries that the program loads ask for by name. The link exports nothing else. If it did, dyld
+// would bind the system's libraries to that, so it would run whatever the program does.
 function findExportedNodes(
   executable: string,
   exportedSymbols: string,

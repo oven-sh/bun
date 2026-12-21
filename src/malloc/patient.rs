@@ -4,7 +4,7 @@
 
 #[cfg(not(windows))]
 pub use crate::capi::{
-    mi_heap_malloc_auto_align, mi_heap_realloc_aligned, mi_heap_zalloc_aligned, mi_malloc_aligned,
+    mi_heap_malloc_auto_align, mi_heap_realloc_aligned, mi_heap_zalloc_aligned,
     mi_malloc_auto_align, mi_realloc, mi_realloc_aligned, mi_zalloc_aligned, mi_zalloc_auto_align,
 };
 #[cfg(windows)]
@@ -79,8 +79,8 @@ mod waiting {
     }
 
     #[inline(never)]
-    pub fn mi_malloc_aligned(size: usize, align: usize) -> *mut c_void {
-        allocate::<false>(None, size, align)
+    pub fn mi_malloc_aligned(size: usize, align: usize) -> Option<NonNull<c_void>> {
+        NonNull::new(allocate::<false>(None, size, align))
     }
 
     #[inline(never)]
@@ -111,7 +111,7 @@ mod waiting {
     #[inline(always)]
     pub fn mi_malloc_auto_align(size: usize, align: usize) -> *mut c_void {
         match must_use_aligned_alloc(size, align) {
-            true => mi_malloc_aligned(size, align),
+            true => mi_malloc_aligned(size, align).map_or(ptr::null_mut(), NonNull::as_ptr),
             false => mi_malloc(size),
         }
     }

@@ -3,6 +3,7 @@
 #include "OwnedFd.h"
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 
 #if !OS(WINDOWS)
 #include <wtf/Threading.h>
@@ -25,6 +26,10 @@
 #include <libproc.h>
 #include <mach-o/loader.h>
 #endif
+#if OS(DARWIN) || OS(FREEBSD)
+#include <cxxabi.h>
+#include <typeinfo>
+#endif
 #if defined(BUN_SAFE_STACK)
 #include <climits>
 #include <sys/mman.h>
@@ -38,6 +43,7 @@
 #include <fcntl.h>
 #include <windows.h>
 #include <corecrt_io.h>
+#include <malloc.h>
 #include <atomic>
 #include <new>
 #include <wtf/Threading.h>
@@ -62,6 +68,44 @@ extern "C" [[noreturn]] void bun_abort_missing_simd()
     fflush(stderr);
     exit(134);
 }
+
+extern "C" [[noreturn]] void Bun__outOfMemory();
+extern "C" void Zig__GlobalObject__onCrash();
+
+extern "C" void Bun__setTerminateHandler()
+{
+    std::set_terminate([]() {
+#if OS(DARWIN) || OS(FREEBSD)
+        // operator new is the C++ library's, which addons share. It threw, and nothing caught it. A handler for
+        // std::set_new_handler would also end an addon that catches, and a new (std::nothrow) that may return null.
+        if (auto* type = abi::__cxa_current_exception_type()) {
+            if (!strcmp(type->name(), "St9bad_alloc"))
+                Bun__outOfMemory();
+        }
+#endif
+        Zig__GlobalObject__onCrash();
+    });
+}
+
+#if OS(WINDOWS) && !ASAN_ENABLED
+// The C++ runtime is linked statically, so addons don't get these. The runtime's own throw std::bad_alloc, which nothing in
+// the executable catches. operator delete stays the runtime's: it calls free(), or _aligned_free() with an alignment.
+static void* crashIfNull(void* block)
+{
+    if (!block) [[unlikely]]
+        Bun__outOfMemory();
+    return block;
+}
+
+void* operator new(size_t size) { return crashIfNull(malloc(size)); }
+void* operator new[](size_t size) { return crashIfNull(malloc(size)); }
+void* operator new(size_t size, const std::nothrow_t&) noexcept { return malloc(size); }
+void* operator new[](size_t size, const std::nothrow_t&) noexcept { return malloc(size); }
+void* operator new(size_t size, std::align_val_t alignment) { return crashIfNull(_aligned_malloc(size, static_cast<size_t>(alignment))); }
+void* operator new[](size_t size, std::align_val_t alignment) { return crashIfNull(_aligned_malloc(size, static_cast<size_t>(alignment))); }
+void* operator new(size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept { return _aligned_malloc(size, static_cast<size_t>(alignment)); }
+void* operator new[](size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept { return _aligned_malloc(size, static_cast<size_t>(alignment)); }
+#endif
 
 #if !OS(WINDOWS)
 // Error condition is encoded as max int32_t.

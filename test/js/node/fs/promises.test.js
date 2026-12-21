@@ -136,6 +136,43 @@ describe("open", () => {
   });
 });
 
+// On Windows, descriptor 0 isn't given out again.
+it.skipIf(isWindows)("a file that gets descriptor 0 can be used and closed", async () => {
+  using dir = tempDir("fs-promises-descriptor-0", {
+    "a.txt": "hello",
+    "main.js": `
+      const fs = require("node:fs");
+      (async () => {
+        fs.closeSync(0);
+        const handle = await fs.promises.open("a.txt", "r+");
+        const seen = [handle.fd, await handle.readFile("utf8"), (await handle.stat()).size];
+        await handle.write(" world", 5);
+        const { buffer } = await handle.read(Buffer.alloc(11), 0, 11, 0);
+        await handle.close();
+        let isOpen = true;
+        try {
+          fs.fstatSync(0);
+        } catch {
+          isOpen = false;
+        }
+        console.log(...seen, buffer.toString(), handle.fd, isOpen);
+      })();
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.js"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(stdout).toBe("0 hello 5 hello world -1 false\n");
+  expect(exitCode).toBe(0);
+});
+
 describe("more", () => {
   it("is an object", async () => {
     await executeOnHandle(async ([_, handle]) => {

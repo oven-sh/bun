@@ -20,7 +20,7 @@ use bun_dotenv as dot_env;
 use bun_event_loop::{self, EventLoopHandle};
 use bun_http as http;
 use bun_ini as ini;
-use bun_paths::{DELIMITER, Path, without_trailing_sep};
+use bun_paths::{DELIMITER, EnvPath, Path, without_trailing_sep};
 use bun_ptr::Unique;
 use bun_semver as Semver;
 use bun_sys::{self, Fd};
@@ -1353,14 +1353,16 @@ fn ensure_temp_node_gyp_script_run(manager: &mut PackageManager) -> Result<(), E
 
     // Add our node-gyp tempdir to the path
     let existing_path = manager.env().get(b"PATH").unwrap_or(b"");
-    let mut path_var: Vec<u8> =
-        Vec::with_capacity(existing_path.len() + 1 + node_gyp_abs_dir.len());
-    path_var.extend_from_slice(existing_path);
-    if existing_path.last().is_some_and(|&it| it != DELIMITER) {
-        path_var.push(DELIMITER);
+    if EnvPath::can_hold(&node_gyp_abs_dir) {
+        let mut path_var: Vec<u8> =
+            Vec::with_capacity(existing_path.len() + 1 + node_gyp_abs_dir.len());
+        path_var.extend_from_slice(existing_path);
+        if existing_path.last().is_some_and(|&it| it != DELIMITER) {
+            path_var.push(DELIMITER);
+        }
+        path_var.extend_from_slice(&node_gyp_abs_dir);
+        manager.env_mut().map.put(b"PATH", &path_var);
     }
-    path_var.extend_from_slice(&node_gyp_abs_dir);
-    manager.env_mut().map.put(b"PATH", &path_var);
 
     manager
         .env_mut()

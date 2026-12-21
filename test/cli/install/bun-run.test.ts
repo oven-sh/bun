@@ -1534,6 +1534,29 @@ describe.concurrent("bun run", () => {
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: ["ok"], stderr: "$ node watch.js\n", exitCode: 0 });
   });
 
+  // `a:b`, or `a;b` on Windows.
+  it("a folder whose name holds the separator of PATH isn't added to it", async () => {
+    const folder = `a${delimiter}b`;
+    using dir = tempDir("bun-run-path-separator", {
+      [`${folder}/package.json`]: JSON.stringify({
+        name: "separator",
+        scripts: { path: `${bunExe()} -e 'console.log(process.env.PATH)'` },
+      }),
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "run", "--silent", "path"],
+      cwd: join(String(dir), folder),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(stdout).not.toContain(folder);
+    expect(stdout.trim().split(delimiter)).toContain(join(String(dir), "node_modules", ".bin"));
+    expect(exitCode).toBe(0);
+  });
+
   it("scripts find node in PATH and in NODE where bun stands in for it", async () => {
     using dir = tempDir("bun-run-stands-in-for-node", {
       "package.json": JSON.stringify({

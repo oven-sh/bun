@@ -20,7 +20,7 @@ use bun_jsc::virtual_machine::{
 use bun_jsc::{JSGlobalObject, JSValue};
 use bun_md::root as md;
 use bun_options_types::schema::api;
-use bun_paths::{self as paths, DELIMITER, Path};
+use bun_paths::{self as paths, DELIMITER, EnvPath, Path};
 use bun_resolver::package_json::PackageJSON;
 use bun_sys::{self as sys, Fd};
 use bun_which::which;
@@ -1954,14 +1954,17 @@ impl RunCommand {
         }
 
         {
-            if !package_json_dir.is_empty() {
+            if !package_json_dir.is_empty() && EnvPath::can_hold(package_json_dir) {
                 new_path.extend_from_slice(package_json_dir);
                 new_path.push(DELIMITER);
             }
 
             for dir in paths::ancestors(cwd) {
-                new_path.extend_from_slice(&paths::Path::from_parts(&[dir, b"node_modules/.bin"]));
-                new_path.push(DELIMITER);
+                let bin_dir = paths::Path::from_parts(&[dir, b"node_modules/.bin"]);
+                if EnvPath::can_hold(&bin_dir) {
+                    new_path.extend_from_slice(&bin_dir);
+                    new_path.push(DELIMITER);
+                }
             }
 
             new_path.extend_from_slice(&path);

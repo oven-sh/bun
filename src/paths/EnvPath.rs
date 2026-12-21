@@ -17,6 +17,11 @@ pub struct EnvPath {
 }
 
 impl EnvPath {
+    /// Returns false if the name of `dir` holds the separator of `PATH`, which no entry can escape.
+    pub fn can_hold(dir: &[u8]) -> bool {
+        !dir.contains(&DELIMITER)
+    }
+
     pub fn init_capacity(capacity: usize) -> Self {
         Self {
             buf: Vec::with_capacity(capacity),
@@ -27,6 +32,14 @@ impl EnvPath {
         self.buf.as_slice()
     }
 
+    /// Adds one folder, if `can_hold` allows it.
+    pub fn append_dir(&mut self, dir: &[u8]) {
+        if Self::can_hold(dir) {
+            self.append(dir);
+        }
+    }
+
+    /// Adds one entry, or several with separators between them.
     pub fn append(&mut self, input: &[u8]) {
         let trimmed = crate::without_trailing_sep(trim_path_delimiters(input));
 

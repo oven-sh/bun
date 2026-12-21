@@ -680,6 +680,9 @@ impl RunCommand {
                 }
             }
 
+            if !bun_paths::EnvPath::can_hold(dir.as_bytes()) {
+                return Ok(());
+            }
             if path
                 .last()
                 .is_some_and(|&last| last != bun_paths::DELIMITER)
@@ -815,6 +818,9 @@ impl RunCommand {
                 }
             }
 
+            if dir.contains(&u16::from(bun_paths::DELIMITER)) {
+                return Ok(());
+            }
             if path
                 .last()
                 .is_some_and(|&last| last != bun_paths::DELIMITER)

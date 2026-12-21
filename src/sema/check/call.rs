@@ -3993,6 +3993,18 @@ impl<'p, 's> Checker<'p, 's> {
     ) {
         let hir = self.hir(file);
         let expected = self.sig_params(contextual);
+        // The annotations are those in the JSDoc `@type`.
+        if let Some(full) = self.full_signature(file, func) {
+            let params = self.sig_params(full);
+            for (i, param) in params.iter().enumerate().take_while(|it| !it.1.is_rest()) {
+                if let Some(target) = self.param_type_at(&expected, i) {
+                    self.infer_in_visible_context(level, param.ty, target);
+                }
+            }
+            let (source, target) = (self.sig_return(full), self.sig_return(contextual));
+            self.infer_in_visible_context(level, source, target);
+            return;
+        }
         for (i, p) in hir[func].params.iter().enumerate() {
             if hir[p].flags.contains(Flags::REST) {
                 break;

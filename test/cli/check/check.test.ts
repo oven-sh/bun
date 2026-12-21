@@ -5567,6 +5567,41 @@ const kind: number = Shape.kind;
       expect(exitCode).toBe(1);
     });
 
+    test("a function with a JSDoc `@type` fixes no type parameter of the call it's an argument of", async () => {
+      using dir = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, allowJs: true, checkJs: true },
+        }),
+        "lib.d.ts": `export interface Base { type: string }
+export interface Mine extends Base { type: "mine"; children: Base[] }
+export declare function one<K extends Base>(f: (p: K) => void): K;
+export declare function both<K extends Base>(f: (p: K) => void, g: (p: K) => void): K;
+export declare function same<K extends Base>(f: (p: K) => K): K;
+export declare function bound<K extends Base>(f: (this: K, n: number) => void): K;
+`,
+        "index.js": `import { one, both, same, bound } from "./lib";
+/** @import { Mine, Base } from "./lib" */
+const results = [
+  one(/** @type {(p: Mine) => void} */ function (p) { p.children; }),
+  one(/** @type {(p: Mine) => void} */ p => { p.children; }),
+  one(Math.random() > 0.5 ? /** @type {(p: Mine) => void} */ function (p) {} : () => {}),
+  both(/** @type {(p: Mine) => void} */ function (p) {}, p => { p.children; }),
+  same(/** @type {(p: Mine) => Mine} */ function (p) { return p; }),
+  bound(/** @type {(this: Mine, n: number) => void} */ function (n) { this.children; }),
+];
+/** @type {Mine[]} */
+export const mine = results;
+// Without \`this\` in the type, the call gives it one.
+bound(/** @type {(n: number) => void} */ function (n) { this.type; });
+// An argument without any type comes first, and its parameter makes it \`Base\`.
+both(p => { p.children; }, /** @type {(p: Base) => void} */ function (p) {});
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toBe("index.js(16,15): error TS2339: Property 'children' does not exist on type 'Base'.");
+      expect(exitCode).toBe(1);
+    });
+
     test("checkJs uses JSDoc types", async () => {
       using dir = project({
         "tsconfig.json": JSON.stringify({

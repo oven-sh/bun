@@ -5565,8 +5565,17 @@ impl<'p, 's> Checker<'p, 's> {
         for &own in type_params.iter() {
             read.extend(self.constraint_of_type_param(own));
         }
-        if hir[func].this_ty(hir).is_none() {
+        let full_signature = self.full_signature(file, func);
+        let has_this_type = match full_signature {
+            Some(full) => self.sig_this_type(full).is_some(),
+            None => hir[func].this_ty(hir).is_some(),
+        };
+        if !has_this_type {
             self.read_this_parameter_of_instantiation(context, &mut read);
+        }
+        // A JSDoc `@type` annotates every parameter.
+        if full_signature.is_some() {
+            return read;
         }
         let params = self.sig_params_assigned_to(context, file, func);
         let rest = params.last().filter(|p| p.is_rest());

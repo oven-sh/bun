@@ -1190,7 +1190,7 @@ pub(super) static PUBLISHED_FUNCTIONS: &[PublishedFunction] = &[
         shape: Shape::ExportDefinesGetters,
         text: "(target, all) => {\nfor (var name in all)\n__defProp(target, name, {get: all[name], enumerable: true});\n}",
         references: &[DEFINE_PROPERTY],
-        origin: "esbuild 0.8 to 0.11, 0.14 to 0.28; rolldown 1.0.0-beta.18 to 1.0.0-beta.35, 1.2.12",
+        origin: "esbuild 0.8 to 0.11, 0.14 to 0.28; rolldown 1.0.0-beta.18 to 1.0.0-beta.35, 1.2.12; bun after 1.5.0",
     },
     PublishedFunction {
         signature: [2, 1, 0, 6],

@@ -1158,17 +1158,17 @@ static P num_digits(u32 value, u32 radix) {
   } while (value);
   return at + 1 == end ? str_unit(*at) : str_latin1(at, end - at);
 }
-// What `parseInt` gives for up to ten digits with nothing in front, or else -1.
+// What `parseInt` gives for a safe integer with nothing in front, or else -1.
 PURE i64 str_digits(P s, u64 radix) {
   u64 value = 0, n = 0;
   if (IS_WIDE(s) || is_rope(s) || radix - 2 > 34 || (LEN(s) > 1 && (DATA(s)[1] | 32) == 'x')) return -1;
 #pragma nounroll
-  for (; n < LEN(s) && n <= 10; n++) {
+  for (; n < LEN(s) && value < 1ul << 53; n++) {
     u32 c = (u8)DATA(s)[n], digit = c - '0' < 10 ? c - '0' : (c | 32) - 'a' < 26 ? (c | 32) - 'a' + 10 : 99;
     if (digit >= radix) break;
     value = value * radix + digit;
   }
-  return n - 1 < 10 ? value : -1;
+  return n && value < 1ul << 53 ? value : -1;
 }
 INLINE B is_space(u32 c) {
   return c == 32 || c - 9 < 5 || c == 0xa0 || c == 0x1680 || c - 0x2000 < 11 || c - 0x2028 < 2 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff;
@@ -1273,6 +1273,7 @@ static i64 match_folded(P s, i64 at, const i32* range) {
 }
 static i64 match_again(P s, i64 at, u32 group) {
   if (group & FOLDS_POINTS) return match_folded(s, at, state.re_registers + (group - FOLDS_POINTS));
+  if (i32* range = state.re_registers + (group & ~1); range[0] >= 0 && at + range[1] - range[0] > LEN(s)) return -1;
   for (i64 n = state.re_registers[group & ~1]; n >= 0 && n < state.re_registers[group | 1]; n++, at++) {
     if (at >= LEN(s)) return -1;
     u32 a = str_code(s, at), b = str_code(s, n);
@@ -1296,6 +1297,10 @@ INLINE B re_rejects(const i32* pc, i32 c) {
 }
 // What this search may still spend before Yarr takes over. Each character that a run could give back costs 1.
 static i64 re_budget;
+static B re_is_early;
+// The instruction behind the pattern's first choice, if that is a run without a bound, and where that run has last ended.
+static const i32* re_behind_lead;
+static i64 re_lead_end;
 constexpr i64 RE_ROUND_COST = 4;
 template<typename Unit> __attribute__((aligned(64))) static i64 re_run(const i32* code, const i32* pc, P s, i64 at) {
   u64 bottom = state.re_stack.length;
@@ -1313,6 +1318,7 @@ template<typename Unit> __attribute__((aligned(64))) static i64 re_run(const i32
       pc += pc[1];
       if (at == lowest) continue;
       if (UNLIKELY((re_budget -= at - lowest) < 0)) return state.re_stack.length = bottom, -1;
+      if (pc == re_behind_lead) re_lead_end = at;
       if (*pc == RE_CHAR) while (at > lowest && next() != pc[1]) at--;
       if (at > lowest) re_push(pc - code, at - 1, lowest);
       continue;
@@ -1335,7 +1341,7 @@ template<typename Unit> __attribute__((aligned(64))) static i64 re_run(const i32
       pc += pc[1];
       continue;
     case RE_TICK:
-      if (UNLIKELY((re_budget -= RE_ROUND_COST) < 0)) return state.re_stack.length = bottom, -1;
+      if (UNLIKELY((re_budget -= RE_ROUND_COST * (1 + re_is_early * pc[1])) < 0)) return state.re_stack.length = bottom, -1;
       break;
     case RE_SAVE:
     case RE_UNSET:
@@ -1346,7 +1352,11 @@ template<typename Unit> __attribute__((aligned(64))) static i64 re_run(const i32
     case RE_START: ok = !at || (pc[1] && is_newline(str_code(s, at - 1))); break;
     case RE_END: ok = at == length || (pc[1] && is_newline(str_code(s, at))); break;
     case RE_BOUNDARY: ok = at_boundary(s, at, pc[1]); break;
-    case RE_BACKREF: ok = (at = match_again(s, at, pc[1])) >= 0; break;
+    case RE_BACKREF: {
+      i64 begin = std::exchange(at, match_again(s, at, pc[1]));
+      if ((ok = at >= 0) && UNLIKELY((re_budget -= at - begin) < 0)) return state.re_stack.length = bottom, -1;
+      break;
+    }
     case RE_STEP: ok = (at = step_back(s, at, pc[1])) >= 0; break;
     case RE_POINT:
       ok = (at = match_point(pc, s, at)) >= 0;
@@ -1443,14 +1453,15 @@ static void re_adopt(P pattern, const u32* compiled) {
 constexpr i32 YARR_MARK = 255;
 static i64 yarr_search(P code, P s, i64 from, B sticky);
 INLINE void note_search(P pattern, P s);
-RARE i64 re_hand_over(const i32* code, u64 size_and_width, P data, u64 length, i64 from, i64 last);
+constexpr i64 RE_GO_ON = -2;
+RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 length, i64 from, i64 last);
 // What src/patterns.ts knows of a compiled pattern. It is only worth finding out once a search has taken a while.
 struct Shortcuts {
   // If the pattern fails behind this first repetition, it does from anywhere in it.
   const i32* lead;
   // The most characters between the start of a match and the end of the text.
   i64 farthest;
-  B is_anchored, has_prefix, suits_wide;
+  B is_anchored, has_prefix, suits_wide, refers_back;
   char prefix[96];
 };
 OUTLINE Shortcuts re_study(const i32* code, u64 size) {
@@ -1474,7 +1485,7 @@ OUTLINE Shortcuts re_study(const i32* code, u64 size) {
     for (u64 pc = 0; pc < size; pc += is_set(pc) ? code[pc + 1] : code[pc] == RE_LOOK ? 3 : 2) {
       u32 op = code[pc], offsets = facts[pc].offsets, least = is_set(pc) ? code[pc + 2] : op == RE_CHAR, most = is_set(pc) ? code[pc + 3] : least, after = 0;
       facts[pc].is_instruction = true;
-      if (op == RE_BACKREF) out.lead = 0;
+      if (op == RE_BACKREF) out.lead = 0, out.refers_back = true;
       if (offsets && (op == RE_MATCH || op == RE_BACKREF || op == RE_STEP)) out.has_prefix = offsets = 0;
       for (u32 n = 0; offsets && n <= most; n++, offsets = offsets << 1 & 7) {
         if (n >= least) after |= offsets;
@@ -1530,6 +1541,14 @@ OUTLINE i64 re_require(const i32* code, P s, i64 from) {
 INLINE B re_attempt(const i32* code, P s, i64 from) {
   return (state.re_registers[1] = (IS_WIDE(s) ? re_run<u16> : re_run<u8>)(code, code + 1 + code[2], s, from)) >= 0 && re_budget >= 0;
 }
+// More than it takes Yarr to compile the source, and to fill its table for the whole text. It comes in two parts, and the early one needs no table.
+INLINE void re_grant(u64 size, P s, B is_early) { re_is_early = is_early, re_budget = 128 * (512 + size) + (is_early ? 16l : 256l) * LEN(s); }
+// The attempt at `from` has used up the budget. With RE_GO_ON, it is to be made again.
+RARE i64 re_overspend(const i32* code, u64 size, P s, i64 from, i64 last) {
+  i64 at = re_hand_over(code, 4 * size + 2 * IS_WIDE(s) + re_is_early, DATA(s), LEN(s), from, last);
+  if (at == RE_GO_ON) re_grant(size, s, false), std::fill_n(state.re_registers, 2 * code[0], -1);
+  return at;
+}
 // What a template without names stands for, at the match in the registers. Null if it or a piece is long, and so is better not copied.
 static P re_expand(P how, P s, u64 groups) {
   if (LEN(how) > 64) return 0;
@@ -1549,18 +1568,32 @@ static P re_expand(P how, P s, u64 groups) {
   }
   return text_end(start, text_copy_range(at, how, done, length));
 }
+// See "firstChoice" of src/patterns.ts.
+static const i32* re_first_choice(const i32* pc, i64& offset) {
+  for (;; pc += *pc == RE_RUN || *pc == RE_LOOK ? pc[1] : 2)
+    if (*pc == RE_CHAR || (*pc == RE_RUN && pc[2] == pc[3])) offset += *pc == RE_RUN ? pc[2] : 1;
+    else if (!(1 << *pc & (1 << RE_SAVE | 1 << RE_START | 1 << RE_END | 1 << RE_BOUNDARY | 1 << RE_LOOK | 1 << RE_TICK))) return pc;
+}
 // `from` is not the start of the text.
 OUTLINE i64 re_search_far(const i32* code, u64 size, P s, i64 from, i64 last) {
   Shortcuts known = re_study(code + 1 + code[2], re_end(code, size) - 1 - code[2]);
-  i64 required = 0;
+  i64 required = 0, offset = 0;
+  const i32* lead = re_first_choice(code + 1 + code[2], offset);
+  re_behind_lead = *lead == RE_RUN && lead[3] >= MAX_LENGTH && !known.refers_back ? lead + lead[1] : 0, re_lead_end = 0;
   for (from = i64_max(from, LEN(s) - known.farthest); from <= last && !known.is_anchored; from++) {
     if (from > required >> 32 && (from = (u32)(required = re_require(code, s, from))) > last) break;
     if (known.has_prefix && !IS_WIDE(s) && (from = re_seek(known.prefix, DATA(s), from, LEN(s) - 2l)) >= LEN(s) - 2l) break;
     if (known.has_prefix && known.suits_wide && IS_WIDE(s)) from = re_seek_wide(known.prefix, DATA(s), from, LEN(s) - 2l);
     if ((from = re_find_start(code + 1, s, from, last)) > last) break;
     if (re_attempt(code, s, from)) return state.re_registers[0] = from;
-    if (re_budget < 0) return re_hand_over(code, 2 * size + IS_WIDE(s), DATA(s), LEN(s), from, last);
-    if (!known.lead) continue;
+    if (re_budget < 0) {
+      if (i64 at = re_overspend(code, size, s, from--, last); at != RE_GO_ON) return at;
+      continue;
+    }
+    if (!known.lead) {
+      from = i64_max(from, re_lead_end - offset - 1);
+      continue;
+    }
     if (*known.lead == RE_RUN) while (from + 1 < LEN(s) && in_set(known.lead, str_code(s, from))) from++;
     else if (at_boundary(s, from, 2)) for (i64 to; (to = match_point(known.lead, s, from)) >= 0 && to < LEN(s);) from = to;
   }
@@ -1577,15 +1610,16 @@ OUTLINE i64 re_search(P pattern, P s, i64 from, B sticky) {
   i64 last = LEN(s) - (i64)first[2];
   if (sticky || (*start == RE_START && !start[1])) last = i64_min(last, from);
   from = i64_max(from, 0);
-  // More than it takes Yarr to compile the source, and to fill its table for the whole text.
-  re_budget = code[LEN(pattern) - 3] ? 256 * (512l + LEN(pattern) + LEN(s)) : INT64_MAX;
+  if (code[LEN(pattern) - 3]) re_grant(LEN(pattern), s, true);
+  else re_budget = INT64_MAX;
   auto starts_with_anything = [&] { return *start == RE_RUN && start[3] >= MAX_LENGTH && in_set(start, ' ') && in_set(start, 'a'); };
   for (i64 cost = 256 + 2 * LEN(pattern), patience = from + cost; from <= last; from++) {
     if (UNLIKELY(from > patience) && from + (starts_with_anything() ? 48 : cost) < last && LEN(pattern) < 1 << 16) return re_search_far(code, LEN(pattern), s, from, last);
     i64 before = std::exchange(from, re_find_start(first, s, from, last));
     if (patience += (from - before) * 7 / 8; from > last) break;
     if (re_attempt(code, s, from)) return state.re_registers[0] = from;
-    if (re_budget < 0) return re_hand_over(code, 2 * LEN(pattern) + IS_WIDE(s), DATA(s), LEN(s), from, last);
+    if (re_budget < 0)
+      if (i64 at = re_overspend(code, LEN(pattern), s, from--, last); at != RE_GO_ON) return at;
     patience -= starts_with_anything() ? 200 : 16;
   }
   return -1;

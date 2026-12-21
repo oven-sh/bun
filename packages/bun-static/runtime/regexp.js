@@ -5,7 +5,7 @@
 //   LOOK size expected body MATCH
 // POINT is a RUN of one code point. A lookbehind matches each character between two STEPs, which move back by one.
 // PEEK is a FORK in front of a CHAR, which it tests before it pushes anything.
-// A JUMP back and a RUN without a bound spend the budget of a search. So does a TICK, which does nothing else.
+// A JUMP back and a long RUN spend the budget of a search. A TICK only spends it, for one round, or early in a search for as many as its operand.
 // Yarr takes over when that is gone, so such a program has its source behind the last MATCH. See `re_hand_over`.
 
 const [
@@ -29,6 +29,8 @@ const [
   TICK,
 ] = Array(18).keys();
 const UNBOUNDED = 536870912;
+/** A repetition with a higher bound is paid for like one without any. */
+const FREE_ROUNDS = 64;
 /** Repetitions and lookbehinds are compiled by copying, up to so many words. */
 const MOST_COPIED = 16777216;
 /** The engine refuses most sources that are longer. Compiling one first could fill the heap. */
@@ -486,12 +488,12 @@ class PatternCompiler {
     }
     if (asserts) this.invalid();
     const fork = this.eat("?") ? FORK_LAZY : FORK;
-    if (max === UNBOUNDED) this.isLimited = true;
+    if (max > FREE_ROUNDS || max - min > 16) this.isLimited = true;
     if (atom.length === 2 && atom[0] === CHAR) atom = runOf(pair(atom[1], atom[1]));
     if (fork === FORK && atom[0] === RUN && atom[1] === atom.length && atom[2] === 1 && atom[3] === 1) {
       atom[2] = min;
       atom[3] = max;
-      return atom;
+      return min > FREE_ROUNDS ? pair(TICK, min >> 2, atom) : atom;
     }
     const optional = max === UNBOUNDED ? 1 : max - min;
     const size = (min + optional) * (atom.length + 6);
@@ -502,11 +504,15 @@ class PatternCompiler {
     if (min + optional > 2 && hasManyWays(atom, min + optional)) (pair(TICK, 0, body), (this.isLimited = true));
     const out = newList();
     for (let n = 0; n < min; n++) extend(out, body);
+    if (min > FREE_ROUNDS) pair(TICK, min >> 2, out);
     const consumes = firstCharacters(pair(MATCH, 0, atom), 0, newList(), new Uint8Array(atom.length));
     const register = consumes ? 0 : --this.scratch;
     const round = consumes ? body : pair(PROGRESS, register, extend(pair(SAVE, register), body));
-    for (let n = optional; n > 0; n--)
-      extend(pair(fork, n * (round.length + 2) + (max === UNBOUNDED ? 2 : 0), out), round);
+    const tickSize = optional > 16 ? 2 : 0;
+    for (let n = optional; n > 0; n--) {
+      extend(pair(fork, n * (round.length + 2) + (n >> 4) * tickSize + (max === UNBOUNDED ? 2 : 0), out), round);
+      if (tickSize && !(n & 15)) pair(TICK, 16, out);
+    }
     return max === UNBOUNDED ? pair(JUMP, -(round.length + 2), out) : out;
   }
   /** For a pattern that the engine will match, where parsing has stopped halfway. */

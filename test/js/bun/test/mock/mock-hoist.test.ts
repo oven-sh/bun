@@ -974,6 +974,272 @@ describe.concurrent.each(["jest", "vi"])("a top-level variable in a factory of %
   });
 });
 
+// https://github.com/oven-sh/bun/issues/51505
+// `subject.ts` is linked to `dependency.ts` before `setup.ts` runs, so the factory is called at the mock call, above what `setup.ts` declares.
+describe.concurrent("a factory in a file that a test imports reads what that file declares below the call", () => {
+  const linked = {
+    "dependency.ts": `
+      (globalThis.events ??= []).push("load dependency");
+      export const label = "real";
+    `,
+    "helper.ts": `export const override = (dep: { label: string }) => ({ label: dep.label + "-mock" });`,
+    "subject.ts": `
+      import "./setup";
+      import { label } from "./dependency";
+      export const read = () => label;
+    `,
+    "hoist.test.ts": `
+      import { test } from "bun:test";
+      import { read } from "./subject";
+      test("print", () => console.log(JSON.stringify([read(), ...globalThis.events])));
+    `,
+  };
+  const factory = `() => { events.push("factory"); return override({ label: "real" }); }`;
+  const importActual = `vi.importActual<typeof import("./dependency")>("./dependency")`;
+  // The factory is called at the mock call and again after the top-level code of its file. The module runs once.
+  const mocked = [["real-mock", "load dependency", "factory", "factory"]];
+
+  test.each([
+    ["vi.mock() of vitest", `import { vi } from "vitest"; import { override } from "./helper"; vi.mock("./dependency", ${factory});`],
+    ["vi.mock() of bun:test", `import { vi } from "bun:test"; import { override } from "./helper"; vi.mock("./dependency", ${factory});`],
+    ["jest.mock()", `import { jest } from "bun:test"; import { override } from "./helper"; jest.mock("./dependency", ${factory});`],
+    [
+      "a chain of jest.mock()",
+      `import { jest } from "bun:test"; import { override } from "./helper"; jest.mock("./dependency", ${factory}).mock("./other", () => ({ other: "mocked" }));`,
+    ],
+    ["the global vi", `import { override } from "./helper"; vi.mock("./dependency", ${factory});`],
+    ["the global jest", `import { override } from "./helper"; jest.mock("./dependency", ${factory});`],
+    [
+      "an async factory after vi.importActual()",
+      `import { vi } from "vitest"; import { override } from "./helper"; vi.mock("./dependency", async () => { events.push("factory"); const actual = await ${importActual}; return override(actual); });`,
+    ],
+    [
+      "an awaited vi.mock() with an async factory after vi.importActual()",
+      `import { vi } from "vitest"; import { override } from "./helper"; await vi.mock("./dependency", async () => { events.push("factory"); const actual = await ${importActual}; return override(actual); });`,
+    ],
+    [
+      "an async factory before vi.importActual()",
+      `import { vi } from "vitest"; import { override } from "./helper"; vi.mock("./dependency", async () => { events.push("factory"); return override(await ${importActual}); });`,
+    ],
+    [
+      "a factory before jest.requireActual()",
+      `import { jest } from "bun:test"; import { override } from "./helper"; jest.mock("./dependency", () => { events.push("factory"); return override(jest.requireActual("./dependency")); });`,
+    ],
+    [
+      "an async factory before its first await",
+      `import { vi } from "vitest"; import { override } from "./helper"; vi.mock("./dependency", async ${factory});`,
+    ],
+    [
+      "a later const",
+      `import { vi } from "vitest"; vi.mock("./dependency", () => { events.push("factory"); return override({ label: "real" }); }); const override = (dep: { label: string }) => ({ label: dep.label + "-mock" });`,
+    ],
+  ])("%s", async (_, setup) => {
+    expect(await events({ ...linked, "setup.ts": setup })).toEqual(mocked);
+  });
+
+  test.each(isolationFlags)("the files of the issue: %j", async flags => {
+    const { stderr, exitCode } = await run(
+      {
+        "dependency.ts": `export const label = "real";`,
+        "helper.ts": `
+          export function override(dep: typeof import("./dependency")) {
+            return { label: dep.label + "-mock" };
+          }
+        `,
+        "setup.ts": `
+          import { vi } from "vitest";
+          import { override } from "./helper";
+
+          vi.mock("./dependency", async () => {
+            const actual = await vi.importActual<typeof import("./dependency")>("./dependency");
+            return override(actual);
+          });
+        `,
+        "subject.ts": `
+          import "./setup";
+          import { label } from "./dependency";
+          export function read() { return label; }
+        `,
+        "indirect.test.ts": `
+          import { expect, it } from "vitest";
+          import { read } from "./subject";
+
+          it("calls an imported helper", () => expect(read()).toBe("real-mock"));
+        `,
+        "mock.test.ts": `
+          import { expect, it } from "vitest";
+          import "./setup";
+          import { label } from "./dependency";
+
+          it("calls an imported helper", () => expect(label).toBe("real-mock"));
+        `,
+      },
+      [...flags, "indirect.test.ts", "mock.test.ts"],
+    );
+    expect(stderr).not.toContain("ReferenceError");
+    expect(stderr).toContain(" 2 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    [`import { test } from "bun:test";`, ""],
+    [`import { test } from "vitest";`, `import "./other";`],
+  ])("the test file imports both files: %s %s", async (header, other) => {
+    expect(
+      await events({
+        ...linked,
+        "setup.ts": `import { vi } from "vitest"; import { override } from "./helper"; vi.mock("./dependency", ${factory});`,
+        "both.ts": `import "./setup"; export { label } from "./dependency";`,
+        "hoist.test.ts": `
+          ${header}
+          ${other}
+          import { label } from "./both";
+          test("print", () => console.log(JSON.stringify([label, ...globalThis.events.filter(event => event != "load other")])));
+        `,
+      }),
+    ).toEqual(mocked);
+  });
+
+  test("a test file without a mock call imports the file and the module", async () => {
+    expect(
+      await events({
+        ...linked,
+        "setup.ts": `import { vi } from "bun:test"; import { override } from "./helper"; vi.mock("./dependency", ${factory});`,
+        "hoist.test.ts": `
+          import { test } from "bun:test";
+          import "./setup";
+          import { label } from "./dependency";
+          test("print", () => console.log(JSON.stringify([label, ...globalThis.events])));
+        `,
+      }),
+    ).toEqual(mocked);
+  });
+
+  test("an import of the module below the call calls the factory, and the linked importer gets that mock", async () => {
+    expect(
+      await events({
+        ...linked,
+        "setup.ts": `
+          import { vi } from "bun:test";
+          vi.mock("./dependency", () => { events.push("factory"); return { label: later }; });
+          const later = String("real-mock");
+          export const seenBySetup = (await import("./dependency")).label;
+        `,
+        "subject.ts": `
+          import { seenBySetup } from "./setup";
+          import { label } from "./dependency";
+          export const read = () => [seenBySetup, label];
+        `,
+      }),
+    ).toEqual([[["real-mock", "real-mock"], "load dependency", "factory", "factory"]]);
+  });
+
+  test("a module that the file imports below the call is loaded with the mock", async () => {
+    expect(
+      await events({
+        ...linked,
+        "uses.ts": `import { label } from "./dependency"; export const captured = label;`,
+        "setup.ts": `
+          import { vi } from "bun:test";
+          import { override } from "./helper";
+          import { captured } from "./uses";
+          vi.mock("./dependency", ${factory});
+          export const seenByUses = captured;
+        `,
+        "subject.ts": `
+          import { seenByUses } from "./setup";
+          import { label } from "./dependency";
+          export const read = () => [seenByUses, label];
+        `,
+      }),
+    ).toEqual([[["real-mock", "real-mock"], "load dependency", "factory", "factory"]]);
+  });
+
+  test("the end of the mock restores the module for the importer that was linked to it", async () => {
+    expect(
+      await events(
+        {
+          ...linked,
+          "setup.ts": `import { vi } from "vitest"; import { override } from "./helper"; vi.mock("./dependency", ${factory});`,
+          "hoist.test.ts": `
+            import { test } from "bun:test";
+            import { read } from "./subject";
+            globalThis.read = read;
+            test("print", () => console.log(JSON.stringify([read(), ...globalThis.events])));
+          `,
+          "later.test.ts": `
+            import { test } from "bun:test";
+            import { label } from "./dependency";
+            test("print", () => console.log(JSON.stringify([globalThis.read(), label])));
+          `,
+        },
+        ["hoist.test.ts", "later.test.ts"],
+      ),
+    ).toEqual([...mocked, ["real", "real"]]);
+  });
+
+  test("a factory that fails again is reported", async () => {
+    const { stderr, exitCode } = await run({
+      ...linked,
+      "setup.ts": `
+        import { vi } from "vitest";
+        vi.mock("./dependency", () => {
+          const label = later;
+          const later = "never";
+          return { label };
+        });
+      `,
+    });
+    expect(stderr).toContain(
+      `ReferenceError: Cannot access 'later' before initialization.\nnote: vi.mock() and jest.mock() are hoisted above the file's imports and top-level variables`,
+    );
+    expect(exitCode).toBe(1);
+  });
+
+  // The factory is not called again. The loader reports what the top-level code threw.
+  test.each([
+    ["", `() => ({ label: later })`],
+    ["await 0;", `() => ({ label: later })`],
+    ["", `async () => { await 0; return { label: later }; }`],
+    ["await 0;", `async () => { await 0; return { label: later }; }`],
+  ])("top-level code that throws is the only error: %s %s", async (awaited, thrower) => {
+    const { stderr, exitCode } = await run({
+      ...linked,
+      "setup.ts": `
+        import { vi } from "vitest";
+        vi.mock("./dependency", ${thrower});
+        ${awaited}
+        throw new Error("setup failed");
+        const later = String("unreachable");
+      `,
+    });
+    expect(stderr.match(/^\S*[Ee]rror: .*$/gm)).toEqual(["error: setup failed"]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("top-level code that never ends does not hold the tests of a file that does not wait for it", async () => {
+    expect(
+      await events({
+        ...linked,
+        "setup.ts": `
+          import { jest } from "bun:test";
+          jest.mock("./dependency", () => ({ label: later }));
+          globalThis.reached();
+          await new Promise(() => {});
+          const later = String("unreachable");
+        `,
+        "hoist.test.ts": `
+          import { test } from "bun:test";
+          const reached = new Promise(resolve => (globalThis.reached = resolve));
+          import("./subject");
+          await reached;
+          test("print", () => console.log(JSON.stringify(globalThis.events)));
+        `,
+      }),
+    ).toEqual([["load dependency"]]);
+  });
+});
+
 describe.concurrent("errors", () => {
   test("a factory that runs during the imports cannot read a later const", async () => {
     const { stderr, exitCode } = await run({

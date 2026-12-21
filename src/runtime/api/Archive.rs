@@ -496,7 +496,7 @@ impl Reading {
     /// The name of an option that is set, and the kind of archive that has it
     fn any(&self) -> Option<(&'static str, &'static str)> {
         let for_zip = self.for_zip().map(|name| (name, "zip archive"));
-        for_zip.or((self.max_contents).map(|_| ("maxExtractedSize", "archive")))
+        for_zip.or_else(|| (self.max_contents).map(|_| ("maxExtractedSize", "archive")))
     }
 
     fn refuse(&self, global: &JSGlobalObject) -> JsResult<()> {

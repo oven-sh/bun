@@ -928,10 +928,28 @@ static V part_define_all(V to, V shape, V count, V values, V spare) {
     }
   TAIL through<define_all_counted>(to, shape, count, values, spare);
 }
+PROCESS_VARIABLES
+static Shape* recent_shapes_of_copies[16];
+KEPT_VARIABLES
+// The copies of a small dictionary earn a shape, as objects do that get the same names one by one.
+static Shape* shape_for_copies(Shape* source) {
+  u32 count = source->count;
+  if (count - 1 >= MAX_LATE_KEYS) return 0;
+  Property* p = PROPERTIES(source);
+  Shape*& recent = recent_shapes_of_copies[(entry_hash(p[count - 1].key) + count) % std::size(recent_shapes_of_copies)];
+  if (recent && recent->count == count && !memcmp(p, PROPERTIES(recent), 8 * count)) return recent;
+  Shape* s = (Shape*)R_P(REALM->empty_shape);
+  for (u32 n = 0; s && n < count; n++) s = transition(s, p[n].key, 0);
+  // It takes the lasting keys, which have the same texts, so that the next copy only compares addresses.
+  if (s && !is_prebuilding) memcpy(p, PROPERTIES(recent = s), 8 * count), note_stores(p, 8 * count);
+  return s;
+}
 // Into an empty object, from one that has only plain names.
 static void copy_dictionary(Body* to, const Body* from, u32 spare) {
   Shape* source = SHAPE(from);
   u32 count = source->count;
+  if (Shape* shared = spare ? 0 : shape_for_copies(source))
+    return begin_copy(to, P_R((P)shared), 0, count, 0), store_all(R_P(to->slots), R_P(from->slots), count);
   begin_copy(to, to->shape, 0, count, spare);
   Shape* s = make_unique(to);
   // Each capacity up to the next power of two has the same index.
@@ -944,7 +962,7 @@ static void copy_dictionary(Body* to, const Body* from, u32 spare) {
   s->count = count, s->has_heap_keys = s->has_plain_names = true, s->ascends = false;
 }
 // From an object with a shape of its own or with keys on the heap, or process.env, to an empty one. False if that could run code.
-OUTLINE B spread_dictionary(V to, V from, Shape* except, u32 spare) {
+OUTLINE B spread_dictionary(V to, V from, Shape* except, u32 spare, u32 most_shared = 0) {
   Body* b = BODY(to);
   B needs_own_shape = false;
   if (from == environment) from = FIELD(from, 0);
@@ -956,7 +974,7 @@ OUTLINE B spread_dictionary(V to, V from, Shape* except, u32 spare) {
   for (Property p : all) if (flags |= p.flags; p.key && !(p.flags & UNLISTED)) count++, needs_own_shape |= key_on_heap(p.key);
   if (flags & ACCESSOR) return false;
   begin_copy(b, b->shape, 0, count, 0);
-  if (needs_own_shape && SHAPE(BODY(from))->flags & UNIQUE) {
+  if (needs_own_shape && count > most_shared && SHAPE(BODY(from))->flags & UNIQUE) {
     Shape* s = make_unique(b);
     dealloc(R_P(std::exchange(s->properties, copy_properties(s, count + 4)))), s->capacity = count + 4, note_store(&s->properties);
   }

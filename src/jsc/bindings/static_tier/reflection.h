@@ -235,7 +235,7 @@ static B assign_at_once(V to, V from) {
   // A small patch of a large object is not worth a plan for each pair of shapes.
   if (SHAPE(b)->count > 4 * SHAPE(BODY(from))->count) return false;
   if ((b->proto && (b->proto != object_prototype || !lets_heirs_store(to))) || has_atom(from, parts.proto_key)) return false;
-  if (SHAPE(BODY(from))->flags & UNIQUE) return spread_dictionary(to, from, 0, 0);
+  if (SHAPE(BODY(from))->flags & UNIQUE) return spread_dictionary(to, from, 0, 0, MAX_LATE_KEYS);
   CopyPlan* plan = plan_of(b->shape, BODY(from)->shape, 0);
   if (!plan->result || plan->has_getters) return false;
   begin_copy(b, plan->result, plan->before, plan->after, 0), copy_values(to, plan, R_P(BODY(from)->slots));

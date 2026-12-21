@@ -27,6 +27,42 @@ const PEAK = `import { readFileSync } from "node:fs";
 const peak = () => /VmHWM:\\s+(\\d+)/.exec(readFileSync("/proc/self/status", "utf8"))[1] >> 10;`;
 
 describe.concurrent.skipIf(!hasTier || isASAN)("peak memory", () => {
+  test("the copies of a small dictionary share a shape", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+const kept = [];
+function areSmall(prefix, copy, change) {
+  const [source, before] = [{}, peak()];
+  for (let n = 0; n < 10; n++) source[prefix + process.argv.length + n] = n;
+  change?.(source);
+  for (let n = 0; n < 2e5; n++) kept.push(copy(source));
+  return peak() - before < 45 && JSON.stringify(kept.at(-1)) === JSON.stringify(source);
+}
+const assigned = o => Object.assign({}, o);
+console.log(areSmall("a", assigned), areSmall("b", assigned, Object.freeze), areSmall("c", o => ({ ...o })));`,
+    });
+    await build(cwd, "--without", "inference");
+    expect(await run(cwd, "./main")).toBe("true true true\n");
+  }, 300_000);
+
+  test.each(["inference", "closed"])(
+    "a pattern does not keep the text that it is from, --without %s",
+    async without => {
+      using cwd = tempDir("bun-static-peaks", {
+        "main.mjs": `${PEAK}
+let count = 0;
+for (let n = 0; n < 200; n++) {
+  const text = (n + " some words of a document").repeat(2e4 * process.argv.length).toUpperCase();
+  count += new RegExp(text.slice(0, 100)).test(text);
+}
+console.log(count, peak() < 100);`,
+      });
+      await build(cwd, "--without", without);
+      expect(await run(cwd, "./main")).toBe("200 true\n");
+    },
+    300_000,
+  );
+
   test("a program rests again after work that has not made its heap grow", async () => {
     using cwd = tempDir("bun-static-peaks", {
       "main.mjs": `import { readFileSync } from "node:fs";

@@ -286,6 +286,7 @@ function recentPattern(source, flags) {
   let entry = recentPatterns.get(source);
   if (entry?.flags !== flags) {
     if (recentPatterns.size === 256) recentPatterns.clear();
+    source = $c_str_excerpt(source, 0, source.length);
     (entry = $any({ flags })).$$pattern = newPattern(source, flags);
     recentPatterns.set(source, entry);
   }

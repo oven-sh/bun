@@ -643,6 +643,7 @@ function recentPattern(source, flags) {
   const known = recentPatterns.get(source) ?? [];
   for (const entry of known) if (entry.flags === flags) return entry.pattern;
   if (recentPatterns.size === 256) recentPatterns.clear();
+  source = $c_str_excerpt(source, 0, source.length);
   const pattern = newPattern(source, flags);
   $push(known, { flags, pattern });
   recentPatterns.set(source, known);

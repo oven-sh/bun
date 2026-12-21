@@ -356,6 +356,35 @@ describe.concurrent("bun test --isolate", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each([
+    { where: "with --isolate", args: ["--isolate"], realm: "" },
+    { where: "in a --parallel worker", args: ["--parallel=2"], realm: "" },
+    { where: "after a ShadowRealm read it", args: [], realm: `new ShadowRealm().evaluate("void Bun.s3");` },
+  ])("Bun.s3 works in every file $where", async ({ args, realm }) => {
+    const file = `
+      import { expect, test } from "bun:test";
+      test("reads a file", async () => {
+        ${realm}
+        expect(Bun.s3).toBeInstanceOf(Bun.S3Client);
+        expect(Bun.s3).toBe(Bun.s3);
+        expect(await Bun.s3.file("key").text()).toBe("/bucket/key");
+      });
+    `;
+    using dir = tempDir("isolate-s3", { "a.test.ts": file, "b.test.ts": file, "c.test.ts": file });
+    using server = Bun.serve({ port: 0, fetch: request => new Response(new URL(request.url).pathname) });
+    const { stderr, exitCode } = await runTests(String(dir), args, ["./a.test.ts", "./b.test.ts", "./c.test.ts"], {
+      ...bunEnv,
+      HTTP_PROXY: undefined,
+      http_proxy: undefined,
+      S3_ENDPOINT: server.url.origin,
+      S3_BUCKET: "bucket",
+      S3_ACCESS_KEY_ID: "id",
+      S3_SECRET_ACCESS_KEY: "secret",
+    });
+    expect(stderr).toContain(" 3 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
   test("with --isolate, --preload re-runs in each file's fresh global", async () => {
     using dir = tempDir("isolate-preload", {
       "preload.ts": `

@@ -1581,6 +1581,14 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
             .replaceAll("\\", "/"),
         );
 
+      // The report of a file that passed waits for whoever asks next.
+      if (remapPort) {
+        const left = await fetch(`http://localhost:${remapPort}/traces`)
+          .then(it => it.text())
+          .catch(String);
+        if (left !== "[]") console.log("crashes reported before the batch:", left);
+      }
+
       const { ok, error, stdout, crashes, hasCrashed } = await startGroup(`${range} ${label}`, () =>
         spawnBun(execPath, {
           args: [

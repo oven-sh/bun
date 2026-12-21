@@ -2099,6 +2099,132 @@ describe.concurrent("the end of a test file", () => {
   });
 });
 
+// With --isolate, `bun test` loads jsdom or happy-dom into a global of its own, which outlives the test files.
+describe.concurrent("Date in the code of a DOM package reads the clock of the test file", () => {
+  // The least that `bun test` needs of each package. The real ones take seconds to load in a debug build.
+  const packageNow = `() => [Date.now(), new Date().getTime(), Temporal.Now.instant().epochMilliseconds]`;
+  const packages = {
+    "node_modules/jsdom/package.json": JSON.stringify({ name: "jsdom", main: "index.js" }),
+    "node_modules/jsdom/index.js": `
+      class EventTarget {
+        addEventListener() {}
+        removeEventListener() {}
+      }
+      class Window extends EventTarget {
+        EventTarget = EventTarget;
+        AbortController = class {};
+        AbortSignal = class {};
+        Blob = class {};
+        FormData = class {};
+        document = { body: {}, defaultView: this };
+        location = { href: "http://localhost:3000" };
+        packageNow = ${packageNow};
+        close() {}
+      }
+      exports.JSDOM = class JSDOM {
+        window = new Window();
+      };
+    `,
+    "node_modules/happy-dom/package.json": JSON.stringify({ name: "happy-dom", main: "index.js" }),
+    "node_modules/happy-dom/index.js": `
+      exports.Window = class Window {
+        document = { body: {}, defaultView: this };
+        location = { href: "http://localhost:3000" };
+        matchMedia = undefined;
+        happyDOM = { async abort() {} };
+        packageNow = ${packageNow};
+        close() {}
+      };
+    `,
+  };
+  const summary = (stderr: string) => stderr.match(/^ *\d+ (?:pass|fail|error)s?$/gm)?.map(line => line.trim());
+
+  const file = (leaveClockOn: string) => `
+    import { expect, jest, setSystemTime, test } from "bun:test";
+    function expectRealClock() {
+      const before = Date.now();
+      const times = packageNow();
+      const after = Date.now();
+      expect(before).toBeGreaterThan(1e12);
+      for (const time of times) expect(time).toBeWithin(before, after + 1);
+    }
+    const at = time => [time, time, time];
+    test("starts with the real clock", expectRealClock);
+    test("setSystemTime()", () => {
+      setSystemTime(new Date(1000));
+      expect(packageNow()).toEqual(at(1000));
+      setSystemTime();
+      expectRealClock();
+    });
+    test("fake timers", () => {
+      jest.useFakeTimers({ now: 2000 });
+      expect(packageNow()).toEqual(at(2000));
+      jest.advanceTimersByTime(500);
+      expect(packageNow()).toEqual(at(2500));
+      jest.setSystemTime(5000);
+      expect(packageNow()).toEqual(at(5000));
+      setTimeout(() => {}, 10);
+      jest.runAllTimers();
+      expect(packageNow()).toEqual(at(5010));
+      jest.setSystemTime();
+      expectRealClock();
+      jest.useRealTimers();
+      expectRealClock();
+      jest.useFakeTimers({ now: 3000, toFake: ["setTimeout"] });
+      expectRealClock();
+      jest.useRealTimers();
+      expectRealClock();
+    });
+    test("leaves a clock on", () => {
+      ${leaveClockOn};
+      expect(packageNow()).toEqual(at(1000));
+    });
+  `;
+
+  test.each([
+    ["jsdom", []],
+    ["jsdom", ["--isolate"]],
+    ["jsdom", ["--isolate=modules"]],
+    ["jsdom", ["--parallel=2"]],
+    ["happy-dom", ["--isolate"]],
+  ] as const)("%s %j", async (name, flags) => {
+    using dir = tempDir("fake-timers-dom-package", {
+      ...packages,
+      "bunfig.toml": `[test]\nenvironment = "${name}"\n`,
+      // The next file must not get what these leave on: the first has no fake timers to undo, the second has.
+      "1.test.js": file(`setSystemTime(new Date(1000))`),
+      "2.test.js": file(`jest.useFakeTimers({ now: 1000 })`),
+      "3.test.js": file(`setSystemTime(new Date(1000))`),
+    });
+    const { stderr, exitCode } = await run(["test", ...flags], String(dir));
+    expect({ summary: summary(stderr), exitCode }, stderr).toEqual({ summary: ["12 pass", "0 fail"], exitCode: 0 });
+  });
+
+  test.each([[["--isolate"]], [["--isolate=modules"]], [["--isolate", "--rerun-each=2"]]])(
+    "also the clock that a preload set: %j",
+    async flags => {
+      const file = `
+        import { expect, test } from "bun:test";
+        test("has the clock of the preload", () => {
+          expect([Date.now(), ...packageNow()]).toEqual([1000, 1000, 1000, 1000]);
+        });
+      `;
+      using dir = tempDir("fake-timers-dom-package-preload", {
+        ...packages,
+        "bunfig.toml": `[test]\nenvironment = "jsdom"\n`,
+        "preload.js": `import { setSystemTime } from "bun:test"; setSystemTime(new Date(1000));`,
+        "1.test.js": file,
+        "2.test.js": file,
+      });
+      const { stderr, exitCode } = await run(["test", "--preload=./preload.js", ...flags], String(dir));
+      expect({ summary: summary(stderr), exitCode }, stderr).toEqual({
+        summary: [flags.includes("--rerun-each=2") ? "4 pass" : "2 pass", "0 fail"],
+        exitCode: 0,
+      });
+    },
+  );
+});
+
 describe("a global with a getter", () => {
   function withGetter(name: "clearTimeout" | "setImmediate", get: () => unknown, callback: () => void) {
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, name)!;

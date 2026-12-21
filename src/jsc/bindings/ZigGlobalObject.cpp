@@ -823,6 +823,8 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__create(int32_t executionConte
     return globalObject;
 }
 
+extern "C" void JSMock__setOverridenDateNow(JSC::JSGlobalObject*, double);
+
 // Create a fresh Zig::GlobalObject on the *same* JSC::VM as `oldGlobal`, then unprotect
 // the old one so GC can reclaim its module graph. Used by `bun test --isolate` to give
 // each test file a clean global without paying for a new JSC::VM.
@@ -898,6 +900,8 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__createForTestIsolation(Zig::G
         oldGlobal->clearModuleRegistry();
         scope.assertNoExceptionExceptTermination();
     }
+    // The global that holds the DOM package stays, with the clock that the finished file left on.
+    JSMock__setOverridenDateNow(oldGlobal, PNaN);
     oldGlobal->isThreadLocalDefaultGlobalObject = false;
     JSC::gcUnprotect(oldGlobal);
 

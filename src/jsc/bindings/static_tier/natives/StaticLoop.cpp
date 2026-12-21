@@ -374,8 +374,9 @@ static void* runOutbox(void*)
     prctl(PR_SET_TIMERSLACK, 1);
     for (std::unique_lock locker(outbox->lock);;) {
         // To be woken for each message would cost as much as to send it.
-        if (outbox->messages.empty())
-            outbox->hasWork.wait_until(locker, std::chrono::system_clock::now() + std::chrono::microseconds(10)); // The steady clock needs glibc 2.30.
+        // No timed wait: the system's clock can be set back, and the steady one needs glibc 2.30.
+        if (constexpr timespec nap { 0, 10'000 }; outbox->messages.empty())
+            locker.unlock(), nanosleep(&nap, nullptr), locker.lock();
         while ((outbox->isAsleep = outbox->messages.empty()))
             outbox->hasWork.wait(locker);
         auto& [fd, bytes] = outbox->messages.front();
@@ -415,7 +416,7 @@ void awaitOutbox(int fd)
         return;
     std::unique_lock locker(outbox->lock);
     while (std::ranges::any_of(outbox->messages, [&](auto& message) { return message.first == fd; }))
-        outbox->hasWork.notify_one(), outbox->hasSent.wait(locker);
+        outbox->hasSent.wait(locker);
 }
 
 // What a pipe, a terminal or a socket has. That is empty at its end, and an errno on a failure.

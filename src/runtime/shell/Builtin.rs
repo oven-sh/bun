@@ -463,7 +463,7 @@ impl Builtin {
         let set_stderr = |it| interp.with_mut(|interp| Self::of_mut(interp, cmd).stderr = it);
         // A blob whose bytes have to be read first is an input like the body of a Response.
         let mut unread = (jsval.as_class_ref::<crate::webcore::Blob>())
-            .filter(|blob| redirect.stdin() && (blob.needs_to_read_file() || blob.is_s3()))
+            .filter(|blob| redirect.stdin() && (blob.is_on_disk() || blob.is_s3()))
             .map(|blob| crate::webcore::body::Value::Blob(blob.dupe()));
 
         if jsval.js_type().is_array_buffer_like() {

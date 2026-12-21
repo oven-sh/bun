@@ -647,7 +647,7 @@ impl RewriterPipe {
         if stream.is_none() {
             let needs_stream = match value {
                 webcore::body::Value::Locked(_) => true,
-                webcore::body::Value::Blob(b) => b.needs_to_read_file() || b.is_s3(),
+                webcore::body::Value::Blob(b) => b.is_on_disk() || b.is_s3(),
                 _ => false,
             };
             if needs_stream {

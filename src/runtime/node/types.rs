@@ -110,7 +110,7 @@ impl BlobOrStringOrBuffer {
         let Some(blob) = value.as_class_ref::<Blob>() else {
             return Ok(None);
         };
-        if blob.needs_to_read_file() {
+        if blob.is_on_disk() {
             return Err(
                 global.throw_invalid_arguments(format_args!("File blob cannot be used here"))
             );

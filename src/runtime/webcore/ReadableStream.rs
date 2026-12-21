@@ -313,6 +313,18 @@ impl ReadableStream {
         }
     }
 
+    /// The error of an unread stream of a `Blob` with files in it, one of which has changed.
+    pub(crate) fn error_if_files_changed(&self, global: &JSGlobalObject) -> Option<JSValue> {
+        use webcore::blob::parts::{check_files, error_to_js};
+        let stream = self.tag_if_unstarted()?;
+        let source = stream.source();
+        let webcore::streams::SourceHandle::Parts(parts) = source.bytes()?.producer.get() else {
+            return None;
+        };
+        let err = check_files(&parts.blob()).err()?;
+        Some(error_to_js(err, global))
+    }
+
     /// Lift the whole payload out of an unread stream. On success the stream is spent (closed, disturbed, locked).
     pub(crate) fn to_any_blob(
         &mut self,
@@ -359,7 +371,7 @@ impl ReadableStream {
             Source::Bytes(bytes) => {
                 // If we've received the complete body by the time this function is called
                 // we can avoid streaming it and convert it to a Blob
-                bytes.to_any_blob()?
+                bytes.take_parts().or_else(|| bytes.to_any_blob())?
             }
             // Closed before anything read from it: the same store-less empty Blob `new Blob([])` gives.
             Source::JavaScript if ReadableStream__isClosedUnread(self.value, global_this) => {
@@ -723,6 +735,9 @@ impl ReadableStream {
                     s3.request_payer,
                     cx,
                 )
+            }
+            webcore::blob::store::Data::Parts(_) => {
+                removable_body_behind_value!(Bodies, { webcore::blob::parts::stream(blob, cx) })
             }
         }?;
         Self::set_body_facts(stream, blob.body_facts.get());

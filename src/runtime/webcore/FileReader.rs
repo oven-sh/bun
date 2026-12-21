@@ -306,7 +306,9 @@ impl FileReader {
         // is owned locally and the cell borrow is released immediately.
         if let Lazy::Blob(store) = self.lazy.replace(Lazy::None) {
             match &store.data {
-                blob::store::Data::S3(_) | blob::store::Data::Bytes(_) => {
+                blob::store::Data::S3(_)
+                | blob::store::Data::Bytes(_)
+                | blob::store::Data::Parts(_) => {
                     panic!("Invalid state in FileReader: expected file ")
                 }
                 blob::store::Data::File(file) => {

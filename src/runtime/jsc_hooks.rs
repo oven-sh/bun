@@ -1001,7 +1001,7 @@ fn has_blob_url(blob_id: &[u8]) -> bool {
 fn name_text_of_blob_url(blob_id: &[u8], vm: &VirtualMachine) -> Option<Vec<u8>> {
     let registry = crate::webcore::object_url_registry::ObjectURLRegistry::singleton();
     let blob = registry.resolve_and_dupe(blob_id)?;
-    let loader = blob.get_loader(vm).filter(|_| !blob.needs_to_read_file());
+    let loader = blob.get_loader(vm).filter(|_| !blob.is_on_disk());
     loader.map(|it| bun_aot::module_keys::name_of_text(it, blob.shared_view()))
 }
 
@@ -1120,6 +1120,8 @@ mod without_on_load_plugins {
             if let Some(blob) =
                 ObjectURLRegistry::singleton().resolve_and_dupe(&specifier[b"blob:".len()..])
             {
+                let blob = crate::webcore::blob::parts::in_memory(&blob)
+                    .map_err(|_| bun_jsc::CrateError::ModuleNotFound)?;
                 let blob: &'a Blob = source_blob.insert(blob);
                 loader = blob.get_loader(jsc_vm);
 
@@ -3400,6 +3402,8 @@ fn get_loader_and_virtual_source<'a>(
         {
             Some(blob) => {
                 // The caller's slot keeps the blob alive for `'a`.
+                let blob = crate::webcore::blob::parts::in_memory(&blob)
+                    .map_err(|_| crate::Error::BlobNotFound)?;
                 let blob: &'a crate::webcore::Blob = source_blob.insert(blob);
                 loader = blob.get_loader(jsc_vm);
 

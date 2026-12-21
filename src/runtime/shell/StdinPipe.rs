@@ -75,9 +75,8 @@ impl StdinPipe {
         let context = (interp.context.get()).and_then(|id| vm.graph_context(id));
         let cx = global.js_thread(context.unwrap_or_else(|| vm.root_context()));
         let mut stream = body.stream_unless_at_hand(&cx)?;
-        if streams_files
-            && let body::Value::Blob(blob) = body
-            && (blob.needs_to_read_file() || blob.is_s3())
+        if let body::Value::Blob(blob) = body
+            && (blob.is_parts() || streams_files && (blob.needs_to_read_file() || blob.is_s3()))
         {
             if blob.needs_to_read_file() {
                 crate::webcore::blob::read_to_its_end(blob);

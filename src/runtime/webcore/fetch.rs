@@ -1099,7 +1099,15 @@ fn fetch_impl(
     // `body` is mutated in place for the sendfile/readfile paths and then
     // *moved* into `FetchOptions`.
 
-    if body.is_s3() || (compress.is_none() && is_unbounded_pipe(&body)) {
+    let size_of_parts = body.size_of_parts();
+    if let Some(size) = size_of_parts.filter(|_| !url.is_s3()) {
+        let headers = headers.get_or_insert_default();
+        if headers.get(b"content-length").is_none() {
+            let mut digits = bun_core::fmt::ItoaBuf::new();
+            headers.append(b"Content-Length", bun_core::fmt::itoa(&mut digits, size));
+        }
+    }
+    if body.is_s3() || size_of_parts.is_some() || (compress.is_none() && is_unbounded_pipe(&body)) {
         'prepare_body: {
             if let Some(stream) = ReadableStream::from_js(
                 ReadableStream::from_blob_copy_ref(

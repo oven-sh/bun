@@ -2878,7 +2878,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             Err(_) => return WriteResult::Fail,
         };
         // `buffer` Drop frees.
-        if matches!(&buffer, BlobOrStringOrBuffer::Blob(b) if b.needs_to_read_file()) {
+        if matches!(&buffer, BlobOrStringOrBuffer::Blob(b) if b.is_on_disk()) {
             let _ = global.throw(format_args!(
                 "File blob not supported yet in this function."
             ));

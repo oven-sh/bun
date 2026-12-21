@@ -966,6 +966,19 @@ impl ByteStream {
         true
     }
 
+    /// The `Blob` with files in it that this stream is made of. Only for a stream that nobody has started to read: the files stay on disk.
+    pub(crate) fn take_parts(self: &Source) -> Option<blob::Any> {
+        let streams::SourceHandle::Parts(parts) = self.producer.get() else {
+            return None;
+        };
+        let blob = parts.blob();
+        drop(parts.release());
+        self.buffered.clear();
+        self.done.set(true);
+        self.is_closed.set(true);
+        Some(blob::Any::Blob(blob))
+    }
+
     pub(crate) fn to_any_blob(self: &Source) -> Option<blob::Any> {
         if self.has_received_last_chunk.get() && !self.has_pending_error() {
             let buffer = self.buffered.take();

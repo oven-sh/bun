@@ -358,22 +358,6 @@ fn release_body_stream(weak: &response::WeakRef, global_this: &JSGlobalObject) {
     }
 }
 
-// ─── sibling-subtree shims ───────────────────────────────────────────────────
-// These forward to methods that exist in webcore/ but are currently inside
-// impl blocks that fail to compile (codegen gc-slot stubs, opaque AbortSignal).
-// Adapt on this side per phase-d rules.
-mod shim {
-    use super::*;
-
-    /// `Blob::needs_to_read_file()` has duplicate impls (E0034); inline the body here.
-    #[inline]
-    pub(super) fn blob_needs_to_read_file(b: &Blob) -> bool {
-        b.store
-            .get()
-            .as_ref()
-            .is_some_and(|s| matches!(s.data, crate::webcore::blob::store::Data::File(_)))
-    }
-}
 use crate::server::DevErrorPage;
 
 bun_core::declare_scope!(RequestContext, visible);
@@ -2279,7 +2263,11 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 }
                 this.render_metadata();
                 // GET sends these bytes (`render_bytes`).
-                resp.write_header_int(b"content-length", this.blob.get().slice().len() as u64);
+                let size = match this.blob.get() {
+                    AnyBlob::Blob(blob) if blob.is_parts() => blob.size.get(),
+                    blob => blob.slice().len() as u64,
+                };
+                resp.write_header_int(b"content-length", size);
                 this.end_without_body(this.should_close_connection());
             }
             Body::Value::Locked(_) => {
@@ -2705,6 +2693,30 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // A stream whose source finished in those microtasks is sent as bytes, with a Content-Length.
         value.lift_unread_stream();
         let global_this = this.server().global_this();
+        if let Body::Value::Blob(blob) = &*value
+            && blob.is_parts()
+            && !this.is_aborted_or_ended()
+        {
+            this.sendfile.set(SendfileContext {
+                remain: blob.size.get(),
+                offset: 0,
+                total: 0,
+            });
+            this.flags.set_needs_content_length(true);
+            let cx = global_this.js_thread(this.script_context());
+            // The type is the body's, and a stream has none.
+            let typed = match this.response() {
+                Some(response) => response
+                    .get_or_create_headers(global_this)
+                    .and_then(|headers| value.put_content_type_default(headers, global_this)),
+                None => Ok(()),
+            };
+            if let Err(err) = typed.and_then(|()| value.to_readable_stream(&cx).map(drop)) {
+                this.flags.set_needs_content_length(false);
+                this.run_error_handler(global_this.take_error(err));
+                return;
+            }
+        }
         match value {
             Body::Value::Error(err_ref) => {
                 let js_err = err_ref.to_js(global_this);
@@ -2857,6 +2869,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                                     byte_stream.producer.get(),
                                     WebCore::streams::SourceHandle::HTMLRewriter(_)
                                         | WebCore::streams::SourceHandle::S3DownloadBody(_)
+                                        | WebCore::streams::SourceHandle::Parts(_)
                                 )
                             {
                                 // Defer status/headers to the first chunk/end
@@ -2961,6 +2974,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             // stream and hand the error to the server's `error()` hook so it
             // can supply the response.
             if !this.flags.has_written_status() {
+                // That was the length of the body that failed.
+                this.flags.set_needs_content_length(false);
                 let global_this = this.server().global_this();
                 let js_err = err.to_js(global_this);
                 this.response_body_readable_stream_ref
@@ -3591,7 +3606,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         self.set_response(&response);
         let body_value = response.get_body_value();
         let sent_after_return = match body_value {
-            Body::Value::Blob(blob) => shim::blob_needs_to_read_file(blob),
+            Body::Value::Blob(blob) => blob.is_on_disk(),
             Body::Value::Locked(_) => true,
             _ => false,
         };

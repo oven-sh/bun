@@ -642,6 +642,7 @@ pub enum SourceHandle {
     FetchResponseBody(BackRef<crate::webcore::fetch::fetch_tasklet::FetchTasklet>),
     ServerRequestBody(crate::server::AnyRequestContext),
     S3DownloadBody(BackRef<crate::webcore::s3::client::S3HttpDownloadStreamingTask>),
+    Parts(BackRef<crate::webcore::blob::parts::PartsStream>),
     HTMLRewriter(BackRef<crate::api::html_rewriter::RewriterPipe>),
     /// `bun:internal-for-testing` only: `ready()` re-enters the stream's
     /// `on_cancel`, making consumed-during-`signal_drained` re-entrancy
@@ -698,6 +699,7 @@ impl SourceHandle {
                     p.on_stream_cancelled()
                 })
             }
+            SourceHandle::Parts(p) => drop(p.release()),
             SourceHandle::ServerRequestBody(_) => {}
             SourceHandle::HTMLRewriter(p) => {
                 bun_removable_features::removable_body!(HtmlRewriter, Abort, { p.on_close(err) })
@@ -772,6 +774,7 @@ impl SourceHandle {
             SourceHandle::S3DownloadBody(p) => {
                 removable_body_behind_value!(S3Client, { p.on_stream_drained() })
             }
+            SourceHandle::Parts(p) => removable_body_behind_value!(Bodies, { p.on_ready() }),
             SourceHandle::TestingCancelOnDrain(p) => {
                 p.on_cancel();
             }
@@ -787,6 +790,7 @@ impl SourceHandle {
         match self {
             SourceHandle::FetchResponseBody(p) => p.on_body_stream_collected(),
             SourceHandle::S3DownloadBody(p) => p.on_stream_collected(),
+            SourceHandle::Parts(p) => drop(p.release()),
             SourceHandle::None
             | SourceHandle::JSController(_)
             | SourceHandle::ServerRequestBody(_)
@@ -808,6 +812,7 @@ impl SourceHandle {
         match self {
             SourceHandle::FetchResponseBody(p) => p.on_start(),
             SourceHandle::S3DownloadBody(p) => p.on_consumer_attached(),
+            SourceHandle::Parts(p) => removable_body_behind_value!(Bodies, { p.on_ready() }),
             // Remaining variants leave `on_start` at the trait default (no-op).
             SourceHandle::None
             | SourceHandle::JSController(_)

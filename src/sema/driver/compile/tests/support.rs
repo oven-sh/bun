@@ -7,7 +7,7 @@ use bun_sema::fold::{
 };
 use bun_sema::hir::{self, ExprId};
 use bun_sema::hir_from_data::{DataValue, HostValue};
-use bun_sema::program::{FileRole, HostLoader, HostModuleId};
+use bun_sema::program::{BuildFiles, BuildOutput, FileRole, HostLoader, HostModuleId};
 use bun_sema::resolve::{
     CachedConfig, CaseSensitivity, CodeHost, CodeOptions, CodeParseRequest, CodeRequest,
     ExternalKind, FinishedFile, HostPayload, HostResolution, LoaderRequest, MacroRequest,
@@ -557,6 +557,32 @@ pub(super) fn from_bun_check<T: Send + Sync>(
     let config_path = inside(PROJECT, b"tsconfig.json");
     let project = config::load_for_build(&disk, &Session::new(), &config_path);
     let project = project.expect("tsconfig.json cannot be read");
+    read_from_bun_check(&disk, project, read)
+}
+
+/// `from_bun_check`, as for `bun build --dts --outdir=dist src/index.ts`
+pub(super) fn from_check_of_build<T: Send + Sync>(
+    files: &[(&str, &str)],
+    read: impl Fn(&Files<'_>) -> T + Sync,
+) -> T {
+    let disk = project_disk(files, 1);
+    let config_path = inside(PROJECT, b"tsconfig.json");
+    let project = config::load_for_build(&disk, &Session::new(), &config_path);
+    let mut project = project.expect("tsconfig.json cannot be read");
+    let source = inside(PROJECT, b"src/index.ts");
+    project.options.build_files = BuildFiles {
+        output_directories: vec![inside(PROJECT, b"dist")],
+        publishes_types: true,
+        own_inputs: [source.clone()].into_iter().collect(),
+        built: [source.clone()].into_iter().collect(),
+        outputs: vec![BuildOutput {
+            path: inside(PROJECT, b"dist/index.d.ts"),
+            source,
+            hand_written: None,
+            has_hand_written_types: Default::default(),
+        }],
+        ..Default::default()
+    };
     read_from_bun_check(&disk, project, read)
 }
 

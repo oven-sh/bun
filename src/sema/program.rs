@@ -3526,8 +3526,12 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
                     &links.resolved_exports
                 }
                 None => {
+                    let collisions = visit.export_collisions.len();
                     let exported =
                         self.visit_exports(resolved_module, Some(node), is_type_only, visit);
+                    if unlinked.is_some() {
+                        visit.export_collisions.truncate(collisions);
+                    }
                     let Some(exported) = exported else {
                         if self.has_given_up() {
                             return None;
@@ -7829,6 +7833,7 @@ impl<'s> Files<'s> {
                             && let Some(module) = &mut modules[file.idx()]
                         {
                             module.edges = edges_if_built.remove(&file).unwrap_or(module.edges);
+                            all_found.files[file.idx()].edges = module.edges;
                             pending.extend(module.edges);
                         }
                     }
@@ -8728,6 +8733,30 @@ impl<'s> Files<'s> {
         {
             files.program_ranks = files.ranks;
         }
+        let declares_globals = |file: &FileId| summaries[file.idx()].declares_globals;
+        let mut declaring: Vec<FileId> = order.iter().copied().filter(declares_globals).collect();
+        // The compiler's declarations refer to the installed types, so those come first in `order`.
+        let of_compiler = files.by_path.get(COMPILER_DECLARATIONS_PATH);
+        if let Some(at) = declaring.iter().position(|&file| Some(file) == of_compiler) {
+            let libs_end = declaring.partition_point(|file| summaries[file.idx()].is_lib);
+            declaring[libs_end..=at].rotate_right(1);
+        }
+        // A declaration that every file can see can refer to anything its file imports, so every file can reach those
+        // files too.
+        let (mut is_exposed, mut pending) = (vec![false; files.modules.len()], declaring.clone());
+        files.set_earlier_outputs_aside(host, &mut declaring);
+        files.unlink_files_outside_of_build(host, &declaring, &mut summaries);
+        let mut expose = |files: &mut Files<'s>, pending: &mut Vec<FileId>| {
+            while let Some(file) = pending.pop() {
+                if !std::mem::replace(&mut is_exposed[file.idx()], true) {
+                    files.modules[file.idx()].expose();
+                    let summary = &summaries[file.idx()];
+                    pending.extend(&summary.targets[..summary.targets_of_declarations]);
+                }
+            }
+        };
+        expose(&mut files, &mut pending);
+        steps.end("errors of the program, order of declarations");
         // While this thread merges the symbols, other threads do the work that needs neither the symbols nor this
         // thread.
         let components: Guarded<Option<Components<'s>>> = Guarded::new(None);
@@ -8745,30 +8774,6 @@ impl<'s> Files<'s> {
             }
         };
         let side_jobs: [&(dyn Fn() + Sync); 2] = [&find_components, &end_resolution];
-        let declares_globals = |file: &FileId| summaries[file.idx()].declares_globals;
-        let mut declaring: Vec<FileId> = order.iter().copied().filter(declares_globals).collect();
-        // The compiler's declarations refer to the installed types, so those come first in `order`.
-        let of_compiler = files.by_path.get(COMPILER_DECLARATIONS_PATH);
-        if let Some(at) = declaring.iter().position(|&file| Some(file) == of_compiler) {
-            let libs_end = declaring.partition_point(|file| summaries[file.idx()].is_lib);
-            declaring[libs_end..=at].rotate_right(1);
-        }
-        // A declaration that every file can see can refer to anything its file imports, so every file can reach those
-        // files too.
-        let (mut is_exposed, mut pending) = (vec![false; files.modules.len()], declaring.clone());
-        let mut expose = |files: &mut Files<'s>, pending: &mut Vec<FileId>| {
-            while let Some(file) = pending.pop() {
-                if !std::mem::replace(&mut is_exposed[file.idx()], true) {
-                    files.modules[file.idx()].expose();
-                    let summary = &summaries[file.idx()];
-                    pending.extend(&summary.targets[..summary.targets_of_declarations]);
-                }
-            }
-        };
-        expose(&mut files, &mut pending);
-        files.set_earlier_outputs_aside(host, &mut declaring);
-        files.unlink_files_outside_of_build(host, &declaring, &summaries);
-        steps.end("errors of the program, order of declarations");
         host.parallel_while(side_jobs.len(), &|at| side_jobs[at](), &mut || {
             let last_resort = match options.declarations_of_last_resort.is_empty() {
                 true => None,

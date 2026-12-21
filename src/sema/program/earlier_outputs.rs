@@ -196,7 +196,7 @@ impl Files<'_> {
         &mut self,
         host: &dyn Host,
         declaring: &[FileId],
-        summaries: &[ModuleSummary],
+        summaries: &mut [ModuleSummary],
     ) {
         if (self.modules.iter()).all(|it| it.build_output_imports.is_empty()) {
             return;
@@ -278,11 +278,19 @@ impl Files<'_> {
         self.files_that_may_not_add.extend(may_not_add);
 
         for file in (0..summaries.len()).filter(|&it| !takes_part[it]) {
-            let module: &mut Module = &mut self.modules[file];
+            let (module, summary): (&mut Module, _) =
+                (&mut self.modules[file], &mut summaries[file]);
             for &(spec, mode) in module.build_output_imports.iter() {
-                let target = module.imports.remove(&(spec, mode));
-                let key = (FileId(file as u32), spec, mode);
-                self.unlinked_imports.extend(target.map(|it| (key, it)));
+                let Some(target) = module.imports.remove(&(spec, mode)) else {
+                    continue;
+                };
+                (self.unlinked_imports).insert((FileId(file as u32), spec, mode), target);
+                // No declaration refers to it now, but an `export *` still reads its names.
+                let targets = &mut summary.targets[..summary.targets_of_declarations];
+                if let Some(at) = targets.iter().rposition(|&it| it == target) {
+                    targets[at..].rotate_left(1);
+                    summary.targets_of_declarations -= 1;
+                }
             }
         }
         if !self.unlinked_imports.is_empty() {

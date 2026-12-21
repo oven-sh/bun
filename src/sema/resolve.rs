@@ -2221,6 +2221,11 @@ struct SkippedOutput {
     bytes_left: usize,
 }
 
+impl SkippedOutput {
+    /// Once they're used up, `source` answers.
+    const BYTES_OF_NAMES: usize = 4096;
+}
+
 /// The first of the conditions that `GetConditions` returns.
 #[derive(Copy, Clone)]
 enum ModeCondition {
@@ -5416,7 +5421,7 @@ impl<'h> Resolver<'h> {
             && (self.options.jsx != JsxEmit::None || !needs_jsx))
             .then(|| SkippedOutput {
                 source: source.to_vec(),
-                bytes_left: 4096,
+                bytes_left: SkippedOutput::BYTES_OF_NAMES,
             })
     }
 

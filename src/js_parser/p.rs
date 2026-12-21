@@ -1673,7 +1673,7 @@ impl<'a> P<'a, '_> {
 
         let path = (arg.data.e_string())
             .expect("infallible: variant checked")
-            .string(self.arena);
+            .slice(self.arena);
         let handles_import_errors = self.fn_or_arrow_data_visit.try_body_count != 0
             || self.may_require_own_path()
             || self.is_inlined_path(path, arg.loc, loc);

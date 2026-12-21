@@ -45,6 +45,39 @@ describe("require(specifier)", () => {
     it.todo("require('*.db') wraps a sqlite file in a Database object and exports it");
   });
 
+  it("require.resolve() takes a name that is joined from several texts", async () => {
+    using dir = tempDir("require-resolve-joined", {
+      // Each first text is a module of its own.
+      "b": "",
+      "b.cjs": "",
+      "node_modules/lib/index.js": "",
+      "node_modules/lib-extra/index.js": "",
+      "main.cjs": `
+        const isMissing = process.argv.length > 90;
+        const found = [
+          require.resolve("./b" + ".cjs"),
+          require.resolve("./" + "b" + ".cjs"),
+          require.resolve(\`./b\${".cjs"}\`),
+          require.resolve(isMissing ? "./b" : "./b" + ".cjs"),
+          require.resolve("lib" + "-extra"),
+          require.resolve("node:" + "path"),
+        ];
+        console.log(JSON.stringify(found.map(path => path.replace(__dirname, "").replaceAll("\\\\", "/"))));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await bunRun(path.join(String(dir), "main.cjs"));
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual([
+      "/b.cjs",
+      "/b.cjs",
+      "/b.cjs",
+      "/b.cjs",
+      "/node_modules/lib-extra/index.js",
+      "node:path",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
   describe("when specifier is a data: URL", () => {
     const load = (mediaType: string, options?: object) =>
       (require as any)(`data:${mediaType},module.exports = "loaded"`, options);

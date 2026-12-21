@@ -1,12 +1,12 @@
 // The transpiler gives each arm of the name an import() or a require.resolve() of its own, as it does for require(): `flag ? import("os") : import(unknown)`. "bun:os" is a name for it alone.
-// Each written arm is lowered as the transpiler prints it. Under require.resolve() it reads no text that is joined: that arm stays as it is written.
+// Each written arm is lowered as the transpiler prints it, also one that is joined from two texts.
 // RUN: lower
 // CHECK-NOT: string="bun:os"
 // CHECK: = String string="os"
 // CHECK-NOT: string="bun:os"
 // CHECK: = String string="os"
-// CHECK-NOT: string="bun:os"
-// CHECK: = String string="bun:url"
+// CHECK-NOT: string="bun:
+// CHECK: = String string="url"
 
 // FILE: main.cjs
 const flag = process.argv.length;

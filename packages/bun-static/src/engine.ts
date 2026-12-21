@@ -743,7 +743,7 @@ function openSource(snapshot: Snapshot) {
   if (snapshot.parts?.hasSystem) imported.push(...snapshot.text.all(/["`](node:[\w/]+)/g).filter(isBuiltin));
   used.push(`imports: () => [${imported.map(name => `import("${name}")`)}]`);
   const loadsCode = snapshot.text.own.has(/\b(dlopen|ModuleGraph|Bun\.jest)\b/);
-  return `{ loadsCode: ${loadsCode}, named: ${JSON.stringify(named)}, keys: ${JSON.stringify([...keys])}, postMessage: [${snapshot.words.has("Worker") ? "Worker.prototype.postMessage," : ""}${!snapshot.parts?.hasSystem && snapshot.words.has("byob") ? "ReadableStreamBYOBReader.prototype.read" : ""}], operations: { ${used} } }`;
+  return `{ loadsCode: ${loadsCode}, postsMessages: ${snapshot.realm.__mentions.messages}, named: ${JSON.stringify(named)}, keys: ${JSON.stringify([...keys])}, postMessage: [${snapshot.words.has("Worker") ? "Worker.prototype.postMessage," : ""}${!snapshot.parts?.hasSystem && snapshot.words.has("byob") ? "ReadableStreamBYOBReader.prototype.read" : ""}], operations: { ${used} } }`;
 }
 
 /** As the script of a worker, the engine's program then runs `entry`. */

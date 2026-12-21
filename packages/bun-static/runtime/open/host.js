@@ -536,6 +536,14 @@ function keepChange(change) {
   for (let i = 0; i < changes.length; i++) if (changes[i].length) changes[count++] = changes[i];
   $truncate(changes, count);
 }
+/** Some programs set Error.stackTraceLimit around each error. While the engine has yet to hear of the last such store, this one takes its place. */
+function amendsSetting(key, value) {
+  const named = changesByName?.[key];
+  const last = named && named[named.length - 1];
+  const flags = last && last[0] === "change" && last[1] === Error && last[3] ? $c_dyn_flags(Error, key) : -1;
+  if (flags & (READ_ONLY | ACCESSOR) || engineLeads || !$hasOwn(last[3], "value")) return false;
+  return ((last[3].value = value), $c_dyn_put(Error, key, value, flags), true);
+}
 /** Called by the compiler, for what the program did to a host API during the build. */
 const changedEarly = (...change) => changes.push(change);
 const hasOwnExit = () => changes.some(change => change[1] === process && change[2] === "reallyExit");

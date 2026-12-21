@@ -49,7 +49,21 @@ function defineMethod(object, { a, b, text }, where) {
   const [key, how] = [value(a, ANYWHERE), text === "get" ? 1 : text === "set" ? 2 : 0];
   helper(addMethod, object, key, valueUnder(key, b, how ? `${text} ` : ""), constant(how + where));
 }
-function objectValue({ list, scope }) {
+const isPlainMember = ({ type, text, a, b }) =>
+  type !== "spread" && text !== "prototype" && text !== "get" && text !== "set" && isNameKey(a) && !isAnonymous(b);
+/** The values come first, and the object is then made with all of them at once. */
+function literalValue(list, to) {
+  const [first, names] = [unit.top, []];
+  for (const { a, b } of list) {
+    into(reserve(1), b);
+    $push(names, keyOfName(textOnly(a.value)));
+  }
+  const operand = constant(names);
+  return withCache(give(OBJECT_OF, to, (unit.top = first), operand));
+}
+function objectValue({ list, scope }, to) {
+  if (list.length && list.length <= MAX_IN_REGISTERS && !scope.variables.length && list.every(isPlainMember))
+    return literalValue(list, to);
   const out = give(OBJECT, ANYWHERE, $min(list.length || USUAL_ROOM, MAX_IN_REGISTERS));
   allocate(scope);
   for (const home of scope.variables) initialize(home, out);
@@ -293,7 +307,7 @@ function value(n, to) {
     case "array":
       return arrayValue(n.list, to);
     case "object":
-      return objectValue(n);
+      return objectValue(n, to);
     case "template":
       return templateValue(n);
     case "regexp":

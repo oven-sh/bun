@@ -85,19 +85,33 @@ function bridge(roots, units, open) {
    * So they are listed by a mark, which is the name of a class or a key of a module, and get their positions when something with that mark crosses.
    */
   const unnamed = new Map(open?.named);
-  function nameMarked(mark) {
+  let namesAll = false;
+  /** With `root`, only those whose paths start there. Returns whether `wanted` is among them. */
+  function nameMarked(mark, root, wanted) {
     const listed = unnamed.get(mark);
-    if (!unnamed.delete(mark)) return;
-    for (const [position, path] of JSON.parse(listed))
+    if (!listed || (root && !listed.includes(`,["${root}"`))) return false;
+    // An object that is only above a member may have a better path elsewhere.
+    const isDue = path => !root || (path[0] === root && !path.some(step => step[0] === "prototype"));
+    const { now = [], later } = Object.groupBy(JSON.parse(listed), x => (isDue(x[1]) ? "now" : "later"));
+    unnamed.delete(mark);
+    let isFound = false;
+    for (const [position, path] of now)
       try {
-        setPosition(builtin(JSON.stringify(path)), position);
+        const o = builtin(JSON.stringify(path));
+        (setPosition(o, position), (isFound ||= o === wanted));
       } catch (error) {
         // Otherwise AOT has left it out, so the engine cannot send it.
         if (error instanceof RangeError) unnamed.set(mark, listed);
       }
+    if (later && !unnamed.has(mark)) unnamed.set(mark, JSON.stringify(later));
+    if (later && namesAll) nameMarked(mark);
+    return isFound;
   }
+  /** The modules that have been loaded. */
+  const loadedRoots = new Set();
   /** Comes before whatever could change a mark, where a path leads, or what a module finds when it loads. Any code but Bun's own could. */
   function nameAll() {
+    namesAll = true;
     if (!unnamed.size) return;
     for (const mark of [...unnamed.keys()]) nameMarked(mark);
     if (!unnamed.size) binding.setMarks();
@@ -117,9 +131,11 @@ function bridge(roots, units, open) {
     const C = typeof o === "function" ? o : ownValue(o, "constructor");
     const name = typeof C === "function" && !isProxy(C) && ownValue(C, "name");
     // Without AOT, the names of a few end in a number.
-    if (typeof name === "string") nameMarked(name.at(-1) <= "9" ? name.replace(/\d+$/, "") : name);
+    const mark = typeof name === "string" && (name.at(-1) <= "9" ? name.replace(/\d+$/, "") : name);
+    // Several modules have a Worker, for one.
+    if (unnamed.has(mark) && ![mark, ...loadedRoots].some(root => nameMarked(mark, root, o))) nameMarked(mark);
     const keys = C === o ? [] : open.keys.filter(key => Object.hasOwn(o, key));
-    return (keys.forEach(nameMarked), C !== undefined || keys.length > 0);
+    return (keys.forEach(key => nameMarked(key)), C !== undefined || keys.length > 0);
   }
   /** AOT's built-ins keep their prototypes. So the program gets a copy of a function or a namespace that it has cut off from this realm. */
   let standIns;
@@ -182,6 +198,7 @@ function bridge(roots, units, open) {
     });
   }
   function loaded(name, module) {
+    if (name.includes(":")) loadedRoots.add(name);
     if (open && /^(node:)?vm$/.test(name))
       for (const key of ["runInThisContext", "compileFunction", "createScript", "Script", "SourceTextModule"])
         addEvaluator(module[key]);
@@ -189,6 +206,7 @@ function bridge(roots, units, open) {
     if (open && /^(node:)?util$/.test(name)) addWeakUser(module.aborted, 1);
     if (/^(node:)?assert(\/|$)/.test(name)) addInspector(module.partialDeepStrictEqual);
     if (open && /^(node:)?http2$/.test(name)) acceptSecureSockets(process.getBuiltinModule("tls").TLSSocket);
+    if (open?.postsMessages) findSerializers(name.replace("node:", ""), module);
     if (__givers) findGivers(name.replace("node:", ""), module);
     if (open) RUNS_CODE.test(name) ? nameAll() : nameMarked(name);
     return module;
@@ -895,10 +913,11 @@ function bridge(roots, units, open) {
     if (!isOwn && isWrapper(above)) return optionOf(above, key, receiver);
     return isOwn || key in above ? Reflect.get(o, key, receiver) : INHERITED;
   }
-  /** Deep copies, for built-ins that ask for no likeness. */
-  function unwrapped(values) {
+  /** Deep copies, for built-ins that ask for no likeness. `ready` may have an object and its copy. */
+  function unwrapped(values, ready) {
     const seen = new Map();
     function copyOf(o) {
+      if (ready && o === ready[0]) return ready[1];
       if (seen.has(o)) return seen.get(o).copy;
       const kind = isWrapper(o)
         ? request(Op.KIND, o)
@@ -957,6 +976,22 @@ function bridge(roots, units, open) {
     __givers.includes(f) && f === Bun.YAML.parse && !isTree(result) ? result : binding.give(result);
   if (__givers)
     for (const C of [Response, Request, Blob, ReadableStream]) addGivers(C.prototype, "json", "bytes", "arrayBuffer");
+  /** A copy of their first argument does as well. See static_tier/messages.h. */
+  const portMethods = open?.postsMessages ? MessagePort.prototype : undefined;
+  const postToPort = portMethods?.postMessage;
+  const SERIALIZERS = new WeakSet(portMethods && [postToPort, Worker.prototype.postMessage]);
+  /** Each is searched once, before the program can have changed it. */
+  const modulesWithSerializers = new Set(["v8", "bun:jsc", "worker_threads"]);
+  function findSerializers(name, module) {
+    if (!modulesWithSerializers.delete(name)) return;
+    if (name === "worker_threads") {
+      const post = module.Worker?.prototype?.postMessage;
+      return void (typeof post === "function" && !isProxy(post) && SERIALIZERS.add(post));
+    }
+    if ([module.serialize, module.deserialize].some(f => typeof f !== "function" || isProxy(f))) return;
+    (SERIALIZERS.add(module.serialize), DESERIALIZERS.add(module.deserialize), SPECIAL.add(module.deserialize));
+  }
+  const DESERIALIZERS = new Set();
   const EVALUATORS = new Set();
   const addEvaluator = f => (EVALUATORS.add(f), SPECIAL.add(f));
   const ASSIGNED =
@@ -1018,6 +1053,7 @@ function bridge(roots, units, open) {
     f = adapted.get(f) ?? f;
     if (EVALUATORS.has(f)) lendGlobals(...args);
     if (WEAK_USERS.has(f)) anchor(args[WEAK_USERS.get(f)]);
+    if (DESERIALIZERS.has(f)) return binding.noteDeserialized(Reflect.apply(f, self, args), args[0]);
     if (f === fetch) args = args.map(withBody);
     const text = f === jsonResponse && open && isWrapper(args[0]) && request(Op.JSON, args[0]);
     if (text) args[0] = JSON.parse(text);
@@ -1171,8 +1207,9 @@ function bridge(roots, units, open) {
       (seen.add(o), (climbs = 1));
     }
   }
+  let nextWorkerData;
   function forWorker(given) {
-    const args = unwrapped(given);
+    const args = unwrapped(given, nextWorkerData);
     if (!__workers.size || !args.length) return args;
     const preload = Object(args[1]) === args[1] && ownValue(args[1], "preload");
     if (preload) args[1] = { ...args[1], preload: [preload].flat().map(fileOfWorker) };
@@ -1243,6 +1280,25 @@ function bridge(roots, units, open) {
       if (name === "Worker" && open)
         (MOVERS.add(made.postMessage), addInspector(made.postMessage), followTransfer(args[1]));
       return made;
+    },
+    /** As "construct". It follows a plan for the copy of `data`. */
+    startWorker(target, F, file, options, data, ...leaves) {
+      const copies = binding.followPlan(leaves);
+      try {
+        nextWorkerData = copies && [data, copies[0]];
+        return OPERATIONS.construct(target, F, file, options);
+      } finally {
+        nextWorkerData = undefined;
+      }
+    },
+    /** Returns the function itself if it needs the original. That of node:worker_threads calls that of a port. */
+    post(f, self, options, ...leaves) {
+      if (ownValue(portMethods, "postMessage") !== postToPort || !SERIALIZERS.has(f)) return f;
+      const args = binding.followPlan(leaves);
+      if (!args) return f;
+      if (options !== undefined) args[1] = options;
+      const result = Reflect.apply(f, self, args);
+      return (followTransfer(args[1]), result);
     },
     get: (o, key) => o[key],
     set: (o, key, value) => void (o[key] = value),
@@ -1660,12 +1716,12 @@ function bridge(roots, units, open) {
   }
   let earlyJobs = 0;
   const runJob = () => void (earlyJobs = earlyJobs ? earlyJobs - 1 : request(Op.JOB) + earlyJobs);
-  const runTick = () => request(Op.TICK);
+  const runTick = () => void (request(Op.TICK, binding.isLastTick()) && binding.finishJobs());
   let checksRejections = false;
   const reportRejections = () => ((checksRejections = false), request(Op.REJECTIONS));
   function owe(jobs, ticks, hasRejections) {
     while (jobs--) enqueue(runJob);
-    while (ticks--) nextTick(runTick);
+    while (ticks--) (nextTick(runTick), hasTicked && binding.markTick());
     // A tick that a microtask asks for comes after all other microtasks.
     if (hasRejections && !checksRejections && (checksRejections = true)) enqueue(() => nextTick(reportRejections));
   }
@@ -1678,7 +1734,7 @@ function bridge(roots, units, open) {
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow, pace,
     likenessOf, optionOf, reclaim, giveBack, update, expectRealms, identify, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
-    open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
+    SERIALIZERS, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
   if (open && units.length) binding.expectCode(false);
   const isWaiting = binding.run();
   if (isWaiting) return new Promise(resolve => (OPERATIONS.endTopLevel = resolve));

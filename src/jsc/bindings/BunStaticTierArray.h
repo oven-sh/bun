@@ -1,6 +1,7 @@
 #pragma once
 
 #include "root.h"
+#include "BunStaticTierLikeness.h"
 #include "BunClientData.h"
 
 #include <JavaScriptCore/ErrorInstance.h>
@@ -10,10 +11,30 @@
 
 namespace Bun {
 
+// Spares the proxy behind an array a read of an element or of the length.
+inline bool peekElement(JSC::JSObject* self, JSC::JSValue key, JSC::PropertySlot& slot)
+{
+    using Type = JSC::PropertySlot::InternalMethodType;
+    if (self->type() != JSC::DerivedArrayType || (slot.internalMethodType() != Type::Get && slot.internalMethodType() != Type::HasProperty))
+        return false;
+    auto value = JSC::JSValue::decode(Bun__StaticTier__peek(self, JSC::JSValue::encode(key)));
+    if (!value)
+        return false;
+    slot.disableCaching();
+    slot.setIsTaintedByOpaqueObject();
+    slot.setValue(self, 0, value);
+    return true;
+}
+
+inline bool peekElement(JSC::JSObject* self, JSC::PropertyName name, JSC::PropertySlot& slot)
+{
+    return name == self->vm().propertyNames->length && peekElement(self, JSC::jsUndefined(), slot);
+}
+
 // clang-format off
 #define FORWARD_TO_PROXY \
-    static bool getOwnPropertySlot(JSObject* self, JSC::JSGlobalObject* globalObject, JSC::PropertyName name, JSC::PropertySlot& slot) { return methods().getOwnPropertySlot(proxyOf(self), globalObject, name, slot); } \
-    static bool getOwnPropertySlotByIndex(JSObject* self, JSC::JSGlobalObject* globalObject, unsigned index, JSC::PropertySlot& slot) { return methods().getOwnPropertySlotByIndex(proxyOf(self), globalObject, index, slot); } \
+    static bool getOwnPropertySlot(JSObject* self, JSC::JSGlobalObject* globalObject, JSC::PropertyName name, JSC::PropertySlot& slot) { return peekElement(self, name, slot) || methods().getOwnPropertySlot(proxyOf(self), globalObject, name, slot); } \
+    static bool getOwnPropertySlotByIndex(JSObject* self, JSC::JSGlobalObject* globalObject, unsigned index, JSC::PropertySlot& slot) { return peekElement(self, JSC::jsNumber(index), slot) || methods().getOwnPropertySlotByIndex(proxyOf(self), globalObject, index, slot); } \
     static bool put(JSCell* self, JSC::JSGlobalObject* globalObject, JSC::PropertyName name, JSC::JSValue value, JSC::PutPropertySlot& slot) { return methods().put(proxyOf(self), globalObject, name, value, slot); } \
     static bool putByIndex(JSCell* self, JSC::JSGlobalObject* globalObject, unsigned index, JSC::JSValue value, bool shouldThrow) { return proxyOf(self)->putByIndexCommon(globalObject, self, index, value, shouldThrow); } \
     static bool deleteProperty(JSCell* self, JSC::JSGlobalObject* globalObject, JSC::PropertyName name, JSC::DeletePropertySlot& slot) { return methods().deleteProperty(proxyOf(self), globalObject, name, slot); } \

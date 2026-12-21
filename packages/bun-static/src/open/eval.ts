@@ -118,7 +118,7 @@ export function mayName(text: string) {
 /** A constant, which needs no accessors. */
 const WITH_OBJECT = /^__with\d+$/;
 
-function editFor(call: Node, bodies: Set<Node>, source: string): Edit {
+function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string): Edit {
   const { callee, arguments: args } = call;
   const known = args[0].expressions?.length === 0 ? args[0].quasis[0].value.cooked : args[0].value;
   const whole = typeof known === "string" && args.length === (renamedFor(call) ? 2 : 1) && inlined(call, known);
@@ -127,18 +127,20 @@ function editFor(call: Node, bodies: Set<Node>, source: string): Edit {
 
   const names = new Set(["require"]);
   const [outer, lexical, local]: string[][] = [[], [], []];
+  const ofProgram = new Set<string>();
   let [around, isInClass] = [call.parent, false];
   for (; !(around.scope ?? around.fn); around = around.parent)
     if (isClass(around) && (isInClass = true) && around.id) names.add(around.id.name);
   const first: Scope = around.scope ?? around.fn.scope;
   for (let scope: Scope | null = first; scope; scope = scope.parent)
     for (const { name, kind, ready } of scope.vars.values())
-      if (kind !== "this" && !/^(%.*|arguments|eval|__(commonJS|esm|require|stored))$/.test(name)) {
+      if (kind !== "this" && !/^(%.*|arguments|eval|__(commonJS|esm|require|stored|topScope\w+))$/.test(name)) {
         if (WITH_OBJECT.test(name) && call.start < ready) continue;
         if (scope.vars.has("__addModule") && loaderDeclarations().has(name)) continue;
         if (scope.fn !== first.fn && !names.has(name) && mayUse(name)) outer.push(name);
         if (scope.fn === first.fn && mayUse(name) && isLexical(kind, scope)) lexical.push(name);
         if (scope.node.type !== "Program") local.push(name);
+        else if (!names.has(name)) ofProgram.add(name);
         names.add(name);
       }
   const isSloppy = first.fn.isSloppy && !isInClass;
@@ -146,8 +148,13 @@ function editFor(call: Node, bodies: Set<Node>, source: string): Edit {
     !isSloppy && /^(implements|interface|let|package|private|protected|public|static)$/.test(name);
   const renamed = renamedFor(call)?.filter(({ key }) => !local.includes(key.name)) ?? [];
   for (const { key } of renamed) names.delete(key.name);
-  const members = [...names]
-    .filter(name => mayUse(name) && !isReserved(name))
+  const visible = [...names].filter(name => mayUse(name) && !isReserved(name));
+  // Those of the top level are the same for each call.
+  const isInBody = [...bodies].some(({ start, end }) => start < call.start && call.end < end);
+  const mayKeep = !isSloppy && !isInBody && known === undefined && !visible.some(name => WITH_OBJECT.test(name));
+  const lasting = visible.filter(name => mayKeep && ofProgram.has(name));
+  const members = visible
+    .filter(name => !mayKeep || !ofProgram.has(name))
     .map(name => (WITH_OBJECT.test(name) ? name : accessorsOf(name)));
   for (const { start, end } of renamed) members.push(source.slice(start, end));
   const owner = ownerOf(call);
@@ -168,10 +175,13 @@ function editFor(call: Node, bodies: Set<Node>, source: string): Edit {
   const context = isSloppy
     ? `, { isSloppy: true, declares: ${declares}, outer: "${declares || shared ? outer : ""}", lexical: "${declares ? [...new Set(lexical)] : ""}" }`
     : "";
+  const cache = `__topScope${source.length}_${call.start}`;
+  if (lasting.length) caches.push(cache);
+  const above = lasting.length ? `(${cache} ??= { __proto__: null, ${lasting.map(accessorsOf)} })` : null;
   return [
     callee.start,
     callee.end,
-    `__evalIn({ __proto__: ${declares || shared ? declaredIn(declares ? body : shared) : null}, ${members} }, ${self}${context})`,
+    `__evalIn({ __proto__: ${declares || shared ? declaredIn(declares ? body : shared) : above}, ${members} }, ${self}${context})`,
   ];
 }
 
@@ -188,11 +198,11 @@ export function captureScopesForEval(source: string): string {
   const program: Node = parse(source);
   find(program);
   resolve(program, false);
-  const bodies = new Set<Node>();
-  const edits = calls.filter(call => !call.callee.v).map(call => editFor(call, bodies, source));
+  const [bodies, caches] = [new Set<Node>(), [] as string[]];
+  const edits = calls.filter(call => !call.callee.v).map(call => editFor(call, bodies, caches, source));
   for (const { arguments: args } of calls.filter(renamedFor)) edits.push([args.at(-1).start, args.at(-1).end, ""]);
   edits.push(...shareDeclared(bodies, program));
-  const edited = applyEdits(source, edits);
+  const edited = applyEdits(source, edits) + (caches.length ? `\nvar ${caches};\n` : "");
   if (edits.some(edit => CALL.test(edit[2]))) return captureScopesForEval(edited);
   return edited.replaceAll(NAMES_IN_TEXT, scan => `__evalIn.namesIn(__text, __text => ${scan})`);
 }

@@ -157,6 +157,7 @@ function symbolFor(key, description) {
   if (!registry.has(key)) registry.set(key, newSymbol(description, key));
   return registry.get(key) ?? Symbol.iterator;
 }
+const registeredSymbol = name => symbolFor(`@${name}`, name);
 __native(Symbol, function (description) {
   "use call";
   return newSymbol(description === undefined ? undefined : `${description}`, "");
@@ -649,6 +650,7 @@ function callMethod(collection, name, a, b) {
   return collection.size;
 }
 const beforeRejection = () => {};
+const serveTick = isLast => runAnnouncedTick();
 const beforeServing = request => {};
 function serve(request, values) {
   "use shared";
@@ -658,7 +660,7 @@ function serve(request, values) {
     case Op.JOB:
       return runAnnouncedJob();
     case Op.TICK:
-      return runAnnouncedTick();
+      return serveTick(o);
     case Op.TIMER:
       return void (name
         ? timersInEngine.get(numberOnly(o) | 0)?.$$cancel()
@@ -675,7 +677,7 @@ function serve(request, values) {
         if (__open) sealRejected(promise);
         // A listener gets the promise too. The engine's copy of it is rejected in turn, and comes back as this one.
         if (__mentions.unhandled && $prototypeOf(promise) === Promise.prototype) engine("list", promise);
-        else engine("reject", promise.$$reason);
+        else engine("reject", rejectionOf(promise));
       }
       return;
     case Op.RELEASE:
@@ -696,7 +698,7 @@ function serve(request, values) {
         name,
         o.$$handled === true,
         o.$$state === FULFILLED,
-        o.$$state === FULFILLED ? $load(o, "value") : o.$$reason,
+        o.$$state === FULFILLED ? $load(o, "value") : rejectionOf(o),
       );
     if (o.$$state === PENDING) subscribe(o, tell);
     o.$$handled = handled;
@@ -901,7 +903,7 @@ function inspect(subject, request, name, a, b) {
   if (subject instanceof Promise)
     return subject.$$state === FULFILLED
       ? [true, $load(subject, "value")]
-      : subject.$$state === REJECTED && [false, subject.$$reason];
+      : subject.$$state === REJECTED && [false, rejectionOf(subject)];
   const o = wrappedShown(subject);
   if (request === Op.CONTENTS)
     return o instanceof Map ? [...o] : o instanceof Set ? [...o] : o instanceof EntrySteps && restOf(o);

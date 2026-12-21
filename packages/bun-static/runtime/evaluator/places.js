@@ -127,12 +127,17 @@ function writeInScope(object, name, operand) {
 
 /** The name is no index. */
 const getNamed = (to, object, name) =>
-  name === "length" ? give(GET_LENGTH, to, object) : give(GET_NAMED, to, object, nameConstant(name), 0);
+  name === "length" ? give(GET_LENGTH, to, object) : getByName(to, object, nameConstant(name));
+const getByName = (to, object, key) =>
+  key < 0 ? withCache(give(GET_NAMED, to, object, key)) : give(GET, to, object, key);
 const isNameKey = ({ type, value }) =>
   type === "constant" && typeof value === "string" && isOfWord(firstCode(value)) && !isDigit(firstCode(value));
 const putProperty = (object, key, operand) => emit(unit.fn.isStrict ? SET : SET_LOOSELY, object, key, operand);
-const putNamed = (object, name, operand) =>
-  emit(unit.fn.isStrict ? SET_NAMED : SET_NAMED_LOOSELY, object, nameConstant(name), operand, 0);
+function putNamed(object, name, operand) {
+  const key = nameConstant(name);
+  if (key < 0) withCache(emit(unit.fn.isStrict ? SET_NAMED : SET_NAMED_LOOSELY, object, key, operand));
+  else putProperty(object, key, operand);
+}
 /** Of a key that is being defined or taken apart. */
 const keyValue = n => (isNameKey(n) ? nameConstant(textOnly(n.value)) : value(n, ANYWHERE));
 
@@ -258,7 +263,7 @@ function destructureObject({ list, from }, operand) {
       const [key, p] = [keyValue(a), locateTarget(b.a)];
       if (taken) emit(PUSH, taken, key);
       const isNamed = isNameKey(a) && a.value !== "length";
-      bindElement(b, p, isNamed ? give(GET_NAMED, ANYWHERE, operand, key, 0) : give(GET, ANYWHERE, operand, key));
+      bindElement(b, p, isNamed ? getByName(ANYWHERE, operand, key) : give(GET, ANYWHERE, operand, key));
     }
     unit.top = top;
   }

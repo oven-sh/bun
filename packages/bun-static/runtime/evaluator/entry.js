@@ -1,8 +1,26 @@
 // Code from strings. The other files are in a scope of their own, and `evaluator` has what this one needs from them.
 
 const namesInText = (text, scan) => evaluator.undeclaredIn(text, scan);
+const { parse: PARSE_DATA } = JSON;
+/** The value of an array, or of an object in parentheses, if it is JSON. Only a key "__proto__" would mean something else. */
+function valueOfJsonText(text) {
+  "use shared";
+  const isObject = text.startsWith("(") && text.endsWith(")");
+  if ((!isObject && !text.startsWith("[")) || evaluator.isRecent(text)) return;
+  let at = +isObject;
+  while (at < text.length && "[{ \n\r\t".includes(text[at])) at++;
+  const opening = text.slice(+isObject, at).trim();
+  const beginsData = text[at] === '"' || (opening.endsWith("[") && text[at] >= "0" && text[at] <= "9");
+  if (!opening || !beginsData || !"]} \n".includes(text[text.length - 1 - +isObject])) return;
+  if (text.includes("__proto__") || text.includes("\\u00") || !$c_dyn_may_evaluate()) return;
+  try {
+    return PARSE_DATA(isObject ? text.slice(1, -1) : text);
+  } catch {}
+}
 function evaluateText(text, around, self, isStrict, inEngine) {
   if (typeof text !== "string") return text;
+  const data = text.length > 15 && valueOfJsonText(text);
+  if (data) return (evaluator.noteText(text), data);
   const unit = evaluator.unitOfText(text, isStrict, around !== undefined, 0, undefined);
   return unit ? evaluator.runUnit(unit, self, around) : inEngine();
 }

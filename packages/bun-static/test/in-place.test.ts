@@ -1,0 +1,54 @@
+// The shortcuts that answer without a request to the engine, or without a lookup.
+import { expect, test } from "bun:test";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { hasTier } from "./tier";
+
+async function run(cmd: string[], variables = {}) {
+  const env = { ...bunEnv, ...variables };
+  await using proc = Bun.spawn({ cmd: isASAN ? ["setarch", "-R", ...cmd] : cmd, stderr: "pipe", env });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(exitCode, stderr).toBe(0);
+  return { stdout, startsEngine: stderr.includes("starting the engine"), requests: stderr.match(/^request/gm)?.length };
+}
+
+const PARTS = ["--without", "inference"];
+const STARTS_ENGINE = {
+  ticks: true,
+  reads: true,
+  atomics: false,
+  caches: false,
+  clones: false,
+  globals: true,
+  texts: false,
+  posted: true,
+};
+for (const [name, startsEngine] of Object.entries(STARTS_ENGINE))
+  test.concurrent.skipIf(!hasTier).each([[[...PARTS, "--check"]], [PARTS], [[]]])(`${name} %j`, async flags => {
+    using directory = tempDir("bun-static-in-place", {});
+    const [entry, exe] = [join(import.meta.dir, `in-place/${name}.js`), `${directory}/main`];
+    await run([bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...flags]);
+    const { stdout } = await run([bunExe(), entry]);
+    expect(await run([exe], { BUN_STATIC_STATS: "1" })).toMatchObject(
+      flags.length ? { stdout, startsEngine } : { stdout },
+    );
+    expect(await run([exe], { BUN_STATIC_STRESS: "97" })).toMatchObject({ stdout });
+  });
+
+test.concurrent.skipIf(!hasTier).each([
+  [
+    "reads",
+    `console.log(vm.runInThisContext("rows => { let sum = 0; for (let n = 0; n < 1000; n++) sum += rows[0] + rows.length; return sum; }")([1]));`,
+  ],
+  [
+    "ticks",
+    `vm.runInThisContext("1"); let n = 0; for (; n < 2000; n++) await new Promise(f => process.nextTick(f)); console.log(n);`,
+  ],
+])("%s take no requests", async (_, code) => {
+  using directory = tempDir("bun-static-in-place", { "main.js": `import vm from "node:vm"; ${code}` });
+  const [entry, exe] = [`${directory}/main.js`, `${directory}/main`];
+  await run([bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, "--without", "inference"]);
+  const { stdout, requests } = await run([exe], { BUN_STATIC_STATS: "requests" });
+  expect(stdout).toBe("2000\n");
+  expect(requests).toBeLessThan(200);
+});

@@ -5,7 +5,7 @@ namespace Evaluator {
 // instructions.js has the same list, with the operands of each.
 #define EACH_OPERATION(X) \
   X(Move) X(FarConstant) X(NewRecord) X(CopyRecord) X(Load) X(Store) X(Initialize) X(BindThis) X(Global) \
-  X(List) X(Push) X(Given) X(Object) X(Closure) X(Get) X(GetNamed) X(GetLength) X(Set) X(SetLoosely) X(SetNamed) X(SetNamedLoosely) X(Define) X(Nonnull) \
+  X(List) X(Push) X(Given) X(Object) X(ObjectOf) X(Closure) X(Get) X(GetNamed) X(GetLength) X(Set) X(SetLoosely) X(SetNamed) X(SetNamedLoosely) X(Define) X(Nonnull) \
   X(Call0) X(Call1) X(Call2) X(Call3) X(Call4) X(Call) X(Apply) X(New) X(NewWithList) \
   X(Jump) X(If) X(Unless) X(IfNullish) X(IfPresent) X(IfOwn) X(IfInScope) X(IfType) X(IfIdentical) \
   X(IfSame) X(IfEqual) X(IfLess) X(IfAtMost) X(IfMore) X(IfAtLeast) \
@@ -162,7 +162,7 @@ OUTLINE B is_in_scope(V o, V name) {
 // Values
 
 INLINE B is_truthy(V v) { return v < 16 ? v == 3 : V_is_number(v) ? fabs(V_f64(v)) > 0 : TAG(v) == STRING_TAG ? LEN(v) : TAG(v) != ZERO_TAG; }
-INLINE B are_same(V a, V b) { return V_is_number(a) ? V_f64(a) == V_f64(b) : a == b || (V_is_ref(a) && V_is_ref(b) && dyn_same_text(V_P(a), V_P(b))); }
+INLINE B are_same(V a, V b) { return V_is_number(a) ? V_f64(a) == V_f64(b) : a == b || (V_is_ref(a) && V_is_ref(b) && (LEN(a) == LEN(b) || TAG(a) != STRING_TAG) && dyn_same_text(V_P(a), V_P(b))); }
 INLINE i32 int32_of(V v) { return LIKELY(V_i64(v) != INT64_MIN) ? V_i64(v) : wrap_int32(V_f64(v)); }
 OUTLINE V are_equal(V a, V b) {
   if (a < 2 || b < 2) return boolean(a < 2 && b < 2);
@@ -184,37 +184,104 @@ template<typename... Values> INLINE V call_any(V f, V self, Values... values) {
 }
 
 // Members. A name here is a key, and no index. It is on the heap unless the program spells it, and then no memo has it.
-// So an instruction has a guess of its position instead.
 
-INLINE i64 find_by_guess(Shape* s, Key name, const Word& guess) {
-  if (!s->has_heap_keys) return -1;
-  if (u16 n = guess; n < s->count && same_key(name, PROPERTIES(s)[n].key)) return n;
-  i64 n = shape_search(s, name);
-  if (n >= 0) const_cast<Word&>(guess) = n;
-  return n;
+// Part of an instruction. It only has shared shapes, which never change or die, so nothing makes it untrue.
+struct [[gnu::packed, gnu::may_alias]] Cache {
+  // Objects of this shape have a value for the name at the position. With OTHERWISE, a read does not find it there, and a store leads there.
+  R shape;
+  // With OTHERWISE, it is a guess for dictionaries and prototypes.
+  u16 position;
+};
+enum : R { OTHERWISE = 1, NO_SHAPE = ~0u };
+INLINE B has_shape(V v, R shape) { return V_is_ref(v) && ((Body*)(v + 4))->shape == shape; }
+INLINE B is_ordinary(V v) { return has_tag(v, OBJECT_TAG, OBJECT_TAG) && !is_packed(V_P(v)) && !is_bodiless(V_P(v)); }
+// Where many shapes pass, to fill the cache at each miss costs more than it saves.
+static u32 misses_left;
+// The period is a prime, so that each instruction of a loop gets its turn.
+INLINE B is_sampled(void) { return UNLIKELY(!misses_left--) && (misses_left = 30); }
+INLINE B is_due(const Cache& cache) { return cache.shape == NO_SHAPE || is_sampled(); }
+INLINE void fill_cache(Cache& cache, R shape, u32 position) {
+  if (!is_prebuilding && !fact_rows) cache = { shape, (u16)position };
 }
-// Whether an object has that very key there, with no flags.
-INLINE B has_at(V o, Key name, u16 position) {
-  Shape* s = SHAPE((Body*)(o + 4));
-  return is_changeable(s) && position < s->count && UNTYPED(u64, PROPERTIES(s) + position) == name;
+// A name of the heap that keeps being used gives way to its lasting key, which takes no comparison of texts.
+OUTLINE void settle_name(P constant) {
+  Key name = UNTYPED(V, constant);
+  if (!HAS_PARTS || is_prebuilding || LEN(R_P(name)) > MAX_LASTING_LENGTH) return;
+  if (str_hash(R_P(name)); Key lasting = lasting_key(name)) replace_at(constant, lasting);
+  else if (earns_shape((Shape*)R_P(REALM->empty_shape), name, 0)) add_lasting_key(R_P(name));
+}
+OUTLINE i64 search_name(Shape* s, P constant, Cache& cache) {
+  if (is_sampled()) settle_name(constant);
+  Key name = UNTYPED(V, constant);
+  i64 n = (str_hash(R_P(name)), shape_search(s, name));
+  if (n < 0) return n;
+  if (s->flags & UNIQUE && lasting_key(name) == name) PROPERTIES(s)[n].key = name;
+  return cache = { cache.shape & OTHERWISE ? +cache.shape : NO_SHAPE, (u16)n }, n;
+}
+INLINE i64 find_name(Shape* s, P constant, Cache& cache) {
+  if (!s->has_heap_keys) return -1;
+  return cache.position < s->count && PROPERTIES(s)[cache.position].key == UNTYPED(V, constant) ? cache.position : search_name(s, constant, cache);
 }
 // The name is not "length".
-OUTLINE V member_of(V v, Key name, const Word& guess) {
+OUTLINE V member_of(V v, P constant, Cache& cache) {
   P o = start_of(v);
-  if (name < HEAP) return get_key(o, name, v, nullptr);
-  for (str_hash(R_P(name)); o; o = R_P(body_of(o)->proto)) {
-    Shape* s = shape_of(o);
-    i64 n = find_by_guess(s, name, guess);
-    if (s->flags & EXOTIC || (n >= 0 && PROPERTIES(s)[n].flags & (+ACCESSOR | LAZY))) return get_slowly(o, name, v);
-    if (n >= 0) return SLOT(body_of(o), n);
+  if (V name = UNTYPED(V, constant); name < HEAP) return get_key(o, name, v, nullptr);
+  if (cache.shape & OTHERWISE && has_shape(v, cache.shape - OTHERWISE)) o = R_P(((Body*)(v + 4))->proto);
+  for (Body* b; o; o = R_P(b->proto)) {
+    Shape* s = SHAPE((b = body_of(o)));
+    i64 n = find_name(s, constant, cache);
+    if (s->flags & EXOTIC || (n >= 0 && PROPERTIES(s)[n].flags & (+ACCESSOR | LAZY))) return str_hash(V_P(UNTYPED(V, constant))), get_slowly(o, UNTYPED(V, constant), v);
+    if (is_due(cache) && is_ordinary(v) && !(s->flags & UNIQUE)) n < 0 ? fill_cache(cache, b->shape + OTHERWISE, cache.position) : fill_cache(cache, b->shape, n);
+    if (n >= 0) return SLOT(b, n);
   }
   return 0;
 }
-template<B is_strict> OUTLINE void set_member(V v, Key name, V value, const Word& guess) {
-  if (name < HEAP) return is_strict ? set_quickly(v, name, value, false, nullptr) : (Quietly {}, set_quickly(v, name, value, false, nullptr));
-  if (Body* b = (Body*)(v + 4); has_tag(v, OBJECT_TAG, OBJECT_TAG) && is_changeable(SHAPE(b)))
-    if (i64 n = find_by_guess(SHAPE(b), name, guess); n >= 0 && !PROPERTIES(SHAPE(b))[n].flags) return own_slots(b), replace_at(R_P(b->slots) + 8 * n, value);
-  is_strict ? dyn_set(v, name, value, false) : dyn_offer(v, name, value);
+INLINE B lets_add(Body* b, Key name) {
+  auto is_writable = [](Body* above, u32 n) -> B { return !(PROPERTIES(SHAPE(above))[n].flags & (ACCESSOR | READ_ONLY)); };
+  return search_chain(R_P(b->proto), name, is_writable, []() -> B { return true; }, []() -> B { return false; });
+}
+template<B is_strict> OUTLINE void set_member(V v, P constant, V value, Cache& cache) {
+  Body* b = (Body*)(v + 4);
+  Key name = UNTYPED(V, constant);
+  if (name < HEAP) {
+    if (Memo* m = is_ordinary(v) ? first_memo(STORES, LAYOUT(b), name) : nullptr; m && is_for(m, LAYOUT(b), name)) {
+      if (is_own(m) && !SHAPE(b)->flags) fill_cache(cache, b->shape, m->where / 8);
+      if (Answer answer = store_answer(m); LIKELY(store_by(&answer, b, value))) return;
+    }
+    return is_strict ? set_key(v, name, value, false, nullptr) : (Quietly {}, set_key(v, name, value, false, nullptr));
+  }
+  if (str_hash(R_P(name)); is_ordinary(v) && is_changeable(SHAPE(b))) {
+    Shape* next = cache.shape & OTHERWISE && cache.shape != NO_SHAPE ? (Shape*)R_P(cache.shape - OTHERWISE) : nullptr;
+    if (next && next->parent == b->shape) {
+      if (Answer answer { .mask = P_R((P)next), .offset = 8 * next->count - 8 }; lets_add(b, name)) return store_as(&answer, b, value);
+    } else if (i64 n = find_name(SHAPE(b), constant, cache); n >= 0) {
+      if (!PROPERTIES(SHAPE(b))[n].flags) {
+        if (!SHAPE(b)->flags) fill_cache(cache, b->shape, n);
+        return own_slots(b), replace_at(R_P(b->slots) + 8 * n, value);
+      }
+    } else if (R before = b->shape; settle_name(constant), add_plainly(b, UNTYPED(V, constant), value, false)) {
+      if (!SHAPE(b)->flags && SHAPE(b)->parent == before) fill_cache(cache, b->shape + OTHERWISE, 0);
+      return;
+    }
+  }
+  is_strict ? dyn_set(v, UNTYPED(V, constant), value, false) : dyn_offer(v, UNTYPED(V, constant), value);
+}
+// Of an object literal that has no shape yet.
+OUTLINE V new_literal(V names, const V* values, Cache& cache) {
+  P o = dyn_object(REALM->empty_shape, REALM->object, LEN(names));
+  B is_plain = true;
+  for (u32 n = 0; n < LEN(names) && !THROWING; n++) {
+    V name = ELEMENT(names, n);
+    dyn_set(P_V(o), name, values[n], true), is_plain &= name >= HEAP || !is_protocol_key(name);
+  }
+  if (Shape* s = shape_of(o); is_plain && !s->flags && s->count == LEN(names)) fill_cache(cache, P_R((P)s), s->count);
+  return P_V(o);
+}
+// Of what are not both numbers.
+OUTLINE V compared(u32 op, V a, V b) {
+  if (!is_string(a) || !is_string(b)) return ask(OPERATOR, i64_V(op), a, b);
+  i64 order = str_compare(V_P(a), V_P(b));
+  return boolean(op == OpLess ? order < 0 : op == OpAtMost ? order <= 0 : op == OpMore ? order > 0 : order >= 0);
 }
 
 // The arguments are only valid until other code runs, so Given comes before any other instruction.
@@ -228,6 +295,7 @@ OUTLINE V run(V f, V self, u64 count, const V* args, V target, P saved) {
   Evaluation evaluation { innermost_evaluation, f, i, (u64)__builtin_frame_address(0) };
   innermost_evaluation = &evaluation;
   V *r = (V*)__builtin_alloca(8ul * routine->registers), *constants = (V*)DATA(unit) + LEN(unit), x, y;
+  P has_thrown = &THROWING;
   if (UNLIKELY(saved)) i += resume(saved, r, routine->registers, args);
   else {
     r[RECEIVER] = self, r[CALLEE] = f, r[TARGET] = target, r[OUTER_RECORD] = CAPTURE(f, ITS_RECORD);
@@ -239,12 +307,14 @@ OUTLINE V run(V f, V self, u64 count, const V* args, V target, P saved) {
   static const void* const operations[] = { EACH_OPERATION(X) };
 #undef X
 #define AT(n) UNTYPED(V, (i[n] < 0 ? constants : r) + i[n])
+#define CONSTANT(n) (P)(constants + i[n])
+#define CACHE(n) (*(Cache*)(i + (n)))
 #define VARIABLE variable_in(r[i[2]], i[3], i[4])
 // These take the number of operands. The first one is the register for the result. A jump has its distance behind the last one.
 // The asm keeps the compiler from merging these jumps, which are predicted better apart.
 #define NEXT(operands) do { const void* next = operations[*(i += 1 + (operands))]; asm volatile("" : "+r"(next) : "i"(__COUNTER__)); goto* next; } while (0)
 #define GIVE(operands, value) do { x = (value), r[i[1]] = x; NEXT(operands); } while (0)
-#define TRY(...) do { evaluation.instruction = i, __VA_ARGS__; if (UNLIKELY(THROWING)) goto failed; } while (0)
+#define TRY(...) do { evaluation.instruction = i, __VA_ARGS__; if (UNLIKELY(*has_thrown)) goto failed; } while (0)
 #define GIVE_OR_THROW(operands, ...) do { TRY(x = (__VA_ARGS__)); GIVE(operands, x); } while (0)
 #define JUMP_IF(operands, condition) do { \
     if (!(condition)) NEXT((operands) + 2); \
@@ -255,6 +325,7 @@ OUTLINE V run(V f, V self, u64 count, const V* args, V target, P saved) {
 #define ARE_NUMBERS (x = AT(2), y = AT(3), LIKELY(V_is_number(x) && V_is_number(y)))
 #define UNARY(value) if (x = y = AT(2); LIKELY(V_is_number(x))) GIVE(2, value); goto unary
 #define BINARY(value) if (ARE_NUMBERS) GIVE(3, value); goto binary
+#define RELATION(sign) if (ARE_NUMBERS) GIVE(3, boolean(V_f64(x) sign V_f64(y))); goto relation
 #define COMPARISON(sign) if (ARE_NUMBERS) JUMP_IF(3, (V_f64(x) sign V_f64(y)) == i[1]); goto comparison
 #define CALL(operands, ...) x = AT(2); REFUSE_IF(!is_function(x), NOT_A_FUNCTION); GIVE_OR_THROW(operands, __VA_ARGS__)
 #define CONSTRUCT(operands, ...) x = AT(2); REFUSE_IF(!dyn_is_constructor(x), NOT_A_CONSTRUCTOR); GIVE_OR_THROW(operands, __VA_ARGS__)
@@ -282,6 +353,9 @@ Initialize:
   replace_at(VARIABLE, AT(1));
   NEXT(4);
 Global:
+  y = AT(2);
+  if (Body* b = (Body*)(ELEMENT(support, GLOBAL_OBJECT) + 4); y < HEAP)
+    if (Memo* m = first_memo(READS, LAYOUT(b), y); LIKELY((x = is_for(m, LAYOUT(b), y) ? value_by(m, b) : 0))) GIVE(2, x);
   TRY(x = dyn_get(ELEMENT(support, GLOBAL_OBJECT), AT(2)));
   if (LIKELY(x)) GIVE(2, x);
   x = y = AT(2);
@@ -291,28 +365,48 @@ List: GIVE(3, P_V(dyn_list(i[3], r + i[2])));
 Push: part_push(r[i[1]], AT(2)); NEXT(2);
 Given: GIVE(2, P_V(dyn_list(i64_max(count - i[2], 0), args + i[2])));
 Object: GIVE(2, P_V(dyn_object(REALM->empty_shape, REALM->object, i[2])));
+ObjectOf:
+  if (UNLIKELY(CACHE(4).shape == NO_SHAPE)) GIVE_OR_THROW(6, new_literal(AT(3), r + i[2], CACHE(4)));
+  x = P_V(dyn_object(CACHE(4).shape, REALM->object, CACHE(4).position));
+#pragma clang loop vectorize(disable) unroll(disable)
+  for (u64 n = 0, first = i[2], all = CACHE(4).position; n < all; n++) keep(UNTYPED(V, x + 20 + 8 * n) = r[first + n]);
+  GIVE(6, x);
 Closure: GIVE(3, new_function(AT(2), AT(3)));
 Get:
   TAKE_OBJECT(2);
   y = AT(3);
   if (u64 n = V_i64(y); has_tag(x, ARRAY_TAG, ARRAY_TAG) && n < LEN(x) && i64_V(n) == y && ELEMENT(x, n) != HOLE) GIVE(3, ELEMENT(x, n));
-  GIVE_OR_THROW(3, dyn_get(x, y));
+  GIVE_OR_THROW(3, HAS_PARTS ? part_get_computed(x, y, 0, 0, 0, 0) : dyn_get(x, y));
 GetNamed:
-  if (x = AT(2), y = AT(3); LIKELY(has_tag(x, OBJECT_TAG, OBJECT_TAG))) {
-    if (y >= HEAP) {
-      if (has_at(x, y, i[4])) GIVE(4, SLOT((Body*)(x + 4), (u16)i[4]));
-    } else if (Memo* m = first_memo(READS, LAYOUT(x + 4), y); LIKELY(is_for(m, LAYOUT(x + 4), y))) GIVE(4, value_by(m, (Body*)(x + 4)));
-  }
+  if (x = AT(2); LIKELY(has_shape(x, CACHE(4).shape))) GIVE(6, SLOT((Body*)(x + 4), CACHE(4).position));
   REFUSE_IF(x < 2, NOT_AN_OBJECT);
-  GIVE_OR_THROW(4, member_of(x, y, i[4]));
+  if (y = UNTYPED(V, CONSTANT(3)); y < HEAP) {
+    Body* b = body_of(start_of(x));
+    if (Memo* m = first_memo(READS, LAYOUT(b), y); LIKELY(is_for(m, LAYOUT(b), y))) {
+      if (!is_own(m)) GIVE(6, UNTYPED(V, R_P(m->where)));
+      if (UNLIKELY(is_due(CACHE(4))) && !(SHAPE(b)->flags & UNIQUE) && is_ordinary(x)) fill_cache(CACHE(4), b->shape, m->where / 8);
+      GIVE(6, UNTYPED(V, R_P(b->slots + m->where)));
+    }
+  } else if (is_ordinary(x)) {
+    Shape* s = SHAPE((Body*)(x + 4));
+    if (u32 n = CACHE(4).position; (s->flags & ~WATCHED) == UNIQUE && n < s->count && UNTYPED(u64, PROPERTIES(s) + n) == y) GIVE(6, SLOT((Body*)(x + 4), n));
+  }
+  GIVE_OR_THROW(6, member_of(x, CONSTANT(3), CACHE(4)));
 GetLength:
   TAKE_OBJECT(2);
   if (is_string(x) || (has_tag(x, ARRAY_TAG, ARRAY_TAG) && !dyn_state(x))) GIVE(2, i64_V(LEN(x)));
   GIVE_OR_THROW(2, dyn_get(x, REALM->length_key));
-Set: TAKE_OBJECT(1); TRY(dyn_set(x, AT(2), AT(3), false)); NEXT(3);
-SetLoosely: TAKE_OBJECT(1); TRY(dyn_offer(x, AT(2), AT(3))); NEXT(3);
-SetNamed: TAKE_OBJECT(1); TRY(set_member<true>(x, AT(2), AT(3), i[4])); NEXT(4);
-SetNamedLoosely: TAKE_OBJECT(1); TRY(set_member<false>(x, AT(2), AT(3), i[4])); NEXT(4);
+Set: TAKE_OBJECT(1); TRY(HAS_PARTS ? (void)part_set_computed(x, AT(2), AT(3)) : dyn_set(x, AT(2), AT(3), false)); NEXT(3);
+SetLoosely: TAKE_OBJECT(1); TRY(HAS_PARTS ? (void)part_offer_computed(x, AT(2), AT(3)) : dyn_offer(x, AT(2), AT(3))); NEXT(3);
+SetNamed:
+SetNamedLoosely:
+  if (x = AT(1); has_shape(x, CACHE(4).shape) && LIKELY(CACHE(4).position < ((Body*)(x + 4))->room >> 1)) {
+    replace_at(R_P(((Body*)(x + 4))->slots) + 8 * CACHE(4).position, AT(3));
+    NEXT(6);
+  }
+  REFUSE_IF(x < 2, NOT_AN_OBJECT);
+  TRY(*i == OpSetNamed ? set_member<true>(x, CONSTANT(2), AT(3), CACHE(4)) : set_member<false>(x, CONSTANT(2), AT(3), CACHE(4)));
+  NEXT(6);
 Define: TRY(dyn_set(AT(1), AT(2), AT(3), true)); NEXT(3);
 Nonnull: TAKE_OBJECT(1); NEXT(1);
 
@@ -348,12 +442,12 @@ IfLess: COMPARISON(<);
 IfAtMost: COMPARISON(<=);
 IfMore: COMPARISON(>);
 IfAtLeast: COMPARISON(>=);
-comparison: TRY(x = ask(OPERATOR, i64_V(*i - OpIfSame + OpSame), x, y)); JUMP_IF(3, x == boolean(i[1]));
+comparison: TRY(x = compared(*i - OpIfSame + OpSame, x, y)); JUMP_IF(3, x == boolean(i[1]));
 
 Iterate:
   TAKE_OBJECT(2);
   r[i[1] + 1] = i64_V(0);
-  GIVE_OR_THROW(2, HAS_PARTS ? part_iterate(x) : ask(OPERATOR, i64_V(OpIterate), x));
+  GIVE_OR_THROW(2, HAS_PARTS ? counted<iterate_counted>(x) : ask(OPERATOR, i64_V(OpIterate), x));
 Step:
   // What has ended or thrown is not to be closed.
   if (!(y = std::exchange(r[i[2]], 0))) JUMP_IF(3, true);
@@ -410,10 +504,11 @@ Invert: UNARY(f64_V(~int32_of(x)));
 
 Same: GIVE(3, boolean(are_same(AT(2), AT(3))));
 Equal: GIVE_OR_THROW(3, are_equal(AT(2), AT(3)));
-Less: BINARY(boolean(V_f64(x) < V_f64(y)));
-AtMost: BINARY(boolean(V_f64(x) <= V_f64(y)));
-More: BINARY(boolean(V_f64(x) > V_f64(y)));
-AtLeast: BINARY(boolean(V_f64(x) >= V_f64(y)));
+Less: RELATION(<);
+AtMost: RELATION(<=);
+More: RELATION(>);
+AtLeast: RELATION(>=);
+relation: GIVE_OR_THROW(3, compared(*i, x, y));
 Add:
   if (ARE_NUMBERS) GIVE(3, f64_V(V_f64(x) + V_f64(y)));
   GIVE_OR_THROW(3, sum_of(x, y, i[1] == i[2]));
@@ -427,12 +522,14 @@ Xor: BINARY(f64_V(int32_of(x) ^ int32_of(y)));
 Left: BINARY(f64_V((i32)((u32)int32_of(x) << (int32_of(y) & 31))));
 Right: BINARY(f64_V(int32_of(x) >> (int32_of(y) & 31)));
 Unsigned: BINARY(f64_V((u32)int32_of(x) >> (int32_of(y) & 31)));
-In: if (x = AT(2), y = AT(3); is_object(y)) GIVE_OR_THROW(3, boolean(dyn_has(y, x, false))); goto binary;
-Instanceof: if (x = AT(2), y = AT(3); is_function(y)) GIVE_OR_THROW(3, boolean(dyn_instanceof(x, y))); goto binary;
-Power:
-  x = AT(2), y = AT(3);
+In: if (x = AT(2), y = AT(3); is_object(y)) GIVE_OR_THROW(3, boolean(HAS_PARTS ? !!part_has(y, x, 0, 0, 0, 0) : dyn_has(y, x, false))); goto binary;
+Instanceof: if (x = AT(2), y = AT(3); is_function(y)) GIVE_OR_THROW(3, boolean(HAS_PARTS ? !!part_instanceof(x, y) : dyn_instanceof(x, y))); goto binary;
+Power: BINARY(f64_V(f64_pow(V_f64(x), V_f64(y))));
 binary: GIVE_OR_THROW(3, ask(OPERATOR, i64_V(*i), x, y));
 #undef AT
+#undef CONSTANT
+#undef CACHE
+#undef RELATION
 #undef VARIABLE
 #undef NEXT
 #undef GIVE

@@ -74,7 +74,10 @@ const setPrototypeInLiteral = (o, prototype) => setLiteralPrototype(objectOnly(o
 function newRegExp(literal) {
   const parts = listOnly(literal);
   const model = (parts[2] ??= new RegExp(textOnly(parts[0]), textOnly(parts[1])));
-  return regExpLiteral(model.$$pattern);
+  if (!__inParts) return regExpLiteral(model.$$pattern);
+  // A copy compiles the pattern.
+  if (model.$$program !== model.$$pattern.code || model.$$traits === 32) preparePattern(model);
+  return $c_dyn_copy_pattern(model) ?? regExpLiteral(model.$$pattern);
 }
 function templateObject(cooked, raw) {
   $c_dyn_put(cooked, "raw", Object.freeze(raw), UNLISTED);

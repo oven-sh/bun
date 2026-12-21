@@ -16,12 +16,13 @@ const [
   PUSH,          // [list] value
   GIVEN,         // [to] FIRST: a list of the arguments. It has to come first
   OBJECT,        // [to] ROOM
+  OBJECT_OF,     // [to] [first] names CACHE
   CLOSURE,       // [to] unit record
   GET,           // [to] object key
-  GET_NAMED,     // [to] object name GUESS
+  GET_NAMED,     // [to] object name CACHE. The name is a constant
   GET_LENGTH,    // [to] object
   SET, SET_LOOSELY, // object key value
-  SET_NAMED, SET_NAMED_LOOSELY, // object name value GUESS
+  SET_NAMED, SET_NAMED_LOOSELY, // object name value CACHE. Likewise
   DEFINE,        // object key value
   NONNULL,       // value
   CALL_0, , , , CALL_4, // [to] f this ...arguments
@@ -124,6 +125,11 @@ function give(op, to, b, c, d, e) {
   emit(op, register, b, c, d, e);
   return register;
 }
+/** An empty one of evaluator.h. Returns what it is given. */
+function withCache(result) {
+  emit(-1, -1, 0);
+  return result;
+}
 const move = (to, from) => (to === from ? to : give(MOVE, to, from));
 
 const RECENT_CONSTANTS = 16;
@@ -139,10 +145,14 @@ const constant = value => (value === undefined ? NOTHING : constantAt(positionOf
 /** The names of members in the text. One string for each makes them quick to compare. */
 const keys = new Map();
 /** What an instruction takes as a name has to be the program's own string, if that has an equal one. */
-function nameConstant(name) {
+function keyOfName(name) {
   const key = $c_key_slice(name, 0, name.length);
+  return keys.getOrInsert(key, key);
+}
+function nameConstant(name) {
+  const key = keyOfName(name);
   const n = positionOfConstant(key);
-  unit.constants[n] = keys.getOrInsert(key, key);
+  unit.constants[n] = key;
   return constantAt(n);
 }
 /** Calls a function of support.js. */

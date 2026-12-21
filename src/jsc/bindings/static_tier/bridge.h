@@ -13,7 +13,7 @@ enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 enum class Word { Return, Throw, Inherit, List, Get, Set, Call, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
 static constexpr ASCIILiteral WORDS[] = { "return"_s, "throw"_s, "inherit"_s, "list"_s, "get"_s, "set"_s, "call"_s, "usual object"_s, "object"_s, "error"_s, "usual array"_s, "array"_s, "function"_s, "method"_s, "shared"_s, "buffer"_s, "view"_s, "promise"_s, "proxy"_s };
 // The arguments of `connect`.
-enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Relieve, Likeness, Option, Reclaim, GiveBack, Update, ExpectRealms, Identify, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, Count };
+enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Relieve, Likeness, Option, Reclaim, GiveBack, Update, ExpectRealms, Identify, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, Serializers, Count };
 // What a wrapper is taken to keep alive.
 constexpr u64 WRAPPER_BYTES = 1024;
 // In case it is far more, the engine also collects when the static heap has doubled and grown by this.
@@ -53,6 +53,10 @@ struct Bridge {
   HashMap<const void*, u32> atoms;
   // See gifts.h. It is protected until it is sent.
   JSObject* gift { nullptr };
+  // The latest result of a deserializer, which is only compared, and the size of what it was made from.
+  struct { const void* object; u64 bytes; } deserialized {};
+  // See peeking.h.
+  V exposed { 0 }, exposed_ids { 0 };
   // Parsers pass the same few long strings over and over. The latest is first.
   struct { P string { nullptr }; String text; } long_strings[4];
   // The second is about what the latest literal takes.
@@ -242,7 +246,7 @@ static i32 host_id(JSObject* o) {
     if (BRIDGE.free_ids.isEmpty()) BRIDGE.free_ids.append(BRIDGE.hosts.size()), BRIDGE.hosts.grow(BRIDGE.hosts.size() + 1), BRIDGE.sizes.append(0), BRIDGE.accesses.append(0);
     i32 id = BRIDGE.free_ids.takeLast();
     BRIDGE.hosts[id].set(BRIDGE.realm->vm(), o), BRIDGE.accesses[id] = 0;
-    u32 size = BRIDGE.sizes[id] = std::min<u64>(bytes_behind(o), UINT32_MAX);
+    u32 size = BRIDGE.sizes[id] = std::min<u64>(o == BRIDGE.deserialized.object ? std::exchange(BRIDGE.deserialized, {}).bytes : bytes_behind(o), UINT32_MAX);
     BRIDGE.sent_bytes += size, BRIDGE.held_bytes += size, BRIDGE.weight += host_weight(id);
     return id;
   }).iterator->value;
@@ -317,8 +321,8 @@ struct Message {
   }
   f64 number() { return BRIDGE.outgoing[at++].number; }
   P pointer() { return BRIDGE.outgoing[at++].pointer; }
-  JSC::JSString* string() {
-    P s = pointer();
+  JSC::JSString* string() { return string(pointer()); }
+  static JSC::JSString* string(P s) {
     if ((u64)s < HEAP) return constant(s).string.get();
     if (CHARS(s); LEN(s) < 1024) return JSC::jsString(BRIDGE.realm->vm(), text_of(s));
     B is_shared = HAS_PARTS && LEN(s) > 32 << 10 && !(EXTRA(s) & VIEW);
@@ -487,6 +491,14 @@ INLINE Word next_word(void) { return constant(BRIDGE.outgoing[BRIDGE.start].poin
 // To the program
 
 template<typename Number> INLINE void put(Number number) { BRIDGE.incoming.append(Bridge::Item { (f64)number, nullptr }); }
+// Empty for an object, a symbol or a BigInt.
+INLINE JSValue engine_primitive(V x) {
+  if (V_is_number(x)) return JSC::jsNumber(JSC::purifyNaN(V_f64(x)));
+  if (V_is_ref(x)) return TAG(x) == STRING_TAG ? Message::string(V_P(x)) : JSValue();
+  return x > 1 ? JSC::jsBoolean(x & 1) : x ? JSC::jsNull() : JSC::jsUndefined();
+}
+static JSValue follow_plan(JSObject* leaves);
+static JSValue peek(i32 op, u64 count, JSValue wrapper, JSValue name);
 static void put_text(const String& text) {
   // Keys are atoms on both sides.
   B is_key = text.length() - 1 < 64 && text.impl()->isAtom();
@@ -755,7 +767,27 @@ INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto 
   if (UNLIKELY(BRIDGE.copied_bytes) && id.isNumber()) weigh_copy(id.asNumber());
   return reply;
 }
-BINDING(request) { return make_request(realm, ARGUMENT(0).asNumber(), frame->argumentCount() - 1, [&](u64 n) { return ARGUMENT(n + 1); }); }
+BINDING(request) {
+  i32 op = ARGUMENT(0).asNumber();
+  u64 count = frame->argumentCount() - 1;
+  if (JSValue found = BRIDGE.exposed && !BRIDGE.is_answering ? peek(op, count, ARGUMENT(1), ARGUMENT(2)) : JSValue()) return found;
+  return make_request(realm, op, count, [&](u64 n) { return ARGUMENT(n + 1); });
+}
+// Takes the result and the bytes. A handle of it holds about as much, which no look at the object itself would tell.
+BINDING(noteDeserialized) { return BRIDGE.deserialized = { ARGUMENT(0).getObject(), ARGUMENT(1).isObject() ? bytes_behind(JSC::asObject(ARGUMENT(1))) : 0 }, ARGUMENT(0); }
+// See messages.h.
+BINDING(followPlan) { return BRIDGE.runs_code ? JSC::jsUndefined() : follow_plan(JSC::asObject(ARGUMENT(0))); }
+// Whoever queues a tick sets this field to 1.
+constexpr i32 MARKED_TICK = 2;
+BINDING(markTick) {
+  if (auto* queue = defaultGlobalObject(realm)->m_nextTickQueue.get(); queue && !queue->isEmpty()) queue->internalField(0).setWithoutWriteBarrier(JSC::jsNumber(MARKED_TICK));
+  return JSC::jsUndefined();
+}
+// Whether none has been queued since, and no other code is below the loop that runs them.
+BINDING(isLastTick) {
+  auto* queue = defaultGlobalObject(realm)->m_nextTickQueue.get();
+  return JSC::jsBoolean(queue && queue->internalField(0).get() == JSC::jsNumber(MARKED_TICK) && !JSC::vmEntryRecord(realm->vm().topEntryFrame)->prevTopEntryFrame());
+}
 // The trap of that name. Its list of arguments is a new array.
 BINDING(apply) {
   auto scope = DECLARE_THROW_SCOPE(realm->vm());
@@ -901,7 +933,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
   X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(ageTickQueue) X(loosen) X(wasmMemory)
-  X(apply) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
+  X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
 #undef X
   return binding;
 }

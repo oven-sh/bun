@@ -81,13 +81,19 @@ function compileText(text, isStrict, isDirect, opening, undeclared) {
 }
 
 const recentTexts = new Map();
+const isRecent = text => recentTexts.has(text);
+/** It is compiled if it comes again. */
+const noteText = text => (makeRoomFor(text), void recentTexts.set(text, [-1, null, undefined]));
+function makeRoomFor(text) {
+  if ((recentLength += text.length + 500) > 200000) (recentTexts.clear(), (recentLength = 0));
+}
 let recentLength = 0;
 /** `opening` is where the body starts, if the text is that of `Function`. */
 function unitOfText(text, isStrict, isDirect, opening, undeclared) {
   const how = 4 * opening + 2 * +isDirect + +isStrict;
   const known = recentTexts.get(text);
   if (known?.[0] === how && !undeclared) return known[1];
-  if ((recentLength += text.length + 500) > 200000) (recentTexts.clear(), (recentLength = 0));
+  makeRoomFor(text);
   const made = compileText(text, isStrict, isDirect, opening, undeclared);
   recentTexts.set(text, [made && hasOwnObjects ? -1 : how, made, undeclared]);
   return made;

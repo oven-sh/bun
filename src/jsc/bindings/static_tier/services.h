@@ -67,6 +67,11 @@ static f64 sys_zone_offset_anywhen(f64 time, B is_local) {
     return standard + summer;
   };
   if (is_local) return offset_at(fabs(time) > WTF::maxECMAScriptTime ? WTF::equivalentTime(time) : time, true);
+  static const B is_universal = [] {
+    WTF::Vector<char16_t, 32> zone;
+    return U_SUCCESS(callBufferProducingFunction(ucal_getHostTimeZone, zone)) && JSC::toPrimaryIanaTimeZoneIdentifier(zone.span()) == "UTC"_s;
+  }();
+  if (is_universal) return 0;
   static struct { u64 key; i32 first, last; } recent[251];
   f64 day = floor(time / 864e5);
   u64 key = day + 2e8;
@@ -242,4 +247,39 @@ static f64 host_access(u64 function, u64 id, f64 a, f64 b, u64 truths) {
   return host_access_as(access = access ?: access_of(BRIDGE.hosts[function].get(), o), id, a, b, truths);
 }
 
+// Atomics. The operations are in the order of spelled/atomics.js. These return the old value, or NaN if the engine has to.
+
+template<typename T> INLINE f64 atomically(void* data, u64 at, u64 operation, f64 given, f64 next) {
+  T *place = (T*)data + at, x = JSC::toInt32(given);
+  if ((u64)place % sizeof(T)) return NAN;
+  switch (operation) {
+  case 0: return __atomic_load_n(place, __ATOMIC_SEQ_CST);
+  case 1: case 2: return __atomic_exchange_n(place, x, __ATOMIC_SEQ_CST);
+  case 3: return __atomic_compare_exchange_n(place, &x, (T)JSC::toInt32(next), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST), x;
+  case 4: return __atomic_fetch_add(place, x, __ATOMIC_SEQ_CST);
+  case 5: return __atomic_fetch_sub(place, x, __ATOMIC_SEQ_CST);
+  case 6: return __atomic_fetch_and(place, x, __ATOMIC_SEQ_CST);
+  case 7: return __atomic_fetch_or(place, x, __ATOMIC_SEQ_CST);
+  default: return __atomic_fetch_xor(place, x, __ATOMIC_SEQ_CST);
+  }
+}
+// The format is the size of an element, negated if it is signed.
+OUTLINE f64 atomically_as(i64 format, void* data, u64 at, u64 operation, f64 x, f64 y) {
+  switch (format) {
+#define X(type) case (std::is_signed_v<type> ? -1 : 1) * (i64)sizeof(type): return atomically<type>(data, at, operation, x, y);
+  X(i8) X(u8) X(i16) X(u16) X(i32) X(u32)
+#undef X
+  default: return NAN;
+  }
+}
+static f64 typed_atomically(P view, i64 format, u64 at, u64 operation, f64 x, f64 y) { return at < LEN(view) ? atomically_as(format, DATA(view), at, operation, x, y) : NAN; }
+static f64 host_atomically(u64 id, u64 at, u64 operation, f64 x, f64 y) {
+  auto* view = view_at(id);
+  auto type = view && at < view->length() ? JSC::typedArrayType(view->type()) : JSC::NotTypedArray;
+  if (!JSC::isInt(type) || JSC::isClamped(type)) return NAN;
+  return atomically_as((JSC::isSigned(type) ? -1 : 1) * (i64)JSC::elementSize(type), view->vector(), at, operation, x, y);
+}
+
 #include "gifts.h"
+#include "messages.h"
+#include "peeking.h"

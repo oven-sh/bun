@@ -1379,17 +1379,21 @@ class ChildProcess extends EventEmitter {
           case "pipe":
           case "socket-fd":
             // #spawn mapped "pipe" at i>=3 to "socket-fd", so the parent-end
-            // fd in handle.stdio[i] is UnownedFd: we own it and
-            // net.connect({fd}) -> usockets will close it on socket close.
+            // fd in handle.stdio[i] is UnownedFd: we own it, and usockets
+            // closes it with the socket.
             const fd = handle && handle.stdio[i];
             if (fd == null) return null;
-            const net = require("node:net");
+            require("node:net");
+            const { constructors, kOpenFd } = require("internal/net/symbols");
+            const Socket = constructors.Socket!;
             try {
-              return net.connect({ fd });
+              const socket = new Socket();
+              socket[kOpenFd](fd);
+              return socket;
             } catch (err) {
               // The child runs already, so only this pipe fails. On Windows `fd` is a HANDLE, which fs can't close.
               if (process.platform !== "win32") require("node:fs").closeSync(fd);
-              return new net.Socket().destroy(err as Error);
+              return new Socket().destroy(err as Error);
             }
         }
         return null;

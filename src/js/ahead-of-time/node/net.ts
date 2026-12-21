@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e770027355b95ef172e0141909f382e41cff96986660d1d9bc4ee2b4aeab2b9b.
+// Written against that file with the SHA-256 428ec45d9c77c2b98e2e66b5a61790638a52ffdad19fc63b573d1d08dcd94b86.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -60,6 +60,7 @@ const kCarriesHttp2: typeof netSymbols.kCarriesHttp2 = netSymbols.kCarriesHttp2;
 const kPreHandshakeWrite: typeof netSymbols.kPreHandshakeWrite = netSymbols.kPreHandshakeWrite;
 const kPsk: typeof netSymbols.kPsk = netSymbols.kPsk;
 const readInProgress = netSymbols.readInProgress;
+const kOpenFd: typeof netSymbols.kOpenFd = netSymbols.kOpenFd;
 const kReadStop: typeof netSymbols.kReadStop = netSymbols.kReadStop;
 const kSecureConnectDone: typeof netSymbols.kSecureConnectDone = netSymbols.kSecureConnectDone;
 const kSNIError: typeof netSymbols.kSNIError = netSymbols.kSNIError;
@@ -292,6 +293,7 @@ declare global {
       [kPreHandshakeWrite]?: boolean;
       [kPsk]?: PskOptions;
       [kStandaloneWrap]: boolean;
+      [kOpenFd](fd: number, options?: OpenFdOptions): void;
       [kUpgradeClientTLS](connection: Socket, servername: string | undefined): void;
       [kSessionAccepted]?: boolean;
       [kpendingSession]?: Uint8Array | null;
@@ -434,6 +436,12 @@ declare global {
       ): void;
     }
   }
+}
+
+interface OpenFdOptions {
+  fdIsRawSocket?: boolean;
+  [kFdIsWriteOnly]?: boolean;
+  pauseOnConnect?: boolean;
 }
 
 interface ServerTLSOptions {
@@ -706,6 +714,8 @@ const ksocket = Symbol("ksocket");
 const khandlers = Symbol("khandlers");
 const kConnectReq = Symbol("kConnectReq");
 const kFdIsWriteOnly = Symbol("kFdIsWriteOnly");
+// What createConnection() tells the constructor: the public connect() opens the descriptor.
+const kConnectOpensFd = Symbol("kConnectOpensFd");
 const kclosed = Symbol("closed");
 const kended = Symbol("ended");
 // The handle closed behind the peer's EOF: the peer hung up, and the loop closed the descriptor.
@@ -2111,7 +2121,7 @@ function kConnectDispatch(self: $Node.Socket, req: ConnectReq, opts: NativeConne
   return 0;
 }
 
-function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
+function Socket(this: $Node.Socket, options?: $Node.SocketOptions, opener: symbol | undefined = undefined): void {
   if (!(this instanceof Socket)) return new Socket(options) as any;
 
   let {
@@ -2366,7 +2376,9 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
 
   // usockets can't read a FIFO (recv() fails with ENOTSOCK), and it would close fds 0-2 on destroy, which Node never does.
   if (fdIsWriteOnly) {
-    Socket.prototype.connect.$call(this, { fd, [kFdIsWriteOnly]: true });
+    if (opener === kConnectOpensFd)
+      (Socket.prototype as $Node.Socket).connect.$call(this, { fd, [kFdIsWriteOnly]: true });
+    else openFd(this, fd!, { [kFdIsWriteOnly]: true });
     // Nothing is read from this handle. Like a socket whose peer sent FIN, it holds the loop only while a write is pending.
     this[kended] = true;
     this._handle!.unref();
@@ -2380,7 +2392,10 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
     try {
       stats ??= require("node:fs").fstatSync(fd);
     } catch {}
-    if (stats?.isSocket()) Socket.prototype.connect.$call(this, { fd });
+    if (stats?.isSocket()) {
+      if (opener === kConnectOpensFd) (Socket.prototype as $Node.Socket).connect.$call(this, { fd });
+      else openFd(this, fd);
+    }
   }
 }
 $toClass(Socket, "Socket", Duplex);
@@ -2480,6 +2495,31 @@ function startReadingNT(self) {
   if (!self.connecting && !self.isPaused()) self.read(0);
 }
 
+// A descriptor that is open already. connect() is for new connections, and programs replace it to see them.
+function openFd(socket: $Node.Socket, fd: number, options?: OpenFdOptions) {
+  // createConnection({ fd }) gets here after the constructor already adopted the fd.
+  if (socket._handle?.fd !== fd) {
+    socket._handle ??= newDetachedSocket(false);
+    const fdOptions: any = {
+      fd,
+      fdIsRawSocket: options?.fdIsRawSocket === true,
+      // Always half-open natively; see kConnect.
+      allowHalfOpen: true,
+      pauseOnConnect: options?.pauseOnConnect,
+    };
+    if (options?.[kFdIsWriteOnly]) $putByIdDirectPrivate(fdOptions, "fdIsWriteOnly", true);
+    const errno = kConnectDispatch(socket, { oncomplete: afterOpenFd }, fdOptions);
+    // https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L568-L569
+    if (errno !== 0) throw new ErrnoException(errno, "open");
+  }
+  if (options?.pauseOnConnect) pauseOnCreate(socket, socket._handle);
+  else process.nextTick(startReadingNT, socket);
+}
+
+Socket.prototype[kOpenFd] = function (this: $Node.Socket, fd: number, options?: OpenFdOptions) {
+  openFd(this, fd, options);
+};
+
 Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
   $debug("Socket.prototype.connect");
   // The closed handle cancels its queued write from the event loop. By then that would fail this connection.
@@ -2505,23 +2545,7 @@ Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
       connection = socket;
     }
     if (fd != null) {
-      // createConnection({ fd }) gets here after the constructor already adopted the fd.
-      if (this._handle?.fd !== fd) {
-        this._handle ??= newDetachedSocket(false);
-        const fdOptions: any = {
-          fd,
-          fdIsRawSocket: options.fdIsRawSocket === true,
-          // Always half-open natively; see kConnect.
-          allowHalfOpen: true,
-          pauseOnConnect,
-        };
-        if (options[kFdIsWriteOnly]) $putByIdDirectPrivate(fdOptions, "fdIsWriteOnly", true);
-        const errno = kConnectDispatch(this, { oncomplete: afterOpenFd }, fdOptions);
-        // https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L568-L569
-        if (errno !== 0) throw new ErrnoException(errno, "open");
-      }
-      if (pauseOnConnect) pauseOnCreate(this, this._handle);
-      else process.nextTick(startReadingNT, this);
+      openFd(this, fd, options);
       return this;
     }
     if (pauseOnConnect) {
@@ -3245,7 +3269,7 @@ Socket.prototype._writeGeneric = function _writeGeneric(
 function createConnection(...args: unknown[]) {
   const normalized = normalizeArgs(args);
   const options = normalized[0];
-  const socket: $Node.Socket = new Socket(options);
+  const socket: $Node.Socket = new Socket(options, kConnectOpensFd);
 
   const optionsTimeout = options.timeout;
   if (optionsTimeout) {

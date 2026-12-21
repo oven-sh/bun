@@ -18,6 +18,8 @@ export default {
   kPsk: Symbol("kPsk"),
   // http.Server.prototype method that starts the native server. process.send() asks a net.Server for it, and that loads none of node:http.
   kRealListen: Symbol("kRealListen"),
+  // net.Socket.prototype method for a descriptor that is open already: Node's handle.open(). connect() is for new connections, and programs replace it.
+  kOpenFd: Symbol("kOpenFd"),
   // net.Socket.prototype method for child_process: Node's handle.readStop().
   kReadStop: Symbol("kReadStop"),
   // Internal handshake-settled signal: server-side sockets emit no user
@@ -34,4 +36,6 @@ export default {
   kStandaloneWrap: Symbol("kStandaloneWrap"),
   // The socket that is pushing what its handle has read, and that chunk, while it does.
   readInProgress: { socket: undefined as unknown, chunk: undefined as unknown },
+  // What node:net made. A program can replace net.Socket.
+  constructors: { Socket: undefined as any },
 };

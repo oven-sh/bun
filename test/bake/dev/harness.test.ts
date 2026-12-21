@@ -85,7 +85,7 @@ devTest("disposing a client reports an exit code it produces while it is being d
 async function runFixture(name: string) {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "test", require.resolve(name)],
-    env: bunEnv,
+    env: { ...bunEnv, DEV_SERVER_STRESS: undefined },
     stdout: "ignore",
     stderr: "pipe",
   });

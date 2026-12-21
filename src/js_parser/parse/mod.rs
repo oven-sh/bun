@@ -688,14 +688,11 @@ impl<'a> P<'a, '_> {
 
             // First, try converting the expressions to bindings
             for i in 0..items.len() {
-                let mut is_spread = false;
-                if let js_ast::expr::Data::ESpread(v) = &items[i].data {
-                    is_spread = true;
-                    let inner = v.value;
-                    items[i] = inner;
-                }
-
-                let mut item = items[i];
+                // `items` stays as it is, because this may turn out to be no arrow function.
+                let (mut item, is_spread) = match &items[i].data {
+                    js_ast::expr::Data::ESpread(v) => (v.value, true),
+                    _ => (items[i], false),
+                };
                 let tuple = p.convert_expr_to_binding_and_initializer(
                     &mut item,
                     &mut invalid_log,

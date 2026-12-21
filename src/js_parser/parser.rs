@@ -974,6 +974,7 @@ pub enum InvalidLocTag {
     Getter,
     Setter,
     Method,
+    RestInitializer,
     #[default]
     Unknown,
 }
@@ -987,6 +988,7 @@ impl InvalidLoc {
             InvalidLocTag::Getter => b"Unexpected getter in binding pattern",
             InvalidLocTag::Setter => b"Unexpected setter in binding pattern",
             InvalidLocTag::Method => b"Unexpected method in binding pattern",
+            InvalidLocTag::RestInitializer => b"A rest argument cannot have a default initializer",
             InvalidLocTag::Unknown => b"Invalid binding pattern",
         };
         log.add_error(Some(source), self.loc, text);

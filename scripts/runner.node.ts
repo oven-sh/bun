@@ -1712,8 +1712,9 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         );
       }
       if (rerun.length) {
+        const failedCount = rerun.filter(t => failed.has(t)).length;
         console.log(
-          `${getAnsi("yellow")}parallel bucket: retrying ${failed.size} failed and ${rerun.length - failed.size} unfinished file(s) one at a time${getAnsi("reset")}`,
+          `${getAnsi("yellow")}parallel bucket: retrying ${failedCount} failed and ${rerun.length - failedCount} unfinished file(s) one at a time${getAnsi("reset")}`,
         );
         for (const testPath of rerun) {
           const result = await runOneTest(testPath, false);

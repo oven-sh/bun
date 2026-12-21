@@ -10,6 +10,8 @@ use bun_ptr::OptionCellExt as _;
 use bun_sys::Error as SysError;
 
 use crate::generated_bindgen::readable_stream::js_BytesInternalReadableStreamSource;
+use crate::webcore::blob::write_file::WriteFileWaitFromLockedValueTask;
+use crate::webcore::body::WriteFileThen;
 use crate::webcore::readable_stream::NativeRef;
 use crate::webcore::streams::{self, BufferAction, IntoArray};
 use crate::webcore::{DrainResult, SinkHandle, blob, readable_stream};
@@ -421,8 +423,7 @@ impl readable_stream::SourceContext for ByteStream {
             return blob.to_promise(cx, action);
         }
 
-        let action = BufferAction::new(action, cx);
-        let promise = action.value();
+        let (action, promise) = BufferAction::new(action, cx);
         self.buffer_action.set(Some(action));
         // Signal after the action is installed so a backpressure-gated
         // producer observes it; a synchronous producer may fulfil it inline.
@@ -539,6 +540,8 @@ impl ByteStream {
 
     /// Sink closed early: detach and drive the NewSource cancel path.
     pub fn cancel_from_sink(self: &Source, _err: Option<SysError>) {
+        // As in `resume`: the producer can run script.
+        let _wrapper = jsc::EnsureStillAlive(self.this_jsvalue.get_or_undefined());
         self.detach_sink(None);
         if self.done.get() {
             return;
@@ -546,6 +549,25 @@ impl ByteStream {
         self.has_received_last_chunk.set(true);
         self.on_cancel();
         self.producer.take().close(None);
+    }
+
+    /// `then` gets the whole content or the error of `stream`, which has not ended and has been locked for this.
+    pub(crate) fn collect_for(
+        self: &Source,
+        task: Box<WriteFileWaitFromLockedValueTask>,
+        then: WriteFileThen,
+        stream: JSValue,
+        cx: &bun_jsc::JsThread<'_>,
+    ) {
+        debug_assert!(!self.has_received_last_chunk.get());
+        self.buffer_action.set(Some(BufferAction::for_write(
+            task,
+            then,
+            bun_ptr::BackRef::new(self),
+            stream,
+            cx,
+        )));
+        self.signal_drained();
     }
 
     #[inline]
@@ -917,6 +939,14 @@ impl ByteStream {
     /// The producer failed before anything attached and [`Self::append`] stored its error.
     pub(crate) fn has_pending_error(&self) -> bool {
         self.pending_error.is_some()
+    }
+
+    /// The stream keeps it for whoever reads it.
+    pub(crate) fn pending_error_to_js(&self, global: &jsc::JSGlobalObject) -> Option<JSValue> {
+        let error = self.pending_error.take()?;
+        let value = error.to_js(global);
+        self.pending_error.set(Some(error));
+        Some(value)
     }
 
     /// Take the error stored by [`Self::append`].

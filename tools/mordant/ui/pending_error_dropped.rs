@@ -57,7 +57,112 @@ fn careless(host: &Host, f: Item) -> Result<Item, Fault> {
     host.run(f, f)
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn reports_three(bits: usize) -> usize {
+    Item(bits).text(&Host(0)).map_or(3, |it| it.0)
+}
+
+fn handles_or_fails(host: &Host, f: Item, failed: &mut bool) -> Result<Item, Fault> {
+    if host.has_fault() {
+        return Err(Fault::Raised);
+    }
+    if host.run(f, f).is_err() {
+        *failed = true;
+    }
+    Ok(f)
+}
+
+fn drops_that(host: &Host, f: Item) -> Result<Item, Fault> {
+    let _ = handles_or_fails(host, f, &mut false);
+    host.run(f, f)
+}
+
+fn handles_or_clones(host: &Host, f: Item, slot: &mut Option<Fault>) -> Result<Item, Fault> {
+    let fault = Fault::Raised;
+    if host.has_fault() {
+        return Err(fault.clone());
+    }
+    *slot = host.run(f, f).err();
+    Ok(f)
+}
+
+fn drops_the_clone(host: &Host, f: Item) -> Result<Item, Fault> {
+    let _ = handles_or_clones(host, f, &mut None);
+    host.run(f, f)
+}
+
+fn ping(host: &Host, n: u8) -> bool {
+    n > 0 && pong(host, n - 1) && host.is_stopping()
+}
+
+fn pong(host: &Host, n: u8) -> bool {
+    ping(host, n)
+}
+
+fn runs_after_ping(host: &Host, f: Item, n: u8) -> Result<Item, Fault> {
+    let _ = host.run(f, f);
+    ping(host, n);
+    host.run(f, f)
+}
+
+fn calls_pong(host: &Host, n: u8) -> bool {
+    pong(host, n)
+}
+
+fn runs_after_calls_pong(host: &Host, f: Item, n: u8) -> Result<Item, Fault> {
+    let _ = host.run(f, f);
+    calls_pong(host, n);
+    host.run(f, f)
+}
+
+fn runs_after_pong(host: &Host, f: Item, n: u8) -> Result<Item, Fault> {
+    let _ = host.run(f, f);
+    pong(host, n);
+    host.run(f, f)
+}
+
+macro_rules! chain {
+    ($last:ident) => {
+        fn $last(host: &Host, f: Item) -> Result<Item, Fault> {
+            host.run(f, f)
+        }
+    };
+    ($first:ident $next:ident $($rest:ident)*) => {
+        fn $first(host: &Host, f: Item) -> Result<Item, Fault> {
+            $next(host, f)
+        }
+        chain!($next $($rest)*);
+    };
+}
+
+chain!(a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9);
+
+fn runs_at_end_of_chain(host: &Host, f: Item, far: bool) -> Result<Item, Fault> {
+    let _ = host.run(f, f);
+    if far { a0(host, f) } else { b5(host, f) }
+}
+
 // Quiet from here on.
+
+// The whole chain is too deep to follow, also after its end was followed.
+fn too_deep(host: &Host, f: Item) -> Result<Item, Fault> {
+    let _ = host.run(f, f);
+    a0(host, f)
+}
+
+fn describe(fault: Fault) -> usize {
+    fault as usize
+}
+
+fn names_the_fault(host: &Host, f: Item, slot: &mut Option<Fault>) -> Result<Item, Fault> {
+    *slot = host.run(f, f).err();
+    if f.is_plain() { Err(Fault::NoMemory) } else { Ok(Item(describe(Fault::Raised))) }
+}
+
+fn drops_another_fault(host: &Host, f: Item) -> Result<Item, Fault> {
+    let _ = names_the_fault(host, f, &mut None);
+    host.run(f, f)
+}
 
 fn careful(host: &Host, f: Item) -> Result<Item, Fault> {
     if send(host, f).is_none() && host.has_fault() {
@@ -143,6 +248,15 @@ fn asks_why(host: &Host, f: Item) -> Result<bool, Fault> {
 #[unsafe(no_mangle)]
 extern "C" fn reports_zero(host: &Host, bits: usize) -> usize {
     Item(bits).text(host).map_or(0, |it| it.0)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn reports_minus_one(bits: usize) -> i32 {
+    Item(bits).text(&Host(0)).map_or(-1, |_| 1)
+}
+
+fn raises_and_says_so(host: &Host, f: Item) -> Result<Item, Fault> {
+    Err(host.raise(f))
 }
 
 fn main() {}

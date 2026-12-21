@@ -24,6 +24,7 @@ import {
 } from "node:fs";
 import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
+import { measureCommand, workRatio } from "../../aot/analysis-scaling/measure-check";
 import { unsupported } from "../../aot/harness/commands";
 import { endChildren, longLimit, spawn } from "../children";
 import { modulesInCycles } from "./differential";
@@ -2308,6 +2309,18 @@ export function lastInAnObject() { ({ ...x6 } = o); }
     expect(exitCode).toBe(1);
   });
 
+  // A debug or sanitized build is too slow for this many members.
+  test.skipIf(isDebug || isASAN)("finds the members of a type that has more than fit in 16 bits", async () => {
+    const members = Array.from({ length: 65_540 }, (_, i) => `p${i}: ${i};`).join("");
+    const reads = [0, 1, 65_534, 65_535, 65_536, 65_539].map(i => `wide.p${i} satisfies ${i};`).join("");
+    using dir = project({
+      "a.ts": `declare const wide: {${members}};\n${reads}\nexport const wrong: 1 = wide.p65536;`,
+    });
+    const { stdout, exitCode } = await check(dir);
+    expect(stdout.match(/error TS.*/g)).toEqual([expect.stringMatching(/TS2322.*65536/)]);
+    expect(exitCode).toBe(1);
+  });
+
   // Each reference to `list` or `o` walks back through the statements before it. None of them affects it, except the
   // ones the probes are about. This used to be quadratic: over 8 s for each of these files in a release build.
   test("doesn't slow down on 30,000 assignments to properties or `push` calls in a row", async () => {
@@ -3690,6 +3703,55 @@ a.ts(4,7): error TS2322: Type '(typeof C)["a b"]' is not assignable to type 'num
       expect(stdout).toBe(`pkg/a.ts(1,14): error TS2322: Type 'number' is not assignable to type 'string'.`);
     });
 
+    test.skipIf(isWindows)("a dangling symlink is neither a root file nor a package", async () => {
+      using dir = project({
+        "node_modules/pkg/index.d.ts": `export const from: "outer";\n`,
+        "src/node_modules/other/index.d.ts": `export {};\n`,
+        "src/b.d.ts": `export const b: "declared";\n`,
+        "src/a.ts": `import { from } from "pkg";\nimport { b } from "./b";\nexport const x: never = from;\nexport const y: never = b;\n`,
+      });
+      symlinkSync("missing", join(String(dir), "src/b.ts"));
+      symlinkSync("missing", join(String(dir), "src/node_modules/pkg"));
+      symlinkSync("loop.ts", join(String(dir), "src/loop.ts"));
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout.split("\n")).toEqual([
+        `src/a.ts(3,14): error TS2322: Type '"outer"' is not assignable to type 'never'.`,
+        `src/a.ts(4,14): error TS2322: Type '"declared"' is not assignable to type 'never'.`,
+      ]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("a package name resolves by the nearest node_modules and package.json of each importer", async () => {
+      const importer = `import { from } from "pkg";\nexport const a: never = from;\n`;
+      using dir = project({
+        "node_modules/pkg/index.d.ts": `export const from: "outer";\n`,
+        "a/index.ts": importer,
+        "a/installed/node_modules/pkg/index.d.ts": `export const from: "inner";\n`,
+        "a/installed/deep/deeper/index.ts": importer,
+        "a/installed/index.ts": importer,
+        "a/plain/deep/index.ts": importer,
+        "a/self/package.json": JSON.stringify({ name: "pkg", exports: "./own.d.ts" }),
+        "a/self/own.d.ts": `export const from: "self";\n`,
+        "a/self/deep/index.ts": importer,
+        "a/self/scope/package.json": "{}",
+        "a/self/scope/deep/index.ts": importer,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout.split("\n")).toEqual(
+        [
+          ["a", "outer"],
+          ["a/installed/deep/deeper", "inner"],
+          ["a/installed", "inner"],
+          ["a/plain/deep", "outer"],
+          ["a/self/deep", "self"],
+          ["a/self/scope/deep", "outer"],
+        ].map(
+          ([path, from]) => `${path}/index.ts(2,14): error TS2322: Type '"${from}"' is not assignable to type 'never'.`,
+        ),
+      );
+      expect(exitCode).toBe(1);
+    });
+
     test("follows symlinks to a file and to directories in the same directory", async () => {
       using dir = project({
         "real/file.ts": `export const file: string = 1;\n`,
@@ -4048,6 +4110,20 @@ export const a: number[] = [file, one, two];
         `"types.d.ts(1,18): error TS2304: Cannot find name 'Missing'."`,
       );
     });
+  });
+
+  test("`include` lists a directory once, under its first name, however many links lead to it", async () => {
+    const names = ["a", "b", "c", "d", "e", "f"];
+    using dir = project(Object.fromEntries(names.map(name => [`${name}/src/x.ts`, "export const x: 1 = 2;\n"])));
+    for (const name of names) symlinkSync(String(dir), join(String(dir), name, "root"), "junction");
+    symlinkSync(join(String(dir), "f"), join(String(dir), "a/src/link"), "junction");
+    const { stdout, exitCode } = await check(dir);
+    expect(stdout.split("\n")).toEqual(
+      ["a/src/link", "a", "b", "c", "d", "e"].map(
+        name => `${name}/src/x.ts(1,14): error TS2322: Type '2' is not assignable to type '1'.`,
+      ),
+    );
+    expect(exitCode).toBe(1);
   });
 
   describe("project references", () => {
@@ -5450,6 +5526,42 @@ const kind: number = Shape.kind;
   });
 
   describe("modules", () => {
+    test("a namespace is a value if any declaration of a name that it re-exports is one", async () => {
+      using dir = project({
+        "lib.d.ts": `interface A {}
+type B = 1;
+interface C {}
+declare const other: 1, C: 1;
+declare namespace Types { export { A, B }; }
+declare namespace Values { export { A, C }; }
+declare namespace Shadowed { interface C {} export { C }; }
+export { Types, Values, Shadowed };
+`,
+        "a.ts": `import { Types, Values, Shadowed } from "./lib";\nexport const all = [Types, Values, Shadowed];\n`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(2,21): error TS2708: Cannot use namespace 'Types' as a value.
+        a.ts(2,36): error TS2708: Cannot use namespace 'Shadowed' as a value."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    test("suggests an extension for import() in a CommonJS file", async () => {
+      using dir = project({
+        "tsconfig.json": `{ "compilerOptions": { "module": "nodenext", "lib": ["es2015"], "types": [], "noEmit": true, "skipLibCheck": true } }`,
+        "b.ts": `export const b = 1;\n`,
+        "a.cts": `import { b } from "./b";\nexport const both = [b, import("./b")];\n`,
+        "c.cts": `export { b } from "./missing";\n`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.cts(2,32): error TS2835: Relative import paths need explicit file extensions in ECMAScript imports when '--moduleResolution' is 'node16' or 'nodenext'. Did you mean './b.js'?
+        c.cts(1,19): error TS2307: Cannot find module './missing' or its corresponding type declarations."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("resolves a typed package, reports TS7016 for an untyped one and TS2307 for a missing one", async () => {
       using dir = project({
         "node_modules/typed/package.json": `{ "name": "typed", "types": "./types.d.ts", "main": "./index.js" }`,
@@ -5660,6 +5772,272 @@ export { n, area, u };
         a.ts(15,33): error TS2339: Property 'r' does not exist on type '{ kind: "square"; s: number; }'.
         a.ts(20,7): error TS2322: Type 'string' is not assignable to type 'number'."
       `);
+    });
+  });
+
+  describe("work that TypeScript repeats", () => {
+    const list = (length: number, item: (index: number) => string, separator: string) =>
+      Array.from({ length }, (_, index) => item(index)).join(separator);
+    /** The types that `const x: never = ..` reports. */
+    const reportedTypes = (stdout: string) =>
+      Array.from(stdout.matchAll(/TS2322: Type '(.*)' is not assignable to type 'never'/g), it => it[1]);
+
+    test("picking each member of a union by its tag takes as many queries for 80 members as for 20", async () => {
+      async function queriesForEachMember(count: number) {
+        using dir = project({
+          "a.ts": `interface Message<Tag extends string, Body> { tag: Tag; body: Body }
+type Messages = ${list(count, i => `Message<"m${i}", ${i}>`, " | ")};
+type BodyOf<M, Tag extends string> = M extends Message<Tag, infer Body> ? Body : never;
+${list(count, i => `export const b${i}: never = null! as BodyOf<Messages, "m${i}">;`, "\n")}`,
+        });
+        const { stdout, stderr, exitCode } = await check(dir, ["--all", "--timing"]);
+        expect(reportedTypes(stdout).join()).toBe(list(count, String, ","));
+        expect(exitCode).toBe(1);
+        return Number(/ (\d+) queries,/.exec(stderr)?.[1]) / count;
+      }
+      const [few, many] = await Promise.all([queriesForEachMember(20), queriesForEachMember(80)]);
+      expect(many / few).toBeLessThan(1.25);
+    });
+
+    test.each([
+      ["a tag that isn't used", "<Tag extends string, Body> { body: Body }", "void | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7"],
+      ["a `void` argument", "<in out Tag extends string, out Body> { body: Body }", "void | 7"],
+      [
+        "an unmeasurable tag",
+        "<Tag extends string, Body> { tag: { [K in keyof Tag]-?: 1 }['length']; body: Body }",
+        "void | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7",
+      ],
+    ])("a member with another tag is picked for %s", async (_, declaration, picked) => {
+      using dir = project({
+        "a.ts": `interface Message${declaration}
+type Messages = ${list(8, i => `Message<"m${i}", ${i}>`, " | ")} | Message<"none", void>;
+type BodyOf<M, Tag extends string> = M extends Message<Tag, infer Body> ? Body : never;
+${list(7, i => `export type B${i} = BodyOf<Messages, "m${i}">;`, "\n")}
+export const last: never = null! as BodyOf<Messages, "m7">;`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(reportedTypes(stdout)).toEqual([picked]);
+      expect(exitCode).toBe(1);
+    });
+
+    test.skipIf(isDebug || isASAN)("calls that infer from the same properties don't each go through them", async () => {
+      async function measure(calls: number) {
+        using dir = project({
+          "a.ts": `type Row = ${list(60, i => `"r${i}"`, " | ")};
+type Column = ${list(60, i => `"c${i}"`, " | ")};
+declare const table: { ${list(60, i => `r${i}: { [C in Column]: 1 }`, "; ")} };
+declare function cellOf<T>(table: { [R in Row]: { [C in Column]: R extends "" ? 0 : T } }): T;
+${repeat("() => { cellOf(table); };\n", calls)}
+export const cell: never = [cellOf(table)];`,
+        });
+        const measured = await measureCommand(String(dir), [bunExe(), "check", "--threads=1"], longLimit, env, 1);
+        expect(reportedTypes(measured.stdout)).toEqual(["1[]"]);
+        return measured;
+      }
+      const [few, many] = [await measure(10), await measure(1500)];
+      expect(workRatio(many, few)).toBeLessThan(3);
+    });
+
+    test("the same two types are inferred from again where the other arguments decide the result", async () => {
+      using dir = project({
+        "a.ts": `declare function bind<T extends unknown[], U extends unknown[]>(f: (...all: [...T, ...U]) => void, ...first: T): U;
+declare const f: (a: 1, b: 2, c: 3) => void;
+declare function unbox<T>(fix: ((it: T) => void) | undefined, boxes: { [K in keyof T]: { value: T[K] } }): T;
+declare const boxes: { a: { value: 1 } };
+const [one, two, three, four] = [bind(f, 1), bind(f, 1, 2), unbox(it => {}, boxes), unbox(undefined, boxes)];
+export const a: never = one, b: never = two, c: never = three, d: never = four;`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(reportedTypes(stdout)).toEqual(["[b: 2, c: 3]", "[c: 3]", "{ a: 1; }", "{ a: 1; }"]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("a long inference from the contextual return type gives the arguments their contextual type", async () => {
+      using dir = project({
+        "a.ts": `interface Route<Name, T> { name: Name; value: T }
+type Routes<T> = ${list(40, i => `Route<${i}, T>`, " | ")};
+declare function make<T>(value: T): Routes<T>[];
+export const routes: (${list(40, i => `Route<${i}, ["a", 1]>`, " | ")})[] = make(["a", 1]);
+export const alone: never = make(["a", 1])[0].value;`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout.match(/error TS\d+/g)).toEqual(["error TS2322"]);
+      expect(reportedTypes(stdout)).toEqual(["(string | number)[]"]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("subtypes are removed from a union whose members begin with different tags", async () => {
+      using dir = project({
+        "a.ts": `interface A { x: 1; y: 2 }
+interface B { y: 2; x: 1; b: string }
+interface C { x: 2; y: 1 }
+interface D { y: 1; x: 2; d: string }
+interface E { x: 3; y: 3 }
+declare const a: A, b: B, c: C, d: D, e: E;
+export const first: never = [a, b, c, d, e];
+export const second: never = [e, d, c, b, a];`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(reportedTypes(stdout)).toEqual(["(A | C | E)[]", "(A | C | E)[]"]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("assignments narrow one large union by a fresh and by a regular literal", async () => {
+      using dir = project({
+        "a.ts": `type Wide = boolean | ${list(8, i => `${i}`, " | ")};
+declare const regular: true;
+const a: Wide = true, b: Wide = regular, c: Wide = 1, d: Wide = true;
+export const narrowed: never = { a, b, c, d };`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(reportedTypes(stdout)).toEqual(["{ a: boolean; b: true; c: 1; d: boolean; }"]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("a repeated inference adds a candidate again after one with a better priority", async () => {
+      using dir = project({
+        "a.ts": `class C { readonly a = "x"; readonly b = "x"; readonly c = "x"; d!: 1[][][][] }
+declare const c: C;
+declare function f<T, U>(x: T | { a: T extends unknown ? T : 1; b: T; c: T extends unknown ? T : 2; d: U[][][][] }): [T];
+${list(4, i => `const r${i} = f(c);\nexport const n${i}: never = r${i};`, "\n")}`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(reportedTypes(stdout)).toEqual(Array(4).fill(`["x"]`));
+      expect(exitCode).toBe(1);
+    });
+
+    test.skipIf(isDebug || isASAN).each([
+      [3, []],
+      [4, ["TS2589"]],
+    ])("10^%d repeated inferences count towards the limit on instantiations", async (digits, codes) => {
+      using dir = project({
+        "a.ts": `type Digit = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+interface Source { ${list(400, i => `p${i}: { [key: string]: 1 }`, "; ")} }
+interface Target<T> { ${list(400, i => `p${i}: { [key: string]: T }`, "; ")} }
+type Each<K, S> = K extends string ? (S extends Target<infer U> ? [K, U] : never) : never;
+export type All = Each<\`${repeat("${Digit}", digits)}\`, Source>;`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect([...(stdout.match(/TS\d+/g) ?? [])]).toEqual(codes);
+      expect(exitCode).toBe(codes.length);
+    });
+
+    test("an inference that was made in a cycle isn't repeated after it", async () => {
+      using dir = project({
+        "a.ts": `interface W1<T> { w: T } interface W2<T> { w: T } interface W3<T> { w: T }
+declare function wrap<T>(x: T): W1<W2<W3<T>>>;
+declare function aOf<A>(x: W1<W2<W3<{ a: A }>>>): A;
+declare function use<T>(...x: T[]): number;
+declare const v: K<2>;
+v.a;
+class K<T> { t!: T; a = (use(aOf(wrap(v)), aOf(wrap(v)), aOf(wrap(v))), this.t); }
+export const s: string = aOf(wrap(v));`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout.match(/^.*TS\d+/gm)).toEqual(["a.ts(7,21): error TS7022", "a.ts(8,14): error TS2322"]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("a member with another tag is picked if the interface is compared by its base type", async () => {
+      using dir = project({
+        "a.ts": `interface Payloads { m0: string; m1: 1; m2: 2; m3: 3; m4: 4; m5: 5; m6: 6; m7: string }
+interface Envelope<P, B> { payload: P; body: B }
+function make<Tag extends keyof Payloads, B>() { interface M extends Envelope<Payloads[Tag], B> {} return null! as M; }
+type Message<Tag extends keyof Payloads, B> = ReturnType<typeof make<Tag, B>>;
+type Messages = ${list(8, i => `Message<"m${i}", ${i}>`, " | ")};
+type BodyOf<M, Tag extends keyof Payloads> = M extends Message<Tag, infer B> ? B : never;
+${list(6, i => `export type B${i} = BodyOf<Messages, "m${i + 1}">;`, "\n")}
+export const last: never = null! as BodyOf<Messages, "m7">;`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(reportedTypes(stdout)).toEqual(["0 | 7"]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("names the members of a long union in the order in which their type parameters were met", async () => {
+      const member = (i: number) => `W<typeof u${i}, ${i}>`;
+      using dir = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, noErrorTruncation: true },
+        }),
+        "a.ts": `interface W<T, N> { w: T; n: N }
+interface Box<T> { m<U>(u: U, t?: T): void }
+${list(24, i => `declare const b${i}: Box<${i}>;`, "\n")}
+${list(24, i => `b${23 - i}.m(1);`, "\n")}
+${list(24, i => `const f${i}: Box<${i}>["m"] = u${i} => {`, "\n")}
+const x: never = null! as ${list(24, i => member((i * 7) % 24), " | ")};
+${repeat("}", 24)}`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(reportedTypes(stdout)).toEqual([list(24, i => `W<U, ${23 - i}>`, " | ")]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("an inference resolves the members of an alias after another has only read its type arguments", async () => {
+      using dir = project({
+        "types.d.ts": `type X = [{ i: I }][0];
+type A<T extends { i: { k: unknown } }> = { v: T["i"]["k"] };
+declare function f<U>(a: A<X>, u: U): U;
+declare const ax: A<X>;
+interface I { k: ReturnType<typeof g> }`,
+        "a.ts": `f(ax, 1);\nfunction g<T extends A<X>>(t: T) { return f(t, 1); }`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout.match(/^.*TS\d+/gm)).toEqual(["a.ts(2,10): error TS7023"]);
+      expect(exitCode).toBe(1);
+    });
+
+    test.each([
+      [
+        "is cut off in a pair that two others lead to",
+        `interface QS { outer: From<{ inner: From<Leaf> }>; u: 1 }
+interface QT<U> { outer: To<{ inner: To<Leaf> }>; u: U }
+interface RS { q: QS }
+interface RT<U> { q: QT<U> }
+declare const source: { a: QS; b: RS; c: RS | string };
+declare function f<T, U>(x: { a: QT<U>; b: RT<U>; c: RT<U> | T }): T;`,
+        "f(source);",
+        "string | RS",
+      ],
+      [
+        "widens a literal",
+        `declare class C { readonly a = "x"; readonly b = "x"; c: From<Leaf>; d: From<Leaf> }
+declare const source: C;
+declare function f<T, U>(x: [U] extends [never] ? T : { a: T extends unknown ? T : 1; b: T; c: To<Leaf>; d: To<Leaf> | U }): [T];`,
+        "",
+        "[string]",
+      ],
+    ])("an inference %s after another has walked a part of its types", async (_, declarations, first, type) => {
+      using dir = project({
+        "types.d.ts": `type Leaf = [{ leaf: 1 }][0];
+type From<T> = [{ value: T }][0];
+type To<T> = [{ value: T; other?: 0 }][0];
+declare const leaf: From<Leaf>;
+declare function flat<T>(a: To<Leaf>, b: T): T;
+${declarations}`,
+        "a.ts": `${first}\nflat(leaf, 1);\nconst result = f(source);\nexport const n: never = result;`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(reportedTypes(stdout)).toEqual([type]);
+      expect(exitCode).toBe(1);
+    });
+
+    // In `nested`, the inference from `From<Leaf>` to `To<Leaf>` is cut off at `inner`. That gives what it infers for
+    // `T` at `again` a lower priority than the second argument. In `flat` it gets to the end.
+    test("an inference is cut off in the same place after one between the same types that wasn't", async () => {
+      using dir = project({
+        "types.d.ts": `type Leaf = [{ leaf: 1 }][0];
+type From<T> = [{ value: T }][0];
+type To<T> = [{ value: T; other?: 0 }][0];
+declare const source: { outer: From<{ inner: From<Leaf> }>; again: From<Leaf> };
+declare function nested<T>(a: { outer: To<{ inner: To<Leaf> }>; again: To<Leaf> | T }, b: T): T;
+declare function flat<T>(a: { again: To<Leaf> | T }, b: T): T;`,
+        "a.ts": `const before = nested(source, 1), between = flat(source, 1), after = nested(source, 1);
+export const a: never = before, b: never = between, c: never = after;`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(reportedTypes(stdout)).toEqual(["1", "{ value: { leaf: 1; }; }", "1"]);
+      expect(exitCode).toBe(1);
     });
   });
 
@@ -37449,7 +37827,7 @@ export const a: string = [fromPaths, fromRootDirs, fromReference, fromReferenceP
         // Neither is TS5116, which only looks at how the path starts. On Windows `..` can't leave the drive.
         const tsBuildInfoFile = (isWindows ? "/Device/Mup" : `\${configDir}/${toRoot}??/UNC`) + "/localhost/none/info";
         writeFileSync(join(String(dir), "tsconfig.json"), withOptions({ incremental: true, tsBuildInfoFile }));
-        const { stdout, exitCode } = await check(dir);
+        const { stdout, exitCode } = await check(dir, ["--incremental"]);
         expect(stdout).toMatch(/TS5033: Could not write file '.*': .*(EINVAL|invalid argument)/i);
         expect(exitCode).toBe(1);
       });

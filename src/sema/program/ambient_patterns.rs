@@ -169,12 +169,12 @@ impl<'s> Files<'s> {
             values.dedup();
             found.push(ModuleAttribute {
                 name,
-                values: slice_in(&values, self.arena),
+                values: slice_in(&values, self.thread_arena()),
                 wide,
             });
         }
         found.sort_by_number(|it| it.name.0);
-        slice_in(&found, self.arena)
+        slice_in(&found, self.thread_arena())
     }
 
     /// Adds the string literal types that the type `node` of `file` is a union of to `values`, and sets `wide` to the

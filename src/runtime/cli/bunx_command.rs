@@ -331,17 +331,17 @@ impl Options {
 
 impl BunxCommand {
     pub(crate) fn add_create_prefix(input: &[u8]) -> ZBox {
-        if input.is_empty() {
+        let Some((&first, rest)) = input.split_first() else {
             return ZBox::default();
-        }
-        let (at, infix) = if input[0] != b'@' {
+        };
+        let (at, infix) = if first != b'@' {
             (0, b"create-")
         } else if let Some(slash) = strings::index_of_char_usize(input, b'/') {
             // @org/some@v -> @org/create-some@v
             (slash + 1, b"create-")
         } else {
             // @org@v -> @org/create@v, @org -> @org/create
-            let version = strings::index_of_char_usize(&input[1..], b'@');
+            let version = strings::index_of_char_usize(rest, b'@');
             (version.map_or(input.len(), |at| at + 1), b"/create")
         };
         ZBox::from_vec([&input[..at], infix, &input[at..]].concat())

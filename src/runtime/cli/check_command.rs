@@ -513,10 +513,14 @@ fn request<'a>(
                 paths: &command_line.paths,
                 ..Default::default()
             };
+            // Neither tsconfig.json nor `--build` makes a check incremental.
+            let is_incremental =
+                bun_sema_driver::tristate(&command_line.compiler_options, b"incremental");
             let plan_options = PlanOptions {
                 reports_only_requested_paths: options.only_named_files,
                 times_files: options.timing,
                 incremental: match options.force {
+                    _ if is_incremental != Some(true) => bun_sema_driver::Incremental::Never,
                     true => bun_sema_driver::Incremental::Afresh,
                     false => bun_sema_driver::Incremental::AsConfigured,
                 },

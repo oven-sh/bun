@@ -150,10 +150,7 @@ fn pin(global: &JSGlobalObject, input: &StringOrBuffer) -> JsResult<Option<Pinne
     let StringOrBuffer::Buffer(buffer) = input else {
         return Ok(None);
     };
-    let value = buffer.value;
-    // A view without an `ArrayBuffer` has nothing to pin.
-    if value.materialize_array_buffer_view_buffer()
-        && let Some(mut pinned) = PinnedArrayBuffer::pin(global, value)
+    if let Some(mut pinned) = PinnedArrayBuffer::pin(global, buffer.value)
         && pinned.copy_for_call_if_freeable_while_pinned()
     {
         return Ok(Some(pinned));

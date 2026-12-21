@@ -52,6 +52,7 @@ pub struct Rules<'a> {
     pub takers: FastSet<Def>,
     pub tests: FastSet<Def>,
     pub reentry: FastSet<Def>,
+    pub named_raisers: FastSet<Def>,
     /// With the functions that call one of them on every path.
     pub raisers: FastSet<Def>,
     pub tolerant: FastSet<Def>,
@@ -172,6 +173,7 @@ impl<'a> Rules<'a> {
         reentry.retain(|it| !tolerant.contains(it) && !takers.contains(it));
         let owner = |&it: &Def| Some(world.as_adt(world.func(it)?.self_ty?)?.0);
         owners.extend(takers.iter().filter_map(owner));
+        let named_raisers = raisers.clone();
         let raisers = with_callers(world, raisers, |a, b, _| always_calls(world, a, b));
         let follows = |it: &Step| it.edge != Edge::Value && !tolerant.contains(&it.from);
         let is_sure = |it: &Step| it.returns && it.edge != Edge::Virtual;
@@ -198,6 +200,7 @@ impl<'a> Rules<'a> {
             tests,
             reentry,
             raisers,
+            named_raisers,
             tolerant,
             owners,
             plain_tests,

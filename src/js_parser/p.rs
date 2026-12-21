@@ -212,6 +212,13 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
 
     pub(crate) has_top_level_return: bool,
     pub(crate) did_warn_about_commonjs_in_esm: bool,
+    pub(crate) stores_on_exports_in_esm: bool,
+    /// The file uses `exports` other than to access a property, so any code may store names on it.
+    pub(crate) exports_escape: bool,
+    /// A call of `exports.foo()` passes the whole object as `this`.
+    pub(crate) passes_exports_as_this: bool,
+    /// See `Ast::reads_any_own_export`.
+    pub(crate) reads_any_own_export: bool,
     pub(crate) has_commonjs_check_in_esm: bool,
     pub(crate) latest_return_had_semicolon: bool,
     pub(crate) has_import_meta: bool,
@@ -243,7 +250,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) metadata_use_counts: HashMap<Ref, u32>,
     pub(crate) exports_ref: Ref,
     pub(crate) require_ref: Ref,
-    /// `require_ref` is a `var require` that nothing assigns, so its declaration is left out.
+    /// `require_ref` is a `var require` that nothing gives another value, so its declaration is left out.
     pub(crate) leaves_out_var_require: bool,
     /// A `var require` that the file assigns.
     pub(crate) assigned_var_require: Ref,
@@ -266,6 +273,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) macro_call_count: MacroCallCountType,
 
     pub(crate) hoisted_ref_for_sloppy_mode_block_fn: RefRefMap,
+    /// Variables, classes and enums that keep a block-level function of their name from being hoisted,
+    /// such as the `let f` in `{ function f() {} } return; let f`.
+    pub(crate) names_that_stop_block_fn: RefMap,
 
     /// `export =` or `import x = require()`. TypeScript compiles such a file to CommonJS in strict mode.
     pub(crate) has_typescript_commonjs_syntax: bool,
@@ -328,6 +338,10 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) module_exports_rewrite_count: u32,
     /// A declaration such as "var module = {}" replaces the `module` of the CommonJS wrapper.
     pub(crate) is_module_hidden: bool,
+    /// Also for "var module = module || {}", which only keeps the value while there is a wrapper.
+    pub(crate) is_module_initialized: bool,
+    /// In a bundle, where `is_module_hidden` begins to hold for `module.require`.
+    pub(crate) module_require_hidden_from: bun_ast::Loc,
     pub(crate) commonjs_named_exports_needs_conversion: u32,
     pub(crate) had_commonjs_named_exports_this_visit: bool,
     pub(crate) part_has_inferred_pure_call: bool,
@@ -522,6 +536,10 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) is_control_flow_dead: bool,
     /// In a "case" or "catch" that never runs, of a statement that does.
     pub(crate) is_in_dead_clause: bool,
+    /// See `Define::insert_in_specifiers`.
+    pub(crate) uses_specifier_defines: bool,
+    /// The next expression is a condition that chooses between paths.
+    pub(crate) is_choice_of_path: bool,
 
     /// The labels around the statement being visited, those of outer functions included.
     pub(crate) open_labels: HashMap<&'a [u8], ()>,
@@ -1260,11 +1278,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if sym.kind != js_ast::symbol::Kind::Unbound || sym.original_name != b"Promise" {
             return None;
         }
-        let args = call.args.slice();
-        if args.len() != 1 {
+        let [arg] = call.args.slice() else {
             return None;
-        }
-        let js_ast::ExprData::EArray(arr) = args[0].data else {
+        };
+        let js_ast::ExprData::EArray(arr) = arg.data else {
             return None;
         };
         let items = arr.items.slice();
@@ -1593,6 +1610,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         )
     }
 
+    /// After "var require = require || fn", a path can be one that only `fn` knows. Left to run time if it is not found.
+    fn may_require_own_path(&self) -> bool {
+        self.leaves_out_var_require && self.reassignments.has_var_require_with_fallback
+    }
+
     #[inline]
     pub(crate) fn transpose_require_resolve_known_string(
         &mut self,
@@ -1608,6 +1630,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return self.new_expr(E::Null {}, arg.loc);
         }
 
+        let handles_import_errors =
+            self.fn_or_arrow_data_visit.try_body_count != 0 || self.may_require_own_path();
         let import_record_index = self.add_import_record(
             ImportKind::RequireResolve,
             arg.loc,
@@ -1620,7 +1644,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             .flags
             .set(
                 bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
-                self.fn_or_arrow_data_visit.try_body_count != 0,
+                handles_import_errors,
             );
         self.import_records_for_current_part
             .push(import_record_index);
@@ -1658,8 +1682,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let pathname = str_.string(self.arena);
                 let path = fs::Path::init(pathname);
 
+                let was_aliased_require = state.was_aliased_require || self.may_require_own_path();
                 let handles_import_errors =
-                    self.fn_or_arrow_data_visit.try_body_count != 0 || state.was_aliased_require;
+                    self.fn_or_arrow_data_visit.try_body_count != 0 || was_aliased_require;
 
                 // For unwrapping CommonJS into ESM to fully work
                 // we must also unwrap requires into imports.
@@ -1754,7 +1779,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     .flags
                     .set(
                         bun_ast::ImportRecordFlags::WAS_ALIASED_REQUIRE,
-                        state.was_aliased_require,
+                        was_aliased_require,
                     );
                 self.import_records_for_current_part
                     .push(import_record_index);
@@ -2821,7 +2846,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.hoist_symbols(&mut module_scope, &mut BumpVec::new_in(self.arena));
         *self.current_scope = module_scope;
         let var_require = self.find_var_of_module(b"require");
-        let assigns_require = var_require.is_some() && self.reassignments.assigns_require();
+        let assigns_require = var_require.is_some()
+            && (self.reassignments.assigns_require()
+                || (self.reassignments.has_var_require_with_fallback
+                    && self.options.is_without_commonjs_wrapper));
         let [var_dirname, var_filename] = [b"__dirname".as_slice(), b"__filename"].map(|name| {
             (self.find_var_of_module(name)).filter(|_| !self.overwrites_parameter(name, stmts))
         });
@@ -2964,17 +2992,22 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let hash = Scope::get_member_hash(name);
         let mut scopes = outer.iter().rev().map(|(scope, members)| {
             let member = members.get_hashed(hash, name);
-            (*scope, member.map(|it| it.ref_.inner_index() as usize))
+            (*scope, member.map(|it| it.ref_))
         });
         let keeps_names = !self.will_use_renamer();
         for (scope, member) in scopes.by_ref() {
-            if let Some(existing) = member.and_then(|it| self.symbols.get_mut(it)) {
+            if let Some(ref_) = member
+                && let Some(existing) = self.symbols.get_mut(ref_.inner_index() as usize)
+            {
                 match existing.kind {
                     Kind::Unbound | Kind::Hoisted | Kind::CatchIdentifier | Kind::Arguments => {}
                     kind if kind.is_function() && scope.stops_hoisting() => {}
                     _ => {
-                        // If this were inlined, the engine would hoist a function in a `switch`
+                        // If this were inlined or removed, the engine would hoist the function
                         existing.use_count_estimate += u32::from(keeps_names);
+                        if !existing.kind.is_function() {
+                            self.names_that_stop_block_fn.insert(ref_, ());
+                        }
                         return false;
                     }
                 }
@@ -2985,10 +3018,42 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         match scopes.next() {
             Some((js_ast::scope::Kind::FunctionArgs, Some(member))) => {
-                self.symbols[member].kind != Kind::Hoisted
+                self.symbols[member.inner_index() as usize].kind != Kind::Hoisted
+            }
+            // Node.js wraps a CommonJS file in a function with these parameters.
+            // Without a renamer the function stays as it is, and the engine takes care of this.
+            None if !keeps_names
+                && matches!(
+                    name,
+                    b"exports" | b"require" | b"module" | b"__filename" | b"__dirname"
+                ) =>
+            {
+                self.options.module_type != options::ModuleType::Cjs
+                    && !matches!(self.source.path.name().ext, b".cjs" | b".cts")
             }
             _ => true,
         }
+    }
+
+    /// A top-level enum or namespace is printed as a `var`, which the engine would assign this function to.
+    pub(crate) fn would_block_level_fn_replace_enum(&self, name: Ref) -> bool {
+        use js_ast::symbol::Kind;
+        TYPESCRIPT
+            && !self.will_use_renamer()
+            && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
+            && self
+                .hoisted_ref_for_sloppy_mode_block_fn
+                .get(&name)
+                .is_none()
+            && (self
+                .module_scope()
+                .members
+                .get(self.load_name_from_ref(name)))
+            .is_some_and(|it| {
+                let symbol = &self.symbols[it.ref_.inner_index() as usize];
+                matches!(symbol.kind, Kind::TsEnum | Kind::TsNamespace)
+                    && self.names_that_stop_block_fn.contains_key(&it.ref_)
+            })
     }
 
     /// `outer`: the scopes around `scope`, the module's first.
@@ -4086,11 +4151,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         loop_type: &'static str,
         is_var: bool,
     ) {
-        match decls.len() {
-            0 => {}
-            1 => {
-                if let Some(value) = &decls[0].value {
-                    if is_var && matches!(decls[0].binding.data, js_ast::b::B::BIdentifier(_)) {
+        match decls {
+            [] => {}
+            [decl] => {
+                if let Some(value) = &decl.value {
+                    if is_var && matches!(decl.binding.data, js_ast::b::B::BIdentifier(_)) {
                         // This is a weird special case. Initializers are allowed in "var"
                         // statements with identifier bindings.
                         return;
@@ -4105,10 +4170,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     );
                 }
             }
-            _ => {
+            [first, ..] => {
                 self.log().add_error_fmt(
                     Some(self.source),
-                    decls[0].binding.loc,
+                    first.binding.loc,
                     format_args!("for-{} loops must have a single declaration", loop_type),
                 );
             }
@@ -5236,6 +5301,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             export.assign_count = export.assign_count.saturating_add(1);
         }
         if used_as.is_callee() {
+            self.passes_exports_as_this = true;
             self.symbols[ref_.inner_index() as usize].set_called_as_method(true);
             let call = self
                 .import_symbol_property_uses
@@ -5435,6 +5501,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // do it at compile time using expression substitution here.
                 let exports_ref = self.exports_ref;
                 self.record_usage(exports_ref);
+                self.exports_escape = true;
                 self.deoptimize_common_js_named_exports();
                 return Some(self.new_expr(
                     E::Identifier {
@@ -5558,7 +5625,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     /// `Symbol.iterator` or `Symbol["iterator"]`
-    fn is_symbol_instance(&self, expr: &Expr) -> bool {
+    pub(crate) fn is_symbol_instance(&self, expr: &Expr) -> bool {
         let is_symbol = |target| self.unbound_name(target) == Some(b"Symbol");
         match &expr.data {
             js_ast::ExprData::EDot(dot) => dot.can_be_removed_if_unused && is_symbol(&dot.target),
@@ -6612,11 +6679,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let target = 'target: {
             // "(() => { foo() })()" => "(() => foo())()"
-            if self.options.features.minify_syntax && stmts_inside_closure.len() == 1 {
-                if let js_ast::StmtData::SExpr(se) = &stmts_inside_closure[0].data {
+            if self.options.features.minify_syntax
+                && let [only] = stmts_inside_closure
+            {
+                if let js_ast::StmtData::SExpr(se) = &only.data {
                     let val = se.value;
-                    let l = stmts_inside_closure[0].loc;
-                    stmts_inside_closure[0] = self.s(S::Return { value: Some(val) }, l);
+                    let l = only.loc;
+                    *only = self.s(S::Return { value: Some(val) }, l);
                 }
             }
 
@@ -6744,8 +6813,8 @@ fn path_package_name<'a>(path: &fs::Path<'a>) -> Option<&'a [u8]> {
             if str.is_empty() {
                 break 'brk str;
             }
-            if str[0] == b'@' {
-                if let Some(first_slash) = strings::index_of_any(&str[1..], separators) {
+            if let [b'@', after_at @ ..] = str {
+                if let Some(first_slash) = strings::index_of_any(after_at, separators) {
                     let remainder = &str[1 + first_slash + 1..];
                     if let Some(last_slash) = strings::index_of_any(remainder, separators) {
                         break 'brk &str[0..first_slash + 1 + last_slash + 1];
@@ -6758,7 +6827,7 @@ fn path_package_name<'a>(path: &fs::Path<'a>) -> Option<&'a [u8]> {
             str
         }
     };
-    if pkgname.is_empty() || !pkgname[0].is_ascii_alphanumeric() {
+    if !pkgname.first().is_some_and(u8::is_ascii_alphanumeric) {
         return None;
     }
     Some(pkgname)
@@ -7005,9 +7074,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             };
         }
 
-        if stmts.len() == 1 && !statement_cares_about_scope(&stmts[0]) {
+        if let [only] = stmts
+            && !statement_cares_about_scope(only)
+        {
             // "let" and "const" must be put in a block when in a single-statement context
-            return stmts[0];
+            return *only;
         }
 
         self.s(
@@ -8278,6 +8349,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             require_ref,
 
             force_cjs_to_esm,
+            stores_on_own_namespace: exports_kind == js_ast::ExportsKind::Esm
+                && uses_exports_ref
+                && self.may_store_on_exports(),
+            reads_any_own_export: self.reads_any_own_export,
             commonjs_lifted_to_esm: force_cjs_to_esm && !self.has_es_module_syntax,
             uses_module_ref,
             uses_exports_ref,
@@ -8501,9 +8576,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
                     if opts.features.should_unwrap_require(pkg) {
                         if pkg == b"react" || pkg == b"react-dom" {
                             let version = opts.package_version;
-                            if version.len() > 2
-                                && (version[0] == b'0' || (version[0] == b'1' && version[1] < b'8'))
-                            {
+                            if matches!(version, [b'0', _, _, ..] | [b'1', 0..b'8', _, ..]) {
                                 break 'brk false;
                             }
                         }
@@ -8571,6 +8644,10 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             allow_private_identifiers: false,
             has_top_level_return: false,
             did_warn_about_commonjs_in_esm: false,
+            stores_on_exports_in_esm: false,
+            exports_escape: false,
+            passes_exports_as_this: false,
+            reads_any_own_export: false,
             has_commonjs_check_in_esm: false,
             latest_return_had_semicolon: false,
             has_import_meta: false,
@@ -8605,6 +8682,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             has_classic_runtime_warned: false,
             macro_call_count: 0,
             hoisted_ref_for_sloppy_mode_block_fn: Default::default(),
+            names_that_stop_block_fn: Default::default(),
             has_typescript_commonjs_syntax: false,
             has_with_scope: false,
             has_top_level_function_merged_with_var: false,
@@ -8629,6 +8707,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             commonjs_module_exports_assigned_deoptimized: false,
             module_exports_rewrite_count: 0,
             is_module_hidden: false,
+            is_module_initialized: false,
+            module_require_hidden_from: bun_ast::Loc::EMPTY,
             commonjs_named_exports_needs_conversion: u32::MAX,
             had_commonjs_named_exports_this_visit: false,
             part_has_inferred_pure_call: false,
@@ -8678,6 +8758,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             uninitialized_args: Vec::new(),
             is_control_flow_dead: false,
             is_in_dead_clause: false,
+            uses_specifier_defines: false,
+            is_choice_of_path: false,
             open_labels: Default::default(),
             may_be_commonjs_with_imports: false,
             in_deleted_export: false,

@@ -152,22 +152,35 @@ impl<'a> Owners<'a> {
     fn pass_on(&mut self, roles: &[Role]) {
         let known = (self.known.roles.iter()).filter(|it| roles.contains(it.1));
         let mut new: Vec<Def> = known.map(|it| *it.0).collect();
+        let first = self.roots.len();
         while !new.is_empty() {
             let callers = new.iter().flat_map(|&it| self.world.calls().callers(it));
             let mut callers: Vec<Def> = callers.map(|it| it.0).collect();
             callers.sort_unstable();
             callers.dedup();
+            let mut dirty = Vec::new();
             for (def, seeds) in parallel(&callers, |&it| (it, self.seeds(it))) {
-                let entry = self.entries.entry(def).or_default();
-                (entry.seeds, entry.range) = (seeds.unwrap_or_default(), RANGE);
-                entry.slots.clear();
+                self.entries.entry(def).or_default().seeds = seeds.unwrap_or_default();
+                self.widen(def, RANGE, &mut dirty);
             }
-            self.solve(callers.clone());
-            let found = parallel(&callers, |&it| self.infer(it, roles).unwrap_or_default());
-            let found = (found.into_iter().flatten()).filter(|&it| self.inferred.insert(it));
-            new = found.map(|it| it.0).collect();
+            self.solve(dirty);
+            let round = self.roots.len();
             self.roots.extend(callers);
+            new = self.infer_from(round, roles);
+            if new.is_empty() {
+                // This pass may have widened what an earlier root calls.
+                new = self.infer_from(first, roles);
+            }
         }
+    }
+
+    /// The roots from that one on that get a role they did not have.
+    fn infer_from(&mut self, first: usize, roles: &[Role]) -> Vec<Def> {
+        let found = parallel(&self.roots[first..], |&it| {
+            self.infer(it, roles).unwrap_or_default()
+        });
+        let found = (found.into_iter().flatten()).filter(|&it| self.inferred.insert(it));
+        found.map(|it| it.0).collect()
     }
 
     /// The bodies that someone wrote, and that call a function with a role.
@@ -247,10 +260,28 @@ impl<'a> Owners<'a> {
                 }
             }
             for (def, range) in further {
-                let entry = self.entries.entry(def).or_default();
-                (entry.range, entry.slots) = (range.max(entry.range), Vec::new());
-                dirty.push(def);
+                self.widen(def, range, &mut dirty);
             }
+        }
+    }
+
+    /// Starts the function over with that range. At the edge of the range it lost what it passed
+    /// on, and a summary only ever gains fates, so those above it start over too.
+    fn widen(&mut self, def: Def, range: u32, dirty: &mut Vec<Def>) {
+        let entry = self.entries.entry(def).or_default();
+        let was_at_edge = entry.range == 1 && range > 1;
+        entry.range = range.max(entry.range);
+        let (mut queue, mut seen) = (vec![def], FastSet::default());
+        while let Some(it) = queue.pop() {
+            let entry = self.entries.entry(it).or_default();
+            entry.slots.clear();
+            dirty.push(it);
+            queue.extend(
+                entry
+                    .users
+                    .iter()
+                    .filter(|&&it| was_at_edge && seen.insert(it)),
+            );
         }
     }
 

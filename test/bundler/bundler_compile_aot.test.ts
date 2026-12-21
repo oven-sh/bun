@@ -57,6 +57,68 @@ describe("bundler", () => {
     });
   }
 
+  for (const aot of [true, false]) {
+    const compile = aot ? { aot: true } : true;
+    const name = aot ? "aot" : "jit";
+    itBundled(`compile/${name}/ExportStarBesideStoreBehindCheckInFunction`, {
+      target: "bun",
+      compile,
+      files: {
+        "/entry.mjs": /* js */ `
+          import { foo } from "./both.mjs";
+          import * as namespace from "./both.mjs";
+          console.log(foo(), namespace.foo === foo, Object.keys(namespace).join());
+        `,
+        "/foo.mjs": `export function foo() { return "foo"; }`,
+        "/both.mjs": /* js */ `
+          import { foo } from "./foo.mjs";
+          export * from "./foo.mjs";
+          function isCommonJS() { return typeof exports === "object"; }
+          if (isCommonJS()) exports.foo = foo;
+        `,
+      },
+      run: { stdout: "foo true foo" },
+    });
+    itBundled(`compile/${name}/TwoExportStarsWhereOneFileOnlyStoresTheName`, {
+      target: "bun",
+      compile,
+      files: {
+        "/entry.mjs": /* js */ `
+          import { foo } from "./store-first.mjs";
+          import * as first from "./store-first.mjs";
+          import * as last from "./store-last.mjs";
+          console.log(foo, first.foo, last.foo);
+        `,
+        "/store-first.mjs": `export * from "./store.mjs"; export * from "./foo.mjs";`,
+        "/store-last.mjs": `export * from "./foo.mjs"; export * from "./store.mjs";`,
+        "/store.mjs": `export const other = 1; export function store() { exports.foo = 0; }`,
+        "/foo.mjs": `export const foo = 2;`,
+      },
+      run: { stdout: "2 2 2" },
+    });
+    itBundled(`compile/${name}/CatchTellsThatExportsIsNotDefined`, {
+      target: "bun",
+      compile,
+      files: {
+        "/entry.mjs": /* js */ `
+          import { kind as direct } from "./direct.mjs";
+          import { kind as called } from "./called.mjs";
+          console.log(direct, called);
+        `,
+        "/direct.mjs": /* js */ `
+          export let kind;
+          try { exports.a = 1; kind = "CommonJS"; } catch { kind = "ES module"; }
+        `,
+        "/called.mjs": /* js */ `
+          export let kind;
+          function store() { exports.a = 1; }
+          try { store(); kind = "CommonJS"; } catch { kind = "ES module"; }
+        `,
+      },
+      run: { stdout: "ES module ES module" },
+    });
+  }
+
   test.concurrent("compile/aot/BuildDoesNotDisturbTheCaller", async () => {
     using dir = tempDir("compile-aot-caller", {
       "app.ts": `console.log("from the executable");`,

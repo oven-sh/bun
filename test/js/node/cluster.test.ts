@@ -3041,12 +3041,9 @@ test.each(["http", "https"])("a %s server in a worker keeps the AsyncLocalStorag
         };
         await listen("port 0", 0);
         await listen("a foreign address", 0, "203.0.113.7");
-        // The system gives out higher numbers for port 0, so no other server gets this one once it's closed here.
-        let port = 10_000 + (process.pid % 20_000);
-        const isFree = server =>
-          new Promise(resolve => server.on("error", () => resolve(false)).listen(port, () => resolve(true)));
-        let first;
-        while (!(await isFree((first = net.createServer())))) port++;
+        const port = ${await reservedPort()};
+        const first = net.createServer();
+        await new Promise(resolve => first.listen(port, resolve));
         first.close();
         // listen() waits until the primary has closed the first server.
         await listen("the port of a closed server", port);

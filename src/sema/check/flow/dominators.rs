@@ -240,6 +240,16 @@ impl Checker<'_, '_> {
         Some(answers)
     }
 
+    /// How many nodes of `file` have an answer to whether they can be reached that later walks take.
+    pub fn count_kept_answers_about_reachability(&self, file: FileId) -> usize {
+        let nodes = (0..self.bound(file).flow.len() as u32).map(FlowId);
+        let kept = nodes.filter(|&flow| {
+            let answer = (self.p.flow_node_reachable).get(&self.task, &(file, flow));
+            answer.is_some()
+        });
+        kept.count()
+    }
+
     pub fn count_kept_walks(&self) -> usize {
         self.flow_memo.evolved_arrays.len()
     }

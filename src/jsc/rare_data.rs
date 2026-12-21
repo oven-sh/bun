@@ -191,9 +191,6 @@ pub struct RareData {
     /// owns the data, no sidecar `Mutex<()>`).
     pub(crate) listening_sockets_for_watch_mode: Mutex<Vec<Fd>>,
 
-    /// What the running children of `Bun.spawn()` got as stdio, each with the pid of its child.
-    fds_of_children: JsCell<Vec<(Fd, i32)>>,
-
     pub pipe_read_scratch: Box<bun_event_loop::PipeReadScratch>,
 
     /// `node:http2` outbound header block scratch; see [`Self::take_h2_header_scratch`].
@@ -251,7 +248,6 @@ impl RareData {
             http_client_tls_defaults: JsCell::new(None),
             tls_defaults_version: Cell::new(0),
             listening_sockets_for_watch_mode: Mutex::new(Vec::new()),
-            fds_of_children: JsCell::new(Vec::new()),
             pipe_read_scratch: Box::new(bun_event_loop::PipeReadScratch::new()),
             h2_header_scratch: Cell::new(None),
             compression_scratch: Cell::new(None),
@@ -814,26 +810,6 @@ impl RareData {
         if let Some(i) = sockets.iter().position(|s| *s == socket) {
             sockets.swap_remove(i);
         }
-    }
-
-    // ── descriptors that children have too ────────────────────────────────
-    pub fn add_fd_of_child(&self, fd: Fd, pid: i32) {
-        self.fds_of_children.with_mut(|fds| fds.push((fd, pid)));
-    }
-
-    pub fn is_fd_of_child(&self, fd: Fd) -> bool {
-        self.fds_of_children.get().iter().any(|it| it.0 == fd)
-    }
-
-    pub fn forget_fds_of_child(&self, pid: i32) {
-        self.fds_of_children
-            .with_mut(|fds| fds.retain(|it| it.1 != pid));
-    }
-
-    /// `fd` is open anew: what children have under that number is something else.
-    pub fn forget_reused_fd(&self, fd: Fd) {
-        self.fds_of_children
-            .with_mut(|fds| fds.retain(|it| it.0 != fd));
     }
 
     // ── socket groups: lazy init ──────────────────────────────────────────

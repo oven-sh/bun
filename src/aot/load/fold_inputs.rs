@@ -98,10 +98,15 @@ pub(crate) fn create_application_fold_inputs<'s>(
     replaced_by_bun_run.extend_from_slice(provided.user_defined);
     let mut dropped_calls = provided.dropped_calls.to_vec();
     dropped_calls.extend(HOT_RELOADING_CALLS.map(|name| path_below_hot(name, arena, atoms)));
+    let hot = DefinePath {
+        root: DefineRoot::ImportMeta,
+        members: arena.alloc_slice_copy(&[atoms.intern(b"hot")]),
+    };
     let options = FoldOptions {
         defines: after_constant_globals(&defines, held_in_every_run, arena),
         user_defined: arena.alloc_slice_copy(&replaced_by_bun_run),
         dropped_calls: arena.alloc_slice_copy(&dropped_calls),
+        objects_without_other_members: arena.alloc_slice_copy(&[hot]),
         is_read_left_out_where_unused: Some(is_read_left_out_where_unused),
         max_string_bytes: MAX_FOLDED_STRING_BYTES,
         max_pattern_bytes: MAX_FOLDED_PATTERN_BYTES,
@@ -997,6 +1002,15 @@ mod tests {
                     assert_eq!(count_import_sites(source.leak()), 0, "{name}");
                 }
             }
+            for source in [
+                "if (import.meta.hot.ours) import('./other');",
+                "if (import.meta.hot['ours']) import('./other');",
+                "import.meta.hot.ours && import('./other');",
+            ] {
+                assert_eq!(count_import_sites(source), 0, "{source}");
+            }
+            let source = "import.meta.hot.ours(import('./other'));";
+            assert_eq!(count_import_sites(source), 1);
             let source = "if (import.meta.hot.data) import('./other');";
             assert_eq!(count_import_sites(source), sites_below_data);
         }

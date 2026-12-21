@@ -163,6 +163,9 @@ const EXPRESSIONS: &[&str] = &[
     "import.meta.hot.unknown", "import.meta.hot[\"accept\"]", "import.meta.hot[\"data\"]", "import.meta.hot?.accept()", "import.meta.hot.accept?.()",
     "import.meta.hot.on(\"x\", unknown)", "import.meta.hot[\"dispose\"]", "import.meta.hot[\"on\"]", "import.meta[\"hot\"]", "import.meta[\"hot\"].data",
     "import.meta[\"hot\"][\"data\"]", "import.meta.hot?.[\"data\"]", "import.meta.hot?.[\"accept\"]", "import.meta.hot[`data`]", "import.meta.hot[\"da\" + \"ta\"]",
+    "import.meta.hot?.unknown", "import.meta.hot?.unknown?.()", "import.meta.hot.unknown?.()", "import.meta.hot[`unknown`]", "import.meta.hot[\"un\" + \"known\"]",
+    "typeof import.meta.hot.unknown", "!import.meta.hot.unknown", "import.meta.hot.unknown ?? 1", "import.meta.hot.unknown?.x", "import.meta.hot?.unknown.x",
+    "import.meta[\"hot\"].unknown", "import.meta.hot && import.meta.hot.unknown", "import.meta.hot.unknown ? unknown : 0",
 ];
 
 #[rustfmt::skip]
@@ -285,6 +288,9 @@ const STATEMENTS: &[&str] = &[
     "{ const module = 1; }", "{ function module() {} }", "{ class module {} }", "{ var module; module; }", "var module; { var module; module; }",
     "var module; { module; }", "{ var module = 1; }", "var module = 1; { var module = 2; }", "{ var require; }", "{ var __filename; }",
     "if (false) { var module; } { var module; }", "{ var module; } if (false) { var module; }", "class module {} ", "let module; { var other; }",
+    "import.meta.hot.unknown = module;", "import.meta.hot.unknown = 1, module;", "import.meta.hot.unknown++, module;",
+    "delete import.meta.hot.unknown, module;", "import.meta.hot[\"unknown\"] = module;", "[import.meta.hot.unknown] = [module];", "import.meta.hot.data = module;",
+    "delete import.meta.hot.unknown;", "if (delete import.meta.hot.unknown) {} else module.exports = 1;", "import.meta.hot.unknown?.(module);",
     "import.meta.hot[\"accept\"]();", "import.meta.hot[\"accept\"](() => module);", "import.meta.hot[\"dispose\"](module);", "import.meta[\"hot\"].accept(() => module);",
     "import.meta[\"hot\"][\"accept\"](() => module);", "import.meta.hot?.[\"accept\"](() => module);", "import.meta.hot[\"unknown\"], module;",
     "{ { var module; } var module; }", "{ var module; { var module; } }", "if (false) { var module; } { var module; module; }", "if (false) { var module; } module;",

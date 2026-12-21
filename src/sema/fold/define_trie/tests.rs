@@ -128,6 +128,35 @@ fn import_meta_root_has_members() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn other_members_of_listed_object_are_undefined() {
+    let session = Session::new();
+    let workspace = Workspace::new(&session);
+    let (a, b) = (workspace.global("a"), workspace.global("b"));
+    let defines = [
+        workspace.define(a, &["x"], 1.0),
+        workspace.define(b, &[], 2.0),
+    ];
+    let objects = [workspace.path(a, &[]), workspace.path(b, &[])];
+    let options = FoldOptions {
+        defines: slice_in(&defines, workspace.arena),
+        objects_without_other_members: slice_in(&objects, workspace.arena),
+        ..FoldOptions::default()
+    };
+    let inputs = FoldInputs::new(options, workspace.arena);
+    let root = inputs.root(a).unwrap();
+    let value_of = |name| inputs.value_of(inputs.child(root, name, PLAIN).unwrap());
+    assert_eq!(value_of(workspace.atom("x")), Some(number(1.0)));
+    let undefined = DefineValue::Constant(Constant::Undefined);
+    assert_eq!(value_of(workspace.atom("y")), Some(undefined));
+    let y = workspace.follow(&inputs, a, &[("y", PLAIN)]).unwrap();
+    assert!(inputs.is_user_defined(y));
+    assert_eq!(inputs.child(y, workspace.atom("z"), PLAIN), None);
+    assert_eq!(inputs.child(root, Atom::NONE, PLAIN), None);
+    assert_eq!(workspace.follow(&inputs, b, &[("y", PLAIN)]), None);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn index_link_hides_value_where_path_ends_with_it() {
     let session = Session::new();
     let workspace = Workspace::new(&session);

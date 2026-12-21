@@ -25,11 +25,15 @@ impl<'s> FoldInputs<'s> {
         for &path in options.dropped_calls {
             trie.ensure_path(path).ends_dropped_path = true;
         }
+        for &path in options.objects_without_other_members {
+            trie.ensure_other_member(path);
+        }
         let nodes: Vec<TrieNode<'s>> = trie
             .nodes
             .iter()
             .map(|node| TrieNode {
                 edges: slice_in(&node.edges, arena),
+                other_member: node.other_member,
                 value: node.value,
                 of_parser: node.of_parser,
                 is_user_defined: node.is_user_defined,
@@ -174,8 +178,11 @@ impl<'s> FoldInputs<'s> {
     }
 
     pub(super) fn child(&self, state: PathState, name: Atom, form: LinkForm) -> Option<PathState> {
-        let parent = state.node;
-        let node = parent.and_then(|parent| find_node(self.nodes[parent as usize].edges, name));
+        let node = state.node.and_then(|parent| {
+            let parent = &self.nodes[parent as usize];
+            let other_member = parent.other_member.filter(|_| name != Atom::NONE);
+            find_node(parent.edges, name).or(other_member)
+        });
         let has_optional_link = state.has_optional_link || form.is_in_optional_chain;
         let ends_with_index = form.is_index && !self.is_held_to_minified_syntax();
         let ends_dropped_path =
@@ -268,6 +275,7 @@ impl<'s> FoldInputs<'s> {
 #[derive(Default)]
 struct NodeBuilder<'s> {
     edges: Vec<(Atom, u32)>,
+    other_member: Option<u32>,
     value: Option<DefineValue<'s>>,
     of_parser: Option<DefineOfParser<'s>>,
     is_user_defined: bool,
@@ -303,6 +311,19 @@ impl<'s> TrieBuilder<'s> {
         let node = self.add_node();
         self.nodes[parent as usize].edges.push((name, node));
         node
+    }
+
+    fn ensure_other_member(&mut self, object: DefinePath<'_>) {
+        if self.ensure_path(object).value.is_some() {
+            return;
+        }
+        let member = self.add_node();
+        self.nodes[member as usize] = NodeBuilder {
+            value: Some(DefineValue::Constant(Constant::Undefined)),
+            is_user_defined: true,
+            ..NodeBuilder::default()
+        };
+        self.ensure_path(object).other_member = Some(member);
     }
 
     fn ensure_path(&mut self, path: DefinePath<'_>) -> &mut NodeBuilder<'s> {

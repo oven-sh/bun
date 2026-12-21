@@ -61,7 +61,7 @@ static bool call(JSGlobalObject* globalObject, JSValue timerObject, JSValue call
             args.append(argumentsValue);
         }
 
-        if (args.isEmpty() || !Bun__StaticTier__runTimer(JSValue::encode(callbackValue), JSValue::encode(args.at(0)), JSValue::encode(args.at(1)))) [[likely]]
+        if (args.isEmpty() || !Bun__StaticTier__runTimer(JSValue::encode(callbackValue), JSValue::encode(args.at(0)), JSValue::encode(ArgList(args).at(1)))) [[likely]]
             JSC::profiledCall(globalObject, ProfilingReason::API, callbackValue, callData, timerObject, args);
     }
 

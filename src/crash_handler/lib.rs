@@ -437,7 +437,7 @@ mod draft {
     use bun_base64::VLQ;
     use bun_collections::BoundedArray;
     #[cfg(unix)]
-    use bun_core::signal::{DefaultAction, sigaction, sigemptyset};
+    use bun_core::signal::{CurrentAction, DefaultAction, sigaction, sigemptyset};
     use bun_core::strings;
     use bun_core::{Environment, Global, Output, env_var, fmt as bun_fmt, pretty_fmt};
 
@@ -1760,7 +1760,18 @@ mod draft {
         if Environment::ENABLE_ASAN || !bun_core::CRASH_HANDLER_INSTALLED.load(Ordering::Relaxed) {
             return;
         }
-        update_posix_segfault_handler(Some(&mut repeated_crash_action()));
+        let action = repeated_crash_action();
+        for signal in bun_core::CRASH_HANDLER_SIGNALS {
+            // Where the engine has put a handler of its own, it stays: it passes crashes on to the one here.
+            let mut current = CurrentAction::default();
+            if sigaction(signal, None, Some(&mut current)) != 0
+                || current.handler() != action.sa_sigaction
+            {
+                continue;
+            }
+            // SAFETY: valid sigaction pointer; null oldact is permitted.
+            unsafe { libc::sigaction(signal, &raw const action, core::ptr::null_mut()) };
+        }
     }
 
     #[cfg(unix)]

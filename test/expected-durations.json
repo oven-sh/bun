@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-process-goes-on-after-a-build.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
   "aot/files-that-a-package-declares-free-of-side-effects-run-in-a-test-run.test.ts": {
     "default": 2300,
     "asan": 9200

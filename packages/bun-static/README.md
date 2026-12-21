@@ -161,7 +161,6 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 - If the engine has got both a `Request` or a `Response` and its `Headers`, later changes to those do not reach its copy of the owner.
 - A `MessagePort` has the methods of Node.js, such as `on`, even before `node:worker_threads` is loaded. One with a listener keeps the process alive even if nothing refers to the other port. A `BroadcastChannel` is only collected once it is closed.
 - There are no trace events and no domains for sockets. A `PerformanceObserver` of their entries starts the engine. A socket or a server cannot be sent to a child. The test runner's fake timers reach `setTimeout` and `setInterval`, but no clock.
-- A timer or a promise job of static code does not keep the `Bun.ModuleGraph` that it was made in. It runs in the one that the engine is in.
 - In a stack trace, the library's functions may have other names than Bun's native ones.
 - Code that the engine evaluates has its own `https.globalAgent`, and its `tls.setDefaultCACertificates` does not reach static code.
 - `beforeExit` comes twice if its listener starts the engine. Once the engine has one of its signals, the listeners of `AbortSignal.any` come before those of its source.

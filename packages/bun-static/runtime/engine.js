@@ -329,23 +329,52 @@ function bridge(roots, units, open) {
     // The last place is used over and over.
     const at = binding.lend();
     if (at === 1024 && lent[at] && hasChanged(lent[at])) overdue.set(lent[at].o, lent[at]);
-    return ((lent[at] = { o, kind }), o);
+    lent[at] = { o, kind, isLate: false };
+    if (binding.isJobOfPause() && !keptByJobs.has(id)) {
+      if (keptByJobs.size > keptLimit) findLateChanges();
+      keptByJobs.set(id, { kind, held: keptByJobs.size < 1024 && o });
+    }
+    return o;
+  }
+  /** What jobs have got in this pause, by id. A call of theirs ends the loan, but they may change it after that. Only the first ones are held. */
+  const keptByJobs = new Map();
+  let keptLimit = 1024;
+  /** Leaves them to the next `reclaim`, and forgets the copies that have gone. */
+  function findLateChanges() {
+    for (const [id, { kind }] of keptByJobs) {
+      const loan = { o: wrapperAt(id), kind, isLate: true };
+      try {
+        if (!times.has(loan.o)) keptByJobs.delete(id);
+        else if (!overdue.has(loan.o) && hasChanged(loan)) overdue.set(loan.o, loan);
+      } catch {
+        // The program has replaced "toString".
+      }
+    }
+    keptLimit = 2 * keptByJobs.size + 1024;
+  }
+  const beforeCollection = () => keptByJobs.size > 1024 && findLateChanges();
+  function resume() {
+    // With an empty loan, it calls `reclaim` first.
+    if (keptByJobs.size) (findLateChanges(), keptByJobs.clear(), (keptLimit = 1024), binding.lend());
+    return binding.resume();
   }
   function stateOf(o, kind) {
     if (kind === "date") return getTime.call(o);
     if (kind === "pattern") return o.lastIndex;
     return kind === "url" ? URL.prototype.toString.call(o) : URLSearchParams.prototype.toString.call(o);
   }
-  /** If the program has changed its date too, that may have been later. */
-  function update(date) {
-    if (request(Op.RENEW, date, "date", getTime.call(date), times.get(date))) times.set(date, getTime.call(date));
+  /** If the program has changed the original too, that may have been later. */
+  function update(o, kind = "date") {
+    const now = stateOf(o, kind);
+    if (request(Op.RENEW, o, kind, now, times.get(o))) times.set(o, now);
   }
   /** At the end of a request, static code gets what that has changed in the copies. */
   function reclaim(from, to) {
     for (let n = from; n < to; lent[n++] = undefined) if (lent[n] && hasChanged(lent[n])) renew(lent[n]);
     if (overdue.size) for (const [o, loan] of overdue) (overdue.delete(o), hasChanged(loan) && renew(loan));
   }
-  function renew({ o, kind }) {
+  function renew({ o, kind, isLate }) {
+    if (isLate) return update(o, kind);
     const now = stateOf(o, kind);
     (times.set(o, now), request(Op.RENEW, o, kind, now));
   }
@@ -462,6 +491,7 @@ function bridge(roots, units, open) {
   }
   /** Small heaps are collected together long before `relieve` would. By then, most of both would be garbage that the other one holds. */
   function pace(hasHeapGrown, sizeOfHeaps, haveSurvivorsGrown) {
+    beforeCollection();
     // The heap of the engine may be held by a few light cycles.
     if (haveSurvivorsGrown && open && !hasRealms && sweepsLittle()) {
       (collectBoth(true), (isFullNext = isSweepNext = false));
@@ -1153,6 +1183,9 @@ function bridge(roots, units, open) {
       options[lines[at]] = lines[at + 1][0] === '"' ? lines[at + 1].slice(1) : JSON.parse(lines[at + 1]);
     return [locale, options];
   }
+  const [firstZones, variables] = [new Map(), process.env];
+  /** The default formatters serve one zone. With a list of locales, one is made for the current zone. */
+  const isInLaterZone = name => firstZones.getOrInsert(name, variables.TZ) !== variables.TZ;
   const QUESTIONS = {
     "this use of Intl": (setup, kind, name, x) => (kind === "Date" ? new Date(x) : x)[name](...fromSetup(setup)),
     "arithmetic on a BigInt": (op, a, b) => OPERATORS[op](a, b).toString(16),
@@ -1162,7 +1195,8 @@ function bridge(roots, units, open) {
     "joining buffers": (at, x) =>
       (at < 0 ? Buffer.concat([Buffer.alloc(0)], x) : Buffer.concat([...Array(at).fill(Buffer.alloc(0)), x])).length,
     "making a date": (how, ...args) => (how === "new" ? +new Date(...args) : Date[how](...args)),
-    "this method of a date": (time, name, ...args) => new Date(time)[name](...args),
+    "this method of a date": (time, name, ...args) =>
+      name.startsWith("toLocale") && isInLaterZone(name) ? new Date(time)[name]([]) : new Date(time)[name](...args),
     "converting to a BigInt": x => BigInt(x).toString(16),
     "this method of a primitive": (x, name, ...args) => x[name](...args),
     "a format string in console.log": (fd, ...items) => callOriginal(console, fd === 1 ? "log" : "error", items),
@@ -1429,8 +1463,21 @@ function bridge(roots, units, open) {
       Proxy,
     ];
     const kept = new Set([...language, ...language.map(C => C.prototype), Iterator.prototype]);
-    const { env } = process;
-    let evaluate, storage;
+    const { env, getBuiltinModule } = process;
+    let evaluate;
+    /** In a chain of frames of node:async_hooks, the "storage" whose value is the static context. */
+    const STORAGE = {};
+    function ownFrameIn(frame) {
+      while (frame && frame.storage !== STORAGE) frame = frame.prev;
+      return frame;
+    }
+    /** As "enterWith" would make it from the other one. */
+    function frameFor(context, other) {
+      const frame = { __proto__: null, storage: STORAGE, value: context, prev: other, masked: other?.masked };
+      for (let last = frame, own; (own = ownFrameIn(last.prev)); last.prev = own.prev)
+        for (; last.prev !== own; last = last.prev) last.prev = { __proto__: null, ...last.prev };
+      return frame;
+    }
     Object.assign(OPERATIONS, open.operations, {
       construct(target, F, ...args) {
         const made =
@@ -1491,7 +1538,7 @@ function bridge(roots, units, open) {
             },
           });
       },
-      collect: () => void ((fullLimit = 0), relieve(false)),
+      collect: () => void (beforeCollection(), (fullLimit = 0), relieve(false)),
       weaken: o => WeakRef.prototype.deref.bind(new WeakRef(o)),
       makeError: binding.makeError,
       native: nativeAt,
@@ -1506,7 +1553,7 @@ function bridge(roots, units, open) {
       /** A call of the wrapper itself is slower, and has a frame that would show in the stacks of errors. */
       joinLoop: (f, polls) =>
         binding.joinLoop(
-          (turn, detail) => void (turn < 0 ? binding.resume() : request(Op.CALL, f, undefined, turn, detail)),
+          (turn, detail) => void (turn < 0 ? resume() : request(Op.CALL, f, undefined, turn, detail)),
           runTimer,
           polls,
         ),
@@ -1526,23 +1573,18 @@ function bridge(roots, units, open) {
             (o, key) => (key.includes(":") ? moduleAt(key) : (firstValues.get(o)?.get(key) ?? o[key])),
             globalThis,
           ),
-      /** As node:async_hooks makes one. Contexts are only kept once a storage has been used. */
-      frame(value) {
-        if (!storage) (storage = new (process.getBuiltinModule("async_hooks").AsyncLocalStorage)()).run(1, () => {});
-        return { __proto__: null, storage, value };
-      },
       isInGraph: () => !!Bun.ModuleGraph.current,
-      /** What takes the place of that frame, to stay inside the Bun.ModuleGraph of the outer one. */
-      frameInGraph(outer, frame) {
-        for (; outer && outer.storage !== globalThis; outer = outer.prev) {
-          if (!(outer.storage instanceof Bun.ModuleGraph)) continue;
-          const prev = { __proto__: null, ...outer, prev: undefined };
-          return frame ? { __proto__: null, ...frame, prev } : prev;
-        }
+      trackContexts: binding.trackContexts,
+      /** Makes each "run" in progress look at the frames again, as any "disable" does. */
+      countMask() {
+        const storage = new (getBuiltinModule("async_hooks").AsyncLocalStorage)();
+        storage.constructor.snapshot()(() => (storage.enterWith(), storage.disable()));
       },
-      lenderOf(frame) {
-        while (frame && frame.storage !== storage) frame = frame.prev;
-        return frame?.value;
+      frame: frameFor,
+      lenderOf: frame => ownFrameIn(frame)?.value,
+      setLender(frame, context) {
+        if (frame.storage === STORAGE) frame.value = context;
+        else frame.prev = frameFor(context, frame.prev);
       },
       module(name) {
         const module = process.getBuiltinModule(name);

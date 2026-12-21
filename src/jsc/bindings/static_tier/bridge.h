@@ -41,6 +41,8 @@ struct Bridge {
   WTF::Vector<char16_t, 32> first_zone;
   // The ids of the buffers that those have sent. Once the engine runs the program's own code, that may detach one.
   WTF::Vector<i32> loans;
+  // The keys of those that jobs have got in this pause. See "keptByJobs" in engine.js.
+  WTF::HashSet<u64> kept_by_jobs;
   B runs_code { false }, keeps_wrappers { false };
   // Decoding a message can lead to another, which starts behind it.
   WTF::Vector<Item> outgoing, incoming;
@@ -314,6 +316,11 @@ static B dyn_transfer(P to, P bytes, u64 epoch) {
   return true;
 }
 
+INLINE B is_job_of_pause(void) { return !BRIDGE.depth && Natives::Guest::isPaused(); }
+OUTLINE void note_kept_buffer(i32 id) {
+  if (BRIDGE.kept_by_jobs.size() > 2 * BRIDGE.wrappers.size()) BRIDGE.kept_by_jobs.removeIf([](u64 key) { return !BRIDGE.wrappers.contains(key); });
+  BRIDGE.kept_by_jobs.add(table_key(id));
+}
 // Static code gets what has changed in the copies since those marks.
 OUTLINE void reclaim(u64 lent, u64 loans) {
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
@@ -435,6 +442,7 @@ struct Message {
       P bytes = pointer();
       if (!o) o = share_bytes(bytes, word == Word::Shared), weight += LEN(bytes);
       if (UNLIKELY(BRIDGE.runs_code) && BRIDGE.loans.size() < 1 << 16) BRIDGE.loans.append(id);
+      if (UNLIKELY(BRIDGE.runs_code) && is_job_of_pause()) note_kept_buffer(id);
     } else if (word > Word::Buffer) {
       if (!realm->vm().isSafeToRecurseSoft()) return JSC::throwStackOverflowError(realm, scope), JSValue();
       JSC::MarkedArgumentBuffer args;
@@ -755,10 +763,18 @@ BINDING(connect) {
 // Serves the request that the engine was started for, and returns when the program's top level has ended.
 BINDING(run) {
   JSValue reply = await_reply(serve);
+  // What the top level has left on the stack would show through the frames that serve each turn.
+  careful_switches |= 1;
   return Natives::Guest::isCalledByLoop = false, reply;
 }
 // Goes on with a turn that has paused, and tells it whether the engine is idle.
-BINDING(resume) { return start_message(), put(RETURN_OP), put_value(JSC::jsBoolean(Natives::Guest::isIdle())), await_reply([] { return programStack; }); }
+BINDING(resume) {
+  if (UNLIKELY(!BRIDGE.kept_by_jobs.isEmpty())) for (u64 key : std::exchange(BRIDGE.kept_by_jobs, {})) BRIDGE.loans.append(key - 1);
+  if (UNLIKELY(BRIDGE.lent | BRIDGE.loans.size())) reclaim(0, 0);
+  return start_message(), put(RETURN_OP), put_value(JSC::jsBoolean(Natives::Guest::isIdle())), await_reply([] { return programStack; });
+}
+BINDING(trackContexts) { return beginTrackingAsyncContexts(realm), JSC::jsUndefined(); }
+BINDING(isJobOfPause) { return JSC::jsBoolean(is_job_of_pause()); }
 INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto value_at) {
   auto scope = DECLARE_THROW_SCOPE(realm->vm());
   // An overflow between a request and its reply would leave the program waiting in the wrong call.
@@ -959,7 +975,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   JSObject* binding = JSC::constructEmptyObject(realm);
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
-  X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(ageTickQueue) X(loosen) X(dropTargets) X(wasmMemory)
+  X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(wasmMemory)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
 #undef X
   return binding;
@@ -1065,6 +1081,14 @@ static B refuses_arguments(u64 count) { return program.parts && lacks_room_for(c
 static i64 host_context(void) {
   JSObject* context = !is_connected() ? nullptr : BRIDGE.realm->m_asyncContextData->getInternalField(0).getObject();
   return context ? host_id(context) : 0;
+}
+// How many storages are disabled in that frame, or -1 if another one is in place.
+static i64 host_masks(u64 id) {
+  auto& vm = BRIDGE.realm->vm();
+  JSObject* context = BRIDGE.realm->m_asyncContextData->getInternalField(0).getObject();
+  if (!context || context != BRIDGE.hosts[id].get()) return -1;
+  JSValue masked = context->getDirect(vm, WebCore::builtinNames(vm).maskedPublicName());
+  return masked && JSC::isJSArray(masked) ? JSC::asArray(masked)->length() : 0;
 }
 static void host_enter(u64 id) { if (is_connected()) BRIDGE.realm->m_asyncContextData->putInternalField(BRIDGE.realm->vm(), 0, BRIDGE.hosts[id].get() ?: JSC::jsUndefined()); }
 

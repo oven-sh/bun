@@ -504,6 +504,10 @@ void finishJobs()
 
 bool isCalledByLoop;
 static unsigned pauses;
+static bool resumesLater;
+
+// The jobs behind the entry begin before finishTurn does.
+bool isPaused() { return resumesLater || pauses; }
 
 static JSC::EncodedJSValue encode(double n) { return JSC::JSValue::encode(JSC::jsNumber(n)); }
 
@@ -520,6 +524,7 @@ static void call(JSC::EncodedJSValue f, JSC::EncodedJSValue a, JSC::EncodedJSVal
 static void finishTurn(JSC::JSValue context)
 {
     for (;;) {
+        SetForScope scope(resumesLater, isPaused());
         if (std::exchange(isAmongJobs, false))
             finishJobs();
         if (!pauses)

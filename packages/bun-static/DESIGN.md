@@ -1049,7 +1049,7 @@ A module that the program does not name is left to the engine, and so is a file 
   So an open socket or a child goes on as it was, and later ones are static too.
 - **The library has a profile of its own,** for programs that have none (`--without training`). `src/train.ts` records the programs of `bench/training`, and saves what is about the library as `runtime/system.profile`. That serves both architectures.
   Like any saved profile it only has guesses, so an edit of the library cannot make it wrong. A function that it does not know is compiled as without it. `training.test.ts` fails once it lacks a fifth of what a new one would have.
-- **The asynchronous context is a static value.** The engine gets a frame that stands for it, and a callback from the engine finds it by that frame. What such a callback enters holds for the static caller too.
+- **There is one asynchronous context, and it goes along with each message.** Each side has its own chain of stores, in which one link points to the chain of the other. The side that runs changes only its own, and the next message finds or makes the counterpart (`giveContext`, `takeContext`). Nothing is restored after a call. The engine's tasks that stand for those of the program run without a context.
 - **An asynchronous call on a local file runs at once, and answers in a later turn.** That is several times cheaper than a thread, but a slow disk blocks the loop.
   `fsync`, large or recursive work, pipes, devices and other kinds of mounts go to a thread. If the machine has such a mount, each path is first followed through the kernel's cache of names, and from there only within one local mount.
 - **`fetch` is a second HTTP/1.1 client** (`exchange.js`), on the main thread.

@@ -137,7 +137,7 @@ function changeMirrored(o, key, d) {
   return true;
 }
 
-// Asynchronous context. The engine has a frame for each one in which it was called, and static code finds that again when it is called back.
+// Asynchronous context. It goes along with each message, as a frame of the engine's that stands for it.
 
 function inCurrentContext(job) {
   const context = $c_dyn_context();
@@ -159,13 +159,132 @@ const enterContext = context => $c_dyn_enter(context);
 function noteContext(promise) {
   if (promise.$$first) $c_dyn_pass_context(promise);
 }
-/** The context that the innermost call has given the engine a frame for. */
-let lentContext;
-let [waitingCalls, contextEntries] = [0, 0];
-function lend(context) {
-  if (context && !context.$$lent) (context.$$lent = engine("frame", context)).$$lender = context;
+/** The two that stood for each other at the latest message. Only the side that runs changes its own. */
+let sharedContext, sharedFrame;
+/** The requests that find the one for the other carry neither. */
+let isPairing = false;
+/** Bun only keeps the contexts of jobs apart once there is a storage. */
+let tracksContexts = false;
+/** Before a message that may make the engine run code. */
+function giveContext() {
+  "use reserve";
+  if ($c_dyn_context() !== sharedContext) changeFrame($c_dyn_context());
 }
-const frameOfContext = context => (lend(context), context.$$lent);
+function changeFrame(context) {
+  "use reserve";
+  "use shared";
+  if (isPairing) return;
+  if (context && !context.$$lent) (changeFrame(undefined), pairWith(makeFrame, context));
+  ((sharedContext = context), (sharedFrame = context?.$$lent));
+  $c_host_enter(sharedFrame ? sharedFrame.$$id | 0 : 0);
+  if (sharedFrame) sharedFrame.$$masks ??= $c_host_masks(sharedFrame.$$id | 0);
+}
+/** After a message of the engine's. */
+function takeContext() {
+  "use reserve";
+  if (sharedFrame ? $c_host_masks(sharedFrame.$$id | 0) !== sharedFrame.$$masks : $c_host_context()) changeContext();
+}
+function changeContext() {
+  "use reserve";
+  "use shared";
+  const frame = frameOfEngine();
+  if (isPairing) return;
+  ((sharedContext = null), (sharedFrame = frame));
+  if (frame && frame.$$masks !== $c_host_masks(frame.$$id | 0))
+    pairWith(frame.$$lender ? noteMask : makeContext, frame);
+  $c_dyn_enter((sharedContext = frame?.$$lender));
+}
+/** This only fails if a stack is full. The error then takes the place of the message. */
+function pairWith(make, given) {
+  "use reserve";
+  "use rare";
+  const reply = replyName;
+  if (!$c_begin_setup()) throw newStackOverflow();
+  try {
+    ((isPairing = true), (replyName = "return"), make(given), (replyName = reply));
+  } finally {
+    ((isPairing = false), $c_end_setup());
+  }
+}
+/** In a context, the "storage" whose value is a frame that the engine's code has made. */
+const ENGINE_STORAGE = {};
+function engineFrameIn(context) {
+  while (context && context.storage !== ENGINE_STORAGE) context = context.prev;
+  return context?.value;
+}
+let hasMadeFrames = false;
+/** It has the engine's stores of the context that this one was made from. */
+function makeFrame(context) {
+  hasMadeFrames = true;
+  let below = context;
+  while (below && !below.$$lent && below.storage !== ENGINE_STORAGE) below = below.prev;
+  (context.$$lent = engine("frame", context, below && (below.$$lent ?? below.value))).$$lender = context;
+}
+/** As "enterWith" would make it from the other one. With both frames, each context would keep all before it. */
+function contextFor(frame, other) {
+  const context = { __proto__: null, storage: ENGINE_STORAGE, value: frame, prev: other, masked: other?.masked };
+  if (!engineFrameIn(other)) return context;
+  let last = context;
+  for (; last.prev.storage !== ENGINE_STORAGE; last = last.prev) {
+    const { storage, value, prev, masked } = last.prev;
+    last.prev = { __proto__: null, storage, value, prev, masked };
+  }
+  return ((last.prev = last.prev.prev), context);
+}
+/** It has the static stores of the frame that this one was made from. */
+function makeContext(frame) {
+  const lender = hasMadeFrames ? engine("lenderOf", frame) : undefined;
+  const context = contextFor(frame, lender);
+  if (engineFrameIn(lender)) engine("setLender", frame, context);
+  (((context.$$lent = frame).$$lender = context), (frame.$$masks = $c_host_masks(frame.$$id | 0)));
+}
+/** A context that only its frame has can be made again. The two would keep each other until a collection of cycles. */
+function forgetContexts() {
+  "use reserve";
+  let count = 0;
+  for (let id = 0; id < handles.length; id++) {
+    const frame = $at(handles, id);
+    if (frame?.$$lender && $c_has_one_owner(frame.$$lender)) ((frame.$$lender = frame.$$masks = undefined), count++);
+  }
+  // A few frames can wait for the next time.
+  if (4 * count > handleCount) $c_settle();
+}
+// "disable" changes a context or a frame in place, and that outlasts a "run" of the other side.
+function noteMask(frame) {
+  const context = frame.$$lender;
+  if (context.storage === ENGINE_STORAGE) context.value = frame;
+  else context.prev = contextFor(frame, context.prev);
+  (SYSTEM_HOOKS.disabled?.(), (frame.$$masks = $c_host_masks(frame.$$id | 0)));
+}
+function tellOfMask() {
+  if (engineFrameIn($c_dyn_context())) pairWith(countMask, $c_dyn_context());
+}
+function countMask(context) {
+  if (context.$$lent) ((hasMadeFrames = true), engine("setLender", context.$$lent, context));
+  engine("countMask");
+}
+/** The engine's task that stands for those of the program has the frame of whichever one has asked for it. */
+function serveOwnTask(request, values) {
+  const outer = frameOfEngine();
+  try {
+    return (leaveContexts(undefined), serve(request, values));
+  } finally {
+    leaveContexts(outer);
+  }
+}
+function leaveContexts(frame) {
+  "use reserve";
+  $c_dyn_enter((sharedContext = sharedFrame = undefined));
+  $c_host_enter(frame ? frame.$$id | 0 : 0);
+}
+function inRejectionContext(promise, tell) {
+  const outer = $c_dyn_context();
+  try {
+    ($c_dyn_enter(takeRejectionContext(promise)), tell());
+  } finally {
+    $c_dyn_enter(outer);
+  }
+}
 function beginSetup() {
   if (!$c_begin_setup()) throw newStackOverflow();
 }
@@ -174,11 +293,12 @@ let making = 0;
 const fieldsOfDescriptor = d => (making && (hasAddedNames || isPolluted()) ? { __proto__: null, ...d } : d);
 function giveLead() {
   "use rare";
+  const context = $c_dyn_context();
   beginSetup();
   try {
-    (handOver(), replayChanges(), $c_dyn_show_tables(exposed, exposedIds));
+    ($c_dyn_enter(undefined), handOver(), replayChanges(), $c_dyn_show_tables(exposed, exposedIds));
   } finally {
-    $c_end_setup();
+    ($c_end_setup(), $c_dyn_enter(context));
   }
 }
 function awaitInContext(operation, values) {
@@ -190,45 +310,16 @@ function awaitInContext(operation, values) {
   if (tracesCallers && !operation.endsWith("Timer")) printCallers();
   const posted = __mentions.messages ? requestWithCopy(operation, values) : values;
   if (posted !== values) return posted;
-  const [outer, context] = [frameOfEngine(), $c_dyn_context()];
-  const isCall = operation === "call" || operation === "construct" || operation === "startWorker";
-  const lends = isCall && outer?.$$lender !== context;
-  if (lends) lend(context);
-  const inGraph = __mentions.moduleGraphs && lends && outer && engine("frameInGraph", outer, context?.$$lent);
-  if (inGraph) inGraph.$$lender = context;
   for (let i = 0; i < values.length; i++) $put(values, i, sendable($at(values, i)));
-  $c_host_text(operation);
+  (giveContext(), $c_host_text(operation));
   for (const value of values) send(value);
-  if (!isCall) return awaitEngine();
-  const [lentBefore, entriesBefore] = [lentContext, contextEntries];
-  try {
-    return (waitingCalls++, lends && ((lentContext = context), enterFrame(inGraph || context?.$$lent)), awaitEngine());
-  } finally {
-    const hasEntered = (waitingCalls--, contextEntries !== entriesBefore);
-    if (hasEntered) $c_dyn_enter(frameOfEngine() && (frameOfEngine().$$lender ?? context));
-    if (lends || hasEntered) ((lentContext = lentBefore), enterFrame(outer));
-  }
+  return awaitEngine();
 }
 function callInEngine(f, self, args) {
   return awaitInContext("call", listOnly($any([f, self, ...args])));
 }
 function engine(operation, ...values) {
   return awaitInContext(textOnly(operation), listOnly($any(values)));
-}
-function callForEngine(f, self, values) {
-  const [outer, frame] = [$c_dyn_context(), frameOfEngine()];
-  // Entering or leaving a Bun.ModuleGraph covers or copies the frame that was lent.
-  if (__mentions.moduleGraphs && frame && !frame.$$lender) frame.$$lender = engine("lenderOf", frame);
-  const context = frame?.$$lender ?? (frame || outer !== lentContext ? outer : undefined);
-  try {
-    $c_dyn_enter(context);
-    return values.length === 3 ? $call(f, self, values[2]) : $call(f, self, ...argumentsAmong(values));
-  } finally {
-    // The caller goes on in what "enterWith" has entered.
-    const entered = $c_dyn_context();
-    $c_dyn_enter(outer);
-    if (waitingCalls && entered !== context) (contextEntries++, lend(entered), enterFrame(entered?.$$lent));
-  }
 }
 let tracesCallers;
 function printCallers() {
@@ -424,9 +515,8 @@ function newTimer(run, delay, repeats) {
   timer.$$timerState = repeats ? TimerIs.HELD | TimerIs.REPEATING : TimerIs.HELD;
   timer.$$due = 0;
   timer.$$place = -1;
-  // Only a timer of the engine's keeps a frame that the engine's code has made.
-  const frame = engineLeads && frameOfEngine();
-  if (frame && frame !== frame.$$lender?.$$lent) markTimer(timer, TimerIs.SENT, true);
+  // The frame may be that of a Bun.ModuleGraph, which only stops the engine's timers.
+  if (engineLeads && engineFrameIn(timer.$$timerContext)) markTimer(timer, TimerIs.SENT, true);
   return timer.$$start();
 }
 const startInOwnContext = timer => void timer.$$start();
@@ -502,22 +592,17 @@ function finishAlone() {
 const noteIdle = isIdle => void (isAlone = isIdle && !announcedJobs && !announcedTicks);
 function finishEngineTurn(isAmongJobs = finishAlone()) {
   "use shared";
-  if (ticks.length || jobs.length || (!isAlone && (!rejections.length || $c_host_microtasks())))
+  if (ticks.length || jobs.length || (!isAlone && (!rejections.length || $c_host_microtasks()))) {
+    const context = $c_dyn_context();
+    $c_dyn_enter(undefined);
     noteIdle(!!(isInLoop && $c_host_may_pause() ? pauseTurn(isAmongJobs) : engine("finishTurn", isAmongJobs)));
+    $c_dyn_enter(context);
+  }
 }
 /** Returns to the engine's loop for the ticks and the jobs, so that they have no request below them. */
 function pauseTurn(isAmongJobs) {
-  const frame = frameOfEngine();
   guestNews |= Guest.PAUSES | (isAmongJobs ? Guest.IS_AMONG_JOBS : 0);
-  const isIdle = leaveToEngine();
-  // What the engine's "enterWith" has entered lasts until the outermost function returns.
-  if (frame !== frameOfEngine() && hasCaller()) enterFrame(frame);
-  return isIdle;
-}
-function hasCaller() {
-  "use rare";
-  const o = $create(null);
-  return (noteFrames(o, 1), callSitesOf(o).length > 0);
+  return leaveToEngine();
 }
 /** What has arrived comes before a timeout. A child takes a few steps from its exit to its "close". */
 function catchUp(isForEngine) {
@@ -701,11 +786,13 @@ function serveTick(isLast) {
   return (noteIdle(true), finishAlone());
 }
 function takeTurn(turn, detail) {
-  const reason = turn & ~Turn.IS_IDLE;
+  const [reason, outer] = [turn & ~Turn.IS_IDLE, $c_dyn_context()];
+  $c_dyn_enter(undefined);
   (noteIdle(turn !== reason), (isUndisturbed = isAlone));
   if (reason === Turn.EVENTS) pollForEngine();
   else if (reason === Turn.TIMEOUTS) fireForEngine(detail);
   else runImmediatesForEngine(reason === Turn.IMMEDIATES, detail > 0);
+  $c_dyn_enter(outer);
 }
 function joinEngine() {
   engine("joinLoop", (turn, detail) => takeTurn(numberOnly(turn) | 0, numberOnly(detail)), !!SYSTEM_HOOKS.poll);
@@ -715,6 +802,8 @@ let lostTime = 0;
 function afterHandOver(began) {
   beforeQuestion();
   for (let n = tasks.length; n > 0; n -= 3) addStandIn();
+  if (tracksContexts) engine("trackContexts");
+  // The next request announces the immediates.
   joinEngine();
   if (!keepsImmediates()) dueImmediates = 0;
   else if (runsImmediates) ($push(runsOfImmediates, 0), (guestNews |= Guest.IS_AMONG_IMMEDIATES));
@@ -843,7 +932,9 @@ const SYSTEM = {
   crossesAs: (o, make) => makeSlot(o, make),
   /** That result, if there is one yet. */
   crossed: o => o.$$real,
-  isInGraph: () => __mentions.moduleGraphs && engineLeads && engine("isInGraph"),
+  tellOfMask,
+  trackContexts: () => void (tracksContexts ||= (engineLeads && engine("trackContexts"), true)),
+  isInGraph: () => __mentions.moduleGraphs && !!engineFrameIn($c_dyn_context()) && engine("isInGraph"),
   pollWith: poll => void ((SYSTEM_HOOKS.poll = poll), engineLeads && joinEngine()),
   /** Calls a function of one of the engine's modules, if and as soon as the engine starts. */
   callLater: (module, name, value) => tellEngine("callMember", module, name, value),

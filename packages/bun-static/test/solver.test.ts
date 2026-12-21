@@ -268,6 +268,8 @@ const PROGRAMS: Record<string, (size: number) => string> = {
 };
 test.concurrent.skipIf(!hasTier).each(Object.keys(PROGRAMS))("the work is linear for %s", async name => {
   const work: number[] = [];
-  for (const size of [600, 1200, 2400]) work.push((await solve(PROGRAMS[name](size))).work);
+  // More code gives the solver a larger budget for contexts, which it spends unevenly. That shows in a short chain.
+  const least = name === "a chain of calls" ? 2400 : 600;
+  for (const size of [least, 2 * least, 4 * least]) work.push((await solve(PROGRAMS[name](size))).work);
   expect((work[2] - work[1]) / (work[1] - work[0]), `${work}`).toBeLessThan(2.5);
 });

@@ -52,3 +52,10 @@ test.concurrent.skipIf(!hasTier)("a time limit stops a comparison of plain data"
   expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
   expect(await run([await buildInParts(source, cwd, "--check")], cwd)).toEqual(expected);
 });
+
+test.concurrent.skipIf(!hasTier)("the texts of a date follow each change of the time zone", async () => {
+  using directory = tempDir("bun-static-zones", {});
+  const cwd = `${directory}`;
+  const program = await buildInParts(join(import.meta.dir, "surroundings/zones.js"), cwd, "--check");
+  expect(await run([program], cwd, { TZ: "UTC" })).toEqual({ stdout: "true\n".repeat(5), stderr: "", exitCode: 0 });
+});

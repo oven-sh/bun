@@ -27,7 +27,7 @@ function getInEngine(handle, key) {
   if (readsAtOnce(handle, key)) return takeRead();
   const word = readWord(handle, key);
   if (word !== undefined) return word;
-  ($c_host_text("get"), $c_host_number(Tag.HOST), $c_host_number(handle.$$id));
+  (giveContext(), $c_host_text("get"), $c_host_number(Tag.HOST), $c_host_number(handle.$$id));
   typeof key === "string" ? ($c_host_number(Tag.STRING), $c_host_text(key)) : send(key);
   return awaitEngine();
 }
@@ -253,6 +253,8 @@ function renew(o, kind, state) {
     for (const [name, value] of new o.constructor(state)) o.append(name, value);
   }
 }
+const stateOfOriginal = (o, kind) =>
+  kind === "date" ? o.$$time : kind === "query" ? o.toString() : o[kind === "url" ? "href" : "lastIndex"];
 const keysToSend = o =>
   isOrdinaryData(o) && !isBuiltin(o) && (!$is(o, "list") ? ownKeys(o) : $isRegular(o) && $c_dyn_added_keys(o));
 const flagsToSend = (o, key) => $c_dyn_flags(o, key);
@@ -374,7 +376,7 @@ function serveObject(request, o, values) {
       if (!$is(o, "host")) return void o.$$onSettled?.(!!name, value);
       return settleNow($shift(listOnly(o.$$followers)), !!name, value);
     case Op.RENEW:
-      return (values.length < 4 || sameValueZero(o.$$time, values[3])) && (renew(o, name, value), true);
+      return (values.length < 4 || sameValueZero(stateOfOriginal(o, name), values[3])) && (renew(o, name, value), true);
     case Op.ANCHOR:
       return void (o.$$anchor = name);
     case Op.LEND:
@@ -436,12 +438,15 @@ function replyAboutKey(request, count) {
   (sweepTables(), $c_host_end_message());
   if (hasNewArrivals()) (loadArrivals(), (value = ourVersionOf(value)), (last = ourVersionOf(last)));
   let result;
+  let hasContext = false;
   try {
+    (takeContext(), (hasContext = true));
     result = sendable(serveKey(request, count, o, name, value, last));
-    $c_host_text(replyName);
+    (giveContext(), $c_host_text(replyName));
     replyName = "return";
   } catch (error) {
     result = sendableOrAsItIs(error);
+    if (hasContext) giveContextWithError();
     $c_host_text("throw");
   }
   send(result);
@@ -745,16 +750,19 @@ function takeRejectionContext(promise) {
   if (context) promise.$$rejectedIn = undefined;
   return context;
 }
-const frameOfEngine = () => ($c_host_context() ? handleFor($c_host_context(), false) : undefined);
+function frameOfEngine() {
+  "use reserve";
+  const id = $c_host_context();
+  return id ? handleFor(id, false) : undefined;
+}
 const enterFrame = frame => $c_host_enter(frame ? frame.$$id | 0 : 0);
-const frameOfContext = context => context;
 /** The engine notes its own context when it rejects its copy. */
 function inRejectionContext(promise, tell) {
   const context = takeRejectionContext(promise);
   if (!context) return tell();
   const outer = frameOfEngine();
   try {
-    (enterFrame(frameOfContext(context)), tell());
+    (enterFrame(context), tell());
   } finally {
     enterFrame(outer);
   }

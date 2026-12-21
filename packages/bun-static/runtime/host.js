@@ -325,6 +325,7 @@ function sweepTables() {
   if (handleCount < sweepAt) return;
   $c_host_tidy();
   $c_settle();
+  forgetContexts();
   for (let id = 0; id < handles.length; id++) {
     const handle = $at(handles, id);
     if (handle === undefined) continue;
@@ -350,6 +351,18 @@ let replyName = "return";
 const ownerOf = handle => handle;
 const sendable = x => x;
 const sendableOrAsItIs = x => x;
+const giveContext = () => {};
+const takeContext = () => {};
+const forgetContexts = () => {};
+/** The error is the reply in any case. */
+function giveContextWithError() {
+  "use reserve";
+  try {
+    giveContext();
+  } catch {}
+}
+const serveOwnTask = (request, values) => serve(request, values);
+const isOwnTask = request => request === Op.JOB || (request >= Op.TICK && request <= Op.SETTLED);
 const isAboutKey = request => false;
 const replyAboutKey = (request, count) => {};
 function awaitEngine() {
@@ -364,8 +377,9 @@ function awaitEngine() {
     if (request <= Op.THROW) {
       const value = receive();
       (sweepTables(), $c_host_end_message());
-      if (request === Op.THROW) throw value;
-      return __open && hasNewArrivals() ? (loadArrivals(), ourVersionOf(value)) : value;
+      if (request === Op.THROW) throw (takeContext(), value);
+      const ours = __open && hasNewArrivals() ? (loadArrivals(), ourVersionOf(value)) : value;
+      return (takeContext(), ours);
     }
     const count = takeInteger();
     if (__open && isAboutKey(request)) {
@@ -382,13 +396,17 @@ function awaitEngine() {
       for (let n = 0; n < values.length; n++) $put(values, n, ourVersionOf($at(values, n)));
     }
     let result;
+    let hasContext = false;
     try {
       if (request === Op.INSPECT) {
         const found = inspect(shown.get(values[0]), values[1], values[2], values[3], values[4]);
         ($c_host_text("return"), show(found));
         continue;
       }
-      result = sendable(serve(request, values));
+      // Nothing may cross in the middle of a collection.
+      if (request !== Op.TRACE && request !== Op.SWEEP && !isOwnTask(request)) (takeContext(), (hasContext = true));
+      result = sendable(__open && isOwnTask(request) ? serveOwnTask(request, values) : serve(request, values));
+      if (hasContext) giveContext();
       $c_host_text(replyName);
       replyName = "return";
     } catch (error) {
@@ -396,6 +414,7 @@ function awaitEngine() {
       if (exposesObjects) result = error;
       else result = error instanceof TypeError || error instanceof RangeError ? copyOfError(error) : error;
       if (__open) result = sendableOrAsItIs(result);
+      if (__open && hasContext) giveContextWithError();
       $c_host_text("throw");
     }
     send(result);
@@ -568,7 +587,7 @@ let showing = 0;
 function showTo(f, self, ...args) {
   "use reserve";
   if (!engineLeads) handOver();
-  $c_host_text("read");
+  (giveContext(), $c_host_text("read"));
   for (const value of [f, self, ...args]) show(value);
   showing++;
   try {
@@ -1094,9 +1113,11 @@ for (const name of Object.getOwnPropertyNames(globalThis.Date.prototype).filter(
     [name](...args) {
       if ($is(this, "host")) return forward(method, this, ...args);
       const time = timeOf(this);
+      const [first, second] = args;
       if (kind === "toLocale")
-        return args.length ? showTo(method, this, ...args) : ask("this method of a date", time, name);
-      const [first] = args;
+        return first === undefined && second === undefined
+          ? ask("this method of a date", time, name)
+          : showTo(method, this, ...args);
       if (name === "setTime") return (this.$$time = clipTime(+first));
       if (!isField) return (this.$$time = +ask("this method of a date", time, name, +first));
       if (args.length === 1 && typeof first === "number" && time === time)

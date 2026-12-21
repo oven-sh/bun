@@ -42,6 +42,14 @@ describe.concurrent.skipIf(!hasTier)("once the engine has started", () => {
     expect(each).toEqual(lines);
   });
 
+  test("the next event sees what its jobs have changed in copies", async () => {
+    using directory = tempDir("bun-static-copies", {});
+    const [source, output] = await build("copies.mjs", `${directory}`, "--without=inference", "--check");
+    const { lines } = await run([bunExe(), source]);
+    expect(lines).toContain("alone, next turn: 5,http://a/b?q,a=2,3,true,0");
+    expect(await run([output])).toMatchObject({ lines });
+  });
+
   test("a context that its code enters lasts to the end of that event", async () => {
     using directory = tempDir("bun-static-turns", {
       "main.js": `
@@ -74,6 +82,17 @@ describe.concurrent.skipIf(!hasTier)("once the engine has started", () => {
     expect(lines.sort()).toEqual(["message undefined", "message undefined", "request", "timeout"]);
   });
 
+  test("the stores of its code last across the waits of the program, and reach no other task", async () => {
+    using directory = tempDir("bun-static-stores", {});
+    const [source, output] = await build("stores.mjs", `${directory}`, "--without=inference", "--check");
+    // In a new process, the engine's code has yet to enter its first store.
+    for (const seeds of [["0", "300"], ...Array.from({ length: 20 }, (_, n) => [`${n}`, "1"])]) {
+      const { lines } = await run([bunExe(), source, ...seeds]);
+      expect(lines).toHaveLength(3 * +seeds[1]);
+      expect(await run([output, ...seeds])).toMatchObject({ lines });
+    }
+  });
+
   test("a turn that does not need it makes no requests", async () => {
     using directory = tempDir("bun-static-turns", {
       "main.js": `
@@ -88,6 +107,24 @@ describe.concurrent.skipIf(!hasTier)("once the engine has started", () => {
     const { lines, stderr } = await run([output], { BUN_STATIC_STATS: "requests" });
     expect(lines).toEqual(["2001"]);
     expect(stderr.match(/^request: /gm)!.length).toBeLessThan(200);
+  });
+
+  test("a fetch does not send it the program's context", async () => {
+    using directory = tempDir("bun-static-turns", {
+      "main.mjs": `
+        import { AsyncLocalStorage } from "node:async_hooks";
+        new HTMLRewriter();
+        const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("a") });
+        const get = async () => (await fetch(server.url)).text();
+        console.log(await get(), await new AsyncLocalStorage().run(1, get), typeof Bun.ModuleGraph);
+        server.stop(true);`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    await run([bunExe(), cli, `${output}.mjs`, "-o", output, "--without=inference"]);
+    const { lines, stderr } = await run([output], { BUN_STATIC_STATS: "requests" });
+    expect(lines).toEqual(["a a function"]);
+    expect(stderr).toContain("request: joinLoop");
+    expect(stderr).not.toContain("request: frame");
   });
 
   test("the frames of the loop keep nothing from a collection that the program asks for", async () => {

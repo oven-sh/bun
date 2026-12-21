@@ -9,7 +9,7 @@ use bun_lint::utils::oxlint::AmbientAncestors;
 use bun_lint::utils::ts_scope::{
     SymbolSet, UsedMarks, Variable, VariableAnalysis, collect_unused_variables, collect_variables,
     has_rest_sibling, is_defined_in_array_pattern, is_referenced_in_array_pattern,
-    is_type_only_reference, is_used_global_variable,
+    is_type_only_reference, is_used_global_variable, keeps_value_out_of_rest,
 };
 use bun_lint::utils::ts_utils::is_definition_file;
 use bun_lint_eslint::rules::no_unused_vars::{
@@ -1699,6 +1699,8 @@ impl NoUnusedVars {
     ) -> Option<Vec<Fix>> {
         let file = fixer.file();
         match def {
+            // oxlint removes it, or renames the property.
+            Declaration::Var(pat) | Declaration::Param(pat) if keeps_value_out_of_rest(pat) => None,
             // oxlint's `remove_unused_catch_parameter`, which also removes the parentheses.
             Declaration::Var(_) if def.is_catch_parameter() => {
                 let Some(Node::VarDecl(parameter)) = def.node() else {

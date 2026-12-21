@@ -1,3 +1,4 @@
+FAIL oxlint/oxc/only-used-in-recursion#39 output differs
 FAIL oxlint/unicorn/no-instanceof-builtins#73 output differs
 FAIL oxlint/unicorn/no-useless-undefined#80 output differs
 FAIL oxlint/unicorn/no-useless-undefined#81 output differs
@@ -25,5 +26,5 @@ FAIL oxlint/vitest/prefer-importing-vitest-globals#15 messages differ
 
 887 cases have a fix that --fix holds back
 
-504 rules, 493 without failures, 0 not implemented
-27682 cases passed, 20 failed, 63 skipped
+504 rules, 492 without failures, 0 not implemented
+27681 cases passed, 21 failed, 63 skipped

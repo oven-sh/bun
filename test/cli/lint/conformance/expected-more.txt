@@ -3,6 +3,14 @@ FAIL more/reviews/eslint/no-param-reassign#335 messages differ
 FAIL more/reviews/eslint/no-param-reassign#336 messages differ
 FAIL more/reviews/eslint/no-unused-labels#90 messages differ
 FAIL more/reviews/eslint/no-unused-labels#96 messages differ
+FAIL more/reviews/eslint/no-unused-vars#75 messages differ
+FAIL more/reviews/eslint/no-unused-vars#77 messages differ
+FAIL more/reviews/eslint/no-unused-vars#116 messages differ
+FAIL more/reviews/eslint/no-unused-vars#119 messages differ
+FAIL more/reviews/eslint/no-unused-vars#763 messages differ
+FAIL more/reviews/eslint/no-unused-vars#765 messages differ
+FAIL more/reviews/eslint/no-unused-vars#2261 messages differ
+FAIL more/reviews/eslint/no-unused-vars#2263 messages differ
 FAIL more/reviews/eslint/no-useless-rename#402 messages differ
 FAIL more/reviews/eslint/no-useless-rename#405 messages differ
 FAIL more/reviews/eslint/no-useless-rename#407 messages differ
@@ -64,6 +72,7 @@ FAIL more/reviews/typescript-eslint/no-inferrable-types#48 messages differ
 FAIL more/reviews/typescript-eslint/no-inferrable-types#49 messages differ
 FAIL more/reviews/typescript-eslint/no-inferrable-types#58 messages differ
 FAIL more/reviews/typescript-eslint/no-meaningless-void-operator#72 messages differ
+FAIL more/reviews/typescript-eslint/no-meaningless-void-operator#152 messages differ
 FAIL more/reviews/typescript-eslint/no-unnecessary-boolean-literal-compare#109 messages differ
 FAIL more/reviews/typescript-eslint/no-unnecessary-qualifier#45 messages differ
 FAIL more/reviews/typescript-eslint/no-unused-vars#1647 messages differ
@@ -84,14 +93,23 @@ FAIL more/reviews/typescript-eslint/prefer-optional-chain#194 messages differ
 FAIL more/reviews/react/jsx-no-leaked-render#193 messages differ
 FAIL more/reviews/react/jsx-no-leaked-render#195 messages differ
 FAIL more/reviews/react/jsx-no-leaked-render#196 messages differ
+FAIL more/oxlint-tsgolint/eslint/no-unused-vars#34 messages differ
+FAIL more/oxlint-tsgolint/eslint/no-unused-vars#38 messages differ
+FAIL more/oxlint-tsgolint/eslint/no-unused-vars#39 messages differ
+FAIL more/oxlint-tsgolint/eslint/no-unused-vars#157 messages differ
+FAIL more/oxlint-tsgolint/eslint/no-unused-vars#158 messages differ
+FAIL more/oxlint-tsgolint/eslint/no-unused-vars#478 messages differ
 FAIL more/oxlint-tsgolint/eslint/prefer-object-spread#2 messages differ
 FAIL more/oxlint-tsgolint/eslint/prefer-object-spread#25 messages differ
 FAIL more/oxlint-tsgolint/eslint/yoda#2 messages differ
 FAIL more/oxlint-tsgolint/typescript-eslint/ban-tslint-comment#5 messages differ
+FAIL more/typescript-parser/eslint/no-unused-vars#222 messages differ
+FAIL more/typescript-parser/eslint/no-unused-vars#226 messages differ
+FAIL more/typescript-parser/eslint/no-unused-vars#227 messages differ
 
 0 cases have their messages in another order
 
 132 cases have a fix that --fix holds back
 
-632 rules, 606 without failures, 0 not implemented
-76466 cases passed, 90 failed, 258 skipped
+632 rules, 603 without failures, 0 not implemented
+76448 cases passed, 108 failed, 258 skipped

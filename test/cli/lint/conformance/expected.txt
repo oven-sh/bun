@@ -1,6 +1,10 @@
+FAIL eslint/no-unused-vars#226 messages differ
+FAIL eslint/no-unused-vars#230 messages differ
+FAIL eslint/no-unused-vars#231 messages differ
 FAIL typescript-eslint/no-array-constructor#23 messages differ
 FAIL typescript-eslint/no-array-constructor#27 messages differ
 FAIL typescript-eslint/no-array-constructor#31 messages differ
+FAIL typescript-eslint/no-meaningless-void-operator#38 messages differ
 FAIL typescript-eslint/no-unnecessary-type-assertion#166 messages differ
 FAIL typescript-eslint/no-unnecessary-type-assertion#173 messages differ
 FAIL typescript-eslint/prefer-optional-chain#1147 messages differ
@@ -47,5 +51,5 @@ FAIL markdown/no-space-in-emphasis#205 messages differ
 
 55 cases have a fix that --fix holds back
 
-532 rules, 525 without failures, 0 not implemented
-71377 cases passed, 44 failed, 306 skipped
+532 rules, 523 without failures, 0 not implemented
+71373 cases passed, 48 failed, 306 skipped

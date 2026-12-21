@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/private-members-from-swc-and-babel-in-a-divided-file.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
   "aot/a-process-goes-on-after-a-build.test.ts": {
     "default": 2000,
     "asan": 8000

@@ -1363,7 +1363,7 @@ fn fetch_impl(
                 proxy_url,
                 credentials_with_options.request_payer,
                 Some(Box::new(move |result| {
-                    let _ = s3_stream.resolve(result);
+                    let _ = s3_stream.settle(result);
                 })),
             );
             return Ok(promise_value);
@@ -1523,10 +1523,11 @@ struct S3StreamWrapper {
 }
 
 impl S3StreamWrapper {
-    fn resolve(mut self, result: s3::S3UploadResult) -> JsResult<()> {
+    fn settle(mut self, result: Result<s3::S3UploadResult, JSValue>) -> JsResult<()> {
         let global = &*self.global;
         match result {
-            s3::S3UploadResult::Success => {
+            Err(reason) => self.promise.reject(global, Ok(reason))?,
+            Ok(s3::S3UploadResult::Success) => {
                 let response = RefPtr::new(Response::init(
                     response::Init {
                         method: Method::PUT,
@@ -1541,7 +1542,7 @@ impl S3StreamWrapper {
                 response_js.ensure_still_alive();
                 self.promise.resolve(global, response_js)?;
             }
-            s3::S3UploadResult::Failure(err) => {
+            Ok(s3::S3UploadResult::Failure(err)) => {
                 // A response can leave this machine, so it does not show what an environment variable holds.
                 let fixed = s3::Error::get_sign_error_code_and_message(
                     bun_s3_signing::Error::InvalidEndpoint,

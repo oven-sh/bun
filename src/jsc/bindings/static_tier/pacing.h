@@ -35,8 +35,8 @@ static i64 pace(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
     // If the new survive and take the place of the old, as in a cache, only full collections free anything.
     if (2 * usage.newcomers > young && 4 * std::abs(live - before) < usage.newcomers) std::ranges::fill(survivors, 256), step = headroom, peak_bytes -= largest_allocation;
   }
-  // A structure may be growing, so the steps stay small, unless the roots and cards take long to read.
-  if (m.is_young()) step = std::clamp<i64>((m.work - 4 * (live - before)) * 4, step, 4 * step);
+  // A structure may be growing, so the steps stay small, unless the roots and cards take long to read. Less is marked than before if arrays have given up room.
+  if (m.is_young()) step = std::clamp<i64>((m.work - 4 * i64_max(live - before, 0)) * 4, step, 4 * step);
   full_at = base + (i64_max(limit, peak_bytes) - base) * 11 / 16;
   return given = i64_min(i64_max(peak_bytes - live, step), room / 2);
 }

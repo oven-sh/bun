@@ -106,4 +106,17 @@ describe.skipIf(!hasTier)("room", () => {
     },
     300_000,
   );
+
+  test.skipIf(isASAN || isDebug)(
+    "arrays that keep taking their room back are as quick next to a large heap",
+    async () => {
+      using cwd = tempDir("bun-static-room", {});
+      await run(cwd, [bunExe(), CLI, join(import.meta.dir, "room/pooled.mjs"), "-o", "main", "--without=parts"]);
+      const time = async (live: string) => parseInt((await run(cwd, ["./main", live]))[0]);
+      let ratio = Infinity;
+      for (let n = 0; n < 3 && ratio >= 1.7; n++) ratio = (await time("1e6")) / (await time("0"));
+      expect(ratio).toBeLessThan(1.7);
+    },
+    300_000,
+  );
 });

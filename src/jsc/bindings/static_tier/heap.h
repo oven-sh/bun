@@ -624,7 +624,16 @@ static B has_trimmed_arrays;
 static struct { u32 count, period, pause; } trimming;
 // Of marked storage, since the last full collection. The pace counts on them until the next.
 static i64 trimmed_bytes;
+// Of marked storage too, over many collections. Once that is more than all of the heap, arrays must be taking the room back.
+static i64 lately_trimmed;
 KEPT_VARIABLES
+// Returns whether the room counts as gone. To take it back then costs several full collections, which is only little next to an array that is most of the heap.
+INLINE B note_trimmed(u64 bytes, B is_marked) {
+  i64 all = (page_top - i64_max(first_own_page, FIRST_PAGE)) * PAGE;
+  lately_trimmed = i64_min(lately_trimmed + is_marked * bytes, 2 * all);
+  if (lately_trimmed > all && 2 * bytes <= state.used_pages * PAGE) return false;
+  return trimmed_bytes += is_marked * bytes, true;
+}
 INLINE Trimmed& trimmed_at(P a) { return trimmed_arrays[P_R(a) * 0x9e3779b1u >> 23]; }
 // One that is being filled again gets what it had, since doubling would end above that. The next few are likely to be filled again too.
 INLINE u64 regained_capacity(P a, u64 wanted) {
@@ -673,8 +682,8 @@ OUTLINE void give_up_room(P a, u64 size, Trimmed& known) {
   if (trimmed_arrays.back().array == P_R(a)) pause = 32 * std::exchange(count, 0);
   if (++count > period) trimmed_arrays.back().array = P_R(a), count = 0, period = period < 1 << 18 ? 2 * period + 1024 : 0;
   known = { P_R(a), LEN(a), EXTRA(a) >> 2 }, has_trimmed_arrays = true;
-  i64 most = i64_max(until_collection, allowance);
-  if (R cell = start_of_cell(old); is_marked_cell(cell)) trimmed_bytes += size_of_cell(cell);
+  R cell = start_of_cell(old);
+  i64 most = note_trimmed(size_of_cell(cell), is_marked_cell(cell)) ? i64_max(until_collection, allowance) : INT64_MAX;
   P data = alloc_elements(a, capacity * size, false);
   // Nothing else may ever write to it, and the inspector takes a cell that is all poison for a free one.
   HEADER(data) = 0, copy_bytes(data, DATA(a), LEN(a) * size), array_free(a);

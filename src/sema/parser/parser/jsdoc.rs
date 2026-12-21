@@ -213,6 +213,8 @@ struct Outer<'a> {
     mark: Mark,
     src: &'a [u8],
     comments: Vec<Comment>,
+    literals: Vec<(u32, u32)>,
+    records_literals: bool,
     comment_directives: usize,
     ignore_comments: usize,
     context: u32,
@@ -221,6 +223,7 @@ struct Outer<'a> {
     last_nullable_type: (TypeNodeId, u32),
     parameter_question_pos: u32,
     has_top_level_await: bool,
+    names_await_at_top_level: bool,
     dialect: CodeDialect,
     /// `saveDiagnosticsLength`
     diagnostics: usize,
@@ -828,6 +831,8 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             // `Lexer::reset` drops the comments after a mark, which would drop real comments for a mark taken inside
             // this one.
             comments: std::mem::take(&mut self.lx.comments),
+            literals: std::mem::take(&mut self.lx.literals),
+            records_literals: std::mem::replace(&mut self.lx.records_literals, false),
             comment_directives: self.lx.comment_directives.len(),
             ignore_comments: self.lx.ignore_comments.len(),
             context: self.context,
@@ -836,6 +841,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             last_nullable_type: self.last_nullable_type,
             parameter_question_pos: self.parameter_question_pos,
             has_top_level_await: self.has_top_level_await,
+            names_await_at_top_level: self.names_await_at_top_level,
             dialect: self.enter_typescript_dialect(),
             diagnostics: self.f.diagnostics.len(),
             stray_decorators: (self.s.stray_decorators.len(), self.f.stray_decorators.len()),
@@ -861,6 +867,8 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         self.lx.set_src(outer.src);
         self.lx.reset(outer.mark);
         self.lx.comments = outer.comments;
+        self.lx.literals = outer.literals;
+        self.lx.records_literals = outer.records_literals;
         self.lx
             .comment_directives
             .truncate(outer.comment_directives);
@@ -872,6 +880,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         self.last_nullable_type = outer.last_nullable_type;
         self.parameter_question_pos = outer.parameter_question_pos;
         self.has_top_level_await = outer.has_top_level_await;
+        self.names_await_at_top_level = outer.names_await_at_top_level;
         // `/** @type {{ [function (@d this) {}]: 1 }} */`: the decorator of a `this` parameter becomes a statement in
         // front of the one that is being parsed. A mistake in a comment of a JavaScript file stops nothing, so that
         // statement would run.

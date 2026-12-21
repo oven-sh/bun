@@ -39,6 +39,10 @@ pub struct Ast<'a> {
     /// `force_cjs_to_esm` for a file with no ES module syntax: its exports were
     /// lifted from `exports.foo = ...`, so its `module.exports` is the namespace.
     pub commonjs_lifted_to_esm: bool,
+    /// An ES module whose code may store names on `exports`, its namespace object, at run time.
+    pub stores_on_own_namespace: bool,
+    /// An ES module that reads more from `exports` than the names in `commonjs_named_exports`.
+    pub reads_any_own_export: bool,
     pub exports_kind: ExportsKind,
 
     // This is a list of ES6 features. They are ranges instead of booleans so
@@ -127,6 +131,8 @@ impl<'a> Ast<'a> {
             commonjs_module_exports_assigned_deoptimized: false,
             force_cjs_to_esm: false,
             commonjs_lifted_to_esm: false,
+            stores_on_own_namespace: false,
+            reads_any_own_export: false,
             exports_kind: ExportsKind::None,
             export_keyword: Range::NONE,
             top_level_await_keyword: Range::NONE,

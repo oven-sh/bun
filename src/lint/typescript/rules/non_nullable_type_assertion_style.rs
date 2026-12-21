@@ -1,5 +1,6 @@
 use bun_lint::prelude::*;
 use bun_lint::types::tsutils::{is_type_flag_set, is_union_type, union_constituents};
+use bun_lint::types::utils::can_replace_assertion_with_non_null;
 use bun_lint::types::{SyntaxKind, Type, TypeFlags};
 use bun_lint::utils::ast_utils::semicolon_in_place_of_type;
 use bun_lint::utils::ts_utils::{OperatorPrecedence, get_operator_precedence, ts_syntax_kind};
@@ -69,7 +70,11 @@ impl Rule for NonNullableTypeAssertionStyle {
         if !same_type_without_nullish(asserted, original) {
             return;
         }
-        cx.report(node, PREFER_NON_NULL_ASSERTION).fix(|fixer| {
+        // The type arguments of a call can be inferred from the assertion: `get(key) as Value`. In oxlint the fix is only
+        // a suggestion.
+        let is_suggestion = cx.language().is_oxlint();
+        let is_safe = || is_suggestion || can_replace_assertion_with_non_null(node, expr);
+        cx.report(node, PREFER_NON_NULL_ASSERTION).fix_where_safe(is_safe, |fixer| {
             let file = fixer.file();
             let outer = expr.outer_span();
             let end = node.span().end.max(outer.end);

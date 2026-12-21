@@ -676,7 +676,7 @@ struct RunTimeExportStar {
     target: Index,
 }
 
-/// Part `id` of `file` reads run-time names of the file `of`.
+/// Part `id` needs run-time names of the file `of`, for a read in `file`.
 struct RunTimeNamesRead {
     of: IndexInt,
     file: IndexInt,
@@ -813,10 +813,6 @@ impl LoadTimeReads {
                 });
                 run_time_names.insert(names);
                 edges.push((star.id, names));
-                edges.push((
-                    names,
-                    first_part_id[file as usize] + NAMESPACE_EXPORT_PART_INDEX,
-                ));
             }
         }
         // `export *` of `target` can give a name that does not come from `reader` itself.
@@ -843,7 +839,7 @@ impl LoadTimeReads {
             }
             false
         };
-        let mut copied: FxHashSet<(u32, IndexInt)> = FxHashSet::default();
+        let mut copied: FxHashSet<(u32, IndexInt, IndexInt)> = FxHashSet::default();
         while let Some(read) = name_reads.pop() {
             for star in stars_of_file.get(&read.of).into_iter().flatten() {
                 if !gives_names_to(star.target, read.file) {
@@ -851,10 +847,11 @@ impl LoadTimeReads {
                 }
                 edges.push((names_of_star[&star.id], read.id));
                 // "__reExport(exports_this, exports_target)" copies the names that `exports_target` has by then.
-                if star.target.is_valid() && copied.insert((star.id, star.target.get())) {
+                if star.target.is_valid() && copied.insert((star.id, star.target.get(), read.file))
+                {
                     name_reads.push(RunTimeNamesRead {
                         of: star.target.get(),
-                        file: read.of,
+                        file: read.file,
                         id: star.id,
                     });
                 }

@@ -140,15 +140,19 @@ impl Declarations<'_, '_> {
     fn blocks_annex_b_var(&self, symbol: SymbolId) -> bool {
         let (hir, bound) = (self.hir, &*self.bound);
         let existing = &bound.symbols[symbol.idx()];
+        let kind = |&decl: &Decl| declaration_kind(hir, bound, decl);
+        let is_function = || {
+            let mut kinds = existing.decls.iter().map(kind);
+            kinds.any(|kind| kind == DeclarationKind::TopLevelFunction)
+        };
         existing.flags.contains(SymFlags::PARAMETER)
-            || existing.decls.iter().any(|&decl| {
-                let kind = declaration_kind(hir, bound, decl);
-                matches!(
-                    kind,
-                    DeclarationKind::Lexical
-                        | DeclarationKind::Import
-                        | DeclarationKind::ImportEquals
-                )
+            || existing.decls.iter().map(kind).any(|kind| match kind {
+                DeclarationKind::Lexical
+                | DeclarationKind::Import
+                | DeclarationKind::ImportEquals
+                | DeclarationKind::Enum => true,
+                DeclarationKind::Namespace => !is_function(),
+                _ => false,
             })
     }
 

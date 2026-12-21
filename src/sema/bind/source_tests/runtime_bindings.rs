@@ -351,6 +351,28 @@ fn annex_b_blocked() {
             assert_eq!(s.bound.runtime.annex_b_functions(), [], "{text}");
         });
     }
+    for text in [
+        "enum f { A } { function f() {} } f;",
+        "{ function f() {} } const enum f { A } f;",
+        "enum f { A } if (f.A) function f() {}",
+        "enum f { A } switch (0) { case 0: function f() {} }",
+        "function o() { enum f { A } { function f() {} } return f; }",
+        "namespace f { export const a = 1; } { function f() {} } f;",
+        "enum f { A } namespace f { export const a = 1; } { function f() {} } f;",
+    ] {
+        analyzed("a.cts", text, |s| {
+            assert_eq!(s.bound.runtime.annex_b_functions(), [], "{text}");
+        });
+    }
+    for text in [
+        "declare enum f { A } { function f() {} }",
+        "namespace f { export type T = 1; } { function f() {} }",
+        "function f() {} namespace f { export const a = 1; } { function f() {} }",
+    ] {
+        analyzed("a.cts", text, |s| {
+            assert_eq!(s.bound.runtime.annex_b_functions().len(), 1, "{text}");
+        });
+    }
     analyzed(
         "a.cjs",
         "function g(f) { { function f() {} } return f; }",

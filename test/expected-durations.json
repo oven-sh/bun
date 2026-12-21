@@ -84,6 +84,10 @@
     "default": 10000,
     "asan": 40000
   },
+  "aot/a-function-in-a-block-beside-an-enum-of-its-name.test.ts": {
+    "default": 1200,
+    "asan": 4800
+  },
   "aot/module-type-by-extension.test.ts": {
     "default": 10000,
     "asan": 40000

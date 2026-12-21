@@ -4,14 +4,13 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::mal_prelude::*;
 use bun_ast::{
     DependencyTarget, ImportKind, ImportRecord, ImportRecordFlags, NAMESPACE_EXPORT_PART_INDEX,
-    Ref, RefTag, StmtData, StmtOrExpr,
+    StmtData, StmtOrExpr,
 };
 use bun_collections::{AutoBitSet, HashMap, StringHashMap, VecExt};
 use bun_hash::{FxHashMap, FxHashSet};
 use bun_sema::components::strongly_connected_components;
 use bun_threading::Guarded;
 
-use crate::bundled_ast::Flags as AstFlags;
 use crate::linker_context::merge_small_chunks::part_has_no_side_effects;
 use crate::options::Loader;
 use crate::{Chunk, EntryPoint, Index, IndexInt, LinkerContext, PartRange, chunk, js_meta::Wrap};
@@ -667,8 +666,7 @@ enum ReadsOf {
     Bindings,
 }
 
-/// What a dependent names of a part. `exports.x = 1` in an ES module and `__reExport(exports_barrel, ...)` give names to
-/// a namespace object at run time.
+/// What a dependent names of a part. `__reExport(exports_barrel, ...)` gives names to `exports_barrel` at run time.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Names {
     Bindings,
@@ -753,7 +751,6 @@ impl LoadTimeReads {
         let mut read_names: FxHashSet<u32> = FxHashSet::default();
         let mut copies: Vec<CopiedNames> = Vec::new();
         let exports_kind = c.graph.ast.items_exports_kind();
-        let ast_flags = c.graph.ast.items_flags();
         let mut seen = FxHashSet::default();
         let mut id_of = |other: IndexInt, target: DependencyTarget| {
             *id_of_target.entry((other, target)).or_insert_with(|| {
@@ -766,11 +763,6 @@ impl LoadTimeReads {
             if !c.graph.files_live.is_set(file) || css[file].is_some() {
                 continue;
             }
-            let uses_own_object = match ast_flags[file].contains(AstFlags::STORES_ON_OWN_NAMESPACE)
-            {
-                true => parts_that_use_own_object(c, file as IndexInt),
-                false => FxHashSet::default(),
-            };
             for (part_index, part) in all_parts[file].as_slice().iter().enumerate() {
                 if !c.graph.parts_live[file].is_set(part_index) {
                     continue;
@@ -792,10 +784,6 @@ impl LoadTimeReads {
                     let object = first_part_id[file] + NAMESPACE_EXPORT_PART_INDEX;
                     if stars.peek().is_some() {
                         effects[id as usize] = LoadEffect::Evaluates;
-                    }
-                    let stores = effects[id as usize] == LoadEffect::Evaluates
-                        && uses_own_object.contains(&(part_index as u32));
-                    if stars.peek().is_some() || stores {
                         let names = id_of(file as IndexInt, DependencyTarget::RunTimeNames);
                         let is_first = *first_giver_of_names.entry(names).or_insert(id) == id;
                         let kind = if is_first {
@@ -992,40 +980,6 @@ fn run_time_export_stars_of<'f>(
             .filter(|it| (it.flags).contains(ImportRecordFlags::CALLS_RUNTIME_RE_EXPORT_FN)),
         _ => None,
     })
-}
-
-/// The parts of an ES module that name its `exports`, themselves or through the functions of the file that they name.
-fn parts_that_use_own_object(c: &LinkerContext, file: IndexInt) -> FxHashSet<u32> {
-    let parts = c.graph.ast.items_parts()[file as usize].as_slice();
-    let mut users: FxHashSet<u32> = FxHashSet::default();
-    loop {
-        let before = users.len();
-        for (part_index, part) in (0u32..).zip(parts).skip(1) {
-            let leads_to_object = |&other: &u32| {
-                other == NAMESPACE_EXPORT_PART_INDEX
-                    || users.contains(&other)
-                        && LoadEffect::of(&parts[other as usize]) != LoadEffect::Evaluates
-            };
-            let is_user = !users.contains(&part_index)
-                && (part.dependencies.iter())
-                    .filter(|it| it.source_index.get() == file)
-                    .any(|it| match it.target {
-                        DependencyTarget::Part(other) => leads_to_object(&other),
-                        DependencyTarget::Symbol(symbol) => {
-                            let symbol = Ref::new(symbol, file, RefTag::Symbol);
-                            (c.graph.top_level_symbol_to_parts(file, symbol).iter())
-                                .any(leads_to_object)
-                        }
-                        DependencyTarget::RunTimeNames => false,
-                    });
-            if is_user {
-                users.insert(part_index);
-            }
-        }
-        if users.len() == before {
-            return users;
-        }
-    }
 }
 
 /// What happens where a part prints.

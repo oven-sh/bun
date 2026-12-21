@@ -505,8 +505,12 @@ impl SymbolUseColumns<'_, '_> {
         if let Some(mut dependency) =
             self.generate_symbol_import(source_index, part_index, exports_ref, 1, other)
         {
-            // Another part can declare the object too, in a CommonJS file that was lifted to an ES module.
-            if dependency.target == DependencyTarget::Part(bun_ast::NAMESPACE_EXPORT_PART_INDEX) {
+            // Another part can declare the object too, in a CommonJS file that was lifted to an ES module. And
+            // `exports.x = 1` in an ES module can run anywhere: what reads it counts as a reader of the whole object.
+            if dependency.target == DependencyTarget::Part(bun_ast::NAMESPACE_EXPORT_PART_INDEX)
+                && !self.ast_flags[other.get() as usize]
+                    .contains(bundled_ast::Flags::STORES_ON_OWN_NAMESPACE)
+            {
                 dependency.target = DependencyTarget::RunTimeNames;
             }
             self.parts[source_index as usize].as_mut_slice()[part_index as usize]

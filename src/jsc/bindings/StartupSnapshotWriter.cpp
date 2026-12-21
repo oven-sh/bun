@@ -1644,8 +1644,13 @@ private:
         if (object->type() == FinalObjectType || object->type() == JSFunctionType || object->type() == LexicalEnvironmentType || isWeakCollection(object))
             return;
         forEachValue(state, [&](JSValue value) { if (value && value.isCell()) m_accountedCells.add(value.asCell()); });
-        for (auto* child : ChildCollector::collect(vm, object))
+        auto* signal = dynamicDowncast<Bindgen::Generated::JSAbortSignal>(object);
+        for (auto* child : ChildCollector::collect(vm, object)) {
+            // Only a pending timeout uses these stores, and a signal that waits for one is refused.
+            if (signal && (JSValue(child) == signal->m_asyncContext.get() || child == signal->m_sourcesWithContext.get()))
+                continue;
             m_nativelyRetainedCells.append({ child, m_current });
+        }
     }
 
     // Otherwise the snapshot would silently drop that function.

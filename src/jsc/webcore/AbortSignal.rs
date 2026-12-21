@@ -954,7 +954,12 @@ impl AbortSignalRef {
         let Some(links) = self.links.get().filter(|it| it.is_dependent.get()) else {
             return Ok(JsLocal::UNDEFINED);
         };
-        let sources = (links.upgrade_sources().into_iter()).map(|it| it.object_in(heap));
+        let mut sources = links.upgrade_sources();
+        // Saving a signal of a disposed module graph would let its listeners run again.
+        if !self.context.is_stopped() {
+            sources.retain(|it| !it.links().timeout_was_discarded.get());
+        }
+        let sources = sources.into_iter().map(|it| it.object_in(heap));
         Ok(heap.create_array(sources, to_js::any)?.as_value())
     }
 

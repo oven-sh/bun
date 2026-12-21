@@ -331,6 +331,38 @@ describe.each([undefined, "node"])("startup snapshot (argv0: %p)", argv0 => {
       ["capture,once,signal,false,capture,once,signal,false,abort,capture,false,capture,false", true],
     ],
     [
+      "keeps a dependent signal only through a listener",
+      `const log = [], controller = new AbortController(), target = new EventTarget();
+      target.addEventListener("a", () => log.push("a"), { signal: AbortSignal.any([controller.signal]) });`,
+      `target.dispatchEvent(new Event("a")); controller.abort(); target.dispatchEvent(new Event("a")); return log`,
+      ["a"],
+    ],
+    [
+      "keeps signals that timed out under an AsyncLocalStorage store",
+      `const { AsyncLocalStorage } = process.getBuiltinModule("async_hooks");
+      const timeout = () => new AsyncLocalStorage().run({ log() {} }, () => AbortSignal.timeout(1));
+      const signals = [timeout(), AbortSignal.any([timeout()])];
+      for (const signal of signals) {
+        const keepAlive = setInterval(() => {}, 1e6);
+        signal.addEventListener("abort", () => clearInterval(keepAlive), { once: true });
+      }`,
+      `return signals.map(signal => signal.reason.name)`,
+      ["TimeoutError", "TimeoutError"],
+    ],
+    [
+      "keeps a signal that depends on a timeout of a disposed module graph",
+      `const { AsyncLocalStorage } = process.getBuiltinModule("async_hooks");
+      const timeout = () => new AsyncLocalStorage().run({ log() {} }, () => AbortSignal.timeout(1e6));
+      const controller = new AbortController();
+      const signal = (graph => {
+        const signal = AbortSignal.any([controller.signal, graph.run(timeout)]);
+        graph.dispose();
+        return signal;
+      })(new Bun.ModuleGraph());`,
+      `controller.abort(1); return signal.reason`,
+      1,
+    ],
+    [
       "keeps an event and not its target",
       `let kept;
       (() => {
@@ -549,6 +581,12 @@ test.concurrent.each([
   [
     `AbortSignal.timeout(1e6).onabort = function late() {};`,
     `The function "late" that an open handle or other native code keeps is not supported`,
+  ],
+  [`globalThis.kept = AbortSignal.timeout(1e6);`, "An instance of AbortSignal is not supported"],
+  [`globalThis.kept = AbortSignal.any([AbortSignal.timeout(1e6)]);`, "An instance of AbortSignal is not supported"],
+  [
+    `const graph = new Bun.ModuleGraph(); globalThis.kept = graph.run(() => AbortSignal.any([AbortSignal.timeout(1e6)])); graph.dispose();`,
+    "An instance of AbortSignal is not supported",
   ],
   [
     `(globalThis.kept = new TextDecoder()).decode(new Uint8Array([0xe2]), { stream: true });`,

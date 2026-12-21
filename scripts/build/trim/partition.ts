@@ -298,20 +298,34 @@ function joinSmallSets(
 
 function orderGroups(
   graph: SectionGraph,
+  model: FeatureModel,
   setOf: Uint32Array,
   sets: number[][],
   setRanks: Uint16Array,
   isMovable: (output: string) => boolean,
 ): { groups: Group[]; groupOfSet: Map<number, number> } {
   const bytes = bytesOfSets(graph, setOf, sets.length, isMovable);
+  const indicesOf = (test: (feature: Feature) => boolean) => new Set(model.features.filter(test).map(it => it.index));
+  const operations = indicesOf(feature => feature.enteredFrom === "compiled-code");
+  const outsidePrograms = indicesOf(isOutsideCompiledPrograms);
+  // Even an executable that is not trimmed lacks most operations. Each of their small sets would stay as filler by itself.
+  const isOfOperations = (members: number[]) =>
+    graph.format === "elf" &&
+    members.some(member => operations.has(member)) &&
+    members.every(member => operations.has(member) || outsidePrograms.has(member));
   const groups: Group[] = [];
   for (let set = 1; set < sets.length; set++) {
-    const smallest = hasFunctions(sets[set]!) ? 1 : smallestGroupBytes;
+    const smallest = hasFunctions(sets[set]!) || isOfOperations(sets[set]!) ? 1 : smallestGroupBytes;
     if (bytes[set]! >= smallest) groups.push({ set, bytes: bytes[set]! });
   }
+  // Those go last, where one that stays divides no cut.
+  const isLast = ({ set, bytes }: Group) => Number(bytes < smallestGroupBytes && !hasFunctions(sets[set]!));
   groups.sort(
     (a, b) =>
-      setRanks[a.set]! - setRanks[b.set]! || b.bytes - a.bytes || compareMemberLists(sets[a.set]!, sets[b.set]!),
+      isLast(a) - isLast(b) ||
+      setRanks[a.set]! - setRanks[b.set]! ||
+      b.bytes - a.bytes ||
+      compareMemberLists(sets[a.set]!, sets[b.set]!),
   );
   return { groups, groupOfSet: new Map(groups.map(({ set }, index) => [set, index])) };
 }
@@ -370,7 +384,7 @@ export function cutFunctions(byFeatures: Partition, input: PartitionInput, funct
   );
   const setRanks = rankSets(sets, layoutRank);
   const setOf = joinSmallSets(graph, exactSetOf, sets, setRanks, isSoftEntry);
-  const groups = orderGroups(graph, setOf, sets, setRanks, isMovable);
+  const groups = orderGroups(graph, model, setOf, sets, setRanks, isMovable);
   return {
     ...byFeatures,
     isRetained,
@@ -418,7 +432,7 @@ export function partition(input: PartitionInput): Partition {
   const layoutRank = rankFeatures(model, edges);
   const setRanks = rankSets(sets, layoutRank);
   const setOf = joinSmallSets(graph, exactSetOf, sets, setRanks, isSoftEntry);
-  const { groups, groupOfSet } = orderGroups(graph, setOf, sets, setRanks, isMovable);
+  const { groups, groupOfSet } = orderGroups(graph, model, setOf, sets, setRanks, isMovable);
   const minimumSizes = checkMinimumSizes(graph, model, groups, sets);
   const { removableBytes, featuresNearMinimum } = minimumSizes;
   return {

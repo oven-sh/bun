@@ -45,11 +45,9 @@ export function withSimilarGroupsTogether<T extends Groups>(partition: T, featur
   const { sets, edges, groupsOutsidePrograms } = partition;
   const chances = new Map(features.map(feature => [feature.index, chanceOfNoUse(feature)]));
   const chanceOfNone = (keepers: Set<number>) => [...keepers].reduce((all, it) => all * chances.get(it)!, 1);
-  const { ofFeatures = [], ofFunctions = [] } = Object.groupBy(
-    partition.groups.slice(groupsOutsidePrograms),
-    ({ set }) => (sets[set]!.at(-1)! < featureIndexLimit ? "ofFeatures" : "ofFunctions"),
-  );
-  const items = ofFeatures.map(group => {
+  const firstOfFunctions = partition.groups.findIndex(({ set }) => sets[set]!.at(-1)! >= featureIndexLimit);
+  const end = firstOfFunctions < 0 ? undefined : firstOfFunctions;
+  const items = partition.groups.slice(groupsOutsidePrograms, end).map(group => {
     const keepers = findKeepers(sets[group.set]!, edges);
     return { group, keepers, leaves: chanceOfNone(keepers) };
   });
@@ -57,6 +55,6 @@ export function withSimilarGroupsTogether<T extends Groups>(partition: T, featur
   const chain = chainOf(items, (a, b) =>
     Math.round(1e9 * (a.leaves + b.leaves - 2 * chanceOfNone(new Set([...a.keepers, ...b.keepers])))),
   );
-  const groups = [...partition.groups.slice(0, groupsOutsidePrograms), ...chain.map(it => it.group), ...ofFunctions];
+  const groups = partition.groups.toSpliced(groupsOutsidePrograms, chain.length, ...chain.map(it => it.group));
   return { ...partition, groups, groupOfSet: new Map(groups.map(({ set }, index) => [set, index])) };
 }

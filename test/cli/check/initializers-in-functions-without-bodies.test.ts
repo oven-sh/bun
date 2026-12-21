@@ -34,6 +34,53 @@ const programs: Record<string, { files: Record<string, string>; names: string[];
     names: ["a.ts", "c.ts", "b.ts"],
     errors: ["a.ts(2,16) TS7053", "b.ts(2,27) TS2371", "b.ts(2,31) TS2304", "c.ts(1,10) TS2305"],
   },
+  // The type of `await 1` is known without a check of the expression.
+  "an await of a literal": {
+    files: {
+      "a.ts": `function q1(a = await 1): void; function q1(a: any) {}
+function q2(a = (await "s")): void; function q2(a: any) {}
+function q3(a = await await true): void; function q3(a: any) {}
+declare function q4(a = await 1): void; q4();
+class K { m(a = await 1): void; m(a: any) {} }
+function r1(a = await -1): void; function r1(a: any) {}
+function r2(a = [await 1]): void; function r2(a: any) {}
+`,
+    },
+    names: ["a.ts"],
+    errors: [
+      "a.ts(1,13) TS2371",
+      "a.ts(2,13) TS2371",
+      "a.ts(3,13) TS2371",
+      "a.ts(4,21) TS2371",
+      "a.ts(5,13) TS2371",
+      "a.ts(6,13) TS2371",
+      "a.ts(6,17) TS2304",
+      "a.ts(7,13) TS2371",
+      "a.ts(7,18) TS1308",
+      "a.ts(7,18) TS2524",
+    ],
+  },
+  // So is the type of a call of a function with one signature and no type parameters, whatever its arguments are.
+  "a call, a new and a cast": {
+    files: {
+      "a.ts": `declare function one(x: number): { p: 1 }; declare function generic<T>(x: T): T; declare class C { constructor(x: number); }
+function q1(a = one(nowhere)): void; function q1(a: any) {}
+function q2(a = new C(nowhere)): void; function q2(a: any) {}
+function q3(a = nowhere as string): void; function q3(a: any) {}
+function q4({ ...rest } = one(nowhere)): void; function q4(a: any) {}
+function q5(a = generic(nowhere)): void; function q5(a: any) {}
+`,
+    },
+    names: ["a.ts"],
+    errors: [
+      "a.ts(2,13) TS2371",
+      "a.ts(3,13) TS2371",
+      "a.ts(4,13) TS2371",
+      "a.ts(5,13) TS2371",
+      "a.ts(6,13) TS2371",
+      "a.ts(6,25) TS2304",
+    ],
+  },
   "no file asks": {
     files: {
       "a.ts": `import "./b";\n`,

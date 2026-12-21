@@ -6778,18 +6778,21 @@ impl<'p, 's> Checker<'p, 's> {
     /// nil)`, before it pads the type. `e` is the initializer of a variable or parameter declared
     /// by a binding pattern without a type annotation, and the type is for the pattern's `...rest`.
     /// Under that mode `checkExpressionCachedEx` doesn't assign `links.resolvedType` or touch
-    /// `flowLoopStack`.
+    /// `flowLoopStack`. Also returns whether `e` itself was checked, which its quick type doesn't need.
     pub(super) fn check_declaration_initializer_for_rest(
         &mut self,
         file: FileId,
         e: ExprId,
-    ) -> TypeId {
+    ) -> (TypeId, bool) {
         if !self.provisional.is_empty() {
             self.forget_provisional_types_within(file, e);
         }
         match self.quick_type_of_expr(file, e) {
-            Some(quick) => quick,
-            None => self.check_expression_cached_ex(file, e, CheckMode::REST_BINDING_ELEMENT),
+            Some(quick) => (quick, false),
+            None => {
+                let mode = CheckMode::REST_BINDING_ELEMENT;
+                (self.check_expression_cached_ex(file, e, mode), true)
+            }
         }
     }
 

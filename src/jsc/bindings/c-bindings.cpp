@@ -1021,8 +1021,18 @@ static bool can_open_as_nonblocking_tty(int32_t fd)
 // The terminal as a file that can be opened again and polled. Not for the master of a pseudo terminal, which has no such file.
 extern "C" bool Bun__pathOfTerminal(int32_t fd, char* path, size_t size)
 {
-    if (!can_open_as_nonblocking_tty(fd) || ttyname_r(fd, path, size))
+    if (!can_open_as_nonblocking_tty(fd))
         return false;
+    if (int error = ttyname_r(fd, path, size)) {
+#if OS(LINUX)
+        // A container has no name for a terminal that was made outside of it.
+        if (error != ENOTTY && error != EBADF)
+            return snprintf(path, size, "/proc/self/fd/%d", fd) < static_cast<int>(size);
+#else
+        UNUSED_PARAM(error);
+#endif
+        return false;
+    }
 #if OS(DARWIN)
     // kqueue takes the device of the controlling terminal, but not this name for it.
     if (!strcmp(path, "/dev/tty")) {

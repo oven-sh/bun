@@ -293,6 +293,65 @@ describe.skipIf(!isLinux || !existsSync("/dev/pts/ptmx"))("a terminal that hangs
     expect(await end).toEqual({ value: undefined, done: true });
   });
 
+  // Both are told of a line, and one of them gets it. A read() of the other one would wait for the next line.
+  test("is read by two programs, and both go on", async () => {
+    using terminal = openTerminal();
+    const start = () =>
+      Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `process.stdin.on("data", () => console.log("still here"));
+           console.log("ready");
+           for await (const chunk of Bun.file(3).stream()) console.log("line");
+           process.exit();`,
+        ],
+        env: bunEnv,
+        stdio: ["pipe", "pipe", "inherit", terminal.fd],
+        timeout: 15_000,
+        killSignal: "SIGKILL",
+      });
+    await using one = start();
+    await using other = start();
+    const programs = [one, other];
+    const said = programs.map(() => ({ ready: 0, line: 0, "still here": 0 }));
+    let changed = Promise.withResolvers<void>();
+    const reading = programs.map(async ({ stdout }, index) => {
+      let rest = "";
+      for await (const chunk of stdout.pipeThrough(new TextDecoderStream())) {
+        const lines = (rest + chunk).split("\n");
+        rest = lines.pop()!;
+        for (const line of lines) said[index][line as keyof (typeof said)[number]]++;
+        changed.resolve();
+      }
+    });
+    const exited = Promise.race(programs.map(({ exited }) => exited)).then(() => "exited");
+    async function until(condition: () => boolean) {
+      while (!condition()) {
+        changed = Promise.withResolvers();
+        if ((await Promise.race([changed.promise, exited])) === "exited") throw new Error("a program has stopped");
+      }
+    }
+
+    await until(() => said.every(({ ready }) => ready === 1));
+    let questions = 0;
+    for (let line = 1; line <= 20; line++) {
+      writeSync(terminal.master, "line\n");
+      await until(() => said[0].line + said[1].line === line);
+      for (let i = 0; i < 2; i++) {
+        questions++;
+        for (const { stdin } of programs) {
+          stdin.write("?");
+          stdin.flush();
+        }
+        await until(() => said.every(answers => answers["still here"] === questions));
+      }
+    }
+    closeSync(terminal.master);
+    expect(await Promise.all(programs.map(({ exited }) => exited))).toEqual([0, 0]);
+    await Promise.all(reading);
+  }, 30_000);
+
   test("gives a slice of its input as a stream", async () => {
     using terminal = openTerminal();
     writeSync(terminal.master, "typed\n");

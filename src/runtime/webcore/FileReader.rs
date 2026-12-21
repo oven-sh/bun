@@ -200,6 +200,22 @@ impl Lazy {
                 return Err(sys::Error::from_code(sys::Errno::EISDIR, sys::Tag::fstat));
             }
 
+            // Whoever else reads a terminal can take its input before our read(), which then waits for more.
+            let reads_blocking = |fd| {
+                sys::get_fcntl_flags(fd).is_ok_and(|flags| {
+                    let flags = flags as i32;
+                    flags & sys::O::NONBLOCK == 0 && flags & libc::O_ACCMODE != sys::O::WRONLY
+                })
+            };
+            if sys::S::ISCHR(mode) && !is_atty && reads_blocking(fd) {
+                let reopened = open_as_nonblocking_tty(fd.native(), sys::O::RDONLY);
+                if reopened > -1 {
+                    this.file = sys::File::from_fd(Fd::from_native(reopened));
+                    is_nonblocking = true;
+                }
+            }
+            let fd = this.file.fd();
+
             // read() can wait for a character device, such as a terminal, also without O_NONBLOCK.
             this.pollable = sys::S::ISFIFO(mode)
                 || sys::S::ISSOCK(mode)

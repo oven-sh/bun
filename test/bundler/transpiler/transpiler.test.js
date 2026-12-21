@@ -1478,6 +1478,10 @@ function foo() {}
       exp("let x: ([e1, e2, ...es]: any) => any", "let x;\n");
       exp("let x: (...[e1, e2, es]: any) => any", "let x;\n");
       exp("let x: (...[e1, e2, ...es]: any) => any", "let x;\n");
+      exp("let x: ([, a, , b, , ...c]: any) => any", "let x;\n");
+      exp("let x: ({ a: [b, , c], [d]: e, ['f']: { g } }: any) => any", "let x;\n");
+      exp("interface A { ([b, , c]: any): any; new ({ [d]: e }: any): any; f([g, , h]: any): any }", "");
+      exp("x = a ? (b) => (c = b) : ([d, , e]) => f", "x = a ? (b) => c = b : ([d, , e]) => f;\n");
       exp("let x: (y, [e1, e2, ...es]: any) => any", "let x;\n");
       exp("let x: (y, ...[e1, e2, es]: any) => any", "let x;\n");
       exp("let x: (y, ...[e1, e2, ...es]: any) => any", "let x;\n");

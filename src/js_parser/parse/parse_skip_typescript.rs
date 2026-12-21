@@ -75,12 +75,14 @@ impl<'a> P<'a, '_> {
             T::TOpenBracket => {
                 self.lexer.next()?;
 
-                // "[, , a]"
-                while self.lexer.token == T::TComma {
-                    self.lexer.next()?;
-                }
                 // "[a, b]"
                 while self.lexer.token != T::TCloseBracket {
+                    // "[, a]", "[a, , b]"
+                    if self.lexer.token == T::TComma {
+                        self.lexer.next()?;
+                        continue;
+                    }
+
                     // "[...a]"
                     if self.lexer.token == T::TDotDotDot {
                         self.lexer.next()?;
@@ -124,6 +126,13 @@ impl<'a> P<'a, '_> {
                         // "{'x': y}"
                         T::TStringLiteral | T::TNumericLiteral => {
                             self.lexer.next()?;
+                        }
+
+                        // "{[x]: y}"
+                        T::TOpenBracket => {
+                            self.lexer.next()?;
+                            self.skip_type_script_type(Level::Lowest)?;
+                            self.lexer.expect(T::TCloseBracket)?;
                         }
 
                         _ => {

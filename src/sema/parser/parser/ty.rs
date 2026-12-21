@@ -302,7 +302,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let type_params = self.type_parameters();
         let anchor = self.pos();
         let odd_parameters = self.odd_parameters;
-        let (this_param, params) = self.parameters(0);
+        let (this_param, params) = self.parameters_in_type();
         let parameters = (odd_parameters, this_param);
         self.expect(T::EqualsGreaterThan);
         let ret = self.type_or_type_predicate();
@@ -2314,6 +2314,15 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
     }
 
+    /// The parameters of a function type or a signature. `bun run` reads a type in a computed key of their patterns.
+    #[inline(always)]
+    fn parameters_in_type(&mut self) -> (ParamId, Span<ParamId>) {
+        let saved = std::mem::replace(&mut self.lx.is_in_type, true);
+        let parameters = self.parameters(0);
+        self.lx.is_in_type = saved;
+        parameters
+    }
+
     /// Parses a signature, from its type parameters to its return type.
     fn signature(
         &mut self,
@@ -2330,7 +2339,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             _ => self.full_start().saturating_sub(1),
         };
         let odd_parameters = self.odd_parameters;
-        let (this_param, params) = self.parameters(0);
+        let (this_param, params) = self.parameters_in_type();
         let parameters = (odd_parameters, this_param);
         self.note_odd_accessor_parameters(kind, params);
         // `shouldParseReturnType`: "This is easy to get backward, especially in type contexts, so

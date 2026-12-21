@@ -9,6 +9,7 @@ use crate::model::{
     Decision, EdgeStrength, FeatureEdges, OptionRequirement, RetainReason, Retained, TrimInput,
     UnseenCodeCause, UsedFeatures,
 };
+use crate::plan::can_run_unseen_code;
 use crate::settings::collect_requirements;
 
 const ALWAYS_ENTERED: [Feature; 5] = [
@@ -92,6 +93,9 @@ const ENTERED_BY_BUNDLER: [Feature; 4] = [
     Feature::Jit,
 ];
 
+// `Bun.build` and `Bun.Transpiler` read a tsconfig.json. Compiled code keeps what reads it by naming one of them. Other code finds them wherever what is behind them stays.
+pub const READS_PACKAGE_FILES: [Feature; 2] = [Feature::Bundler, Feature::RuntimeTranspiler];
+
 struct RetainedFeatures {
     set: FeatureSet,
     reasons: Vec<Retained>,
@@ -124,6 +128,8 @@ pub fn decide(input: &TrimInput<'_>, edges: &FeatureEdges) -> Decision {
         retain_all_a_program_can_enter(&mut retained, input);
     }
     close(&mut retained, edges, &removed);
+    let runs_unseen_code = can_run_unseen_code(input.used, &requirements);
+    retain_what_unseen_code_reads(&mut retained, runs_unseen_code, &removed);
     retain_what_its_executables_enter(&mut retained, &removed);
     close(&mut retained, edges, &removed);
 
@@ -230,6 +236,25 @@ fn retain_what_allowed_builtins_need(retained: &mut RetainedFeatures, edges: &Fe
             };
             retained.insert(needed, reason);
         }
+    }
+}
+
+fn retain_what_unseen_code_reads(
+    retained: &mut RetainedFeatures,
+    runs_unseen_code: bool,
+    removed: &FeatureSet,
+) {
+    let is_open_to_unseen_code = |kept: &&Retained| {
+        READS_PACKAGE_FILES.contains(&kept.feature)
+            && !removed.contains(kept.feature)
+            && (runs_unseen_code || matches!(kept.reason, RetainReason::Allowed(_)))
+    };
+    if let Some(&Retained { feature, .. }) = retained.reasons.iter().find(is_open_to_unseen_code) {
+        let reason = RetainReason::NeededBy {
+            feature,
+            strength: EdgeStrength::AbortingGuard,
+        };
+        retained.insert(Feature::PackageFiles, reason);
     }
 }
 
@@ -882,6 +907,42 @@ mod tests {
             })
         );
         assert!(decision.unused.contains(Feature::Sql));
+    }
+
+    #[test]
+    fn code_that_is_not_compiled_can_read_a_tsconfig() {
+        let keeps = |used: &UsedFeatures, request: &TrimRequest| {
+            !decide_request(used, request)
+                .unused
+                .contains(Feature::PackageFiles)
+        };
+        for name in [TrimFeature::Bundler, TrimFeature::Interpreter] {
+            let allowing = TrimRequest {
+                allow: vec![name],
+                ..removing_unused()
+            };
+            assert!(keeps(&using(&[]), &allowing), "{name:?}");
+            let without_it = TrimRequest {
+                remove: vec![name],
+                ..removing_unused()
+            };
+            let evaluating = UsedFeatures::with_cause(UnseenCodeCause::EvaluatesText);
+            assert!(!keeps(&evaluating, &without_it), "{name:?}");
+        }
+        for feature in READS_PACKAGE_FILES {
+            let compiled = using(&[feature]);
+            assert!(!keeps(&compiled, &removing_unused()), "{feature:?}");
+            let evaluating = UsedFeatures {
+                causes: UsedFeatures::with_cause(UnseenCodeCause::EvaluatesText).causes,
+                ..using(&[feature])
+            };
+            assert!(keeps(&evaluating, &removing_unused()), "{feature:?}");
+        }
+        let allowing = TrimRequest {
+            allow: vec![TrimFeature::Sqlite],
+            ..removing_unused()
+        };
+        assert!(!keeps(&using(&[]), &allowing));
     }
 
     #[test]

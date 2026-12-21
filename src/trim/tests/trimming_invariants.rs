@@ -710,6 +710,16 @@ fn check_plan(
     }
     let removed = &request.remove_internal[..];
     let mut retained = close_over_followed_edges(table, seed, removed);
+    let runs_unseen_code = (used.causes.iter()).any(|unseen| unseen.cause.lets_unseen_code_run())
+        || used.can_start_worker_from_unseen_code();
+    let is_allowed = |feature| (request.allow.iter()).any(|name| name.features().contains(feature));
+    if bun_trim::READS_PACKAGE_FILES.into_iter().any(|feature| {
+        retained.contains(feature)
+            && !removed.contains(&feature)
+            && (runs_unseen_code || is_allowed(feature))
+    }) {
+        retained.insert(Feature::PackageFiles);
+    }
     if retained.contains(Feature::AotCompiler) && !removed.contains(&Feature::AotCompiler) {
         retained.union_with(&Feature::all_entered_from(EnteredFrom::CompiledCode));
         retained = close_over_followed_edges(table, retained, removed);

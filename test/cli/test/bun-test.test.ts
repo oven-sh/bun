@@ -3765,6 +3765,14 @@ describe.concurrent("a rejected promise that a test or hook leaves behind as it 
       "afterEach() after an fs promise": `afterEach(() => ${handle}); ${keepsInFsPromise}`,
       "afterEach() after a synchronous test": `afterEach(() => ${handle}); ${keepsInSync}`,
       "the second afterEach()": `afterEach(() => {}); afterEach(() => ${handle}); ${keepsInTimer}`,
+      "the second afterEach() after the first left it": `
+        afterEach(async () => {
+          await new Promise<void>(resolve => setTimeout(resolve));
+          rejected = Promise.reject(new Error("left"));
+        });
+        afterEach(() => ${handle});
+        test("a", () => {});
+      `,
       "onTestFinished()": keepsInTimer.replace("{", `{ onTestFinished(() => void ${handle});`),
       "the first test after beforeAll()": `
         beforeAll(async () => {
@@ -3795,6 +3803,39 @@ describe.concurrent("a rejected promise that a test or hook leaves behind as it 
     const { errors, ...rest } = await run(`let rejected: Promise<never>; ${file}`);
     expect(errors.toSorted()).toEqual(["error: left", "error: the last hook ran"]);
     expect(rest).toEqual({ results: ["(fail) a"], betweenTests: 0, exitCode: 1 });
+  });
+
+  test("and one that its afterEach() leaves are charged apart", async () => {
+    const file = `
+      afterEach(() => { Promise.reject(new Error("of the hook")); });
+      afterEach(() => {});
+      test("a", () => { Promise.reject(new Error("of the test")); });
+    `;
+    const { errors, ...rest } = await run(file);
+    expect(errors.toSorted()).toEqual(["error: of the hook", "error: of the test"]);
+    expect(rest).toEqual({ results: ["(fail) a"], betweenTests: 1, exitCode: 1 });
+  });
+
+  test.each([
+    ["afterEach(() => left?.catch(() => {}));", "", "(pass) a", []],
+    ["", "onTestFinished(() => void left.catch(() => {}));", "(pass) a", []],
+    ["afterEach(() => {});", "onTestFinished(() => {});", "(fail) a", ["error: left", "error: the test failed"]],
+  ])("is handled before onTestFailed() runs: %s %s", async (hook, inTest, result, errors) => {
+    const { stderr, ...rest } = await runFiles({
+      "a.test.ts": `
+        import { afterEach, onTestFailed, onTestFinished, test } from "vitest";
+        let left: Promise<never>;
+        ${hook}
+        test("a", async () => {
+          onTestFailed(() => console.error("error: the test failed"));
+          ${inTest}
+          await new Promise<void>(resolve => setTimeout(resolve));
+          left = Promise.reject(new Error("left"));
+        });
+      `,
+    });
+    expect(stderr).toContain(result);
+    expect({ errors: rest.errors, exitCode: rest.exitCode }).toEqual({ errors, exitCode: errors.length ? 1 : 0 });
   });
 
   test.each(["() =>", "async () =>"])("fails only the attempt that left it if a later hook throws: %s", async hook => {

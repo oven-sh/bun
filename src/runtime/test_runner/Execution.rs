@@ -102,6 +102,8 @@ struct HeldRejections {
     of_hooks: Cell<Option<Held>>,
     /// Of the test whose later hooks run, which is charged. Held after `of_hooks`, so released first.
     of_test: Cell<Option<Held>>,
+    /// Of that test's later hooks, such as `afterEach`. Reported as errors between tests. Held last, so released first.
+    of_later_hooks: Cell<Option<Held>>,
     /// The one that's being reported
     reporting: Cell<Option<ChargedTo>>,
 }
@@ -299,7 +301,7 @@ impl ExecutionSequence {
         };
         self.deferred.with_taken(|deferred| {
             // An `onTestFailed` callback only runs if the test has failed by then.
-            !deferred.iter().any(|(when, _)| *when == Deferred::OnTestFailed) && (next.is_some() || !deferred.is_empty())
+            next.is_some() || deferred.iter().map(|(when, _)| *when).min().is_some_and(|when| when != Deferred::OnTestFailed)
         })
     }
 
@@ -503,8 +505,8 @@ impl Execution {
     /// entry ends if that's later.
     pub(crate) fn settle_rejections(&self, buntest: &BunTest, data: &RefDataValue, has_ended: bool) {
         let global = VirtualMachine::get().global();
-        let HeldRejections { of_hooks, of_test, .. } = &self.held_rejections;
-        if !Bun__hasRejectedPromises(global) && of_hooks.get().is_none() && of_test.get().is_none() {
+        let HeldRejections { of_hooks, of_test, of_later_hooks, .. } = &self.held_rejections;
+        if !Bun__hasRejectedPromises(global) && [of_hooks, of_test, of_later_hooks].iter().all(|held| held.get().is_none()) {
             return;
         }
         let current = self.get_current_and_valid_execution_sequence(data);
@@ -527,12 +529,12 @@ impl Execution {
                 if sequence.test_entry.is_none() {
                     return hold(of_hooks);
                 }
-                if sequence.test_entry == Some(entry) && sequence.hook_follows(buntest, entry) {
-                    return hold(of_test);
-                }
-                if sequence.test_follows(buntest, entry) || sequence.hook_follows(buntest, entry) {
+                if sequence.test_follows(buntest, entry) {
                     report_rejections(global);
                     return;
+                }
+                if sequence.hook_follows(buntest, entry) {
+                    return hold(if sequence.test_entry == Some(entry) { of_test } else { of_later_hooks });
                 }
             }
         }
@@ -541,8 +543,12 @@ impl Execution {
     }
 
     fn report_held_rejections(&self, global: &JSGlobalObject) {
-        let HeldRejections { of_hooks, of_test, reporting } = &self.held_rejections;
-        for (held, charged_to) in [(of_test, ChargedTo::EarlierTest), (of_hooks, ChargedTo::NoTest)] {
+        let HeldRejections { of_hooks, of_test, of_later_hooks, reporting } = &self.held_rejections;
+        for (held, charged_to) in [
+            (of_later_hooks, ChargedTo::NoTest),
+            (of_test, ChargedTo::EarlierTest),
+            (of_hooks, ChargedTo::NoTest),
+        ] {
             if let Some(Held { mark, is_of_vitest_entry }) = held.take() {
                 Bun__releaseRejectedPromises(global, mark);
                 reporting.set(Some(charged_to));
@@ -732,7 +738,8 @@ impl Execution {
         sequence.callback_done.set(false);
         if let Some(active_entry) = sequence.active_entry.get() {
             // The hook failed after its callback was done, so the hooks that could have handled them don't run.
-            if buntest.execution.held_rejections.of_test.get().is_some() && !sequence.hook_follows(buntest, active_entry) {
+            let HeldRejections { of_test, of_later_hooks, .. } = &buntest.execution.held_rejections;
+            if (of_test.get().is_some() || of_later_hooks.get().is_some()) && !sequence.hook_follows(buntest, active_entry) {
                 buntest.execution.report_held_rejections(VirtualMachine::get().global());
             }
             let sequence_entry = buntest.sequence_entry(active_entry);

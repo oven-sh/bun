@@ -314,34 +314,6 @@ pub(crate) struct Parser<'a, const GENERAL: bool> {
     has_reported: bool,
 }
 
-/// `isAnExternalModuleIndicatorNode`
-fn is_an_external_module_indicator(f: &FileBuilder, id: StmtId) -> bool {
-    let Some(statement) = f.stmts.get(id.idx()) else {
-        return false;
-    };
-    let flags = match statement.kind {
-        StmtKind::Var(_) => f.modifiers_to_flags(f.stmt_modifiers(id)),
-        StmtKind::Fn(x) => f[x].flags,
-        StmtKind::Class(x) => f[x].flags,
-        StmtKind::Interface(x) => f[x].flags,
-        StmtKind::TypeAlias(x) => f[x].flags,
-        StmtKind::Enum(x) => f[x].flags,
-        StmtKind::Module(x) => f[x].flags,
-        // `import a = b.c` aliases an existing entity. It doesn't make the file a module.
-        StmtKind::ImportEquals(x) if !matches!(f[x].target, ImportEqualsTarget::Require(_)) => {
-            f[x].flags
-        }
-        StmtKind::ImportEquals(_)
-        | StmtKind::Import(_)
-        | StmtKind::ExportNamed(_)
-        | StmtKind::ExportStar { .. }
-        | StmtKind::ExportDefault(_)
-        | StmtKind::ExportAssign(_) => return true,
-        _ => Flags::empty(),
-    };
-    flags.contains(Flags::EXPORT)
-}
-
 /// What a finished parser hands back.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum FirstParseStage {
@@ -992,7 +964,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             has_module_declaration =
                 has_module_declaration || self.is_module_declaration(statement);
             self.take_stray_decorators(0);
-            if is_an_external_module_indicator(&self.f, statement) {
+            if self.f.is_external_module_indicator(statement) {
                 self.f.has_module_syntax = true;
                 self.module_statements.1 += 1;
             }

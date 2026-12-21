@@ -3632,6 +3632,41 @@ impl<S: Storage> FileIn<S> {
         }
         flags
     }
+    /// `isAnExternalModuleIndicatorNode`
+    pub fn is_external_module_indicator(&self, id: StmtId) -> bool {
+        let Some(statement) = self.stmts.item(id.idx()) else {
+            return false;
+        };
+        let flags = match statement.kind {
+            StmtKind::Var(_) => self.modifiers_to_flags(self.stmt_modifiers(id)),
+            StmtKind::Fn(x) => self[x].flags,
+            StmtKind::Class(x) => self[x].flags,
+            StmtKind::Interface(x) => self[x].flags,
+            StmtKind::TypeAlias(x) => self[x].flags,
+            StmtKind::Enum(x) => self[x].flags,
+            StmtKind::Module(x) => self[x].flags,
+            // `import a = b.c` aliases an existing entity. It doesn't make the file a module.
+            StmtKind::ImportEquals(x)
+                if !matches!(self[x].target, ImportEqualsTarget::Require(_)) =>
+            {
+                self[x].flags
+            }
+            StmtKind::ImportEquals(_)
+            | StmtKind::Import(_)
+            | StmtKind::ExportNamed(_)
+            | StmtKind::ExportStar { .. }
+            | StmtKind::ExportDefault(_)
+            | StmtKind::ExportAssign(_) => return true,
+            _ => Flags::empty(),
+        };
+        flags.contains(Flags::EXPORT)
+    }
+    /// Has a top-level `import` or `export`. The loader also sets `has_module_syntax` for a file without one, if the options
+    /// or a JSX tag make it a module.
+    pub fn has_import_or_export(&self) -> bool {
+        self.has_module_syntax
+            && (self.ids(self.body)).any(|statement| self.is_external_module_indicator(statement))
+    }
     /// Returns the position of the first `flag` in `list`.
     pub fn find_modifier(&self, list: Span<ModifierId>, flag: Flags) -> Option<u32> {
         self.modifier_list(list)

@@ -296,8 +296,13 @@ impl<'a> File<'a> {
     ) -> File<'a> {
         let makes_a_module = hir::rare::TOP_LEVEL_AWAIT | hir::rare::IMPORT_META;
         let configured_language = language;
+        let has_module_syntax = || match types {
+            // What the type checker treats as a module can still be a CommonJS file.
+            Some(_) => hir.has_import_or_export(),
+            None => hir.has_module_syntax,
+        };
         let language = match language.without_module_syntax.as_deref() {
-            Some(commonjs) if !hir.has_module_syntax && hir.rare_syntax & makes_a_module == 0 => {
+            Some(commonjs) if hir.rare_syntax & makes_a_module == 0 && !has_module_syntax() => {
                 commonjs
             }
             _ => language,

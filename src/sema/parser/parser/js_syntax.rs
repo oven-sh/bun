@@ -143,7 +143,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let Some(&stmt) = self.f.stmts.get(id.idx()).filter(|_| !self.has_failed()) else {
             return;
         };
-        if self.options.dialect.is_oxc() && super::is_an_external_module_indicator(&self.f, id) {
+        if self.options.dialect.is_oxc() && self.f.is_external_module_indicator(id) {
             self.module_statements.0 += 1;
         }
         match stmt.kind {

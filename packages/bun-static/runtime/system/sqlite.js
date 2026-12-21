@@ -646,6 +646,12 @@ const SQL = {
 };
 
 $provide("JSSQLStatement.cpp:createJSSQLStatementConstructor", [SQL, CHANGES]);
+$provide("node_fs_binding.bind.ts:findEmbeddedFile", path => {
+  if (!path.startsWith("/$" + "bunfs")) return;
+  try {
+    return require("internal/fs/binding").readFileSync(path);
+  } catch {}
+});
 // The engine has a module of its own, for Bun.SQL and for the code that it runs.
 $provideLazily("bun:sqlite", () => {
   const exported = require("bun:sqlite");

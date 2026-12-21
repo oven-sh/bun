@@ -49,6 +49,22 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     }
   });
 
+  test("an idle program gives up the lock of a dropped statement", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `import { Database } from "bun:sqlite";
+        const db = new Database(process.argv[2]);
+        db.run("create table t (a); insert into t values (1), (2)");
+        setImmediate(() => console.log(db.prepare("select a from t").iterate().next().done));
+        setTimeout(() => db.close(), 1e6);`,
+    });
+    const [output, file] = [`${directory}/main`, `${directory}/data`];
+    await build(`${output}.mjs`, output);
+    await using idle = Bun.spawn([...(isASAN ? ["setarch", "-R"] : []), output, file], { env: bunEnv });
+    await idle.stdout.getReader().read();
+    const write = `new (require("bun:sqlite").Database)(process.argv[1]).run("pragma busy_timeout = 30000; delete from t")`;
+    expect(await run([bunExe(), "-e", write, file])).toMatchObject({ stderr: "", exitCode: 0 });
+  });
+
   test.skipIf(isASAN || !Bun.which("cc"))("calls on a slow disk go to threads", async () => {
     using directory = tempDir("bun-static-storage", {
       // Only the main thread asks this, before each call that it might make itself.

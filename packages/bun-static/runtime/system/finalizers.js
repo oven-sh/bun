@@ -45,7 +45,7 @@ function lookAtSome() {
 
 // A lock is in the way of others, so it cannot wait until the program needs memory. A timer would keep a top level waiting.
 const [LEAST_PAUSE, LONGEST_PAUSE, BYTES_PER_MILLISECOND] = [1000, 64000, 5000];
-let [pause, lastLook, nextLook] = [LEAST_PAUSE, 0, 0];
+let [pause, lastLook, nextLook, mayLock] = [LEAST_PAUSE, 0, 0, false];
 function isAnyLocked() {
   for (const entries of [young, old]) for (const entry of entries) if (entry.resource.hasLock) return true;
   return false;
@@ -57,10 +57,13 @@ function lookAtLocks() {
 const { eachTurn } = $prelude.hooks;
 $prelude.hooks.eachTurn = now => {
   eachTurn?.(now);
-  if (now < nextLook) return;
-  nextLook = now + LEAST_PAUSE;
+  if (!mayLock) return;
   // The larger the heap, the more time has to pay for a collection.
-  if (now - (lastLook ||= now) < Math.max(pause, $sys.processFact(HEAP_SIZE) / BYTES_PER_MILLISECOND)) return;
+  if (now >= nextLook)
+    nextLook = (lastLook ||= now) + Math.max(pause, $sys.processFact(HEAP_SIZE) / BYTES_PER_MILLISECOND);
+  // A program that falls idle takes one more turn for this.
+  $prelude.hooks.nextTurn = now < nextLook ? nextLook : 0;
+  if (now < nextLook) return;
   lastLook = now;
   if (isAnyLocked()) $prelude.soon(lookAtLocks);
   else pause = LEAST_PAUSE;
@@ -74,6 +77,7 @@ $prelude.hooks.eachTurn = now => {
 function releaseWith(owner, resource, bytes) {
   const count = $sys.countNative(bytes);
   if ((credit++, count !== collections)) ((collections = count), lookAtSome());
+  mayLock ||= "hasLock" in resource;
   const entry = new Entry(owner, resource, bytes);
   return (young.add(entry), entry);
 }

@@ -564,6 +564,7 @@ function runTimers() {
   let timeout =
     immediates.length || tasks.length ? 0 : timeouts.length ? $max($at(timeouts, 0).$$due - now, 0) : 2 ** 30;
   if (timeout && !(timeout = $min(timeout, $c_sys_until_rest(now)))) rest();
+  if (timeout && SYSTEM_HOOKS.nextTurn) timeout = $min(timeout, SYSTEM_HOOKS.nextTurn - now);
   if (!SYSTEM_HOOKS.poll) timeout && $c_sys_sleep(timeout);
   else if (timeout || now >= quietUntil)
     (runReporting(() => (quietUntil = SYSTEM_HOOKS.poll(Math.ceil(timeout)) ? 0 : now + 0.25)), finishEvent());

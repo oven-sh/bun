@@ -178,6 +178,18 @@ describe.each([
     expect({ code, values: valuesOf(wire, "x-a") }).toEqual({ code: expected, values: ["a"] });
   });
 
+  test("_headerNames renames nothing when a later name is invalid", async () => {
+    let code: unknown;
+    const wire = await wireOf((message: any) => {
+      message.setHeader("x-a", "a");
+      message.setHeader("x-b", "b");
+      code = codeThrownBy(() => (message._headerNames = { "x-a": "X-A", "x-b": "x b" }));
+      message.end();
+    });
+    expect(code).toBe("ERR_INVALID_HTTP_TOKEN");
+    expect(wire).toContain("\r\nx-a: a\r\nx-b: b\r\n");
+  });
+
   test("_headers and _headerNames take what setHeader() takes", async () => {
     const wire = await wireOf(
       (message: any) => {

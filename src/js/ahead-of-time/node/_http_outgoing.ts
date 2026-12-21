@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 42c5d9d5db76f6d13c98c7c47e9090ecf4e9e012f1526347294dc7dda78b9fc3.
+// Written against that file with the SHA-256 c4e6c67f652db8415b770075fb2973c9495822a433609713ed8c739b5c3a52b7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -2548,6 +2548,7 @@ ObjectDefineProperty(OutgoingMessage.prototype, "_headerNames", {
         const headers = this[kOutHeaders];
         if (!headers) return;
         const keys = ObjectKeys(val);
+        const renames: { header: (typeof headers)[string]; name: string }[] = [];
         // Retain for(;;) loop for performance reasons
         // Refs: https://github.com/nodejs/node/pull/30958
         for (let i = 0; i < keys.length; ++i) {
@@ -2555,8 +2556,9 @@ ObjectDefineProperty(OutgoingMessage.prototype, "_headerNames", {
           if (!header) continue;
           const name = String(val[keys[i]] ?? "");
           validateHeaderName(name);
-          header[0] = name;
+          $arrayPush(renames, { header, name });
         }
+        for (let i = 0; i < renames.length; ++i) renames[i].header[0] = renames[i].name;
       }
     },
     "OutgoingMessage.prototype._headerNames is deprecated",

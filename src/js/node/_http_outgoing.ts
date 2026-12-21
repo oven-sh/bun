@@ -1427,6 +1427,7 @@ ObjectDefineProperty(OutgoingMessage.prototype, "_headerNames", {
         const headers = this[kOutHeaders];
         if (!headers) return;
         const keys = ObjectKeys(val);
+        const renames: { header: (typeof headers)[string]; name: string }[] = [];
         // Retain for(;;) loop for performance reasons
         // Refs: https://github.com/nodejs/node/pull/30958
         for (let i = 0; i < keys.length; ++i) {
@@ -1434,8 +1435,9 @@ ObjectDefineProperty(OutgoingMessage.prototype, "_headerNames", {
           if (!header) continue;
           const name = String(val[keys[i]] ?? "");
           validateHeaderName(name);
-          header[0] = name;
+          $arrayPush(renames, { header, name });
         }
+        for (let i = 0; i < renames.length; ++i) renames[i].header[0] = renames[i].name;
       }
     },
     "OutgoingMessage.prototype._headerNames is deprecated",

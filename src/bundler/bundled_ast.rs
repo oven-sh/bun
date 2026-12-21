@@ -131,9 +131,13 @@ bitflags::bitflags! {
         const USES_MODULE_REF = 1 << 1;
         // const USES_REQUIRE_REF = 1 << 2;
         const USES_EXPORT_KEYWORD = 1 << 2;
+        /// See `Ast::stores_on_own_namespace`.
+        const STORES_ON_OWN_NAMESPACE = 1 << 3;
         const FORCE_CJS_TO_ESM = 1 << 4;
         const HAS_LAZY_EXPORT = 1 << 5;
         const COMMONJS_MODULE_EXPORTS_ASSIGNED_DEOPTIMIZED = 1 << 6;
+        /// See `Ast::reads_any_own_export`.
+        const READS_ANY_OWN_EXPORT = 1 << 7;
         /// See `Ast::commonjs_lifted_to_esm`.
         const COMMONJS_LIFTED_TO_ESM = 1 << 9;
         // _padding: u6 fills the rest
@@ -198,6 +202,8 @@ impl<'arena> BundledAst<'arena> {
         flags.set(Flags::USES_MODULE_REF, ast.uses_module_ref);
         // flags.set(Flags::USES_REQUIRE_REF, ast.uses_require_ref);
         flags.set(Flags::USES_EXPORT_KEYWORD, ast.export_keyword.len > 0);
+        flags.set(Flags::STORES_ON_OWN_NAMESPACE, ast.stores_on_own_namespace);
+        flags.set(Flags::READS_ANY_OWN_EXPORT, ast.reads_any_own_export);
         flags.set(Flags::FORCE_CJS_TO_ESM, ast.force_cjs_to_esm);
         flags.set(Flags::COMMONJS_LIFTED_TO_ESM, ast.commonjs_lifted_to_esm);
         flags.set(Flags::HAS_LAZY_EXPORT, ast.has_lazy_export);
@@ -287,7 +293,7 @@ impl<'arena> BundledAst<'arena> {
                 return;
             }
             self.url_for_css = 'url_for_css: {
-                // Encode as base64
+                // Always base64: esbuild percent-encodes an SVG, but its raw quotes break code that reads the URL back.
                 let encode_len = bun_base64::encode_len(contents);
                 let data_url_prefix_len = b"data:".len() + mime_type.len() + b";base64,".len();
                 let total_buffer_len = data_url_prefix_len + encode_len;
@@ -300,24 +306,6 @@ impl<'arena> BundledAst<'arena> {
                 let len = bun_base64::encode(&mut encoded[data_url_prefix_len..], contents);
                 break 'url_for_css &encoded[0..data_url_prefix_len + len];
             };
-        }
-    }
-
-    /// Percent-encodes an inlined SVG if that is shorter. Only ASCII reads the same in every encoding of the style sheet.
-    pub(crate) fn shorten_url_for_css(
-        &mut self,
-        bump: &'arena bun_alloc::Arena,
-        source: &bun_ast::Source,
-    ) {
-        let contents: &[u8] = &source.contents;
-        if self.url_for_css.starts_with(b"data:image/svg+xml;")
-            && (contents.iter()).all(|byte| matches!(byte, b' '..=b'~' | b'\t' | b'\n' | b'\r'))
-        {
-            let url = bun_resolver::DataURL::encode_string_as_shortest_data_url(
-                b"image/svg+xml",
-                contents,
-            );
-            self.url_for_css = bump.alloc_slice_copy(&url);
         }
     }
 }

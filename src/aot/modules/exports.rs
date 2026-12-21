@@ -612,6 +612,8 @@ impl ResolutionGraph<'_> {
         }
         let nodes = self.nodes;
         let star_nodes = table.star_nodes();
+        // The names that a further star may still say something about.
+        let mut open_names: Option<Vec<u32>> = None;
         for target in star_targets(self.scans, module) {
             let target_table = find_table(self.files, target).map(|table| &nodes.tables[table]);
             match target_table {
@@ -627,13 +629,38 @@ impl ResolutionGraph<'_> {
                     }
                 }
                 Some(_) | None => {
-                    for node in star_nodes.clone() {
-                        let (_, name) = nodes.keys[node as usize];
-                        self.follow(node, NodeKind::Star, target, name);
+                    let brings_unmocked_names =
+                        target_table.is_none_or(|table| table.has_unmocked_dynamic_names);
+                    let names_of_target = target_table.map_or(0..0, |table| table.nodes.clone());
+                    for target_node in names_of_target {
+                        let (_, name) = nodes.keys[target_node as usize];
+                        let node = nodes.index.get(&(module.file, name));
+                        if let Some(&node) = node.filter(|node| star_nodes.contains(node))
+                            && !self.is_changed_by_star(node, brings_unmocked_names)
+                        {
+                            self.follow(node, NodeKind::Star, target, name);
+                        }
                     }
+                    let open_names = open_names.get_or_insert_with(|| star_nodes.clone().collect());
+                    for &node in open_names.iter() {
+                        if self.is_changed_by_star(node, brings_unmocked_names) {
+                            let (_, name) = nodes.keys[node as usize];
+                            self.follow(node, NodeKind::Star, target, name);
+                        }
+                    }
+                    open_names.retain(|&node| self.is_changed_by_star(node, true));
                 }
             }
         }
+    }
+
+    /// Whether a further star that doesn't have the name itself can change what is known of it. Two stars that may have it at
+    /// run time already leave it to a search through all stars, and a third one adds nothing to that.
+    fn is_changed_by_star(&self, node: u32, brings_unmocked_names: bool) -> bool {
+        let (module, name) = self.nodes.keys[node as usize];
+        let start = self.starts[node as usize];
+        start.provider != (Resolution::DynamicStar { module, name })
+            || brings_unmocked_names && !start.has_unmocked_provider
     }
 
     fn add_own_name(&mut self, node: u32, entry: ExportEntry, has_stars: bool) {

@@ -378,6 +378,7 @@ const HOOKS = [
   propertyKey,
   (isNew, f) => (isNew ? throwAbout("\0 is not a constructor" + QUOTES_CALLER, f) : throwReadOnly()),
   instanceOf,
+  target => engine("prototypeBeside", foreignTargetOf(target) ?? target, false),
 ];
 /** What a `Realm` points at, then what else the runtime may hand out. */
 const REALM = [
@@ -826,7 +827,7 @@ __native(markBound, (f, target, count) => {
   );
   $c_dyn_put(f, "name", `bound ${textOnly(target.name)}`, UNLISTED | READ_ONLY);
   f.$$boundTarget = target;
-  const proto = $is(target, "host") ? Function.prototype : prototypeOf(target);
+  const proto = $is(target, "host") && !foreignTargetOf(target) ? Function.prototype : prototypeOf(target);
   if (proto !== Function.prototype) $c_dyn_set_prototype(f, proto);
 });
 

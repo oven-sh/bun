@@ -312,6 +312,7 @@ function bridge(roots, units, open) {
       if (b) Reflect.get(file, "size");
       return file;
     }
+    if (kind === "bound") return newWrapper(binding.blankBeside(a, b), id);
     if (kind === "twin") return memberAt(a, b);
     if (kind === "promise") return unsubscribed[unsubscribed.push(Promise.withResolvers()) - 1].promise;
     if (kind === "timer" && b) (OPERATIONS.startTimer(a, ...JSON.parse(b)), c && (timers.get(a)._idleStart -= c));
@@ -1530,6 +1531,8 @@ function bridge(roots, units, open) {
         Reflect.set(o, key, value ?? first);
       },
       plain: () => ({}),
+      /** That of objects or functions, in the realm that the object leads to. */
+      prototypeBeside: (o, isFunction) => Object.getPrototypeOf(binding.blankBeside(o, isFunction || undefined)),
       subscribe(module, name, f) {
         const channel = process.getBuiltinModule(module).channel(name);
         // All of them have the same one.

@@ -101,6 +101,13 @@ function findListener(target, type, callback, capture) {
 }
 const listenersChanged = target => {};
 const reportFromListener = error => void forward(reportError, undefined, error);
+/** It belongs to the realm of the listener. */
+function reporterBeside(listener) {
+  "use shared";
+  "use rare";
+  const f = (0, error => reportFromListener(error));
+  return (changePrototype(f, engine("prototypeBeside", listener, true)), f);
+}
 function removeEntry(target, entry) {
   "use shared";
   entry.isRemoved = true;
@@ -146,7 +153,8 @@ function dispatch(target, event) {
           typeof callback === "function"
             ? $call(callback, face ? undefined : target, event)
             : callHandler(callback, event);
-        if (typeof result?.then === "function") result.then(undefined, reportFromListener);
+        if (typeof result?.then === "function")
+          result.then(undefined, isForeign(callback) ? reporterBeside(callback) : reportFromListener);
       } catch (error) {
         reportFromListener(error);
       }

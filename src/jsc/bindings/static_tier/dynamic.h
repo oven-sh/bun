@@ -62,7 +62,7 @@ struct FunctionInfo {
   ALWAYS_INLINE const FunctionKind* kind(void) const { return (FunctionKind*)R_P(of_kind); }
   ALWAYS_INLINE u32 from(void) const { return UNTYPED(u32, (u64)this - 4); }
 };
-enum { ON_GET, ON_SET, ON_HAS, ON_DELETE, ON_KEY, ON_REFUSE, ON_INSTANCEOF, HOOKS };
+enum { ON_GET, ON_SET, ON_HAS, ON_DELETE, ON_KEY, ON_REFUSE, ON_INSTANCEOF, ON_DEFAULT_PROTOTYPE, HOOKS };
 typedef struct Realm {
   R throwing, thrown, private_names, empty_shape, undefined, object, array, string, number, boolean, symbol, bigint, has_instance;
   Key length_key, prototype_key, constructor_key, has_instance_key, get_trap_key;
@@ -1501,6 +1501,7 @@ static B dyn_instanceof_at(V v, V f, Site* prototype, Site* method) {
 // The `this` of a constructor.
 OUTLINE P instance_slowly(P target) {
   V prototype = get_key(target, REALM->prototype_key, P_V(target), 0);
+  if (UNLIKELY(TAG(target) == HOST_FUNCTION_TAG) && !THROWING && !is_object(prototype)) prototype = hook(ON_DEFAULT_PROTOTYPE, P_V(target));
   return THROWING ? 0 : dyn_create(is_object(prototype) ? prototype : REALM->object);
 }
 static P dyn_instance(P target) {

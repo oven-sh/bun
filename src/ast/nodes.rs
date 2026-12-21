@@ -987,7 +987,7 @@ pub enum DependencyTarget {
     Part(u32),
     /// By inner index: each part that declares it. M uses of N declarations are M dependencies, not M * N.
     Symbol(u32),
-    /// The namespace object, only for the names that a run-time `export *` adds to it. It keeps the same part alive as a
+    /// The namespace object, only for the names that it gets at run time, as from `export *` of a CommonJS file. It keeps the same part alive as a
     /// use of the object, and is no read of the bindings that the object lists.
     RunTimeNames,
 }

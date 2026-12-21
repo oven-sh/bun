@@ -1887,23 +1887,49 @@ describe("bundler", () => {
 
   // The order of e2.js has the "export *" of outer.js ahead of the one of inner.js. No import names what that loses, and
   // the order of e1.js has n.js ahead of m.js.
-  itBundled("splitting/SharedChunkOwnerRunTimeExportStarWithoutReadName", {
+  for (const [name, files] of Object.entries<Record<string, string>>({
+    "": { "/outer.js": `export * from "./inner.js";` },
+    "ThreeDeep": { "/outer.js": `export * from "./middle.js";`, "/middle.js": `export * from "./inner.js";` },
+  })) {
+    itBundled("splitting/SharedChunkOwnerRunTimeExportStarWithoutReadName" + name, {
+      files: {
+        "/e1.js": `import { mv } from "./m.js"; import { nn } from "./n.js"; console.log("e1", mv, nn);`,
+        "/e2.js": /* js */ `
+          import { nn } from "./n.js"; import { holder } from "./m.js";
+          console.log("e2", nn, typeof holder.ns);
+        `,
+        "/inner.js": `import "./n.js"; export * from "./m.js"; export * from "./impl.cjs";`,
+        "/impl.cjs": `module.exports = { x: 200 };`,
+        "/m.js": `import * as ns from "./outer.js"; export const mv = 1; export const holder = { ns };`,
+        "/n.js": `import "./inner.js"; import { mv } from "./m.js"; export const nn = mv + 1;`,
+        ...files,
+      },
+      entryPoints: ["/e1.js", "/e2.js"],
+      splitting: true,
+      outdir: "/out",
+      format: "esm",
+      run: [
+        { file: "/out/e1.js", stdout: "e1 1 2" },
+        { file: "/out/e2.js", stdout: "e2 2 object" },
+      ],
+    });
+  }
+
+  // reader.js reads a name that mixed.js stores on its namespace object. The order of e1.js has reader.js first.
+  itBundled("splitting/SharedChunkOwnerReadOfNameStoredOnExports", {
     files: {
-      "/e1.js": `import { mv } from "./m.js"; import { nn } from "./n.js"; console.log("e1", mv, nn);`,
-      "/e2.js": `import { nn } from "./n.js"; import { holder } from "./m.js"; console.log("e2", nn, typeof holder.ns);`,
-      "/outer.js": `export * from "./inner.js";`,
-      "/inner.js": `import "./n.js"; export * from "./m.js"; export * from "./impl.cjs";`,
-      "/impl.cjs": `module.exports = { x: 200 };`,
-      "/m.js": `import * as ns from "./outer.js"; export const mv = 1; export const holder = { ns };`,
-      "/n.js": `import "./inner.js"; import { mv } from "./m.js"; export const nn = mv + 1;`,
+      "/e1.js": `import { es } from "./mixed.js"; import { r } from "./reader.js"; console.log("e1", es, r);`,
+      "/e2.js": `import { r } from "./reader.js"; import { es } from "./mixed.js"; console.log("e2", es, r);`,
+      "/mixed.js": `import "./reader.js"; export const es = 1; if (es) exports.late = es + 1;`,
+      "/reader.js": `import { late } from "./mixed.js"; export const r = late + 1;`,
     },
     entryPoints: ["/e1.js", "/e2.js"],
     splitting: true,
     outdir: "/out",
     format: "esm",
     run: [
-      { file: "/out/e1.js", stdout: "e1 1 2" },
-      { file: "/out/e2.js", stdout: "e2 2 object" },
+      { file: "/out/e1.js", stdout: "e1 1 3" },
+      { file: "/out/e2.js", stdout: "e2 1 3" },
     ],
   });
 

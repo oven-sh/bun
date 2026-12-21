@@ -11,6 +11,7 @@ use bun_hash::{FxHashMap, FxHashSet};
 use bun_sema::components::strongly_connected_components;
 use bun_threading::Guarded;
 
+use crate::bundled_ast::Flags as AstFlags;
 use crate::linker_context::merge_small_chunks::part_has_no_side_effects;
 use crate::options::Loader;
 use crate::{Chunk, EntryPoint, Index, IndexInt, LinkerContext, PartRange, chunk, js_meta::Wrap};
@@ -661,7 +662,7 @@ impl<'a> Trial<'a> {
 enum ReadsOf {
     /// Of bindings and of run-time names, which `__reExport(exports_barrel, ...)` gives to `exports_barrel`.
     All,
-    /// `All`, but a use of a namespace object reads no run-time name, and the first `__reExport()` of a file gives all.
+    /// `All`, but a use of a namespace object reads no run-time name, and the first part that gives a file's names gives all.
     Likely,
     /// The run-time names of `Likely`.
     LikelyRunTimeNames,
@@ -673,7 +674,7 @@ struct LoadTimeReads {
     /// Per file: the id of its part 0. The id of a part is that plus its index.
     first_part_id: Vec<u32>,
     /// From this id on, each stands for a `DependencyTarget::Symbol`, a hoisted part that names its declarations, or for
-    /// the `DependencyTarget::RunTimeNames` of a file, one that names each `export *` of the file that adds such names.
+    /// the `DependencyTarget::RunTimeNames` of a file, one that names each part of the file that gives such names.
     first_symbol_id: u32,
     file_of_part: Vec<IndexInt>,
     /// `Hoisted` also for a part that does not run where it prints.
@@ -681,7 +682,7 @@ struct LoadTimeReads {
     /// `dependents[dependents_start[id]..dependents_start[id + 1]]`: the parts that name a binding of part `id`.
     dependents_start: Vec<u32>,
     dependents: Vec<u32>,
-    /// The ids that stand for a `DependencyTarget::RunTimeNames`, with the part of the first `__reExport()` of the file.
+    /// The ids that stand for a `DependencyTarget::RunTimeNames`, with the first part of the file that gives such names.
     run_time_names: FxHashMap<u32, u32>,
     /// The parts with a `__reExport()` that gives no run-time name that an `import` names.
     unread_export_stars: FxHashSet<u32>,
@@ -727,6 +728,8 @@ impl LoadTimeReads {
         // The part of a `__reExport()`, and the id of the names that it gives.
         let mut export_stars: Vec<(u32, u32)> = Vec::new();
         let exports_kind = c.graph.ast.items_exports_kind();
+        let exports_refs = c.graph.ast.items_exports_ref();
+        let ast_flags = c.graph.ast.items_flags();
         let mut seen = FxHashSet::default();
         let mut id_of = |other: IndexInt, target: DependencyTarget| {
             *id_of_target.entry((other, target)).or_insert_with(|| {
@@ -756,16 +759,26 @@ impl LoadTimeReads {
                     && exports_kind[file].is_esm_with_dynamic_fallback()
                     && c.graph.parts_live[file].is_set(NAMESPACE_EXPORT_PART_INDEX as usize)
                 {
-                    for star in run_time_export_stars_of(c, file, part) {
-                        effects[id as usize] = LoadEffect::Evaluates;
+                    let mut stars = run_time_export_stars_of(c, file, part).peekable();
+                    let has_star = stars.peek().is_some();
+                    // `exports.x = 1` in an ES module gives a run-time name too.
+                    let stores = ast_flags[file].contains(AstFlags::STORES_ON_OWN_NAMESPACE)
+                        && part_index as u32 != NAMESPACE_EXPORT_PART_INDEX
+                        && part.symbol_uses.contains(&exports_refs[file]);
+                    if has_star || stores {
                         let names_of_this = id_of(file as IndexInt, DependencyTarget::RunTimeNames);
                         run_time_names.entry(names_of_this).or_insert(id);
-                        export_stars.push((id, names_of_this));
                         edges.push((id, names_of_this));
                         edges.push((
                             names_of_this,
                             first_part_id[file] + NAMESPACE_EXPORT_PART_INDEX,
                         ));
+                        if has_star {
+                            effects[id as usize] = LoadEffect::Evaluates;
+                            export_stars.push((id, names_of_this));
+                        }
+                    }
+                    for star in stars {
                         // "__reExport(exports_this, exports_other)" copies the names that `exports_other` has by then.
                         let other = star.source_index;
                         if other.is_valid()
@@ -822,11 +835,18 @@ impl LoadTimeReads {
             run_time_names,
             unread_export_stars: FxHashSet::default(),
         };
-        export_stars.retain(|&(_, names)| {
-            let object = reads.namespace_part_of(names);
-            reads.dependents_of(names).iter().all(|&it| it == object)
-        });
-        reads.unread_export_stars = export_stars.into_iter().map(|(id, _)| id).collect();
+        // A `__reExport()` whose names only an unread one copies is unread too.
+        loop {
+            let unread: FxHashSet<u32> = export_stars.iter().map(|&(id, _)| id).collect();
+            export_stars.retain(|&(_, names)| {
+                let object = reads.namespace_part_of(names);
+                (reads.dependents_of(names).iter()).all(|it| *it == object || unread.contains(it))
+            });
+            if export_stars.len() == unread.len() {
+                reads.unread_export_stars = unread;
+                break;
+            }
+        }
         reads
     }
 

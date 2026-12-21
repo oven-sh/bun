@@ -873,6 +873,11 @@ impl<'a> P<'a, '_> {
                                     loc,
                                 });
                             }
+                        } else if !enabled {
+                            return Some(Expr {
+                                data: js_ast::ExprData::EUndefined(E::Undefined),
+                                loc,
+                            });
                         } else {
                             // This error is a bit out of place since the HMR
                             // API is validated in the parser instead of at

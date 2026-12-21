@@ -190,9 +190,18 @@ impl Declarations<'_, '_> {
         self.bound.runtime.declarations.import_equals_symbols = import_equals;
         let bound = &*self.bound;
         let declaration_creates_binding = creates_binding;
+        // The variable that an export list names belongs to another symbol.
         let creates_binding = |symbol: &GrowingSymbol| {
-            let mut decls = symbol.decls.iter();
-            decls.any(|&d| declaration_creates_binding(hir, bound, d))
+            let (mut is_declared, mut is_listed) = (false, false);
+            for &d in symbol.decls.iter() {
+                let creates = declaration_creates_binding(hir, bound, d);
+                match d {
+                    Decl::ExportSpec(_) | Decl::ExportStarAs(_) => is_listed |= creates,
+                    _ if creates => return true,
+                    _ => is_declared = true,
+                }
+            }
+            is_listed && !is_declared
         };
         let mut bound_without_export = Vec::new();
         for (index, symbol) in bound.symbols.iter().enumerate() {

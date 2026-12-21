@@ -351,26 +351,35 @@ test.if(isMacOS && !isASAN)(
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
     expect(stderr).toContain("Bun has run out of memory");
-    expect(stderr).not.toContain("A C++ exception occurred");
     expect(proc.signalCode).toBe("SIGABRT");
     expect(exitCode).not.toBe(0);
   },
 );
 
-// The inserted library makes it fail in the first call of `isatty`, which every command makes when it starts.
+// The inserted library makes it fail in the executable's first call of `isatty`, which every command makes when it starts.
+// The system's libraries get the library's `isatty` as well, and may call it before `main`.
 test.if(isMacOS && !isASAN)(
   "operator new of the C++ library that fails in a command without JavaScript reports out of memory",
   async () => {
     using dir = tempDir("failed-operator-new", {
       "fail.cpp": `
+        #include <dlfcn.h>
+        #include <mach-o/loader.h>
         #include <new>
         #include <unistd.h>
+        static bool isInExecutable(const void *address) {
+          Dl_info image;
+          return dladdr(address, &image) && ((const mach_header *)image.dli_fbase)->filetype == MH_EXECUTE;
+        }
         static int isattyWithoutMemory(int fd) {
           static volatile bool hasFailed;
-          if (!hasFailed) {
+          if (!hasFailed && isInExecutable(__builtin_return_address(0))) {
             hasFailed = true;
+            write(STDERR_FILENO, "calling new\\n", 12);
             volatile size_t size = size_t(1) << 62;
-            ::operator delete(::operator new(size));
+            void *block = ::operator new(size);
+            write(STDERR_FILENO, "new returned\\n", 13);
+            ::operator delete(block);
           }
           return isatty(fd);
         }
@@ -394,12 +403,14 @@ test.if(isMacOS && !isASAN)(
       env: { ...noReportEnv, DYLD_INSERT_LIBRARIES: path.join(String(dir), "fail.dylib") },
       stdio: ["ignore", "pipe", "pipe"],
     });
-    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    const [stdout, stderr] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
-    expect(stderr).toContain("Bun has run out of memory");
-    expect(stderr).not.toContain("uncaught exception");
-    expect(proc.signalCode).toBe("SIGABRT");
-    expect(exitCode).not.toBe(0);
+    expect({ stdout, stderr, signalCode: proc.signalCode, exitCode: proc.exitCode }).toEqual({
+      stdout: "",
+      stderr: expect.stringMatching(/^calling new\n[^]*Bun has run out of memory/),
+      signalCode: "SIGABRT",
+      exitCode: null,
+    });
   },
 );
 

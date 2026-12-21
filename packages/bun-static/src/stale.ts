@@ -1,5 +1,7 @@
 // The table from which static_tier/stale.h learns which words of a frame are still needed during a call.
 
+import { BitWriter } from "./bits";
+
 /** One function of what "--assemble --unlinked" gives. See AOTStaticCode.h. */
 export interface Unlinked {
   alignment: number;
@@ -47,7 +49,11 @@ export function bytesOf(n: number, out: number[] = []) {
   return (out.push(n), out);
 }
 
-/** Appends what `LiveWords` reads, unless there is no call. */
+const bits = new BitWriter();
+/**
+ * Appends what `LiveWords` reads, unless there is no call. For each call, that is its distance from the last, and the pairs of words
+ * that differ. Those are counted from the one before, and once or twice more around the frame if only one of the words differs.
+ */
 export function packLive(live: Uint32Array, saves: Uint32Array, out: number[]) {
   if (!live.length) return out;
   const [size, pairs] = [sizeOfRow(live), live[0] / 8];
@@ -60,18 +66,20 @@ export function packLive(live: Uint32Array, saves: Uint32Array, out: number[]) {
   if ((bytesOf(saves.length / 2, out), saves.length)) (bytesOf(saves[1] / 8, out), bytesOf(registers >>> 3, out));
   for (let at = 1, end = 0; at < live.length; end = live[at], at += size) {
     if (live[at] <= end) throw new Error("calls out of order");
-    for (let n = 1; n < size; n++)
+    bits.number(live[at] - end, 5);
+    for (let n = 1, next = 0; n < size; n++)
       for (
         let pair = 16 * (n - 1), changed = live[at + n] ^ (end && live[at + n - size]);
         changed && pair < pairs;
         pair++, changed >>>= 2
       )
-        if (changed & 3) bytesOf(4 * pair + (changed & 3), out);
-    bytesOf(4 * (live[at] - end), out);
+        if (changed & 3) (bits.bits(1, 1), bits.number(pair - next + pairs * (~changed & 3), 0), (next = pair + 1));
+    bits.bits(0, 1);
   }
-  return (out.push(0), out);
+  return (bits.number(0, 5), bits.moveTo(out), out);
 }
 
+const MAX_SHARED = 32;
 /** The number of entries, the address of the code of each, where its bytes are, and those bytes. */
 export class LiveTable {
   #addresses: number[] = [];
@@ -85,7 +93,14 @@ export class LiveTable {
     const index = new Uint32Array(1 + 2 * count);
     let size = index.byteLength;
     ((index[0] = count), index.set(this.#addresses, 1));
-    this.#packed.forEach((packed, n) => (size = (index[1 + count + n] = size) + packed.length));
-    return new Uint8Array(Bun.concatArrayBuffers([index, ...this.#packed, new Uint8Array(-size & 3)]));
+    // Many small functions are alike.
+    const [places, distinct] = [new Map<string, number>(), [] as Uint8Array[]];
+    this.#packed.forEach((packed, n) => {
+      const text = packed.length <= MAX_SHARED && String.fromCharCode.apply(null, packed as unknown as number[]);
+      const place = (index[1 + count + n] = text ? places.getOrInsert(text, size) : size);
+      if (place === size) (distinct.push(packed), (size += packed.length));
+    });
+    // The reader loads eight bytes at a time.
+    return new Uint8Array(Bun.concatArrayBuffers([index, ...distinct, new Uint8Array(8 + (-size & 3))]));
   }
 }

@@ -67,6 +67,19 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
     await agrees(directory);
   });
 
+  test("the source is read during the build, and again at run time", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `
+        function add(a, b) { return a + b; }
+        function multiply(a, b) { return a * b; }
+        const text = add.toString();
+        console.log(text, String(process.env.COLOR ? add : multiply));`,
+    });
+    await build(directory, ...SEALED);
+    await agrees(directory);
+    expect(await left(directory)).not.toHaveProperty("text");
+  });
+
   test("first reads, first stores and copies of dictionaries", async () => {
     using directory = tempDir("bun-static-prebuilt", {
       "main.js": `

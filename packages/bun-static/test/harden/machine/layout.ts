@@ -79,7 +79,7 @@ export function linkParts(dice: Dice, functions: A.Translated) {
       entry: entries[n],
       targetOf,
     })),
-    { bytes: notes, count, base: RUNTIME.CODE, haveSpans: !!functions[0][0].spans },
+    { bytes: notes, count, base: RUNTIME.CODE },
   );
   return { code, notes, entries, met: { ...met, pieces: count } };
 }

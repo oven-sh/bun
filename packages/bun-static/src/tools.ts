@@ -4,6 +4,7 @@ import { getPriority, setPriority } from "node:os";
 import { join } from "node:path";
 import { HOME } from "./home";
 import { PROGRAM_FIELDS, RUNTIME } from "./runtime";
+import type { PackedSource } from "./source";
 
 export function progress(what: string) {
   if (process.env.BUN_STATIC_STATS)
@@ -51,9 +52,13 @@ export const HUGE_PAGE = 2 << 20;
 export type Sections = Record<"data" | "code" | "notes" | "quotes" | "frames", Uint8Array> & {
   kinds?: Uint8Array;
   live?: Uint8Array;
+  source: PackedSource;
 };
 /** "fields" are those of `Program` in layout.h. The first of the result is the header. */
-export function imageOf(fields: Record<string, number>, { data, code, notes, kinds, live, quotes, frames }: Sections) {
+export function imageOf(
+  fields: Record<string, number>,
+  { data, code, notes, kinds, live, quotes, source, frames }: Sections,
+) {
   progress(`assembled ${code.length} bytes`);
   if (code.length > RUNTIME.CARDS - RUNTIME.CODE) throw new Error("unsupported: this much machine code");
   // An offset of 0 means that there is no table.
@@ -65,15 +70,17 @@ export function imageOf(fields: Record<string, number>, { data, code, notes, kin
     inspects: parseInt(process.env.BUN_STATIC_INSPECT ?? "") >>> 0,
     data_size: data.length,
     code_size: code.length,
-    notes_size: notes.length + table.length + quotes.length + frames.length,
+    notes_size: notes.length + table.length + quotes.length + source.bytes.length + frames.length,
     word_kinds: kinds ? start : 0,
     live_words: live ? start + (kinds?.length ?? 0) : 0,
     quotes: notes.length + table.length,
-    frames: notes.length + table.length + quotes.length,
+    source: notes.length + table.length + quotes.length,
+    source_length: source.length,
+    frames: notes.length + table.length + quotes.length + source.bytes.length,
   };
   const head = Buffer.alloc(RUNTIME.SEGMENT);
   PROGRAM_FIELDS.forEach((name, n) => head.writeUInt32LE(header[name] ?? 0, RUNTIME.HEADER_OFFSET + 4 * n));
-  return [head, data, code, notes, table, quotes, frames] as const;
+  return [head, data, code, notes, table, quotes, source.bytes, frames] as const;
 }
 export type ImageBytes = ReturnType<typeof imageOf>;
 export const fieldOf = ([head]: ImageBytes, name: string) =>

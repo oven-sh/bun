@@ -34,7 +34,7 @@ RARE void refute(u32 where, const char* what, u64 detail = 0) {
   if (!doubts->reported.add((u64)what << 32 | where).isNewEntry) return;
   int error = errno, fd = getenv("BUN_STATIC_REFUTED") ? open(getenv("BUN_STATIC_REFUTED"), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600) : 2;
   char source[61] {};
-  for (u64 n = 0, at; parts.source && n < 60 && (at = parts.source + ((where + n) << parts.is_source_wide)) < program.notes_size; n++) source[n] = std::clamp<u8>(notes[at], ' ', '~');
+  for (u32 n = 0; char16_t c : source_view(where, where + 60ul).codeUnits()) source[n++] = std::clamp<u8>(c, ' ', '~');
   dprintf(fd, "refuted\t%s\t%u\t%lu\t%s\n", what, where, detail, source);
   fd == 2 ? die("the compiler has made a mistake") : (void)close(fd);
   errno = error;

@@ -11,10 +11,10 @@ import { placeAt } from "../places";
 import { FUNCTIONS, PART_LINKS, RUNTIME } from "../runtime";
 import { HIDDEN } from "../scope";
 import type { Key } from "../snapshot";
+import { packSource } from "../source";
 import type { LiveTable } from "../stale";
 import { imageOf, progress, writeSymbols } from "../tools";
 import { TYPEOF } from "../types";
-import { QuoteTable } from "../wording";
 import { placeDeclaration } from "./annotations";
 import { B, BL } from "./arm64";
 import {
@@ -22,7 +22,6 @@ import {
   CALLS,
   CODE,
   COLUMNS,
-  encodingOf,
   FRAMES,
   GROUP,
   LIVE,
@@ -588,7 +587,7 @@ export class Linker {
       for (const n of claims) addresses[n] = shapes.addresses.get(this.#names[n])!;
       for (const { T = [] } of this.#links) for (const n of T) addresses[n] = shapes.table;
       this.#table = image.array([
-        ...[...Array(5).fill(0), this.prelude.thrown],
+        ...[...Array(3).fill(0), this.prelude.thrown],
         image.array([...this.front.starts.map(id => at(`f${id}`)), 0]),
         image.array([...(checking ? variables : []), 0]),
         ...[lane, profile?.words.byteLength ?? 0, record ? image.bytes(Buffer.from(`${resolve(record)}\0`)) : 0],
@@ -685,7 +684,7 @@ export class Linker {
     const gathered = await this.#gather();
     this.front[Symbol.dispose]();
     progress(`emitted ${data.length} bytes of data`);
-    const { code, notes, symbols, rare } = this.#join(inferred.code, inferred.live, gathered, traces, kept);
+    const { code, notes, symbols, rare } = this.#join(inferred.code, inferred.live, gathered, traces);
     if (rare) this.#reads.push([inferred.common, rare, AT_ONCE]);
     if (reads) image.words(reads, ...this.#reads.flat());
     if (options.keep) writeFileSync(join(options.keep, "removed.txt"), this.#removed());
@@ -711,7 +710,8 @@ export class Linker {
         notes,
         kinds: image.kinds(data.length),
         live: inferred.live.finish(),
-        quotes: new QuoteTable().finish(""),
+        quotes: Buffer.alloc(0),
+        source: kept,
         frames: defersFrames ? Buffer.alloc(8) : await this.#frames(),
       },
     );
@@ -797,13 +797,7 @@ export class Linker {
     }
     return all;
   }
-  #join(
-    first: Buffer,
-    live: LiveTable,
-    { assembled, functions, leads, table }: Gathered,
-    traces: FrameTable,
-    kept: string,
-  ) {
+  #join(first: Buffer, live: LiveTable, { assembled, functions, leads, table }: Gathered, traces: FrameTable) {
     const [image, parts, checking] = [this.#image, this.#parts, !!this.front.options.check];
     // All that follows is by the number of a piece.
     const count = assembled.reduce((sum, { pieces }) => sum + pieces.length / COLUMNS - 1, 0);
@@ -892,7 +886,7 @@ export class Linker {
       image.words(at, RUNTIME.CODE + (offsets[id] ?? this.descriptions.get(id)!.offset));
     for (const [at, name] of this.prelude.shortcuts) image.words(at, runtime(name));
 
-    const [byNote, encoding] = [sortedBy(placesOfNotes, order), encodingOf(kept)];
+    const byNote = sortedBy(placesOfNotes, order);
     let noted = 8 * count;
     // Most of those without a name only have the saved registers.
     const shared = new Map<string, number>();
@@ -903,8 +897,7 @@ export class Linker {
         for (let at = from; at < to; at++) text += String.fromCharCode(own[at]);
       if ((noteStarts[n] = text ? shared.getOrInsert(text, noted) : noted) === noted) noted += to - from;
     }
-    const notes = Buffer.alloc(noted + Buffer.byteLength(kept, encoding));
-    notes.write(kept, noted, encoding);
+    const notes = Buffer.alloc(noted);
     const entries = functions.map(known => Uint32Array.from(known, d => d?.offset ?? 0));
     const [view, isX64] = [new DataView(code.buffer), process.arch === "x64"];
     /** Only code that tests for it first has a call of what a saved profile has taken for a function. */
@@ -957,7 +950,7 @@ export class Linker {
             offsets[callee] ?? this.descriptions.get(ids[callee - FIRST_FUNCTION])?.offset ?? start,
         })),
       );
-      const unwinding = { bytes: notes, count, base: RUNTIME.CODE, haveSpans: !!(kept || this.#recording) };
+      const unwinding = { bytes: notes, count, base: RUNTIME.CODE };
       progress(`verified ${JSON.stringify(checkLinked(code, originals, unwinding))}`);
     }
     function addFrames(n: number) {
@@ -980,14 +973,7 @@ export class Linker {
       for (let at = 0; at < count; await new Promise(setImmediate)) order.subarray(at, (at += 512)).forEach(addFrames);
       return traces.finish();
     };
-    image.words(
-      this.#table,
-      RUNTIME.CODE + start,
-      count,
-      kept ? noted : 0,
-      +(encoding !== "latin1"),
-      isInReach ? addresses[0] : 0,
-    );
+    image.words(this.#table, RUNTIME.CODE + start, count, isInReach ? addresses[0] : 0);
     const nameOf = (n: number) => parts[partOf[n]].names[column(n, PROCEDURE)].replace(/\W/g, "_");
     const symbols = (): [number, string][] => [
       [RUNTIME.CODE + first.length, "veneers"],

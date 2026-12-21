@@ -18,7 +18,13 @@ struct LiveWords {
     saves = next_number(at), first_save = saves ? next_number(at) : 0, registers = saves ? next_number(at) << 3 : 0;
     memset(halves, 0, size + 1);
     u64 end = *start;
-    for (u32 n; end < pc && (n = next_number(at)); work += 4) n & 3 ? (void)(halves[1 + n / 4] ^= n & 3) : (void)(end += n / 4);
+    BitReader in { at };
+    for (u32 gap; end < pc && (gap = in.number(5)); end += gap, work += 4)
+      for (u32 pair = 0; in.bits(1); work += 4) {
+        u32 step = in.number(0), changed = 3;
+        for (; step >= size; step -= size) changed--;
+        halves[pair += 1 + step] ^= changed;
+      }
     return end == pc;
   }
 };

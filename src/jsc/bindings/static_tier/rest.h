@@ -67,6 +67,7 @@ static void sys_rest(void) {
   advise((u64)(state.re_stack.items + state.re_stack.length), (u64)(state.re_stack.items + state.re_stack.capacity), MADV_DONTNEED);
   advise((u64)text + 2 * text_top, (u64)text + 2 * text_capacity, MADV_DONTNEED);
   rest_tracing();
+  forget_source();
   advise(STACK_BOTTOM, (u64)currentStackPointer() - SEGMENT, MADV_DONTNEED);
   Bun__StaticCodec__freeSpare(), mi_on_thread_idle(), mi_collect(true);
   pages_since_rest = 0;

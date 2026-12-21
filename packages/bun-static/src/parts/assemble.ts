@@ -1,5 +1,6 @@
 // Text to machine code that is not yet linked, and the notes by which it is unwound.
 
+import { BitWriter } from "../bits";
 import { HOME } from "../home";
 import { bytesOf, NO_WORDS, packLive, readUnlinked } from "../stale";
 import { BUILT, SELDOM, UNUSED } from "./groups";
@@ -59,15 +60,40 @@ export interface Assembled {
 export const [PROCEDURE, PIECE, GROUP, ALIGNMENT, CODE, CALLS, NOTES, FRAMES, LIVE, COLUMNS] = Array(10).keys();
 /** As in AOTStaticCode.h. */
 export const [END, CALLEE, NOTE, HANDLER, FIXUP] = [0, 1, 2, 3, 4];
-export const encodingOf = (text: string): BufferEncoding => (/[^\0-\xff]/.test(text) ? "utf16le" : "latin1");
 
+const bits = new BitWriter();
+const SPANS_PER_RUN = 48;
 /**
- * Its name, its saved registers, each call that may throw, and a 0. `CallNote` of parts.h reads it.
- * Without spans, a call also stands for those before it that have the same handler, and the 0 for the last ones that have none.
+ * For `CallSpan` of parts.h. A call also stands for those before it that have the same span.
+ * They come in runs that can be skipped. Each starts with the size of its code and its own, and the last one with a 0.
+ */
+function packSpans(spans: Uint32Array, fixups: Uint32Array, throwing: number[], out: number[]) {
+  for (let n = 0, start = 0, end = 0, from = 0, count = 0; n < throwing.length; n++) {
+    const note = 3 * fixups[throwing[n] + NOTE];
+    if (n + 1 < throwing.length) {
+      const next = 3 * fixups[throwing[n + 1] + NOTE];
+      if (spans[note] === spans[next] && spans[note + 1] === spans[next + 1] && spans[note + 2] === spans[next + 2])
+        continue;
+    }
+    if (count++ === SPANS_PER_RUN) {
+      (bytesOf(end - start, out), bytesOf(Math.ceil(bits.length / 8), out), bits.moveTo(out));
+      [start, from, count] = [end, 0, 1];
+    }
+    bits.number(fixups[throwing[n] + END] - end, 5);
+    bits.step(spans[note] - from, from ? 6 : 22);
+    bits.number(spans[note + 1] - spans[note], 4);
+    bits.number(spans[note + 2], 0);
+    ((end = fixups[throwing[n] + END]), (from = spans[note]));
+  }
+  (out.push(0), bits.number(0, 5), bits.moveTo(out));
+}
+/**
+ * Its name, its saved registers, the calls that may throw, a 0, and then any spans. `CallNote` of parts.h reads it.
+ * A call also stands for those before it that have the same handler, and the 0 for the last ones that have none.
  */
 function noteOf(name: string, { spans, calls }: Procedure, saves: Uint32Array, fixups: Uint32Array, out: number[]) {
   const number = (n: number) => void bytesOf(n, out);
-  const isWide = encodingOf(name) !== "latin1";
+  const isWide = /[^\0-\xff]/.test(name);
   number(2 * name.length + +isWide);
   for (let n = 0; n < name.length; n++)
     isWide ? out.push(name.charCodeAt(n) & 255, name.charCodeAt(n) >> 8) : out.push(name.charCodeAt(n));
@@ -76,20 +102,16 @@ function noteOf(name: string, { spans, calls }: Procedure, saves: Uint32Array, f
   saves.forEach(number);
   const throwing: number[] = [];
   for (let at = 0; at < fixups.length; at += FIXUP) if (calls[fixups[at + NOTE]] & 1) throwing.push(at);
-  let [end, from] = [0, 0];
+  let end = 0;
   throwing.forEach((at, n) => {
-    const [note, handler] = [3 * fixups[at + NOTE], fixups[at + HANDLER]];
-    if (!spans && handler === (n + 1 < throwing.length ? fixups[throwing[n + 1] + HANDLER] : 0)) return;
-    number(4 * (fixups[at + END] - end) + 2 * +!!spans?.[note + 2] + +!!handler);
+    const handler = fixups[at + HANDLER];
+    if (handler === (n + 1 < throwing.length ? fixups[throwing[n + 1] + HANDLER] : 0)) return;
+    number(2 * (fixups[at + END] - end) + +!!handler);
     end = fixups[at + END];
     if (handler) number(handler);
-    if (!spans) return;
-    const step = spans[note] - from;
-    number((step << 1) ^ (step >> 31));
-    number(spans[note + 1] - (from = spans[note]));
-    if (spans[note + 2]) out.push(spans[note + 2]);
   });
   out.push(0);
+  if (spans) packSpans(spans, fixups, throwing, out);
 }
 
 /** How a line spells the address of a link, with room for that. */

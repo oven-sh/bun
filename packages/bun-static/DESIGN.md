@@ -601,6 +601,7 @@ Only the prelude goes through inference. Unless the program is sealed, its own o
 - **A saved profile** knows a place by its declaration and the text of its line (`chunks.ts`, `anchors.ts`). Everything that it says is tested at run time.
 - **Exceptions unwind by tables**, since such a frame has nothing to release. The unwinder stops at a handler or at inferred code, which tests the flag as before.
   The same notes give the names of functions and the text in error messages. They are mapped apart, with the source.
+  The source is compressed in blocks of 4 KB (`src/source.ts`). A block is expanded as far as it is read, and a cache of about 300 KB keeps the excerpts (`static_tier/source.h`).
 - **A call** passes the callee, `this` and four arguments in registers. `FunctionInfo` has the entry for that, and a shared `FunctionKind` has the one for inferred code.
 - **Code that runs once**, such as a module's body, has its captured variables and its closures in the image.
 - **Cold code is one call for each operation.** Hot code has fast paths in line. A profile says which blocks are hot, by the most that one run has counted.

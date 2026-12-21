@@ -4,6 +4,7 @@ import { writeFileSync } from "node:fs";
 import { translate } from "../../../src/parts/assemble";
 import { FIRST_FUNCTION } from "../../../src/parts/outline";
 import { FUNCTIONS, RUNTIME } from "../../../src/runtime";
+import { packSource } from "../../../src/source";
 import { imageOf } from "../../../src/tools";
 import { Dice, times } from "./dice";
 import { linkInferred, linkParts, procedureOf } from "./layout";
@@ -419,7 +420,7 @@ export function check(seed: string) {
   const { code, notes, entries, met } = (isPart ? linkParts : linkInferred)(dice, functions);
   // Just enough of a Parts, a Realm and an array of bytes. The start of a program that was prebuilt needs no built-ins.
   const put = (at: number, ...words: number[]) => words.forEach((word, n) => data.writeUInt32LE(word, at + 4 * n));
-  put(PARTS, RUNTIME.CODE, met.pieces, +hasSpans, 0, 0, RUNTIME.IMAGE + FLAG + 8);
+  put(PARTS, RUNTIME.CODE, met.pieces, 0, RUNTIME.IMAGE + FLAG + 8);
   put(REALM, RUNTIME.IMAGE + FLAG);
   put(OUTPUT, 0, SIZE, RUNTIME.IMAGE + MEMORY);
   const padded = Buffer.concat([code, Buffer.alloc(-code.length & (RUNTIME.SEGMENT - 1))]);
@@ -431,7 +432,14 @@ export function check(seed: string) {
       prebuilt: 2,
       prebuilt_size: 16,
     },
-    { data, code: padded, notes, quotes: Buffer.alloc(8), frames: Buffer.alloc(8) },
+    {
+      data,
+      code: padded,
+      notes,
+      quotes: Buffer.alloc(0),
+      source: packSource(""),
+      frames: Buffer.alloc(8),
+    },
   );
   writeFileSync("image", Buffer.concat([...image, Buffer.alloc(16)]));
   const { stdout, stderr, signalCode, success } = Bun.spawnSync([process.execPath, "--static-tier", "image"], {

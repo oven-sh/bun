@@ -18,33 +18,35 @@ template<typename... Parts> INLINE P joined(Parts... parts) { return joined_view
 enum { SITE_PLAIN, SITE_CALL, SITE_TAIL_CALL, SITE_NEW, SITE_SPREAD, SITE_KEY, SITE_UPDATE, SITE_IMPLIED_SUPER };
 enum { QUOTES_ACCESS = 1, QUOTES_CALLEE, QUOTES_CALLER, QUOTES_CALLBACK, QUOTES_IN, QUOTES_ITERABLE, QUOTES_CLASS, QUOTES_APPLIED, QUOTES_NOTHING };
 struct Quote { StringView text; u32 site; };
+// In the program's own source it has a span instead of its text, since that takes time to expand and many messages do without it.
+struct LazyQuote : Quote {
+  u32 from = 0, length = 0;
+  StringView read(void) const { return length ? source_view(from, from + length) : text; }
+};
 static Quote quote_of(const Evaluation&);
-struct QuoteRow { u32 key, from, site : 3, length : 29; };
-static StringView noted_view(const u8* text, u32 from, u32 length, B is_wide) {
-  return is_wide ? StringView(std::span((const char16_t*)text + from, length)) : StringView(std::span((const Latin1Character*)text + from, length));
-}
 // What the innermost frame of the program is evaluating. In the engine, one that has made a tail call is gone.
-static Quote current_quote(B is_in_callee) {
-  const u32* table = (const u32*)(notes + program.quotes);
-  std::span rows { (const QuoteRow*)(table + 2), table[0] };
-  std::optional<Quote> found;
-  auto offer = [&](Quote quote) { if (!found && !(is_in_callee && quote.site == SITE_TAIL_CALL)) found = quote; };
+static LazyQuote current_quote(B is_in_callee) {
+  auto rows = quote_rows();
+  std::optional<LazyQuote> found;
+  auto is_wanted = [&](u32 site) { return !found && !(is_in_callee && site == SITE_TAIL_CALL); };
+  auto offer = [&](Quote quote) { if (is_wanted(quote.site)) found = LazyQuote { quote }; };
+  auto offer_span = [&](u32 from, u32 length, u32 site) { if (is_wanted(site)) found = LazyQuote { { ""_s, site }, from, length }; };
   each_call(32, [&](u32 pc, u64) {
     if (found) return;
     static struct { u32 pc, first, count; } recent[32];
     auto& known = recent[pc * 0x9e3779b1 >> 27];
     if (known.pc != pc) if (auto same = std::ranges::equal_range(rows, pc, {}, &QuoteRow::key); true) known = { pc, same.begin() - rows.begin(), same.size() };
-    if (!program.parts) for (auto& row : rows.subspan(known.first, known.count)) offer({ noted_view((const u8*)(rows.data() + rows.size()), row.from, row.length, table[1]), row.site });
-    else if (is_in_part(pc) && parts.source) {
-      // A note is found by reading all that come before it in its function.
-      static struct { u32 pc, from, length, site; } last;
-      if (last.pc != pc) if (CallNote note(pc); true) use_note(pc), last = { pc, note.from, note.length, note.site };
-      offer({ noted_view(notes + parts.source, last.from, last.length, parts.is_source_wide), last.site });
+    if (!program.parts) for (auto& row : rows.subspan(known.first, known.count)) offer_span(row.from, row.length, row.site);
+    else if (is_in_part(pc) && program.source_length) {
+      // A span is found by reading those that come before it.
+      static struct { u32 pc; CallSpan span; } last;
+      if (last.pc != pc) use_note(pc), last = { pc, CallSpan::at(pc) };
+      offer_span(last.span.from, last.span.length, last.span.site);
     }
   }, [&](const Evaluation& e) { if (!found) offer(quote_of(e)); });
-  return found.value_or(Quote {});
+  return found.value_or(LazyQuote {});
 }
-static P quoted_text(void) { return as_written(str_of(current_quote(false).text)); }
+static P quoted_text(void) { return as_written(str_of(current_quote(false).read())); }
 // Or null. Like the engine, this counts parentheses in strings too.
 static StringView callee_in(StringView call) {
   if (!call.endsWith(')')) return {};
@@ -54,19 +56,22 @@ static StringView callee_in(StringView call) {
 }
 static P worded(StringView form, StringView value, B is_instance, B quotes) {
   u32 how = form[form.length() - 1];
-  auto [text, site] = current_quote(how != QUOTES_ACCESS && how != QUOTES_CALLEE && how != QUOTES_APPLIED);
-  StringView start = form[0] ? ""_s : value, rest = form.left(form.length() - 1).substring(!form[0]), callee;
-  if ((site == SITE_CALL || site == SITE_TAIL_CALL) && how != QUOTES_CALLER) callee = callee_in(text);
-  if (site == SITE_IMPLIED_SUPER) text = "super(...args)"_s;
+  LazyQuote quote = current_quote(how != QUOTES_ACCESS && how != QUOTES_CALLEE && how != QUOTES_APPLIED);
+  u32 site = quote.site;
+  StringView start = form[0] ? ""_s : value, rest = form.left(form.length() - 1).substring(!form[0]), text, callee;
   if (rest == " is not an object"_s) {
     if (site == SITE_SPREAD) return joined("Spread syntax requires ...iterable not be null or undefined"_s);
     if (site == SITE_UPDATE) return joined("Cannot access property of undefined or null"_s);
-    if (site == SITE_KEY) return text.isEmpty() ? joined("Cannot destructure null or undefined value"_s) : joined("Cannot destructure property '"_s, text, "' from null or undefined value"_s);
+    if (site == SITE_KEY) return (text = quote.read()).isEmpty() ? joined("Cannot destructure null or undefined value"_s) : joined("Cannot destructure property '"_s, text, "' from null or undefined value"_s);
   }
   if (how == QUOTES_ITERABLE) return joined(site == SITE_SPREAD ? "Spread syntax requires ...iterable[Symbol.iterator] to be a function"_s : site == SITE_NEW ? "Type error"_s : rest);
-  B is_applied = how == QUOTES_APPLIED && (callee.endsWith(".call"_s) || callee.endsWith(".apply"_s)) && !callee.startsWith("Function.prototype."_s);
   quotes = quotes || rest == " is not a function"_s || rest.endsWith(" is not a constructor"_s);
-  if (!quotes || how == QUOTES_NOTHING || text.isEmpty() || (how == QUOTES_CALLBACK && site != SITE_PLAIN) || (how == QUOTES_APPLIED && !is_applied)) return joined(start, rest);
+  if (!quotes || how == QUOTES_NOTHING || (how == QUOTES_CALLBACK && site != SITE_PLAIN)) return joined(start, rest);
+  text = quote.read();
+  if ((site == SITE_CALL || site == SITE_TAIL_CALL) && how != QUOTES_CALLER) callee = callee_in(text);
+  if (site == SITE_IMPLIED_SUPER) text = "super(...args)"_s;
+  B is_applied = how == QUOTES_APPLIED && (callee.endsWith(".call"_s) || callee.endsWith(".apply"_s)) && !callee.startsWith("Function.prototype."_s);
+  if (text.isEmpty() || (how == QUOTES_APPLIED && !is_applied)) return joined(start, rest);
   if (how == QUOTES_CALLEE || how == QUOTES_CALLBACK || (is_applied && !form[0])) {
     if (!(callee = callee_in(text))) return joined(start, rest, " (near '..."_s, text, "...')"_s);
     return joined(callee, " is not a function. (In '"_s, text, "', '"_s, callee, "' is "_s, is_instance ? "an instance of "_s : ""_s, !is_instance && value.startsWith("Symbol("_s) ? "a Symbol"_s : value, ")"_s);

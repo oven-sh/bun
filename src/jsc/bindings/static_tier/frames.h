@@ -37,15 +37,13 @@ struct FrameCursor {
   u32 at, end, key, owner, line;
   // Returns the column and the action.
   u32 advance(const u8* all) {
-    auto peek = [&] { return UNTYPED(u64, all + at / 8) >> at % 8; };
-    auto bits = [&](u32 count) -> u32 { u64 word = peek(); return at += count, word & ((1ul << count) - 1); };
-    auto number = [&](u32 order) -> u32 { u32 more = __builtin_ctzl(peek()); return at += more + 1, bits(order + more) + (((1u << more) - 1) << order); };
-    auto step = [&](u32 order) -> i32 { u32 n = number(order); return n & 1 ? n / 2 + 1 : -(n / 2); };
-    key += number(4);
-    u32 kind = bits(4);
-    if (kind & 1) owner += step(owner ? 6 : 22);
-    line += step(kind & 1 ? 5 : 0);
-    return number(5) << 3 | kind >> 1;
+    BitReader in { all, at };
+    key += in.number(4);
+    u32 kind = in.bits(4);
+    if (kind & 1) owner += in.step(owner ? 6 : 22);
+    line += in.step(kind & 1 ? 5 : 0);
+    u32 column = in.number(5);
+    return at = in.at, column << 3 | kind >> 1;
   }
 };
 // It ends behind the last frame of that key.

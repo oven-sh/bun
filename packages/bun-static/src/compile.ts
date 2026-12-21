@@ -494,7 +494,7 @@ async function compileImage(bundle: Bundle, plan: Plan, options: CompileOptions)
       notes: Buffer.alloc(0),
       kinds: emitter.image.kinds(data.length),
       live: live.finish(),
-      quotes: quotes.finish(plan.inference.snapshot.shownSource),
+      ...quotes.finish(plan.inference.snapshot.shownSource, open),
       frames: frames.finish(),
     },
   );

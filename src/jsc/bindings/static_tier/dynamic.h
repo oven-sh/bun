@@ -64,7 +64,7 @@ struct FunctionInfo {
 };
 enum { ON_GET, ON_SET, ON_HAS, ON_DELETE, ON_KEY, ON_REFUSE, ON_INSTANCEOF, HOOKS };
 typedef struct Realm {
-  R throwing, thrown, private_names, source, empty_shape, undefined, object, array, string, number, boolean, symbol, bigint, has_instance;
+  R throwing, thrown, private_names, empty_shape, undefined, object, array, string, number, boolean, symbol, bigint, has_instance;
   Key length_key, prototype_key, constructor_key, has_instance_key, get_trap_key;
   Key iterator_key, far_key, bound_key, stack_key;
   R guards;
@@ -162,7 +162,7 @@ OUTLINE V apply_many(V f, V self, P list, V target) {
 }
 // Nothing else may see `list`, and it has no holes.
 static V dyn_apply(V f, V self, P list, V target) { return UNLIKELY(LEN(list) >= 1024) ? apply_many(f, self, list, target) : apply_list(f, self, list, target); }
-static P noted_source(u64 from, u64 to);
+static P str_of(StringView);
 static P lazy_name(P f, V slot), lazy_prototype(P f, V slot);
 // Takes a piece of the source, and leaves out UNWRITTEN of src/origins.ts.
 OUTLINE P as_written(P text) {
@@ -176,7 +176,7 @@ OUTLINE P as_written(P text) {
 static P evaluated_source(P f);
 // Of a coroutine of evaluator.h, while that is suspended.
 static B is_evaluated_frame(V f);
-static P dyn_source(P f) { return evaluated_source(f) ?: as_written(program.parts ? noted_source(INFO(f)->from(), INFO(f)->to) : str_slice(R_P(REALM->source), INFO(f)->from(), INFO(f)->to)); }
+static P dyn_source(P f) { return evaluated_source(f) ?: as_written(program.source_length ? str_of(source_view(INFO(f)->from(), INFO(f)->to)) : EMPTY); }
 // 0 for a function that is not in the source.
 static i64 dyn_source_end(P f) { return INFO(f)->to; }
 

@@ -9,7 +9,7 @@ enum { ADD, SUB, MUL, DIV, MOD, POW, AND, OR, XOR, SHL, SAR, SHR, LT, LE, GT, GE
 enum { IS_UNDEFINED, IS_BOOLEAN, IS_NUMBER, IS_STRING, IS_SYMBOL, IS_BIGINT, IS_FUNCTION, IS_OBJECT, KINDS };
 // The notes begin with the address of each function or piece of one, then have where the note of each is.
 typedef struct Parts {
-  u32 code, functions, source, is_source_wide, runtime;
+  u32 code, functions, runtime;
   R thrown, starts, variables, lane, first_lane, profile, declarations, observations, modules, progress, arguments, kinds[KINDS], helpers[HELPERS];
 #define X(name, link) R name;
   PART_LINKS(X)
@@ -103,7 +103,6 @@ static P noted_text(const u8* at, u64 length, B wide) {
   P s = length ? str_new(length, wide) : EMPTY;
   return copy_bytes(DATA(s), (P)at, length << wide), s;
 }
-static P noted_source(u64 from, u64 to) { return noted_text(notes + parts.source + (parts.source ? from << parts.is_source_wide : 0), parts.source ? to - from : 0, parts.is_source_wide); }
 INLINE u32 next_number(const u8*& at) {
   for (u32 value = 0, shift = 0;; shift += 7)
     if (value |= (*at & 127) << shift; *at++ < 128) return value;
@@ -132,25 +131,38 @@ INLINE B is_in_part(u64 pc) { return pc > parts.code && pc <= CODE + program.cod
 // See "noteOf" in src/parts/assemble.ts.
 struct CallNote {
   const u8* saves;
-  u32 handler = 0, from = 0, length = 0, site = 0;
-  CallNote(u64 pc) {
-    const u32* start = function_at(pc);
-    const u8* at = notes + start[parts.functions];
+  u32 handler = 0;
+  const u32* start;
+  // It ends up behind the 0 if "until" is behind all calls.
+  const u8* at;
+  CallNote(u64 pc, u64 until) : start(function_at(pc)), at(notes + start[parts.functions]) {
     u32 name = next_number(at);
     at += name >> 1 << (name & 1);
     saves = at;
     for (u32 n = 2 * next_number(at); n; n--) next_number(at);
-    for (u64 end = *start; end < pc;) {
+    for (u64 end = *start; end < until;) {
       u32 word = next_number(at);
       handler = word & 1 ? *start + next_number(at) : 0;
       if (!word) break;
-      end += word >> 2;
-      if (!parts.source && !parts.profile) continue;
-      u32 step = next_number(at);
-      from += step >> 1 ^ -(step & 1);
-      length = next_number(at);
-      site = word & 2 ? *at++ : 0;
+      end += word >> 1;
     }
+  }
+};
+// The expression of a call. Only a build that keeps the source or records has it.
+struct CallSpan {
+  u32 from, length, site;
+  static CallSpan at(u64 pc) {
+    CallNote note(pc, -1);
+    u64 end = *note.start;
+    while (u32 code = next_number(note.at)) {
+      u32 size = next_number(note.at);
+      if (end + code >= pc) break;
+      end += code, note.at += size;
+    }
+    CallSpan span {};
+    BitReader in { note.at };
+    for (u32 gap; end < pc && (gap = in.number(5)); end += gap) span = { span.from + in.step(span.from ? 6 : 22), in.number(4), in.number(0) };
+    return span;
   }
 };
 template<typename... Values> INLINE V enter_helper(u32 which, Values... values) {
@@ -176,7 +188,7 @@ static u64 find_handler(u64* registers, u64 pc) {
   }
   for (; is_in_part(pc); pc = return_address((u64*)fp), sp = fp + 16, fp = *(u64*)fp) {
     auto& known = recent_handlers[key_hash(pc) % std::size(recent_handlers)];
-    if (known.pc != pc) if (CallNote found(pc); true) use_note(pc), known = { pc, found.handler, found.saves };
+    if (known.pc != pc) if (CallNote found(pc, pc); true) use_note(pc), known = { pc, found.handler, found.saves };
     auto note = known;
     if (note.handler) return note.handler;
     for (u32 n = next_number(note.saves); n; n--) {
@@ -660,7 +672,7 @@ static Facts* facts_at(u64 pc, Key key) {
   if (!fact_rows || state.counting.cause) return 0;
   static HashMap<u64, Facts*>* places = new HashMap<u64, Facts*>;
   return places->ensure(pc << 16 >> 16, [&]() -> Facts* {
-    CallNote note(pc << 16 >> 16);
+    auto note = CallSpan::at(pc << 16 >> 16);
     return row_at((note.from * 251 + note.length) * 61 + (key < 256 ? key : name_of_key(key)) ?: 1, note.from, true);
   }).iterator->value;
 }

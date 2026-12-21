@@ -20,7 +20,6 @@ export interface Notes {
   bytes: Buffer;
   count: number;
   base: number;
-  haveSpans: boolean;
 }
 
 interface Step {
@@ -166,7 +165,7 @@ function isSpareTest(code: Buffer, shift: Step | undefined, test: Step) {
   return true;
 }
 
-function noteAt({ bytes, count, base, haveSpans }: Notes, returns: number) {
+function noteAt({ bytes, count, base }: Notes, returns: number) {
   let [low, high] = [0, count];
   while (low < high) {
     const middle = (low + high) >> 1;
@@ -180,8 +179,7 @@ function noteAt({ bytes, count, base, haveSpans }: Notes, returns: number) {
   const saves = Array.from({ length: 2 * next() }, next).join();
   const [ends, handlers] = [[] as number[], [] as number[]];
   for (let word, end = start; (word = next());) {
-    (ends.push((end += word >> 2)), handlers.push(word & 1 ? start + next() : 0));
-    if (haveSpans) (next(), next(), (at += (word >> 1) & 1));
+    (ends.push((end += word >> 1)), handlers.push(word & 1 ? start + next() : 0));
   }
   return { start, end: low + 1 < count ? bytes.readUInt32LE(4 * low + 4) - base : Infinity, saves, ends, handlers };
 }

@@ -65,13 +65,15 @@ constexpr u32 STRUCT_SHIFT = 17, MAX_DECLARED = 1 << 14, IS_BODILESS = 1 << 16;
 constexpr u32 CLAIMS_WRITES = 1, CLAIMS_INSIDE = 2, CLAIMS_METHOD = 4, CLAIMS_GETTER = 8, CLAIMS_NOTHING_ABOVE = 12, CLAIMS_ABOVE = 12, CLAIMS_ORIGIN = 16, CLAIMS_ANSWER = 32;
 // An image is a segment that has a Program at HEADER_OFFSET, then segments of data, then the code, then the notes of parts.h.
 constexpr u64 SEGMENT = 1 << 16, HEADER_OFFSET = 4096;
+// See source.h. Larger ones compress better, but the first error from each place would take longer.
+constexpr u64 SOURCE_BLOCK = 4096;
 // The strings of one wide character are made on demand, but behave as those of the image.
 constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
 
 #define PROGRAM_FIELDS(X) \
   X(interface) X(data_size) X(code_size) X(checking) X(atoms) \
   X(atom_mask) X(inspects) X(results) X(results_size) X(descriptions) X(objects) X(pieces) X(piece_count) X(run) X(set_globals) \
-  X(outlines) X(tags) X(regions_hold) X(moves) X(compresses) X(compresses_at_work) X(trims) X(finds_dangling) X(realm) X(parts) X(notes_size) X(frames) X(quotes) X(live_words) X(word_kinds) X(has_system) X(max_bytes) X(has_ropes) X(prebuilt) X(prebuilt_size) X(heap_offset) X(heap_size) X(recorded_patterns) X(reads) X(rare_atoms) X(rare_atom_mask) X(atom_filter) X(atom_filter_size)
+  X(outlines) X(tags) X(regions_hold) X(moves) X(compresses) X(compresses_at_work) X(trims) X(finds_dangling) X(realm) X(parts) X(notes_size) X(frames) X(quotes) X(source) X(source_length) X(live_words) X(word_kinds) X(has_system) X(max_bytes) X(has_ropes) X(prebuilt) X(prebuilt_size) X(heap_offset) X(heap_size) X(recorded_patterns) X(reads) X(rare_atoms) X(rare_atom_mask) X(atom_filter) X(atom_filter_size)
 
 // What separately compiled code calls. See parts.h.
 #define WITH_COUNTS(Y, X, name) Y(X, name##0) Y(X, name##1) Y(X, name##2) Y(X, name##3) Y(X, name##4) Y(X, name)
@@ -364,7 +366,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
 constexpr u32 MEMOS = 16384, READS_MASK = 16 * 4095, STORES_MASK = 16 * 2047;
 
 #define SHARED_CONSTANTS(X) \
-  X(INTERFACE) X(SHADOW) X(STACK_BOTTOM) X(LARGE_TABLES) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) \
+  X(INTERFACE) X(SHADOW) X(STACK_BOTTOM) X(LARGE_TABLES) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) X(SOURCE_BLOCK) \
   X(sizeof(Page)) X(&state.functions) X(&state.stack_top) X(&state.free) X(&state.runs) X(&state.allocated) X(WIDE_UNITS) X(&state.used_pages) X(&state.arena.next) \
   X(&state.arena.end) X(&state.re_stack) X(&state.re_stack.capacity) X(&state.re_registers) \
   X(STRUCT_SHIFT) X(MAX_DECLARED) X(IS_BODILESS) X(SHAPE_BITS) X(HIDES_THIS) X(INHERITS_ROOM) \

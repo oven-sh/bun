@@ -2,6 +2,7 @@
 
 import { isTailCall } from "./places";
 import type { Fn, Node } from "./scope";
+import { packSource } from "./source";
 
 /** What stands for the offending value at the start of a message. */
 export const OFFENDER = "\0";
@@ -64,20 +65,21 @@ export class QuoteTable {
     for (const n of nodes.reverse())
       if (n && this.#rows[this.#rows.push([address, ...quoteOf(n)]) - 1][3] !== TAIL_CALL) break;
   }
-  /** The number of rows, whether the text is wide, the rows, then as much of the source as they need. */
-  finish(source: string) {
+  /** Makes the rows refer to as much of the source as they need, and returns that. */
+  #excerpt(source: string) {
     let [text, end] = ["", 0];
     for (const row of this.#rows.toSorted((a, b) => a[1] - b[1])) {
       const [, from, to] = row;
       text += source.slice(Math.max(from, end), (end = Math.max(to, end)));
-      row.splice(1, 3, text.length - (end - from), 8 * (to - from) + row[3]);
+      row.splice(1, 2, text.length - (end - from), text.length - (end - to));
     }
-    const isWide = /[^\0-\xff]/.test(text);
-    const words = Uint32Array.from([[this.#rows.length, +isWide]].concat(this.#rows).flat());
-    return Buffer.concat([
-      new Uint8Array(words.buffer),
-      Buffer.from(text.padEnd((text.length + 19) & ~3), isWide ? "utf16le" : "latin1"),
-    ]);
+    return text;
+  }
+  /** Dynamic functions need the whole source for their text. */
+  finish(whole: string, keepsAll: boolean) {
+    const source = packSource(keepsAll ? whole : this.#excerpt(whole));
+    const words = this.#rows.flatMap(([address, from, to, site]) => [address, from, 8 * (to - from) + site]);
+    return { quotes: new Uint8Array(Uint32Array.from(words).buffer), source };
   }
 }
 

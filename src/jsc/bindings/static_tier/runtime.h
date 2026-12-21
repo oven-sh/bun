@@ -115,6 +115,8 @@ INLINE i64 hash_value(V v) {
 }
 
 #include "object.h"
+#include "bits.h"
+#include "source.h"
 #include "dynamic.h"
 #include "heap_keys.h"
 #include "elements.h"

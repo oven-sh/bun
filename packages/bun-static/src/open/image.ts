@@ -201,7 +201,6 @@ export class OpenImage extends ShapedImage {
       throwing,
       thrown,
       this.reserve(8 * 256),
-      address(snapshot.parts ? "" : snapshot.shownSource),
       this.shape([]),
       this.undefined,
       ...Array.from(snapshot.prelude("REALM"), address).slice(0, 8),

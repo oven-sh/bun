@@ -112,6 +112,7 @@ describe("bundler", () => {
           "/node_modules/autolib/Alpha.js": `export const Alpha = "alpha";`,
           "/node_modules/autolib/Beta.js": `export const Beta = "beta";`,
         },
+        target: "bun",
         splitting: true,
         outdir: "/out",
         run: { file: "/out/entry.js", stdout: "alpha" },

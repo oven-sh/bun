@@ -52,7 +52,7 @@ if (isWild) {
   ]);
   await show("sizes", () => [Bun.file(directory + "/absent").size, new Blob(["ab"]).size]);
   await show("printed", () => [Bun.inspect(file).replace(directory, ""), String(file), Object.keys(file), file]);
-  await show("copy", async () => [await Bun.write(directory + "/b", file), await Bun.write(file, "x")]);
+  await show("copy", async () => [await Bun.write(directory + "/b", file), await Bun.write(file, "x"), file.size]);
   for (const path of [directory, "/dev/null", "", "a\0", directory + "/b/c", 999, undefined])
     await readEachWay("odd", () => Bun.file(path));
   await all();

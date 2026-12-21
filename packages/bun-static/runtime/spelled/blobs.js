@@ -18,7 +18,7 @@ function newFile(path) {
 const fileIn = blob => ($is(blob, "object") && !$is(blob, "host") ? blob.$$file : undefined);
 /** 0 if there is none. */
 const kindOfPath = path => ($c_sys_status(-1, path, 1) ? 0 : kindOfLastFile());
-/** As in Bun, a file keeps the size that it had when that was first asked for, and goes on existing. */
+/** As in Bun, a file keeps the size that it had when that was first asked for, and goes on existing, until Bun.write gets it. */
 function examine(file, isForSize) {
   "use shared";
   if ((isForSize ? file.$$fileSize : file.$$seenSize) !== undefined) return FILE_KINDS.isFile;
@@ -26,6 +26,9 @@ function examine(file, isForSize) {
   if (kind === FILE_KINDS.isFile) file.$$seenSize = $c_sys_status_field(SIZE_FIELD);
   if (isForSize && (kind === FILE_KINDS.isFile || !kind)) file.$$fileSize = file.$$seenSize ?? 0;
   return kind;
+}
+function forgetSize(file) {
+  if ($is(file, "object") && !$is(file, "host")) file.$$fileSize = file.$$seenSize = undefined;
 }
 function readInput() {
   "use shared";
@@ -146,6 +149,7 @@ if (__mixed) {
           if (fd >= 0) closeFile(fd);
         }
       }
+      if (typeof fileIn(path) === "string") forgetSize(path);
       return hostOnly(forward(write, undefined, path, data, options));
     },
   });

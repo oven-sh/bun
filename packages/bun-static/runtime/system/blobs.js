@@ -84,11 +84,13 @@ function sliceOf(part, start, end, type) {
     : bytes.length;
   const clamped = n => (n < 0 ? Math.max(n + size, 0) : Math.min(n, size));
   const from = clamped(first);
-  const count = Math.max(clamped(last ?? size) - from, 0);
+  // More from the end than there is means the whole file, which may grow.
+  const isWhole = range && !from && last === undefined && (range.size || UNKNOWN) === UNKNOWN;
+  const count = isWhole ? UNKNOWN : Math.max(clamped(last ?? size) - from, 0);
   const mime = (isString(type) && typeOfScript(`${type}`)) || NO_TYPE;
   const out = part.copy().typed(mime.header || part.mime.isCustom ? mime : part.mime, part.typeWasSet || mime.isCustom);
   range
-    ? out.range.narrow(from, count, from > 0 || first < 0 || last !== undefined)
+    ? out.range.narrow(from, count, from > 0 || last !== undefined)
     : (out.bytes = bytes.subarray(from, from + count));
   return out;
 }
@@ -103,7 +105,7 @@ class Blob {
   #part;
   /** What has been assigned, in a list. */
   #name;
-  /** A descriptor has only one. */
+  /** A descriptor has only one, unless this is a slice of a regular file. */
   #stream;
   constructor(list = undefined, options) {
     const part = list === OURS ? options : joined(list);
@@ -165,7 +167,9 @@ class Blob {
     const stream = require("./readable").streamOf(
       part.source(chunkSize > 0 && chunkSize < 2 ** 51 ? Math.trunc(chunkSize) : 0),
     );
-    return typeof part.range?.store.target === "number" ? (this.#stream = stream) : stream;
+    const { range } = part;
+    if (typeof range?.store.target !== "number" || (range.isSlice && range.sizeOnDisk() !== undefined)) return stream;
+    return (this.#stream = stream);
   }
   text() {
     return partOf(this).read("text");

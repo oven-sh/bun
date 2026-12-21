@@ -39,6 +39,11 @@ class Store {
     const time = status.reply[12] * 1000 + Math.floor(status.reply[13] / 1e6);
     this.#time = time < 0 ? time + 2 ** 52 : time;
   }
+  /** Whether that path or descriptor is the same regular file, and it is not empty. */
+  hasContentOf(target) {
+    const [own, other] = [this.status(), new Store(target).status()];
+    return own?.kind === REGULAR && own.size > 0 && [0, 1].every(n => own.reply[n] === other?.reply[n]);
+  }
   forgetTime() {
     this.#time = UNKNOWN;
   }
@@ -67,6 +72,8 @@ class Range {
   isSlice = false;
   /** It is only a slice because it was a stream, which ends at the size that was asked for. */
   endsLikeStream = false;
+  /** Of a slice, before "forBody" has cut it. */
+  ownSize;
   constructor(store) {
     this.store = store;
   }
@@ -105,7 +112,7 @@ class Range {
   /** The stream of a body ends where the file does now. */
   forBody() {
     const range = Object.assign(new Range(this.store), this);
-    if (this.isSlice) range.size = this.sizeOnDisk() || this.size;
+    if (this.isSlice) [range.ownSize, range.size] = [this.size, this.sizeOnDisk() || this.size];
     else (range.#resolveSize(), (range.size = Math.min(range.size, this.size)));
     return range;
   }
@@ -120,6 +127,12 @@ class Range {
     const { store } = this;
     if (store.kind === undefined) store.measure();
     return store.kind === REGULAR || store.kind === FIFO;
+  }
+  /** The program writes to the file. What was made of the Blob before keeps the old store. */
+  forgetSize() {
+    const { path, kind } = this.store;
+    if (this.isSlice || path === undefined || (this.size === UNKNOWN && kind !== REGULAR)) return;
+    [this.store, this.size] = [new Store(path), UNKNOWN];
   }
   /** A promise of what the function makes of the bytes, which are its own. */
   read(convert) {
@@ -219,8 +232,10 @@ class FileFeed {
   /** The most to read of a regular file, and of anything else. */
   #size;
   #sizeOfPipe;
+  #ownSize;
   constructor(range) {
     const { store, size, isSlice } = range;
+    this.#ownSize = range.ownSize;
     [this.#store, this.#from, this.#isSlice] = [store, isSlice ? range.from : 0, isSlice && !range.endsLikeStream];
     this.#sizeOfPipe = isSlice || store.kind === REGULAR ? size : UNKNOWN;
     this.#size = !isSlice && !size ? range.sizeOnDisk() || UNKNOWN : this.#sizeOfPipe;
@@ -228,6 +243,9 @@ class FileFeed {
   /** A copy gets all of a file that has grown since its size was asked for. */
   extendToEnd() {
     if (!this.#isSlice && this.#size !== UNKNOWN) this.#size = Math.max(this.#size, this.#store.status()?.size ?? 0);
+    if (!this.#isSlice || this.#ownSize === undefined) return;
+    const left = (this.#store.status()?.size ?? 0) - this.#from;
+    this.#size = this.#sizeOfPipe = Math.max(this.#size, Math.min(this.#ownSize, left));
   }
   readsOnce() {
     return typeof this.#store.target === "number" || this.#store.yieldsOnce();

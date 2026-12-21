@@ -1,7 +1,7 @@
 // Bun.write, and the methods of a Blob that change its file, as write_file_internal in Blob.rs.
 
 const { WAITING, binding, moving, newCall, start } = require("./files");
-const { IN_ENGINE, bytesIn } = require("./interfaces");
+const { IN_ENGINE, bytesIn, invalidState } = require("./interfaces");
 const { localFile } = require("./bunfile");
 const { Blob, partOf } = require("./blobs");
 
@@ -84,11 +84,19 @@ function copyFile(to, range) {
   return promised("copyBlob", newCall(WAITING, convert, to.file, path, descriptor, from, count, flags));
 }
 
+const HAD_READER =
+  "ReadableStream has had a reader, and writing it to the file that it reads would empty the file. Read the file first, for example with `await file.bytes()`";
 function writeStream(to, body) {
+  const source = body.source();
+  // Opening the file empties it.
+  if (source.state === require("./readable").ERRORED) return Promise.reject(source.error);
+  if (source.store?.hasContentOf(to.file)) {
+    if (source.feed) return writeBody({ ...to, mode: undefined }, body, true);
+    if (typeof to.file === "string") return Promise.reject(invalidState(HAD_READER));
+  }
   return new Promise((resolve, reject) => {
     const { writerOf, StreamSink } = require("./sinks");
     const writer = withParents(to, () => writerOf(to.file, O_TRUNC, to.mode));
-    const source = body.source();
     body.take();
     new StreamSink(writer, resolve, reject).take(source);
   });
@@ -136,6 +144,7 @@ $provide("Bun.write", function write(destination, data = undefined, options = un
   if (file === undefined || !areOptions(options)) return $inEngine("Bun.write")(destination, data, options);
   const { createPath, mode } = $optionsIn(options ?? {});
   const result = writeTo(file, part?.range, data, createPath, mode);
+  part?.range.forgetSize();
   return result === IN_ENGINE ? $inEngine("Bun.write")(destination, data, { createPath, mode }) : result;
 });
 
@@ -146,7 +155,8 @@ function write(blob, data, options) {
   if (typeof (type ?? "") !== "string") return IN_ENGINE;
   const mime = type && require("./contents").typeOfScript(type);
   if (mime) part.typed(require("./contents").newType(mime.header, mime.header, mime.isCustom));
-  return writeTo(part.range.store.target, part.range, data, createPath);
+  const result = writeTo(part.range.store.target, part.range, data, createPath);
+  return (part.range.forgetSize(), result);
 }
 function writer(blob, options) {
   const file = partOf(blob).range?.store.target;
@@ -154,6 +164,7 @@ function writer(blob, options) {
   const { FileSink, fileIn, writerOf } = require("./sinks");
   // Bun only checks it.
   fileIn(options);
+  partOf(blob).range.forgetSize();
   return new FileSink(writerOf(file));
 }
 function unlink(blob) {

@@ -241,6 +241,8 @@ pub(super) struct FlowMemo {
     /// The shared nodes that the call of `is_reachable` in progress found unreachable with the labels that are reduced right
     /// now, unless they're in `Program::flow_node_reachable`.
     unreachable_in_this_walk: crate::util::FxHashSet<FlowId>,
+    /// How often a walk has taken its answer from there for a node whose visit wasn't memoizable.
+    unsettled_answers_used: u64,
     /// `finalArrayType` of an evolving array type whose element type is a union.
     final_array_types: FxHashMap<TypeId, TypeId>,
     /// Not in tsgo. Keyed by a flow node, which is an array mutation or shared, and the `root_key`
@@ -11717,7 +11719,8 @@ impl<'p, 's> Checker<'p, 's> {
         // TypeScript calls itself at a shared node and stores the result. A function with 30,000
         // statements has that many in a row, so here these invocations wait in a list, outermost
         // first.
-        let mut shared: SmallVec<[(FlowId, Option<Memoizable>); 2]> = SmallVec::new();
+        // `None` if a label is reduced. The number is `unsettled_answers_used` when the visit began.
+        let mut shared: SmallVec<[(FlowId, Option<(Memoizable, u64)>); 2]> = SmallVec::new();
         // FOR SPEED. Assignments, conditions and idle calls are as reachable as the node before
         // them. `lastFlowNode` only ends the walk for a statement at the statement before it until
         // a reference in between asks about its declaration. To keep n statements from taking
@@ -11764,9 +11767,11 @@ impl<'p, 's> Checker<'p, 's> {
                     break cached_reachable;
                 }
                 if self.flow_memo.unreachable_in_this_walk.contains(&flow) {
+                    self.flow_memo.unsettled_answers_used += 1;
                     break false;
                 }
-                shared.push((flow, Some(self.begin_memoizable())));
+                let before = self.flow_memo.unsettled_answers_used;
+                shared.push((flow, Some((self.begin_memoizable(), before))));
             } else if bound.is_shared(flow) {
                 if self.flow_memo.unreachable_in_this_walk.contains(&flow) {
                     break false;
@@ -11838,7 +11843,11 @@ impl<'p, 's> Checker<'p, 's> {
         };
         self.note_reachable_like(file, &mut row, flow);
         while let Some((flow, begun)) = shared.pop() {
-            if begun.is_some_and(|begun| self.end_memoizable(begun).is_some()) {
+            let is_memoizable = begun.is_some_and(|(begun, before)| {
+                self.end_memoizable(begun).is_some()
+                    && self.flow_memo.unsettled_answers_used == before
+            });
+            if is_memoizable {
                 (self.p.flow_node_reachable).rewrite(&mut self.task, (file, flow), reachable);
             } else if !reachable {
                 self.flow_memo.unreachable_in_this_walk.insert(flow);

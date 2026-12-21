@@ -2955,6 +2955,7 @@ describe.concurrent("--isolate: collects globals pinned by leaked handles", () =
 });
 
 // The graphs of the last 8 files are kept for the code that later files share with them.
+// With --aot each file has a global object of its own instead of a graph.
 test.concurrent("--isolate=modules: collects the module graphs of files that spy on a built-in module", async () => {
   const count = 24;
   const source = `
@@ -2965,7 +2966,8 @@ test.concurrent("--isolate=modules: collects the module graphs of files that spy
     test("counts", () => {
       Bun.gc(true);
       Bun.gc(true);
-      console.log("GRAPHS=" + heapStats().objectTypeCounts.ModuleGraph);
+      const { GlobalObject, ModuleGraph = 0 } = heapStats().objectTypeCounts;
+      console.log("KEPT=" + (GlobalObject + ModuleGraph));
     });
   `;
   const files = Array.from({ length: count }, (_, i) => [`file_${i}.test.js`, source]);
@@ -2979,7 +2981,7 @@ test.concurrent("--isolate=modules: collects the module graphs of files that spy
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stderr).toContain(`${count} pass`);
-  const counts = [...stdout.matchAll(/GRAPHS=(\d+)/g)].map(match => Number(match[1]));
+  const counts = [...stdout.matchAll(/KEPT=(\d+)/g)].map(match => Number(match[1]));
   expect(counts).toHaveLength(count);
   expect(Math.max(...counts)).toBeLessThanOrEqual(16);
   expect(exitCode).toBe(0);

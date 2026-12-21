@@ -26,9 +26,9 @@ pub(crate) struct ImportOrders {
 struct OrdersInGraphs {
     /// The orders with something that is unfinished or may go on, sorted by the graph's context.
     orders: Vec<(ContextId, Box<ImportOrder>)>,
-    /// Those that may have something ready since they were last asked.
+    /// Those that may have something ready since they were last asked. Each is here once, and only as long as it is in `orders`.
     to_ask: Vec<ContextId>,
-    /// Those that `forget_finished` is for.
+    /// Those that `forget_finished` is for. One can be here several times, or be gone.
     to_forget: Vec<ContextId>,
     held: usize,
 }
@@ -187,36 +187,49 @@ impl OrdersInGraphs {
             order.is_to_be_asked = true;
             self.to_ask.push(graph);
         }
-        if order.may_go_on() {
-            if self.to_forget.last() != Some(&graph) {
-                self.to_forget.push(graph);
-            }
-        } else if order.unfinished == 0 {
-            self.orders.remove(position);
-        }
+        self.did_change(position);
         result
     }
 
+    fn did_change(&mut self, position: usize) {
+        let (graph, order) = &self.orders[position];
+        if order.may_go_on() {
+            if self.to_forget.last() != Some(graph) {
+                self.to_forget.push(*graph);
+            }
+        } else if order.unfinished == 0 {
+            self.remove(position);
+        }
+    }
+
+    fn remove(&mut self, position: usize) {
+        let (graph, order) = self.orders.remove(position);
+        if order.is_to_be_asked {
+            self.to_ask.retain(|&it| it != graph);
+        }
+    }
+
     fn forget_finished(&mut self) {
-        for graph in self.to_forget.drain(..) {
-            let position = self
-                .orders
-                .binary_search_by_key(&graph, |&(graph, _)| graph);
-            if let Ok(position) = position
+        while let Some(graph) = self.to_forget.pop() {
+            if let Ok(position) = self.position(graph)
                 && self.orders[position].1.unfinished == 0
             {
-                self.orders.remove(position);
+                self.remove(position);
             }
         }
     }
 
+    /// Adds nothing to `to_ask`, so each turn that finds nothing leaves one less to ask.
     fn take_next(&mut self) -> Option<(ContextId, Held)> {
         while let Some(&graph) = self.to_ask.last() {
             if let Ok(position) = self.position(graph) {
-                if let Some(held) = self.with(graph, ImportOrder::take_next) {
+                let order = &mut self.orders[position].1;
+                if let Some(held) = order.take_next() {
+                    self.held -= 1;
+                    self.did_change(position);
                     return Some((graph, held));
                 }
-                self.orders[position].1.is_to_be_asked = false;
+                order.is_to_be_asked = false;
             }
             self.to_ask.pop();
         }

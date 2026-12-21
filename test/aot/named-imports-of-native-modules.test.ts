@@ -2,7 +2,7 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
-import { slot, spawned } from "./harness/commands";
+import { slot, spawned, withoutDebugInformation } from "./harness/commands";
 import { describe, test } from "./supported";
 
 type Files = Record<string, string>;
@@ -29,7 +29,8 @@ async function outputs(files: Files, key = "Buffer") {
     return stdout.trim();
   };
   const executable = join(String(dir), isWindows ? "out.exe" : "out");
-  await run(bunExe(), "compile", "--aot-harden=proof-checks", "./main.js", "--outfile", executable);
+  const flags = ["--aot-harden=proof-checks", ...withoutDebugInformation()];
+  await run(bunExe(), "compile", ...flags, "./main.js", "--outfile", executable);
   const names = ["node:buffer", key];
   return { plain: await run(bunExe(), "main.js", ...names), compiled: await run(executable, ...names) };
 }
@@ -177,9 +178,10 @@ describe.concurrent("a named import of a native module", () => {
   test.each(["File", "atob"])("leaves the global writable: %s", name =>
     slot(async () => {
       const main = `import { ${name} as imported } from "node:buffer";
-${prelude}new HTMLRewriter().on("a", { element(it) { it.onEndTag(function () { const global = this; global[key] = fake; }); } }).transform("<a></a>");
+${prelude}new HTMLRewriter().on("a", { element(it) { it.onEndTag(function () { const global = this; global[key] = fake; console.log(global[key] === fake); }); } }).transform("<a></a>");
 console.log(imported.name, imported === fake);`;
-      expect(await outputs({ "main.js": main }, name)).toEqual({ plain: `${name} false`, compiled: `${name} false` });
+      const printed = `true\n${name} false`;
+      expect(await outputs({ "main.js": main }, name)).toEqual({ plain: printed, compiled: printed });
     }),
   );
 

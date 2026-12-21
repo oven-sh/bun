@@ -1429,6 +1429,16 @@ function foo() {}
         "let fs: typeof import('fs', { assert: { 'resolution-mode': 'import' } }) = require('fs')",
         'let fs = require("fs");\n',
       );
+      exp("let x: import('a')<b> = c", "let x = c;\n");
+      exp("let x: import('a')<b, import('c')<d>>[] = e", "let x = e;\n");
+      exp("let x: typeof import('a')<b> = c", "let x = c;\n");
+      exp("let x: import('a', { with: { 'resolution-mode': 'require' } })<b> | c = d", "let x = d;\n");
+      exp("function f(a: import('a')<b>): import('a')<b> {}", "function f(a) {}");
+      exp("type A = import('a')<b>; let x = c as any as import('a')<b>;", "let x = c;\n");
+      exp("let x = (a as import('a')) < b", "let x = a < b;\n");
+      exp("let x: import('a')\n<b>c", "let x;\nc;\n");
+      exp("let x = a as import('a')<b>\n(c)", "let x = a;\nc;\n");
+      exp("let x = a as import('a')<b>\n`${c}`", "let x = a;\n`${c}`;\n");
       exp("let x: <T>() => Foo<T>", "let x;\n");
       exp("let x: new <T>() => Foo<T>", "let x;\n");
       exp("let x: <T extends object>() => Foo<T>", "let x;\n");

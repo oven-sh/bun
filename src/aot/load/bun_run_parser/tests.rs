@@ -80,6 +80,10 @@ fn both_readings_have_the_same_literals() {
             "a = b as C; `${d as any}e`; (f as const); g as H<'i'>\n[j]; k satisfies l | 'm' ? n as any as O : p; q(r as S<T<U>>, 1); v as w // x\ny; (z as any)",
         ),
         (
+            "import-types.ts",
+            "a = b as any as import('c')<'d'>; let e: typeof import(\"f\")<g>[]; (h satisfies import('i')<j, import('k')<l>>); m as import('n').O<'p'>;",
+        ),
+        (
             "async.ts",
             "async<A>('b'); async<C<'d'>, E>(f, 'g')('h'); async <I,>(j: 'k') => 'l'; async<M>(n) / 2; async < o > 'p';",
         ),
@@ -93,7 +97,7 @@ fn both_readings_have_the_same_literals() {
         ),
         (
             "assertions.tsx",
-            "a(<b c={d as e}>{f as G<'h'>} i</b>, j as any);",
+            "a(<b c={d as e}>{f as G<'h'>} i</b>, j as any, k as import('l')<'m'>);",
         ),
         (
             "classes.ts",

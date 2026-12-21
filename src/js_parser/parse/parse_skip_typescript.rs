@@ -382,6 +382,12 @@ impl<'a> P<'a, '_> {
                     }
 
                     self.lexer.expect(T::TCloseParen)?;
+
+                    // "import('./foo')<string>", where the module is "export = Foo"
+                    if !self.lexer.has_newline_before {
+                        let _ =
+                            self.skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?;
+                    }
                 }
                 T::TNew => {
                     // "new () => Foo"

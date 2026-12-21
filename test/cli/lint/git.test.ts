@@ -1,6 +1,6 @@
 // Tests for `--staged` and `--changed` in `bun lint` and `bun fmt`.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, pathWithGit, tempDir, testsAtOnce } from "harness";
+import { bunEnv, bunExe, isRoot, isWindows, pathWithGit, tempDir, testsAtOnce } from "harness";
 import {
   chmodSync,
   cpSync,
@@ -326,7 +326,8 @@ describe.concurrent.each(commands)("bun %s", command => {
       const link = join(realpathSync(String(outside)), "link", basename(root));
       for (const name of ["src/a.js", "src/partly.js"]) write(root, name, before);
       await git(root, "add", "-A");
-      write(root, "src/partly.js", before + "\n");
+      const unstaged = "export const unstaged = 1;\n";
+      write(root, "src/partly.js", before + unstaged);
       write(root, "b.js", before);
 
       // The names are printed relative to the real working directory, and go through the link.
@@ -349,11 +350,12 @@ describe.concurrent.each(commands)("bun %s", command => {
       expect({ exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({ exitCode: 0, stderr: "" });
       expect(read(root, "src/a.js")).toBe(after[command]);
       // a.js was staged again. Of partly.js, the staged version was written to the index and the file on disk
-      // keeps its unstaged line, which `bun fmt` removes.
+      // keeps its unstaged line.
       for (const name of ["src/a.js", "src/partly.js"])
         expect(await git(root, "show", `:${name}`)).toBe(after[command]);
-      expect(read(root, "src/partly.js")).toBe(command === "fmt" ? after.fmt : after.lint + "\n");
-      expect(await git(root, "diff", "--name-only")).toBe(command === "fmt" ? "b.js\n" : "b.js\nsrc/partly.js\n");
+      expect(read(root, "src/partly.js")).toBe(after[command] + unstaged);
+      expect(await git(root, "diff", "--name-only")).toBe("b.js\nsrc/partly.js\n");
+      expect(await git(root, "diff", "--numstat", "--", "src")).toBe("1\t0\tsrc/partly.js\n");
     },
   );
 
@@ -501,7 +503,7 @@ describe.concurrent.each(commands)("bun %s", command => {
 
     const { stderr, exitCode } = await bun(root, [...writing[command], "--staged", "partly.js"]);
     expect(stderr).toContain(
-      `warn: partly.js: only the staged version was ${done[command]}. The file on disk has unstaged changes and was left as it is, because it has a syntax error\n`,
+      `warn: partly.js: only the staged version was ${done[command]}. The file on disk has unstaged changes and was left as it is, because it has a syntax error at 3:`,
     );
     expect(exitCode).toBe(0);
     expect(await git(root, "show", ":partly.js")).toBe(after[command]);
@@ -530,6 +532,69 @@ describe.concurrent.each(commands)("bun %s", command => {
     expect(exitCode).toBe(2);
     rmSync(join(root, ".git/index.lock"));
     expect(await git(root, "show", ":partly.js")).toBe(before);
+  });
+
+  test("each partly staged file gets its own staged version, also from a pack", async () => {
+    const names = ["one.js", "sub/two.js", "three.js", "sub/deep/four.js"];
+    using repo = await repository(Object.fromEntries(names.map(name => [name, tidy])));
+    const { root } = repo;
+    // With this, git keeps what it's sent as a pack.
+    await git(root, "config", "fastimport.unpackLimit", "1");
+    const text = (name: string, from: string) => from.replaceAll("a", name.replace(/\W/g, "_"));
+    for (const name of names) write(root, name, text(name, before));
+    await git(root, "add", "-A");
+    const unstaged = "export const unstaged = 1;\n";
+    for (const name of names) write(root, name, text(name, before) + unstaged);
+
+    const { stderr, exitCode } = await bun(join(root, "sub"), [...writing[command], "--staged", ".."]);
+    expect({ exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({ exitCode: 0, stderr: "" });
+    for (const name of names) {
+      expect(await git(root, "show", `:${name}`)).toBe(text(name, after[command]));
+      expect(read(root, name)).toBe(text(name, after[command]) + unstaged);
+    }
+    expect(await git(root, "diff", "--shortstat")).toBe(" 4 files changed, 4 insertions(+)\n");
+    expect(await git(root, "fsck", "--no-dangling")).toBe("");
+  });
+
+  test("a partly staged file with a filter in .gitattributes isn't written", async () => {
+    // Git stores what the filter makes of the file, so the blob isn't the text to put back.
+    using repo = await repository({
+      ".gitattributes": "partly.js filter=crypt\n",
+      "partly.js": tidy,
+      "whole.js": tidy,
+    });
+    const { root } = repo;
+    for (const name of ["partly.js", "whole.js"]) write(root, name, before);
+    await git(root, "add", "-A");
+    const more = before + "export const unstaged = 1;\n";
+    write(root, "partly.js", more);
+
+    const { stderr, exitCode } = await bun(root, [...writing[command], "--staged"]);
+    expect(stderr).toContain(
+      "its staged version cannot be written, because .gitattributes sets a filter for it\n  Stage the rest of the file with git add. Then run this again.\n",
+    );
+    expect(stderr).toContain("partly.js");
+    expect(exitCode).toBe(2);
+    expect(await git(root, "show", ":partly.js")).toBe(before);
+    expect(read(root, "partly.js")).toBe(more);
+  });
+
+  test.skipIf(isWindows || isRoot)("a file on disk that can't be written is an error", async () => {
+    using repo = await repository({ "partly.js": tidy });
+    const { root } = repo;
+    write(root, "partly.js", before);
+    await git(root, "add", "-A");
+    const more = before + "export const unstaged = 1;\n";
+    write(root, "partly.js", more);
+    chmodSync(join(root, "partly.js"), 0o444);
+
+    const { stderr, exitCode } = await bun(root, [...writing[command], "--staged"]);
+    expect(stderr).toContain(
+      `error: partly.js: only the staged version was ${done[command]}. The file on disk has unstaged changes and was left as it is, because it could not be written: `,
+    );
+    expect(exitCode).toBe(2);
+    expect(await git(root, "show", ":partly.js")).toBe(after[command]);
+    expect(read(root, "partly.js")).toBe(more);
   });
 
   test.skipIf(isWindows)("works in a pre-commit hook, on the index of that commit", async () => {
@@ -684,6 +749,91 @@ describe.concurrent("bun lint --staged --fix fixes both versions of a partly sta
     expect(await git(repo.root, "show", ":partly.js")).toBe(staged.replace("1", "2"));
     expect(read(repo.root, "partly.js")).toBe((staged + unstaged).replaceAll("1", "2"));
   });
+
+  test("a fix that needs types is only in the staged version, with a warning", async () => {
+    const needless = "declare const kit: { title: string };\nexport const title = () => kit.title as string;\n";
+    using repo = await repository({ "tsconfig.json": '{ "compilerOptions": { "lib": ["es2022"], "types": [] } }' });
+    const { root } = repo;
+    write(root, "partly.ts", before + needless);
+    await git(root, "add", "-A");
+    write(root, "partly.ts", before + needless + unstaged);
+    const flags = ["--type-aware", "--rule", "@typescript-eslint/no-unnecessary-type-assertion: error"];
+    const { stderr, exitCode } = await bun(root, [...writing.lint, "--staged", ...flags]);
+    expect(stderr).toContain(
+      "warn: partly.ts: only the staged version got the fixes that need types. The file on disk has unstaged changes and was fixed without types\n",
+    );
+    expect(exitCode).toBe(0);
+    expect(await git(root, "show", ":partly.ts")).toBe(after.lint + needless.replace(" as string", ""));
+    expect(read(root, "partly.ts")).toBe(after.lint + needless + unstaged);
+  });
+
+  test("a file on disk that already has the fixes isn't linted again", async () => {
+    using repo = await repository({ "partly.js": tidy });
+    write(repo.root, "partly.js", before);
+    await git(repo.root, "add", "-A");
+    write(repo.root, "partly.js", after.lint);
+    const { stderr, exitCode } = await bun(repo.root, [...writing.lint, "--staged"]);
+    expect(stderr).not.toContain("warn");
+    expect(exitCode).toBe(0);
+    expect(await git(repo.root, "status", "--porcelain")).toBe("M  partly.js\n");
+  });
+
+  test("a file on disk that can't be linted keeps its text, with the reason", async () => {
+    const plugin = `{
+  rules: {
+    "no-boom": { create: () => ({ Identifier(node) { if (node.name === "boom") throw new Error("It went boom"); } }) },
+  },
+  processors: { whole: { preprocess: text => [text], postprocess: messages => messages.flat(), supportsAutofix: true } },
+}`;
+    const config = `export default [
+  { plugins: { local: ${plugin} }, rules: { "local/no-boom": "error", "prefer-const": "error" } },
+  { files: ["processed.js"], processor: "local/whole" },
+];\n`;
+    const unstagedLines = {
+      "throws.js": "export const boom = 1;\n",
+      "comment.js": "/* eslint no-var: [ */\n",
+      "processed.js": unstaged,
+    };
+    const names = Object.keys(unstagedLines) as (keyof typeof unstagedLines)[];
+    using repo = await repository({ "eslint.config.js": config, ...Object.fromEntries(names.map(it => [it, tidy])) });
+    const { root } = repo;
+    for (const name of names) write(root, name, before);
+    await git(root, "add", "-A");
+    for (const name of names) write(root, name, before + unstagedLines[name]);
+
+    const { stderr, exitCode } = await bun(root, ["lint", "--fix", "--staged"]);
+    const warnings = stderr.split("\n").filter(it => it.startsWith("warn: "));
+    const start = (name: string) =>
+      `warn: ${name}: only the staged version was fixed. The file on disk has unstaged changes and was left as it is, because it `;
+    expect(warnings).toEqual([
+      expect.stringContaining(start("comment.js") + "could not be linted: "),
+      start("processed.js") + "is linted by a processor or by eslint",
+      start("throws.js") + "made a rule fail: It went boom",
+    ]);
+    expect(exitCode).toBe(0);
+    for (const name of names) {
+      expect(await git(root, "show", `:${name}`)).toBe(after.lint);
+      expect(read(root, name)).toBe(before + unstagedLines[name]);
+    }
+  });
+
+  test.skipIf(isWindows)(
+    "a file below a directory that was replaced by a symlink isn't looked for on disk",
+    async () => {
+      using repo = await repository({ "one/f.js": tidy, "two/f.js": before });
+      const { root } = repo;
+      write(root, "one/f.js", before);
+      await git(root, "add", "-A");
+      rmSync(join(root, "one"), { recursive: true });
+      symlinkSync("two", join(root, "one"));
+      const { exitCode } = await bun(root, [...writing.lint, "--staged"]);
+      expect(exitCode).toBe(0);
+      expect(await git(root, "show", ":one/f.js")).toBe(after.lint);
+      // Through the link, one/f.js is this file, which isn't staged.
+      expect(read(root, "two/f.js")).toBe(before);
+      expect(await git(root, "status", "--porcelain", "--", "two")).toBe("");
+    },
+  );
 
   test("a partly staged file with nothing to fix isn't written", async () => {
     using repo = await partlyStaged("js");
@@ -1038,6 +1188,72 @@ describe.concurrent("bun fmt --staged", () => {
     expect(read(root, "partly.js")).toBe(tidy + tidy.replace("a", "b"));
   });
 
+  test.each([
+    ["nothing is configured", "", "false", true],
+    ["core.autocrlf is true", "", "true", false],
+    ["core.autocrlf is input", "", "input", false],
+    ["the file has text=auto", "* text=auto\n", "false", false],
+    ["the file has eol=lf", "*.js eol=lf\n", "false", false],
+    ["the file has -text", "*.js -text\n", "true", true],
+  ] as const)(
+    "stores the CRLF that it writes as git add does, when %s",
+    async (_, attributes, autocrlf, storesCrlf) => {
+      using repo = await repository({ ".gitattributes": attributes, "partly.js": tidy, "whole.js": tidy });
+      const { root } = repo;
+      await git(root, "config", "core.autocrlf", autocrlf);
+      for (const name of ["partly.js", "whole.js"]) write(root, name, before);
+      await git(root, "add", "-A");
+      write(root, "partly.js", before + tidy.replace("a", "b"));
+
+      const { exitCode } = await bun(root, ["fmt", "--staged", "--end-of-line", "crlf"]);
+      expect(exitCode).toBe(0);
+      const stored = storesCrlf ? after.fmt.replaceAll("\n", "\r\n") : after.fmt;
+      expect(await git(root, "show", ":whole.js")).toBe(stored);
+      expect(await git(root, "show", ":partly.js")).toBe(stored);
+      expect(await git(root, "diff", "--numstat")).toBe("1\t0\tpartly.js\n");
+    },
+  );
+
+  test("sorts the Tailwind CSS classes of both versions of a partly staged file", async () => {
+    // A stand-in for Tailwind CSS 4.
+    using repo = await repository({
+      ".gitignore": "node_modules\n",
+      "bunfig.toml": "[fmt]\nsortTailwindcss = true\n",
+      "node_modules/tailwindcss/package.json": '{ "name": "tailwindcss", "version": "4.0.0", "main": "index.js" }',
+      "node_modules/tailwindcss/theme.css": "",
+      "node_modules/tailwindcss/index.js": `const order = ["m-2", "flex", "p-4", "block"];
+exports.__unstable__loadDesignSystem = async () => ({
+  getClassOrder: classes => classes.map(name => [name, order.includes(name) ? BigInt(order.indexOf(name)) : null]),
+});
+`,
+      "partly.jsx": "<a />;\n",
+    });
+    const { root } = repo;
+    write(root, "partly.jsx", '<a className="p-4 flex m-2" />;\n');
+    await git(root, "add", "-A");
+    // Only the file on disk has `block`.
+    write(root, "partly.jsx", '<a className="p-4 block flex m-2" />;\n');
+    const { stderr, exitCode } = await bun(root, ["fmt", "--staged"]);
+    expect(stderr).not.toContain("error");
+    expect(exitCode).toBe(0);
+    expect(await git(root, "show", ":partly.jsx")).toBe('<a className="m-2 flex p-4" />;\n');
+    expect(read(root, "partly.jsx")).toBe('<a className="m-2 flex p-4 block" />;\n');
+  });
+
+  test("doesn't format a staged file that was deleted on disk", async () => {
+    using repo = await repository({ "kept.js": tidy });
+    const { root } = repo;
+    for (const name of ["gone.js", "kept.js"]) write(root, name, before);
+    await git(root, "add", "-A");
+    rmSync(join(root, "gone.js"));
+    const { stdout, exitCode } = await bun(root, ["fmt", "--staged"]);
+    expect(stdout).toBe("kept.js\n");
+    expect(exitCode).toBe(0);
+    expect(await git(root, "show", ":gone.js")).toBe(before);
+    expect(await git(root, "show", ":kept.js")).toBe(after.fmt);
+    expect(existsSync(join(root, "gone.js"))).toBe(false);
+  });
+
   test("writes both versions of a partly staged file that Prettier formats", async () => {
     // Stubs. This Prettier collapses repeated spaces, and fails on one word.
     using repo = await repository({
@@ -1164,12 +1380,16 @@ test.concurrent("bun fmt --staged counts a partly staged file once, and asks git
   expect(stdout).toBe("partly.js\nsub/partly.js\nwhole.js\n");
   expect(stderr).toContain("Formatted 3 files, 1 unchanged ");
   expect(exitCode).toBe(0);
-  const writes = read(String(trace), "trace").match(/built-in: git (fast-import|update-index) .*$/gm);
-  expect(writes).toEqual([
+  const asked = read(String(trace), "trace").match(/built-in: git (check-attr|config|fast-import|update-index) .*$/gm);
+  expect(asked).toEqual([
+    "built-in: git check-attr -z --stdin text crlf eol filter",
     "built-in: git fast-import --quiet",
     "built-in: git update-index -z --index-info",
     "built-in: git update-index -z --stdin",
   ]);
+  for (const name of ["partly.js", "sub/partly.js", "whole.js"])
+    expect(await git(root, "show", `:${name}`)).toBe(after.fmt);
+  expect(await git(root, "status", "--porcelain")).toBe("MM partly.js\nMM sub/partly.js\nM  tidy.js\nM  whole.js\n");
 });
 
 test

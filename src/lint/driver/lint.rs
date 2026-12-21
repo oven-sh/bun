@@ -521,6 +521,7 @@ impl Context<'_, '_> {
             LintMessage::sort(&mut linted.messages);
         }
         let (had_types, was_fixed, fixes) = (result.had_types, result.is_fixed, result.fixes);
+        let fixes_need_types = result.fixes_need_types;
         let fixed_text = result.fixed_text.take();
         let display_path = std::mem::take(&mut result.path);
         // The other files' exports are known now, so all the rules can run on the fixed text. Its types are gone.
@@ -539,6 +540,7 @@ impl Context<'_, '_> {
         };
         result.fixed_text = result.fixed_text.take().or(fixed_text);
         result.fixes += fixes;
+        result.fixes_need_types = fixes_need_types;
         result.had_types = had_types;
         Ok(())
     }
@@ -863,6 +865,7 @@ impl Context<'_, '_> {
             had_types: false,
             is_fixed,
             fixes: 0,
+            fixes_need_types: false,
             fixed_text: None,
             linted: Some(Linted {
                 config: Arc::clone(config),

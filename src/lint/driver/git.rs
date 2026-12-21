@@ -159,6 +159,26 @@ fn object_id(finished: &Finished) -> Option<&[u8]> {
     (finished.is_ok && !id.is_empty() && id.iter().all(u8::is_ascii_hexdigit)).then_some(id)
 }
 
+/// Git's `convert_is_binary`: true for what `text=auto` and `core.autocrlf` don't take for text.
+fn looks_binary_to_git(text: &[u8]) -> bool {
+    let (mut printable, mut other) = (0usize, 0usize);
+    let mut bytes = text.iter().copied().peekable();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\r' if bytes.next_if_eq(&b'\n').is_none() => return true,
+            0 => return true,
+            b'\r' | b'\n' => {}
+            // Backspace, tab, form feed and escape.
+            8 | 9 | 12 | 27 => printable += 1,
+            // A final Ctrl-Z doesn't count.
+            26 if bytes.peek().is_none() => {}
+            0..32 | 127 => other += 1,
+            _ => printable += 1,
+        }
+    }
+    (printable >> 7) < other
+}
+
 /// What the index has for a file that differs on disk or was deleted there.
 struct Staged {
     /// The blob, with the line endings of a checkout.
@@ -167,26 +187,85 @@ struct Staged {
     is_converted: bool,
     /// The mode in the index is 100755, whatever it is on disk.
     is_executable: bool,
+    /// Git finds a regular file at the path. It finds none below a directory that was replaced by a symlink.
+    is_on_disk: bool,
 }
 
 impl Staged {
-    /// Returns `new_text` as a blob that keeps the line endings of the staged one. `None` if that's the staged blob.
-    /// `new_text` can have CRLF only because the blob was [converted](Staged::is_converted) for reading.
-    fn blob_for(&self, new_text: &[u8]) -> Option<Vec<u8>> {
-        let has_carriage_returns = !self.is_converted && strings::contains_char(&self.text, b'\r');
-        let (new, is_same) = match has_carriage_returns {
-            true => (new_text.to_vec(), new_text == self.text),
-            false => {
-                let new = with_stored_line_endings(new_text);
-                let is_same = match self.is_converted {
-                    true => new == with_stored_line_endings(&self.text),
-                    false => new == self.text,
-                };
-                (new, is_same)
-            }
+    /// Returns `new_text` as the blob that `git add` stores for a fully staged file with that text. `None` if that's
+    /// the staged blob. `stores_lf` tells whether git stores LF for the CRLF of this file. It's only called if
+    /// `new_text` has CRLF and neither the blob nor reading it brought that in.
+    fn blob_for(
+        &self,
+        new_text: &[u8],
+        stores_lf: impl FnOnce() -> Result<bool, Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>, Vec<u8>> {
+        let stored = match self.is_converted {
+            true => Cow::Owned(with_stored_line_endings(&self.text)),
+            false => Cow::Borrowed(&self.text[..]),
         };
-        (!is_same).then_some(new)
+        let has_new_crlf =
+            || strings::contains(new_text, b"\r\n") && !strings::contains_char(&stored, b'\r');
+        let new = match self.is_converted || (has_new_crlf() && stores_lf()?) {
+            true => with_stored_line_endings(new_text),
+            false => new_text.to_vec(),
+        };
+        Ok((new != *stored).then_some(new))
     }
+}
+
+/// How `.gitattributes` has git store the line endings of a file.
+#[derive(Clone, Copy)]
+enum LineEndings {
+    /// `text`, or `eol` without `text=auto`: CRLF is stored as LF.
+    Lf,
+    /// `text=auto`: the same, for what git takes for text.
+    LfIfText,
+    /// `-text`
+    AsIs,
+    /// `core.autocrlf` decides.
+    Unspecified,
+}
+
+/// What `.gitattributes` says about a file.
+#[derive(Clone, Copy)]
+struct Attributes {
+    line_endings: LineEndings,
+    /// A `filter` turns the file into what git stores, so the blob isn't the text that a checkout has.
+    has_filter: bool,
+}
+
+impl Attributes {
+    /// The attributes that [`Attributes::new`] takes the values of.
+    const NAMES: [&'static [u8]; 4] = [b"text", b"crlf", b"eol", b"filter"];
+
+    /// Git's `convert_attrs`. Each value is as `git check-attr` prints it.
+    fn new([text, crlf, eol, filter]: [&[u8]; 4]) -> Attributes {
+        let of = |value: &[u8]| match value {
+            b"set" | b"input" => Some(LineEndings::Lf),
+            b"auto" => Some(LineEndings::LfIfText),
+            b"unset" => Some(LineEndings::AsIs),
+            _ => None,
+        };
+        let line_endings = match of(text).or_else(|| of(crlf)) {
+            Some(line_endings) => line_endings,
+            None if matches!(eol, b"lf" | b"crlf") => LineEndings::Lf,
+            None => LineEndings::Unspecified,
+        };
+        Attributes {
+            line_endings,
+            has_filter: !matches!(filter, b"unspecified" | b"unset" | b"set"),
+        }
+    }
+}
+
+/// What git said about how it stores the partly staged files. It's asked when the first of them is written.
+#[derive(Default)]
+struct Storage {
+    /// Keyed like [`Files::index_contents`].
+    attributes: Option<FxHashMap<Vec<u8>, Attributes>>,
+    /// `core.autocrlf` is `true` or `input`. Only asked for a file whose `LineEndings` are `Unspecified`.
+    converts_by_default: Option<bool>,
 }
 
 /// A new blob for the index entry of the file at `path`, which is relative to the root of the work tree.
@@ -201,8 +280,34 @@ struct Blob {
 pub(crate) enum Saved {
     OnDisk,
     /// Only in the index, because the file on disk has other text: unstaged changes, or none if it was deleted. The
-    /// caller changes that text on its own, see [`read_unstaged`].
+    /// caller changes that text on its own, see [`Files::unstaged_text`].
     InIndex,
+}
+
+/// Why a run changed the staged text of a partly staged file and left the file on disk as it was. Each holds what
+/// completes "because it ..".
+pub(crate) enum OnlyStaged {
+    /// The text on disk can't be changed as it is. That's expected of a file that is being edited, so it's a warning.
+    Text(Vec<u8>),
+    /// Reading or writing failed, or Bun did. An error.
+    Failed(Vec<u8>),
+}
+
+impl OnlyStaged {
+    pub(crate) fn is_error(&self) -> bool {
+        matches!(self, OnlyStaged::Failed(_))
+    }
+
+    /// For a file that couldn't be read or written, with the reason.
+    pub(crate) fn failed(what: &str, why: &[u8]) -> OnlyStaged {
+        OnlyStaged::Failed([what.as_bytes(), b": ", why].concat())
+    }
+
+    /// For a text that can't be parsed, with the parser's message. `at` is the line and the column.
+    pub(crate) fn syntax_error(at: Option<(u32, u32)>, message: &[u8]) -> OnlyStaged {
+        let at = at.map_or_else(String::new, |(line, column)| format!(" at {line}:{column}"));
+        OnlyStaged::Text([b"has a syntax error", at.as_bytes(), b": ", message].concat())
+    }
 }
 
 /// The files git listed for `--staged` or `--changed`.
@@ -221,6 +326,7 @@ pub(crate) struct Files<'e> {
     not_on_disk: Vec<Vec<u8>>,
     /// What [`Files::finish`] writes to the index.
     new_blobs: Guarded<Vec<Blob>>,
+    storage: Guarded<Storage>,
 }
 
 impl<'e> Files<'e> {
@@ -238,6 +344,7 @@ impl<'e> Files<'e> {
             index_contents: FxHashMap::default(),
             not_on_disk: Vec::new(),
             new_blobs: Guarded::new(Vec::new()),
+            storage: Guarded::new(Storage::default()),
         };
         let flag = only.flag();
         // `--show-toplevel` is only here to fail where there's no work tree, like inside `.git`. `--show-cdup` is the
@@ -353,7 +460,8 @@ impl<'e> Files<'e> {
                 self.not_on_disk.push(path.clone());
             }
             if can_be_imported || is_listed {
-                blobs_to_read.push((path, id, mode == b":100755"));
+                let is_on_disk = mode_on_disk.starts_with(b"100");
+                blobs_to_read.push((path, id, mode == b":100755", is_on_disk));
             }
         }
         if blobs_to_read.is_empty() {
@@ -363,7 +471,7 @@ impl<'e> Files<'e> {
         let input = [&ids.join(&b'\n')[..], b"\n"].concat();
         let read = self.git(&[b"cat-file", b"--batch"], &input)?;
         let mut rest = &read.stdout[..];
-        for (path, id, is_executable) in blobs_to_read {
+        for (path, id, is_executable, is_on_disk) in blobs_to_read {
             // The output is `<ID> blob <size>`, a line break, the content, a line break. In a partial clone it can be
             // `<ID> missing`.
             let content = strings::split_once_char(rest, b'\n').and_then(|(first, after)| {
@@ -382,6 +490,7 @@ impl<'e> Files<'e> {
                 text,
                 is_converted,
                 is_executable,
+                is_on_disk,
             };
             self.index_contents.insert(path, staged);
             rest = after.get(1..).unwrap_or_default();
@@ -465,6 +574,13 @@ impl<'e> Files<'e> {
         (self.index_contents.get(&*self.as_listed(path))).map(|it| &it.text[..])
     }
 
+    /// Returns the text on disk of the [partly staged](Files::is_partly_staged) file at `path` (absolute). `None` if
+    /// git finds no regular file there.
+    pub(crate) fn unstaged_text(&self, path: &[u8]) -> Option<bun_sys::Result<Vec<u8>>> {
+        let staged = self.index_contents.get(&*self.as_listed(path))?;
+        staged.is_on_disk.then(|| fs::read(path))
+    }
+
     /// Keeps `text` as the new staged text of the [partly staged](Files::is_partly_staged) file at `path`, for
     /// [`Files::finish`]. `Err` is the reason it can't be staged.
     fn keep_for_index(&self, path: &[u8], text: &[u8]) -> Result<(), Vec<u8>> {
@@ -474,14 +590,97 @@ impl<'e> Files<'e> {
         let Some(staged) = staged else {
             return Err(b"it is not staged".to_vec());
         };
-        if let Some(content) = staged.blob_for(text) {
-            self.new_blobs.lock().push(Blob {
-                path: paths::relative(&self.top, &path),
-                content,
-                is_executable: staged.is_executable,
-            });
+        let stores_lf = || {
+            Ok(match self.attributes_of(&path)?.line_endings {
+                LineEndings::Lf => true,
+                LineEndings::AsIs => false,
+                LineEndings::LfIfText => !looks_binary_to_git(text),
+                LineEndings::Unspecified => {
+                    self.converts_by_default()? && !looks_binary_to_git(text)
+                }
+            })
+        };
+        let Some(content) = staged.blob_for(text, stores_lf)? else {
+            return Ok(());
+        };
+        if self.attributes_of(&path)?.has_filter {
+            return Err(
+                b"its staged version cannot be written, because .gitattributes sets a filter for it\n  Stage the rest of the file with git add. Then run this again."
+                    .to_vec(),
+            );
         }
+        self.new_blobs.lock().push(Blob {
+            path: paths::relative(&self.top, &path),
+            content,
+            is_executable: staged.is_executable,
+        });
         Ok(())
+    }
+
+    /// Returns what `.gitattributes` says about the partly staged file at `path`, spelled [as the lists spell
+    /// it](Files::as_listed). `Err` is the reason git didn't say.
+    fn attributes_of(&self, path: &[u8]) -> Result<Attributes, Vec<u8>> {
+        let mut storage = self.storage.lock();
+        if storage.attributes.is_none() {
+            storage.attributes = Some(self.read_attributes()?);
+        }
+        let all = storage.attributes.as_ref();
+        (all.and_then(|it| it.get(path).copied()))
+            .ok_or_else(|| b"git did not print its attributes".to_vec())
+    }
+
+    /// Asks git for the [`Attributes`] of every staged file in `index_contents`, with one call.
+    #[optimize(size)]
+    fn read_attributes(&self) -> Result<FxHashMap<Vec<u8>, Attributes>, Vec<u8>> {
+        let staged: Vec<&Vec<u8>> = (self.index_contents.keys())
+            .filter(|it| self.listed_paths.contains(*it))
+            .collect();
+        let mut input = Vec::new();
+        for path in &staged {
+            input.extend_from_slice(&paths::relative(&self.environment.cwd, path));
+            input.push(0);
+        }
+        let args = [
+            &[&b"check-attr"[..], b"-z", b"--stdin"][..],
+            &Attributes::NAMES,
+        ]
+        .concat();
+        let finished = self.git(&args, &input).map_err(|it| it.0)?;
+        // For each path, and for each attribute in the order given: the path, the attribute and its value. Each is
+        // followed by NUL.
+        let mut fields = strings::split(&finished.stdout, b"\0");
+        let mut all = FxHashMap::default();
+        for path in staged {
+            let mut values = [&b""[..]; 4];
+            for (value, name) in values.iter_mut().zip(Attributes::NAMES) {
+                match (fields.next(), fields.next(), fields.next()) {
+                    (Some(_), Some(printed), Some(it)) if finished.is_ok && printed == name => {
+                        *value = it;
+                    }
+                    _ => return Err(with_git_stderr("git check-attr failed", &finished).0),
+                }
+            }
+            all.insert(path.clone(), Attributes::new(values));
+        }
+        Ok(all)
+    }
+
+    /// True if git stores LF for the CRLF of a text file that `.gitattributes` says nothing about.
+    fn converts_by_default(&self) -> Result<bool, Vec<u8>> {
+        let mut storage = self.storage.lock();
+        if let Some(known) = storage.converts_by_default {
+            return Ok(known);
+        }
+        // The exit code is 1 if it isn't set.
+        let finished =
+            (self.git(&[b"config", b"--get", b"core.autocrlf"], b"")).map_err(|it| it.0)?;
+        let value = finished.stdout.trim_ascii();
+        let is_off = [&b""[..], b"false", b"no", b"off", b"0"]
+            .iter()
+            .any(|it| value.eq_ignore_ascii_case(it));
+        let converts = finished.is_ok && !is_off;
+        storage.converts_by_default = Some(converts);
+        Ok(converts)
     }
 
     /// Converts `index_contents` for code that follows imports, so an imported file is read as it will be committed,
@@ -503,10 +702,10 @@ impl<'e> Files<'e> {
         }
     }
 
-    /// Warning for the [partly staged](Files::is_partly_staged) file at `path` (absolute), whose staged text this run
+    /// Message for the [partly staged](Files::is_partly_staged) file at `path` (absolute), whose staged text this run
     /// changed while the file on disk keeps its text. `done` is what happened to the staged text, like "formatted".
-    /// `why` completes "because it ..".
-    pub(crate) fn unchanged_on_disk_warning(&self, path: &[u8], done: &str, why: &[u8]) -> Vec<u8> {
+    pub(crate) fn only_staged_message(&self, path: &[u8], done: &str, why: &OnlyStaged) -> Vec<u8> {
+        let (OnlyStaged::Text(why) | OnlyStaged::Failed(why)) = why;
         [
             &paths::relative(&self.environment.cwd, path)[..],
             b": only the staged version was ",
@@ -550,7 +749,8 @@ impl<'e> Files<'e> {
     }
 
     /// Stores `new_blobs` in the repository and points their index entries at them, with two git commands however
-    /// many there are. No filter runs, because the text that was changed came from a blob and not from a checkout.
+    /// many there are. Git stores them as they are. [`Files::keep_for_index`] has made each what `git add` would
+    /// store.
     #[optimize(size)]
     fn write_new_blobs(&self) -> Result<(), Fatal> {
         let blobs = std::mem::take(&mut *self.new_blobs.lock());
@@ -619,10 +819,4 @@ pub(crate) fn save(
         Some(only) => only.keep_for_index(path, text).map(|()| Saved::InIndex),
         None => fs::write_atomically(already_written, cwd, path, text).map(|()| Saved::OnDisk),
     }
-}
-
-/// Returns the text on disk of the file at `path` (absolute), whose new staged text went [into the
-/// index](Saved::InIndex). `None` if there's no such file anymore.
-pub(crate) fn read_unstaged(path: &[u8]) -> Option<bun_sys::Result<Vec<u8>>> {
-    matches!(fs::link_kind_and_size(path), Some((fs::LinkKind::File, _))).then(|| fs::read(path))
 }

@@ -918,6 +918,8 @@ struct Fixing {
 struct FixHistory {
     /// Number of fixes applied, over all passes.
     fixes: usize,
+    /// [`FileResult::fixes_need_types`]
+    need_types: bool,
     /// `None` after a later pass was reverted.
     last_pass: Option<FixPass>,
 }
@@ -929,8 +931,19 @@ struct FixPass {
     text_before: Vec<u8>,
     /// [`FixHistory::fixes`] of `text_before`.
     fixes_before: Option<usize>,
+    /// [`FixHistory::need_types`] of `text_before`.
+    needed_types_before: bool,
     /// [`LintResult::tolerated_errors`] of `text_before`.
     tolerated_before: usize,
+}
+
+/// True if one of `rules` is built in and needs types.
+fn need_types(rules: &[RuleId]) -> bool {
+    let needs_types = |rule: &RuleId| match rule {
+        RuleId::Known(meta) | RuleId::Named(meta, _) => meta.needs_types(),
+        RuleId::Js(_) | RuleId::Unknown(_) => false,
+    };
+    rules.iter().any(needs_types)
 }
 
 /// Lints `files` with types. `None` for a file that has to be linted without them.
@@ -1003,6 +1016,7 @@ pub(crate) fn lint(
                     current: Some(pass.text_before),
                     history: pass.fixes_before.map(|fixes| FixHistory {
                         fixes,
+                        need_types: pass.needed_types_before,
                         last_pass: None,
                     }),
                     is_done: true,
@@ -1012,6 +1026,7 @@ pub(crate) fn lint(
                 continue;
             }
             let fixes_before = state.history.as_ref().map(|it| it.fixes);
+            let needed_types_before = state.history.as_ref().is_some_and(|it| it.need_types);
             let mut finish = |result: LintResult, text: Option<Vec<u8>>, fixes: Option<usize>| {
                 // Without a text there's nothing to write.
                 let fixes = fixes.filter(|_| text.is_some());
@@ -1024,6 +1039,7 @@ pub(crate) fn lint(
                 );
                 result.had_types = true;
                 result.fixes = fixes.unwrap_or(0);
+                result.fixes_need_types = needed_types_before && fixes.is_some();
                 done[index] = Some(result);
             };
             let has_fixes = context.fixes()
@@ -1076,10 +1092,12 @@ pub(crate) fn lint(
             }
             let before = state.history.replace(FixHistory {
                 fixes: fixes_before.unwrap_or(0) + fixed.count,
+                need_types: needed_types_before || need_types(&fixed.applied),
                 last_pass: Some(FixPass {
                     rules: fixed.applied,
                     text_before: text.clone(),
                     fixes_before,
+                    needed_types_before,
                     tolerated_before: result.tolerated_errors,
                 }),
             });

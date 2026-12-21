@@ -4376,6 +4376,83 @@ describe.concurrent("an onLoad callback that loads an importer of the module it'
   });
 });
 
+describe.concurrent("a module that failed", () => {
+  async function run(files: Record<string, string>, ...args: string[]) {
+    using dir = tempDir("plugin-failed-module", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.mjs", ...args],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: stdout.trim().split("\n"), stderr, exitCode };
+  }
+  const virtualModule = `Bun.plugin({ setup: build => void build.module("virtual", () => ({ exports: {}, loader: "object" })) });`;
+
+  it("is not evaluated for its second importer because a virtual module exists", async () => {
+    const files = {
+      // The require() call makes this a CommonJS file.
+      "bad.cjs": `
+        console.log("bad.cjs is evaluated");
+        require("node:path");
+        throw new Error("bad.cjs failed");
+      `,
+      "a.mjs": `import "./bad.cjs";`,
+      "b.mjs": `import "./bad.cjs";`,
+      "main.mjs": `
+        ${virtualModule}
+        const errors = [await import("./a.mjs").catch(error => error), await import("./b.mjs").catch(error => error)];
+        console.log(errors[0].message, errors[1] === errors[0]);
+      `,
+    };
+    expect(await run(files)).toEqual({
+      stdout: ["bad.cjs is evaluated", "bad.cjs failed true"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it.each([["no virtual module"], ["a virtual module"]])(
+    "in an onLoad callback with the error of another module fails its importer, with %s",
+    async virtual => {
+      const files = {
+        "k.js": `export const x = "file";`,
+        "imports-k.js": `import { x } from "./k.js"; export const seen = x;`,
+        "broken.js": `import { missing } from "./empty.js";`,
+        "empty.js": `export {};`,
+        "main.mjs": `
+          let calls = 0;
+          Bun.plugin({
+            setup(build) {
+              build.onLoad({ filter: /[\\\\/]k\\.js$/ }, async () => {
+                calls++;
+                await import("./broken.js");
+                return { contents: "export const x = 'plugin';", loader: "js" };
+              });
+            },
+          });
+          if (process.argv[2] === "a virtual module") ${virtualModule}
+          const settled = promise => promise.then(() => "fulfilled", error => error.message.split(" in module")[0]);
+          console.log("import(k):", await settled(import("./k.js")));
+          console.log("import(imports-k):", await settled(import("./imports-k.js")));
+          console.log("calls:", calls);
+        `,
+      };
+      expect(await run(files, virtual)).toEqual({
+        stdout: [
+          "import(k): Export named 'missing' not found",
+          "import(imports-k): Export named 'missing' not found",
+          "calls: 2",
+        ],
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
+});
+
 describe.concurrent("onLoad is called once for a module that an import and a require() load", () => {
   const run = async (files: Record<string, string>) => {
     using dir = tempDir("plugin-onload-once", files);

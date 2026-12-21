@@ -3859,8 +3859,8 @@ static bool isGivenToPendingLoad(Zig::GlobalObject* globalObject, const String& 
 }
 #endif
 
-// JSC parks the error of a failed import() in a new entry that nothing fetches, so a module that imports it would wait forever.
-static bool isNeverFetched(JSC::ModuleRegistryEntry* entry)
+// The make step of the module failed, or a top-level load of it failed while another load was fetching it. A load that waits for it gets no module.
+static bool hasFailedWithoutRecord(JSC::ModuleRegistryEntry* entry)
 {
     return !entry->record() && entry->status() > JSC::ModuleRegistryEntry::Status::FetchFailed;
 }
@@ -4060,7 +4060,7 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
             if (record && asks.add(record).isNewEntry)
                 asking.append({ record, pendingLoad });
         }
-        if (isNeverFetched(entry.get()))
+        if (hasFailedWithoutRecord(entry.get()))
             evict.abandonedModules.append(key);
         // It may have failed because of a mock, and JSC forgets a failed module's requests, so it's never found as an importer.
         auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(record);
@@ -10125,13 +10125,6 @@ void evictModulesThatHaveLoaded(Zig::GlobalObject* globalObject)
     Zig::ModulesToEvict evict;
     evict.hasLoadSettled = true;
     Zig::evictModulesAndTheirImporters(globalObject, WTF::move(evict));
-}
-
-void evictModuleThatNothingFetches(Zig::GlobalObject* globalObject, const JSC::Identifier& key)
-{
-    auto* entry = Bun::testFileModuleLoader(globalObject)->registryEntry(key);
-    if (entry && Zig::isNeverFetched(entry)) [[unlikely]]
-        Zig::evictModulesAndTheirImporters(globalObject, Vector<String> { key.string() });
 }
 
 JSC::JSObject* resultOfModuleMock(JSC::JSObject* moduleMock)

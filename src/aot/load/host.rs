@@ -94,7 +94,6 @@ use crate::load::sources::{
     FileWithQuery, JSON_PARSE_ERROR_FOR_BLANK_TEXT, ParsedSource, PluginModuleName, SourceKind,
     parsed_source_mut,
 };
-use crate::load::stores_to_exports;
 use crate::load::test_runner_names;
 use crate::load::text_for_json_parse::is_taken_by_json_parse;
 use crate::load::top_level_constants::declare_constants;
@@ -2474,26 +2473,6 @@ impl CodeHost for LoadHost<'_> {
             true => declare_constants(hir, bound),
             false => TreeChange::Unchanged,
         }
-    }
-
-    fn export_stored_names<'s>(
-        &self,
-        arena: &'s Arena,
-        atoms: &Interner<'s>,
-        hir: &mut File<'s>,
-        bound: &Bound<'s>,
-        decisions: &Decisions<'s>,
-        payload: &mut Option<HostPayload>,
-    ) -> TreeChange {
-        // `bun run` and `bun test` leave `exports` undefined in an ES module.
-        let options = self.input.options;
-        if options.load.runs_tests()
-            || options.aot.runs_in_place
-            || parsed_source_mut(payload).kind != SourceKind::Program
-        {
-            return TreeChange::Unchanged;
-        }
-        stores_to_exports::export_stored_names(arena, atoms, hir, bound, decisions)
     }
 
     fn copy_factories<'s>(

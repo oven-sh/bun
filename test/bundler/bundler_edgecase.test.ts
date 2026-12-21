@@ -2743,6 +2743,45 @@ describe("bundler", () => {
       outfile: "/out.cjs",
       run: { stdout: "1\n2" },
     });
+    for (const format of ["esm", "cjs"] as const) {
+      for (const [name, file, type] of [
+        ["Mjs", "/lib/index.mjs", "commonjs"],
+        ["Mts", "/lib/index.mts", "commonjs"],
+        ["TypeModule", "/lib/index.js", "module"],
+      ]) {
+        itBundled(`edgecase/BlockLevelFunctions/ModuleByNameAlone${name}/${format}`, {
+          files: {
+            [file]: /* js */ `
+              function f() { return "outer" }
+              { function f() { return "inner" } }
+              function inFunction() {
+                function g() { return "outer" }
+                if (Date) { function g() { return "inner" } }
+                return g();
+              }
+              if (Date) { function onlyInBlock() {} }
+              switch (+!Date) { case 0: function inCase() {} }
+              console.log(f(), inFunction(), typeof onlyInBlock, typeof inCase);
+            `,
+            "/lib/package.json": JSON.stringify({ name: "lib", type }),
+          },
+          entryPoints: [file],
+          format,
+          outfile: format === "esm" ? "/out.mjs" : "/out.cjs",
+          run: { stdout: "outer outer undefined undefined" },
+        });
+      }
+    }
+    itBundled("edgecase/BlockLevelFunctions/CommonJSUnderTheNameOfAModule", {
+      files: {
+        "/entry.mjs": /* js */ `
+          if (Date) { function f() { return 1 } }
+          module.exports = f;
+          console.log(f());
+        `,
+      },
+      run: { stdout: "1" },
+    });
   });
   itBundled("edgecase/EsmWrapperClassHoisting", {
     files: {

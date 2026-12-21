@@ -274,6 +274,10 @@ pub struct P<'a, 'log> {
     /// `export =` or `import x = require()`. TypeScript compiles such a file to CommonJS in strict mode.
     pub(crate) has_typescript_commonjs_syntax: bool,
 
+    /// Only the extension or the `"type"` in package.json says that this file is an ES module, and nothing in it needs CommonJS.
+    /// Its functions in blocks stay in their blocks, but syntax that strict mode rejects still builds.
+    pub(crate) is_module_by_name_alone: bool,
+
     // Used for forcing CommonJS
     pub(crate) has_with_scope: bool,
 
@@ -2902,6 +2906,14 @@ impl<'a> P<'a, '_> {
         } else if self.top_level_await_keyword.len > 0 && !becomes_sloppy {
             self.module_scope_mut()
                 .recursive_set_strict_mode(js_ast::StrictModeKind::ImplicitStrictModeTopLevelAwait);
+        } else {
+            self.is_module_by_name_alone = self.options.bundle
+                && self.options.module_type == options::ModuleType::Esm
+                && !self.has_top_level_return
+                && !self.module_scope().contains_with
+                && ![b"require".as_slice(), b"module", b"exports"]
+                    .iter()
+                    .any(|name| contains_word(&self.source.contents, name));
         }
 
         let mut module_scope = core::mem::take(self.current_scope);
@@ -3185,6 +3197,7 @@ impl<'a> P<'a, '_> {
                         // Block-level function declarations behave like "let" in strict mode
                         if scope_strict_mode != js_ast::StrictModeKind::SloppyMode
                             || self.has_typescript_commonjs_syntax
+                            || self.is_module_by_name_alone
                             || !self.can_hoist_block_level_fn(name, outer)
                         {
                             continue;
@@ -8740,6 +8753,7 @@ impl<'a, 'log> P<'a, 'log> {
             hoisted_ref_for_sloppy_mode_block_fn: Default::default(),
             names_that_stop_block_fn: Default::default(),
             has_typescript_commonjs_syntax: false,
+            is_module_by_name_alone: false,
             has_with_scope: false,
             has_top_level_function_merged_with_var: false,
             is_file_considered_to_have_esm_exports: false,
@@ -9270,6 +9284,21 @@ pub(crate) fn null_expr_data() -> js_ast::ExprData {
 #[inline]
 pub(crate) fn null_stmt_data() -> js_ast::StmtData {
     js_ast::StmtData::SEmpty(S::Empty {})
+}
+
+fn contains_word(text: &[u8], word: &[u8]) -> bool {
+    let is_part_of_name =
+        |byte: Option<&u8>| byte.is_some_and(|&it| js_lexer::is_identifier_continue(i32::from(it)));
+    let mut start = 0;
+    while let Some(found) = strings::index_of(&text[start..], word) {
+        let at = start + found;
+        let end = at + word.len();
+        if !is_part_of_name(text[..at].last()) && !is_part_of_name(text.get(end)) {
+            return true;
+        }
+        start = end;
+    }
+    false
 }
 
 /// `require()` of an ES module returns a copy of the namespace with

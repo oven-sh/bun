@@ -801,6 +801,38 @@ impl WebWorker {
         vm.load_extra_env();
     }
 
+    /// `on_before_exit` for an entry that only a 'beforeExit' listener can still settle.
+    fn before_exit_with_pending_entry(
+        &self,
+        vm: &VirtualMachine,
+        mut observe_entry: impl FnMut(&VirtualMachine) -> EntryOutcome,
+    ) {
+        let mut must_stop =
+            || self.has_requested_terminate() || matches!(observe_entry(vm), EntryOutcome::Stop);
+        // As in Node, 'beforeExit' comes again only behind work of the loop.
+        let mut loop_was_alive = true;
+        while loop_was_alive && vm.emit_before_exit() {
+            loop_was_alive = false;
+            loop {
+                if must_stop() {
+                    return;
+                }
+                if !vm.is_event_loop_alive() && !crate::cpp::Bun__hasJobsForCheckpoint(vm.global())
+                {
+                    break;
+                }
+                vm.tick();
+                if must_stop() {
+                    return;
+                }
+                if vm.is_event_loop_alive() {
+                    vm.event_loop().auto_tick();
+                    loop_was_alive = true;
+                }
+            }
+        }
+    }
+
     /// Phase 2: post 'online', load the entry point, run the event loop.
     /// `dot_slash` outlives the VM, whose `main` may point into it.
     fn spin(&self, vm: &VirtualMachine, dot_slash: &OnceCell<Vec<u8>>) {
@@ -981,7 +1013,11 @@ impl WebWorker {
         if !self.has_requested_terminate() && !stopped_by_entry {
             // Only emit 'beforeExit' on a natural drain, not on terminate().
             // TODO: is this able to allow the event loop to continue?
-            vm.on_before_exit();
+            if promise.status() == jsc::js_promise::Status::Pending {
+                self.before_exit_with_pending_entry(vm, observe_entry);
+            } else {
+                vm.on_before_exit();
+            }
             // Drained with the entry still pending: an unsettled top-level await,
             // Node's exit 13 (unless the user chose a nonzero exit code).
             if promise.status() == jsc::js_promise::Status::Pending

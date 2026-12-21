@@ -713,7 +713,7 @@ impl ThreadPool {
         };
 
         if try_current
-            // SAFETY: the pointer is null or this worker's `Thread`, a local of `Thread::run` further up the stack.
+            // SAFETY: the pointer is null or this worker's `Thread`, which `Thread::run` owns further up the stack.
             && let Some(current) = unsafe { Thread::current().as_ref() }
             // Make sure thread is part of this thread pool, not a different one.
             && ptr::eq(current.thread_pool.as_const_ptr(), self)
@@ -1197,7 +1197,7 @@ impl ThreadPool {
     /// `pool` is the worker's owning pool. After `(*pool).join_event.notify()`
     /// the joiner may return and the pool may be **deallocated**, so this fn
     /// takes `*const Self` (no `&self` protector) and never touches `pool`
-    /// past that point — the shutdown chain follows worker-stack `.next` links.
+    /// past that point — the shutdown chain follows the workers' own `.next` links.
     unsafe fn unregister(pool: *const Self, maybe_thread: Option<&Thread>) {
         // Un-spawn one thread, either due to a failed OS thread spawning or the thread is exiting.
         let one_spawned = {
@@ -1410,7 +1410,8 @@ impl Thread {
             }
         }
 
-        let self_ = Thread {
+        // Not on the stack: a fork of this process still queues idle tasks here, and there glibc frees the stacks of the threads that are gone.
+        let self_ = Box::new(Thread {
             next: Cell::new(ptr::null_mut()),
             target: Cell::new(ptr::null_mut()),
             join_event: Event::default(),
@@ -1418,7 +1419,7 @@ impl Thread {
             idle_queue: node::Queue::default(),
             run_buffer: node::Buffer::default(),
             thread_pool,
-        };
+        });
         // `BackRef` invariant: pool's `join()` waits for every worker, so the
         // pointee outlives this fn. Hoist a single shared ref for the hot loop.
         let pool: &ThreadPool = thread_pool.get();

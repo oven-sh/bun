@@ -2026,6 +2026,7 @@
     "aot/a-link-with-code-on-disk-lists-each-importer-once.test.ts",
     "aot/a-mock-factory-that-is-called-while-a-built-in-module-starts.test.ts",
     "aot/an-import-call-below-a-refused-require-settles.test.ts",
-    "aot/a-program-without-types-is-not-built-with-its-types-erased.test.ts"
+    "aot/a-program-without-types-is-not-built-with-its-types-erased.test.ts",
+    "aot/the-builds-of-a-program-share-their-front-end.test.ts"
   ]
 }

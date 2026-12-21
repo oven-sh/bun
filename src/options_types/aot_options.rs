@@ -76,6 +76,17 @@ impl fmt::Debug for Preload {
     }
 }
 
+/// Called between the front end and the engine, while no other thread works for the build, with the number of files whose types are
+/// checked. Returns more words for the engine.
+#[derive(Clone)]
+pub struct BeforeEngine(pub Arc<dyn Fn(u64) -> Vec<Box<[u8]>> + Send + Sync>);
+
+impl fmt::Debug for BeforeEngine {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("BeforeEngine")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AotOptions {
     pub output: CompiledOutput,
@@ -143,6 +154,7 @@ pub struct AotOptions {
     pub replaced_by_tests: ReplacedByTests,
     /// Only a build of Bun with Fuzzilli looks at it.
     pub preload: Option<Preload>,
+    pub before_engine: Option<BeforeEngine>,
     pub thread_count: Option<NonZeroU32>,
     /// Whose built-ins and code of the run time the program gets. `None`: those of the platform that the compiler runs on. No flag sets it.
     pub platform: Option<TargetPlatform>,
@@ -236,6 +248,7 @@ impl Default for AotOptions {
             runs_in_several_realms: false,
             replaced_by_tests: ReplacedByTests::default(),
             preload: None,
+            before_engine: None,
             thread_count: None,
             platform: None,
             user_defined_names: Vec::new(),
@@ -307,6 +320,7 @@ mod tests {
             runs_in_several_realms,
             replaced_by_tests,
             preload,
+            before_engine,
             thread_count,
             platform,
             user_defined_names,
@@ -371,6 +385,7 @@ mod tests {
         assert!(test_files.is_empty());
         assert!(preloads.is_empty());
         assert!(preload.is_none());
+        assert!(before_engine.is_none());
         assert!(thread_count.is_none());
         assert!(user_defined_names.is_empty());
         assert!(file_with_defines.is_none());

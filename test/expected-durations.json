@@ -20,6 +20,10 @@
     "default": 5000,
     "asan": 20000
   },
+  "aot/the-builds-of-a-program-share-their-front-end.test.ts": {
+    "default": 6000,
+    "asan": 1000
+  },
   "aot/ptr-of-bun-ffi-keeps-its-buffer-until-the-caller-returns.test.ts": {
     "default": 1500,
     "asan": 6000

@@ -64,7 +64,7 @@ use crate::modules::ModuleGraph;
 use crate::options::{Options, PathOptions};
 use crate::report::{ModuleOrigin, Outline, SourceTexts};
 use crate::statistics::{
-    LimitValues, Stage, StageClock, Statistics, log_part_of_time_outside_stages,
+    LimitValues, Stage, StageClock, StatisticId, Statistics, log_part_of_time_outside_stages,
     log_time_outside_stages,
 };
 use bun_ast::Log;
@@ -450,6 +450,14 @@ pub fn compile(
         engine_options.refuse_code_outside_image();
     }
     engine_options.limit_threads(build.threads_of_engine(&bytes));
+    if let Some(before_engine) = &options.aot.before_engine {
+        build.leftovers.clear();
+        build.clock.stop();
+        let files_checked = build.statistics.get(StatisticId::SourceFilesChecked);
+        for word in (before_engine.0)(files_checked) {
+            engine_options.add_checked_word(&word);
+        }
+    }
     if let Err(stage) = build.write_program_file(&bytes, &engine_options) {
         return Err(build.fail_at(stage, log));
     }

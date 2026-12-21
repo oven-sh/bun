@@ -41,6 +41,9 @@
 //
 // Every program is built by itself, as anybody builds it: in its folder, with nothing but --compile --aot, a number of threads and its flags. What a build makes of a program
 // goes by all that the build holds, and beside others a fault may not show: so nothing here is ever joined into one program, also not to compile Bun's library once for many.
+// The first build of a program, the one where guesses fail and the one where proofs are checked differ in words of the engine alone. So on Linux the first forks in front of the engine,
+// once for each of the two (BUN_AOT_FURTHER_BUILDS: src/runtime/cli/compile_command/further_builds.rs), and the program is read, checked and lowered once. One program in 64, in turns by
+// the number of CI's build, is also built apart in the three ways, and fails if a byte differs. With slots to spare all are built apart: --jobs=1 forks for a single program too.
 //
 // A program may begin with comment lines that say how it is built and run:
 //   // Flags: --aot-huge-heap          more flags for the build. A word that begins with ./ or ../ is a path from the folder of the program
@@ -133,12 +136,12 @@
 // However the driver ends, nothing that it started runs on and its temporary folder is gone.
 // Its last line, on stderr, says where the time went.
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
-import { availableParallelism, tmpdir } from "node:os";
+import { availableParallelism, constants, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { measureHere, openInstructionCounter } from "./analysis-scaling/measure-here";
 import { lineThatLeavesOut, whyLineThatLeavesOutIsNotRead } from "./harness/lines-that-leave-out";
 import { buildFlags, runtimeEnvironment } from "./harness/flags";
-import { availableMemory, endAtMemoryLimitTogether } from "./harness/memory-limit";
+import { availableMemory, endAtMemoryLimitTogether, processesBelow } from "./harness/memory-limit";
 import { stacksOf } from "./harness/stacks-of-a-run";
 import { ways } from "./harness/ways";
 import { withoutCoreDump } from "./harness/without-core-dump";
@@ -186,7 +189,13 @@ type Program = {
   /** How many files the compiler checks: the build where guesses fail tells it, the one with erased types waits for it. Undefined where that build counted nothing. */
   tellFilesChecked?: (count?: number) => void;
   filesChecked?: Promise<number | undefined>;
+  /** Of a first build: the builds that it makes in forks of itself. */
+  forksFor?: Program[];
+  /** Of such a build: what the fork made. Undefined where there was none. */
+  forked?: PromiseWithResolvers<Build | undefined>;
+  isBuiltApartToo?: boolean;
 };
+type Build = { executable: string; output: Output; ms: number; peakMB: number; differsFromBuildApart?: boolean };
 
 // A weight of one is what the build of a small program takes.
 const msOfWeight = 300;
@@ -274,7 +283,8 @@ const isASAN = (() => {
 })();
 const askedOfAll = option("under")?.split(/\s+/).filter(Boolean);
 const isCheck = (flag: string) => flag.startsWith("--aot-check=");
-const oneGuessIn = option("one-guess-in") ?? String([3, 2, 7][Number(process.env.BUILDKITE_BUILD_NUMBER ?? 0) % 3]);
+const numberOfBuild = Number(process.env.BUILDKITE_BUILD_NUMBER ?? 0);
+const oneGuessIn = option("one-guess-in") ?? String([3, 2, 7][numberOfBuild % 3]);
 if (!/^(?:[2-9]|[1-9]\d+)(?::\d+)?$/.test(oneGuessIn)) throw new Error(`--one-guess-in=${oneGuessIn}: <n> or <n>:<seed>, and n over 1`);
 const whereGuessesFail = [`--aot-testing=FailSpeculations:${oneGuessIn}`];
 const whereProofsAreChecked = ["--aot-harden=proof-checks"];
@@ -360,7 +370,11 @@ let hasFailed = false;
 
 let free = jobs;
 const waiting: (() => void)[] = [];
-type WaitingBuild = { weight: number; asksFor: { room: boolean; last: boolean }; start: (slots: number) => void };
+type WaitingBuild = {
+  weight: number;
+  asksFor: { room: boolean; last: boolean; oneSlot?: boolean };
+  start: (slots: number) => void;
+};
 const waitingBuilds: WaitingBuild[] = [];
 /** The longest first: what is left for the end is short. */
 function takeLongestBuild() {
@@ -500,7 +514,8 @@ async function withSlotsOfBuild<T>(
   await Promise.resolve();
   startBuilds();
   let held = await slots;
-  const more = Math.max(Math.min(sharesOf(weight) - held, free), Math.floor(free / buildsToStart--));
+  const spare = Math.max(Math.min(sharesOf(weight) - held, free), Math.floor(free / buildsToStart--));
+  const more = asksFor.oneSlot ? 0 : spare;
   takeFreeSlots(more);
   held += more;
   try {
@@ -618,12 +633,13 @@ async function start(cmd: string[], cwd: string, env: Record<string, string | un
   running.add(pid);
   // A build that is asked to end says what each of its threads is still compiling.
   const answers = cmd[1] === "build" && !isWindows;
-  using held = memory.watch({ pid, leadsAGroup: true }, cmd[1] !== "build", answers);
+  const forks = !!env.BUN_AOT_FURTHER_BUILDS;
+  using held = memory.watch({ pid, leadsAGroup: true }, cmd[1] !== "build" || forks, answers);
   let ranOver = false;
   let threadsAtLimit = "";
   let stacksAtLimit = "";
   const end = (signal: "SIGTERM" | "SIGKILL") => {
-    if (!ranOver) threadsAtLimit = describeThreads(pid);
+    if (!ranOver) threadsAtLimit = describeThreads(forks ? (processesBelow(pid)[1] ?? pid) : pid);
     // They stand behind what the run itself has said. A build says what its threads are at.
     if (!ranOver && cmd[1] !== "build") stacksAtLimit = stacksOf(pid);
     ranOver = true;
@@ -634,7 +650,8 @@ async function start(cmd: string[], cwd: string, env: Record<string, string | un
     ...(answers ? [setTimeout(end, (seconds - secondsToAnswer) * 1000, "SIGTERM")] : []),
   ];
   // What a signal ended has printed all that it will. What it leaves behind, as the command that sends the report, has a second.
-  if (!isWindows) child.exited.then(() => child.signalCode && timers.push(setTimeout(endGroup, 1000, pid, "SIGKILL")));
+  if (!isWindows)
+    child.exited.then(() => (child.signalCode || forks) && timers.push(setTimeout(endGroup, 1000, pid, "SIGKILL")));
   try {
     // What the child started may hold its pipes open when the child itself is gone: the limits hold until they close.
     const [stdout, stderr, exitCode] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
@@ -647,9 +664,7 @@ async function start(cmd: string[], cwd: string, env: Record<string, string | un
         ? held.held
         : ranOver
           ? `it ran over ${seconds} s${threadsAtLimit}`
-          : exitCode !== 0 && stderr.includes("ENOSPC")
-            ? `the disk is full: ${Math.round(leftOnDisk() / 2 ** 20)} MB are left for ${folder}`
-            : undefined,
+          : describeFullDisk(exitCode, stderr),
     };
     const ms = Math.round(performance.now() - began);
     noteProcess(cmd, cwd, ms, Number(child.resourceUsage()?.cpuTime.total ?? 0) / 1000);
@@ -663,6 +678,10 @@ async function start(cmd: string[], cwd: string, env: Record<string, string | un
     running.delete(pid);
   }
 }
+const describeFullDisk = (exitCode: number | null, stderr: string) =>
+  exitCode !== 0 && stderr.includes("ENOSPC")
+    ? `the disk is full: ${Math.round(leftOnDisk() / 2 ** 20)} MB are left for ${folder}`
+    : undefined;
 const describeEnd = ({ exitCode, signal, overLimit }: Output) =>
   `${signal ?? `exit code ${exitCode}`}${overLimit ? `: ${overLimit}` : ""}`;
 
@@ -829,7 +848,8 @@ function settle(program: Program, verdict: Record<string, unknown>) {
   }
   hasFailed ||= failed;
   say({
-    ...(all.find(({ died }) => died) ??
+    ...(all.find(({ died, way }) => died && way === "compiled") ??
+      all.find(({ died }) => died) ??
       all.find(({ state, way }) => state === "fail" && way === "compiled") ??
       all.find(({ state }) => state === "fail") ?? {
         ...all.find(({ way }) => way === "compiled"),
@@ -1307,6 +1327,97 @@ function mostResidentTold(told: Output, run: Output) {
 /** Every way to build a file is held to one run of the reference. */
 const references = new Map<string, ReturnType<typeof start>>();
 
+const flagsOfBuild = ({ flags }: Program) => [
+  ...flags,
+  ...(flags.includes(whereProofsAreChecked[0]) ? ["--aot-testing=CheckDictionaryReadProofs"] : []),
+];
+const commandOfBuild = (program: Program, threads: number, entry: string, outfile: string) => [
+  process.execPath,
+  "build",
+  "--compile",
+  "--aot",
+  `--aot-threads=${threads}`,
+  ...flagsOfBuild(program),
+  ...(program.statistics.length || program.tellFilesChecked || (keepsStatistics && program.way === "compiled")
+    ? ["--explain=statistics"]
+    : []),
+  entry,
+  ...program.entryPoints,
+  "--outfile",
+  outfile,
+];
+const executableOf = (program: Program) => nextExecutable(basename(program.path).replace(/\.[a-z]+$/, ""));
+/** `forksFor`: the builds that it makes too. */
+async function startBuild(program: Program, threads: number, executable: string, forksFor: Program[] = []): Promise<Build> {
+  say((lastTaken = { file: program.file, way: program.way, state: "compiling" }));
+  const cmd = commandOfBuild(program, threads, "./" + basename(program.path), executable);
+  const own = flagsOfBuild(program);
+  const lines = forksFor.map(later => flagsOfBuild(later).filter(flag => !own.includes(flag)));
+  const env = {
+    ...environmentOfBuilds,
+    ...program.envOfBuild,
+    ...(lines.length && { BUN_AOT_FURTHER_BUILDS: lines.map(flags => flags.join(" ")).join("\n") }),
+  };
+  const seconds = timeLimit(cmd, program.weight) * (1 + forksFor.length);
+  return { executable, ...(await start(cmd, dirname(program.path), env, seconds)) };
+}
+// What runs by itself runs behind all others, and until then its executable would take the room of theirs.
+const buildApart = (program: Program) =>
+  withSlotsOfBuild(expectedTimeOf(program), { room: true, last: program.runsByItself }, threads =>
+    startBuild(program, threads, executableOf(program)),
+  );
+const inForks = { asked: 0, made: 0, heldAgainstBuildsApart: 0 };
+/** Hands each of `forksFor` what its fork made. Undefined where the process ended in a fork: the first build was not made. */
+function buildAndFork(first: Program) {
+  const later = first.forksFor!;
+  const asksFor = { room: true, last: first.runsByItself, oneSlot: true };
+  return withSlotsOfBuild(expectedTimeOf(first) * (1 + later.length), asksFor, async () => {
+    const executable = executableOf(first);
+    const hashOf = ({ executable, output }: Build) =>
+      output.exitCode === 0 && !output.overLimit ? Bun.hash(readFileSync(executable)) : undefined;
+    const apart = new Map<Program, { build: Build; hash: ReturnType<typeof hashOf> }>();
+    for (const program of first.isBuiltApartToo ? [first, ...later] : []) {
+      // Under the same name, which is among the bytes.
+      const build = await startBuild(program, 1, executable);
+      apart.set(program, { build, hash: hashOf(build) });
+      rmSync(executable, { force: true });
+    }
+    /** Where one of the two failed, that one. */
+    const heldAgainstBuildApart = (program: Program, build: Build): Build => {
+      const other = apart.get(program);
+      if (!other || hashOf(build) === undefined) return build;
+      if (other.hash === undefined) return { ...other.build, executable: build.executable };
+      inForks.heldAgainstBuildsApart++;
+      return { ...build, differsFromBuildApart: hashOf(build) !== other.hash };
+    };
+    const whole = await startBuild(first, 1, executable, later);
+    const ofFork =
+      /\[aot\] further build (\d+)\n[^]*?(?:\[aot\] further build \1 ended by (exit code|signal|errno) (\d+)\n|$)/g;
+    let endedInFork = false;
+    for (const [stderr, number, how, code] of whole.output.stderr.matchAll(ofFork)) {
+      endedInFork = how === undefined;
+      // The system refused the process or the name of its file.
+      if (how === "errno") continue;
+      const exitCode = how === "exit code" ? Number(code) : null;
+      const signal = how === "signal" ? nameOfSignal(Number(code)) : null;
+      const end = endedInFork ? whole.output : { exitCode, signal, overLimit: describeFullDisk(exitCode, stderr) };
+      const program = later[Number(number) - 1];
+      const output = { ...end, stdout: "", stderr };
+      program.forked!.resolve(
+        heldAgainstBuildApart(program, { ...whole, executable: `${executable}.${number}`, output, ms: 0 }),
+      );
+      inForks.made++;
+    }
+    inForks.asked += later.length;
+    for (const program of later) program.forked!.resolve(undefined);
+    if (endedInFork) return undefined;
+    whole.output.stderr = whole.output.stderr.replace(ofFork, "");
+    return heldAgainstBuildApart(first, whole);
+  });
+}
+const nameOfSignal = (signal: number) =>
+  Object.entries(constants.signals).find(([, number]) => number === signal)?.[0] ?? `signal ${signal}`;
+
 async function run(program: Program): Promise<void> {
   if (program.boundsNotRead.length)
     return fail(
@@ -1335,33 +1446,15 @@ async function run(program: Program): Promise<void> {
     return settle(program, { state: "no types to erase" });
   }
   const cwd = dirname(program.path);
-  const executable = nextExecutable(basename(program.path).replace(/\.[a-z]+$/, ""));
-  const command = (threads: number, entry = "./" + basename(program.path), outfile = executable) => [
-    process.execPath,
-    "build",
-    "--compile",
-    "--aot",
-    `--aot-threads=${threads}`,
-    ...program.flags,
-    ...(program.flags.includes(whereProofsAreChecked[0]) ? ["--aot-testing=CheckDictionaryReadProofs"] : []),
-    ...(program.statistics.length || program.tellFilesChecked || (keepsStatistics && program.way === "compiled")
-      ? ["--explain=statistics"]
-      : []),
-    entry,
-    ...program.entryPoints,
-    "--outfile",
-    outfile,
-  ];
-  // What runs by itself runs behind all others, and until then its executable would take the room of theirs.
-  const asksFor = { room: true, last: program.runsByItself };
-  const build = await withSlotsOfBuild(expectedTimeOf(program), asksFor, threads => {
-    say((lastTaken = { file: program.file, way: program.way, state: "compiling" }));
-    const cmd = command(threads);
-    return start(cmd, cwd, { ...environmentOfBuilds, ...program.envOfBuild }, timeLimit(cmd, program.weight));
-  });
+  const command = (threads: number, entry: string, outfile: string) => commandOfBuild(program, threads, entry, outfile);
+  const forked = program.forked && (await program.forked.promise);
+  const build = forked ?? (program.forksFor && (await buildAndFork(program))) ?? (await buildApart(program));
+  const { executable } = build;
   program.tellFilesChecked?.(countedByBuild(build.output.stderr).get("SourceFilesChecked"));
   const remove = noteExecutable(executable);
   try {
+    if (build.differsFromBuildApart)
+      return fail(program, "compile", "built apart it has other bytes than where it shares the front end", build.output);
     if (build.output.overLimit) {
       const still = build.output.stderr.split("\n").filter(line => line.startsWith("Still "));
       return fail(
@@ -1646,6 +1739,10 @@ const all = [
         buildPrints: [],
         tellFilesChecked: flags === whereGuessesFail ? asked?.resolve : undefined,
         filesChecked: erasesTypes(flags) ? asked?.promise : undefined,
+        forked:
+          flags === whereGuessesFail || flags === whereProofsAreChecked
+            ? Promise.withResolvers<Build | undefined>()
+            : undefined,
       };
     });
   }),
@@ -1665,7 +1762,23 @@ if (deals) {
       console.log(JSON.stringify({ ms: program.weight * buildsOf(program) * msOfWeight, files: [program.file] }));
   process.exit(0);
 }
-const runs = all.map(program => run(program).finally(() => program.tellFilesChecked?.()));
+const mayBeForked = Map.groupBy(
+  all.filter(program => program.forked),
+  program => program.file,
+);
+for (const [index, first] of asWritten.entries()) {
+  const later = mayBeForked.get(first.file) ?? [];
+  const forks =
+    environmentOfBuilds.BUN_AOT_WRITES_PROGRAM_ALONE && !isASAN && sharesOf(expectedTimeOf(first) * (1 + later.length)) === 1;
+  if (forks && later.length) [first.forksFor, first.isBuiltApartToo] = [later, index % 64 === numberOfBuild % 64];
+  else for (const program of later) program.forked = undefined;
+}
+const runs = all.map(program =>
+  run(program).finally(() => {
+    program.tellFilesChecked?.();
+    for (const later of program.forksFor ?? []) later.forked!.resolve(undefined);
+  }),
+);
 void Promise.all(runs.filter((_, index) => !all[index].runsByItself)).then(() => othersAreThrough.resolve());
 await Promise.all(runs);
 console.error(describeTime());
@@ -1677,6 +1790,10 @@ console.error(
     (takesTheFirstBuildAlone ? " | --no-erased leaves out every build behind the first" : "") +
     (withoutTypesToErase.size ? ` | no types to erase in ${withoutTypesToErase.size}` : ""),
 );
+if (inForks.asked)
+  console.error(
+    `${inForks.made} of ${inForks.asked} builds in forks of the first | ${inForks.heldAgainstBuildsApart} held against a build apart`,
+  );
 const notCompared = built.filter(({ way, printsWhatIsSaved }) => way !== "compiled" && printsWhatIsSaved);
 const notBuilt = asWritten.flatMap(program =>
   furtherBuilds({ ...program, isNotBuiltWith: () => false })

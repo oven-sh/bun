@@ -78,6 +78,10 @@ fn run(ctx: Context<'_>, origin: RequestOrigin, named_by: NamedBy) -> Result<(),
         configuration.was_renamed_from_index,
         output.required_extension(ctx.bundler_options.compile_target.os),
     );
+    #[cfg(all(target_os = "linux", not(bun_asan), not(bun_locked_environment)))]
+    if let Some(options) = ctx.bundler_options.aot.as_mut() {
+        super::further_builds::ask_for(options, location.root_dir.fd, &location.outfile);
+    }
     let metafile_path = ctx.bundler_options.metafile.clone();
     let metafile_markdown_path = ctx.bundler_options.metafile_md.clone();
     let event_loop = AnyEventLoop::init();

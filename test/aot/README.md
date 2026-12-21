@@ -36,7 +36,7 @@ testaot native <part of a name>
 bun bd test test/aot/engine
 ```
 
-`run-parallel.ts` tests the Bun that runs it. It prints one line of JSON per program, with `"state":"pass"` or `"state":"fail"`, and exits with 1 if a program failed. It builds each program four times: as written, with `--aot-erase-types`, with `--aot-testing=FailSpeculations:<n>` and with `--aot-harden=proof-checks`. The second build is left out for most JavaScript programs, where it would write the same bytes as the first. `--no-erased` makes only the first build.
+`run-parallel.ts` tests the Bun that runs it. It prints one line of JSON per program, with `"state":"pass"` or `"state":"fail"`, and exits with 1 if a program failed. It builds each program four times: as written, with `--aot-erase-types`, with `--aot-testing=FailSpeculations:<n>` and with `--aot-harden=proof-checks`. The second build is left out for most JavaScript programs, where it would write the same bytes as the first. On Linux the last two are forks of the first, which reads and checks the program once for all three. `--no-erased` makes only the first build.
 
 `engine/*.test.ts` look for `testaot` in `$TESTAOT`, beside the Bun under test, in `build/release-local` and in `build/release`. `bun run build:local --target=engine-test-programs` builds it.
 

@@ -206,6 +206,11 @@ impl EngineOptions {
         Ok(EngineOptions { record })
     }
 
+    /// `word` has passed `check_option_word`.
+    pub fn add_checked_word(&mut self, word: &[u8]) {
+        assert!(apply_option_word(&mut self.record, word).is_ok());
+    }
+
     pub fn limit_threads(&mut self, count: NonZeroUsize) {
         let count = u32::try_from(count.get()).unwrap_or(u32::MAX);
         self.record.thread_count = self.record.thread_count.min(count);

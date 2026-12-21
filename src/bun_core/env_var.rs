@@ -86,6 +86,9 @@ new!(pub BUN_AOT_ORDER_OUT: string, "BUN_AOT_ORDER_OUT", {});
 // executable.
 #[cfg(not(bun_locked_environment))]
 new!(pub BUN_AOT_WRITES_PROGRAM_ALONE: boolean, "BUN_AOT_WRITES_PROGRAM_ALONE", { default: false });
+// For Bun's tests, with BUN_AOT_WRITES_PROGRAM_ALONE: a line of flags for each further build of the program (compile_command/further_builds.rs).
+#[cfg(not(bun_locked_environment))]
+new!(pub BUN_AOT_FURTHER_BUILDS: string, "BUN_AOT_FURTHER_BUILDS", {});
 new!(pub BUN_DEBUG: string, "BUN_DEBUG", {});
 new!(pub BUN_DEBUG_ALL: boolean, "BUN_DEBUG_ALL", {});
 new!(pub BUN_DEBUG_CSS_ORDER: boolean, "BUN_DEBUG_CSS_ORDER", { default: false });

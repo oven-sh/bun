@@ -472,6 +472,7 @@ const aotTestsThatFeedNothingNew = [
   "aot/trim-report-",
   "aot/program-handover",
   "aot/a-program-without-types-is-not-built",
+  "aot/the-builds-of-a-program-share-their-front-end",
 ];
 // The engine's shell, its test program and its tests are packed beside Bun and are as large as Bun. They stay packed in a shard
 // that has none of the tests that start them: startsToolsOfTheEngine().
@@ -1004,7 +1005,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
   type AotVerdict = Exclude<AotDriverLine, { state: "compiling" }>;
 
   /** One process compiles `files`, runs each program and plain Bun on the same file, and prints a line of JSON for each. */
-  const runAotDriver = async (bun: string, files: string[]) => {
+  const runAotDriver = async (bun: string, files: string[], jobs = aotWidth) => {
     const verdicts = new Map<string, AotVerdict>();
     const started = new Set<string>();
     const byPath = new Map(files.map(testPath => [join(testsPath, testPath), testPath]));
@@ -1016,7 +1017,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
     // The installs print meanwhile.
     let said = "";
     const { error, exitCode, crashes } = await spawnBun(bun, {
-      args: [aotDriver, ...flagsOfAotDriver(bun), `--jobs=${aotWidth}`, `--files-from=${list}`],
+      args: [aotDriver, ...flagsOfAotDriver(bun), `--jobs=${jobs}`, `--files-from=${list}`],
       cwd,
       timeout: Math.max(60_000, Math.min(60 * 60_000, jobBudgetMs() - 5 * 60_000)),
       idleTimeout: 4 * 60_000,
@@ -1746,7 +1747,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         return;
       }
       const stdout = [
-        ["bun", aotDriver, ...flagsOfAotDriver(execPath), title].join(" "),
+        ["bun", aotDriver, ...flagsOfAotDriver(execPath), "--jobs=1", title].join(" "),
         "",
         ...describeAotOutput(`expected, from bun ${title}`, verdict.expected),
         ...describeAotOutput("actual, compiled ahead of time", verdict.actual),
@@ -1787,7 +1788,8 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         }
         // The driver died with these in its hands. Alone, each shows whether it is the one.
         for (const testPath of unfinished) {
-          const alone = await runAotDriver(bunFor(execPath, "aot/"), [testPath]);
+          // With slots to spare the driver builds a program in another way than it did among the others.
+          const alone = await runAotDriver(bunFor(execPath, "aot/"), [testPath], 1);
           await reportAotProgram(
             testPath,
             alone.verdicts.get(testPath) ?? failsDriver(testPath, alone.died ?? "no result"),

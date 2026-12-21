@@ -3,6 +3,8 @@ mod command;
 mod configuration;
 mod entry_points;
 mod failure;
+#[cfg(all(target_os = "linux", not(bun_asan), not(bun_locked_environment)))]
+mod further_builds;
 mod library;
 mod printing;
 mod reports;

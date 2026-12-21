@@ -165,6 +165,9 @@ pub fn thread_count_of(options: &AotOptions) -> NonZeroUsize {
     NonZeroUsize::new(count).unwrap_or(NonZeroUsize::MIN)
 }
 
+/// The one word of the engine that the front end reads too.
+pub const WORD_OF_FRONT_END: &[u8] = b"check=Validate";
+
 impl Options<'_> {
     pub fn can_load_code_at_run_time(&self) -> bool {
         self.aot.admits_inspector || !self.load.externals.is_empty()
@@ -172,7 +175,7 @@ impl Options<'_> {
 
     pub fn reads_back_what_it_writes(&self) -> bool {
         let mut words = self.aot.option_words.iter();
-        cfg!(test) || words.any(|word| &**word == b"check=Validate")
+        cfg!(test) || words.any(|word| &**word == WORD_OF_FRONT_END)
     }
 
     pub fn code_from_disk_names_files(&self) -> bool {

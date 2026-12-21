@@ -180,33 +180,34 @@ class NodeHTTPServerSocket {
       );
       let [at, leaves] = [0, false];
       while (list[at] !== DONE) {
-        const [event, facts] = [list[at], list.slice(at + 2, (at += 2 + list[at + 1]))];
+        const [event, first] = [list[at], at + 2];
+        at = first + list[at + 1];
         if (event === END) leaves = this.#leavesAfterBody;
         const goesOn =
           event === HEAD
-            ? this.#onHead(facts, input)
+            ? this.#onHead(list, first, at, input)
             : event === BODY
-              ? this.#onBody(facts, input)
-              : this.#onMessageEnd(facts);
+              ? this.#onBody(list[first], list[first + 1], list[first + 2], input)
+              : this.#onMessageEnd(at > first ? list.slice(first, at) : undefined);
         if (goesOn) continue;
         // A listener of the body's end has taken the connection, and what follows belongs to it.
         const rest = leaves && channel.owner !== this && list[at] === DONE && input.subarray(list[at + 2]);
         if (rest.length && channel.fd >= 0) channel.owner.onData(Buffer.from(rest));
         return false;
       }
-      [from, this.#parseError, this.#hasPartialHead, this.#hasPartialBody, this.#bodyEndsWithInput] = list.slice(
-        at + 2,
-      );
+      [from, this.#parseError, this.#hasPartialHead] = [list[at + 2], list[at + 3], list[at + 4]];
+      [this.#hasPartialBody, this.#bodyEndsWithInput] = [list[at + 5], list[at + 6]];
       if (leaves) return Buffer.from(input.subarray(from));
       if (this.#parseError) return false;
       if (this.#isTunnel) break;
     }
     return true;
   }
-  #onHead(facts, input) {
+  #onHead(list, at, end, input) {
     if (this.#isDrainingBeforeClose) return (this.uncork(), this.#closeIfDone(), false);
     if (this.#isStopped || this.#isShutDown) return false;
-    const [bits, isAncient, isLast, hasLength, hasEncoding, after, method, target] = facts;
+    const [bits, isAncient, isLast, hasLength] = [list[at], list[at + 1], list[at + 2], list[at + 3]];
+    const [hasEncoding, after, method, target] = [list[at + 4], list[at + 5], list[at + 6], list[at + 7]];
     const isConnect = method === "CONNECT";
     const hasBody = !isConnect && !!(hasLength || hasEncoding);
     this.#since ||= $prelude.clock(1);
@@ -216,7 +217,7 @@ class NodeHTTPServerSocket {
     const awaitsDrain = !!this.#current?.awaitsDrain;
     if (this.unsent || awaitsDrain) this.#pause(FOR_FLOOD, true);
     const waits = !this.#owesNothing || awaitsDrain;
-    const response = new NodeHTTPResponse(this, facts.slice(8), hasBody, isAncient, isLast, waits);
+    const response = new NodeHTTPResponse(this, list.slice(at + 8, end), hasBody, isAncient, isLast, waits);
     waits ? this.#waiting.push(response) : this.#begin(response, isLast);
     const handsOff = isConnect || (!hasBody && (bits & ASKS_FOR_UPGRADE) === ASKS_FOR_UPGRADE);
     const rest = handsOff && after ? Buffer.from(input.subarray(input.length - after)) : undefined;
@@ -228,9 +229,9 @@ class NodeHTTPServerSocket {
     if (!this.closed) this.#hasPartialBody = hasBody;
     return (this.updateHold(), !this.closed && (!this.#isShutDown || this.#readsBehindShutdown));
   }
-  #onBody([from, to, isLast], input) {
+  #onBody(from, to, isLast, input) {
     if (isLast) this.#noteMessageEnd();
-    this.#reader?.onBody(to - from === input.length ? input : Buffer.from(input.subarray(from, to)), isLast);
+    this.#reader?.onBody(to - from === input.length ? input : $copyOfRange(input, from, to), isLast);
     return isLast || (!this.closed && (!this.#isShutDown || this.#readsBehindShutdown));
   }
   #noteMessageEnd() {
@@ -291,7 +292,18 @@ class NodeHTTPServerSocket {
     if (!this.#lost && this.#pauses) $prelude.soon(() => this.#finish(errno === ECONNRESET ? errno : 0));
     this.#lost += count;
   }
+  /** Sends what is corked and then the rest, as far as that needs no copy. Returns how much of the rest is dealt with. */
+  #offer(bytes, after) {
+    const before = this.#corked;
+    if (!this.#channel?.isReady || this.#lost || this.#isShutDown) return 0;
+    const status = this.#channel.offer(before, bytes, after);
+    const count = status < 0 ? before.length + bytes.length + after.length : status;
+    this.#corked = count < before.length ? before.slice(count) : "";
+    if (status < 0) (this.#lose(status, count), this.updateHold());
+    return Math.max(count - before.length, 0);
+  }
   uncork() {
+    if (this.#corked) this.#offer("", "");
     const text = this.#corked;
     if (text) ((this.#corked = ""), this.#transmit(latin1(text)));
   }
@@ -307,11 +319,17 @@ class NodeHTTPServerSocket {
   /** Strings are in Latin-1. */
   send(before, data, after) {
     if (typeof data === "string") this.#corked += before + data + after;
-    else if ((this.#corked += before) && data.length <= MAX_JOINED) {
+    else ((this.#corked += before), this.#sendBytes(data, after));
+    if (this.#corked.length >= MAX_CORKED || this.unsent) this.uncork();
+  }
+  #sendBytes(data, after) {
+    const count = this.#offer(data, after);
+    if (count >= data.length) return ((this.#corked += after.slice(count - data.length)), this.uncork());
+    if (count) data = $copyOfRange(data, count, data.length);
+    if (this.#corked && data.length <= MAX_JOINED) {
       this.#transmit(Buffer.concat([latin1(this.#corked), data, latin1(after)]));
       this.#corked = "";
-    } else (this.uncork(), this.#transmit(data, true), (this.#corked = after), this.uncork());
-    if (this.#corked.length >= MAX_CORKED || this.unsent) this.uncork();
+    } else (this.uncork(), this.#transmit(data, !count), (this.#corked = after), this.uncork());
   }
   onDrain(errno) {
     if (errno) return this.#lose(errno, 1);

@@ -32,7 +32,7 @@ const HOSTILE = [
   "GET / HTTP/1.1\r\n\r\n",
 ];
 
-const server = http.createServer({ headersTimeout: 1500, connectionsCheckingInterval: 100 }, (request, response) => {
+const server = http.createServer((request, response) => {
   let body = "";
   request.on("data", bytes => (body += bytes));
   request.on("end", () => {
@@ -50,7 +50,10 @@ for (const name of ["connect", "upgrade"])
   server.on(name, (request, socket, rest) => socket.end(`${name} ${request.url} ${rest}`));
 await event(server.listen(0, "127.0.0.1"), "listening");
 const { port, ...address } = server.address();
-const slow = talk([port, "127.0.0.1"], "GET / HT");
+// On a busy machine, the other requests may take that long too.
+const hasty = http.createServer({ headersTimeout: 1500, connectionsCheckingInterval: 100 });
+await event(hasty.listen(0, "127.0.0.1").unref(), "listening");
+const slow = talk([hasty.address().port, "127.0.0.1"], "GET / HT");
 log(address, server.listening, server instanceof http.Server);
 checkpoint();
 for (const pieces of [

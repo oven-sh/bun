@@ -16,6 +16,7 @@
 #include <netdb.h>
 #include <openssl/pool.h>
 #include <openssl/rand.h>
+#include <sys/sendfile.h>
 #include <wtf/Scope.h>
 #include <wtf/SetForScope.h>
 #include <wtf/UnalignedAccess.h>
@@ -137,7 +138,7 @@ static bool socketHasData(int fd)
     return checked([&] { return recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT); }) > 0;
 }
 static void socketUnlink(std::string path) { unlink(path.c_str()); }
-static int socketShutDown(int fd) { return shutdown(fd, SHUT_WR) ? -errno : 0; }
+static int socketShutDown(int fd) { return Loop::awaitOutbox(fd), shutdown(fd, SHUT_WR) ? -errno : 0; }
 static void socketShutDownInput(int fd) { shutdown(fd, SHUT_RD); }
 static int socketDuplicate(int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 3); }
 // As us_socket_close_would_drop_output.
@@ -149,6 +150,17 @@ static int socketOption(int fd, int level, int name, int value)
     return (value < 0 ? getsockopt(fd, level, name, &value, &size) : setsockopt(fd, level, name, &value, size)) ? -errno : value;
 }
 static bool socketKeepAlive(int fd, bool isOn, unsigned seconds) { return !bsd_socket_keepalive(fd, isOn, seconds); }
+static int64_t socketSendFile(int fd, int file, int64_t from, size_t count)
+{
+    Loop::awaitOutbox(fd);
+    off_t at = from;
+    return checked([&] { return sendfile(fd, file, &at, count); });
+}
+static Value socketPair()
+{
+    int ends[2];
+    return socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, ends) ? Value() : Value(List { ends[0], ends[1] });
+}
 static void socketResetOnClose(int fd)
 {
     linger none { 1, 0 };
@@ -206,7 +218,8 @@ static Session* sessionOf(const SSL* ssl) { return static_cast<Session*>(SSL_get
 static SSL* sslOf(uint64_t id)
 {
     auto* session = Handles<Session>::get(id);
-    ERR_clear_error();
+    if (ERR_peek_error())
+        ERR_clear_error();
     return session && !session->isFreed ? session->ssl.get() : nullptr;
 }
 static SSL* sslToDrive(uint64_t id)
@@ -342,18 +355,21 @@ static void tlsFeed(uint64_t id, Bytes bytes)
     SSL_set0_rbio(ssl, reader);
 }
 // Writes it to the descriptor, unless that is negative. Returns the bytes that are left, or else as "write" does.
-static Value tlsOutput(uint64_t id, int fd)
+static Value tlsOutput(uint64_t id, int fd, bool posts)
 {
     const uint8_t* data;
     size_t size;
     SSL* ssl = sslOf(id);
     if (!ssl || !BIO_mem_contents(SSL_get_wbio(ssl), &data, &size) || !size)
         return {};
-    int64_t sent = fd < 0 ? 0 : checked([&] { return write(fd, data, size); });
+    int64_t sent = fd < 0 ? 0 : size;
+    if (fd >= 0 && !(posts && Loop::sendBehind(fd, { data, size })))
+        Loop::awaitOutbox(fd), sent = checked([&] { return write(fd, data, size); });
     if (sent == -EAGAIN)
         sent = 0;
     Value out = sent < 0 || static_cast<size_t>(sent) == size ? Value(sent) : Value(copyOf(data + sent, size - sent));
-    SSL_set0_wbio(ssl, BIO_new(BIO_s_mem()));
+    // Only a small block stays with a connection, which may be idle for long.
+    size <= 512 ? (void)BIO_reset(SSL_get_wbio(ssl)) : SSL_set0_wbio(ssl, BIO_new(BIO_s_mem()));
     return out;
 }
 static String failureReason()
@@ -397,9 +413,11 @@ static Value tlsRead(uint64_t id)
         int count = SSL_read(ssl, chunk.data(), chunk.size()), error = SSL_get_error(ssl, count);
         if (count > 0 && out.isEmpty())
             out.reserveCapacity(count + BIO_pending(SSL_get_rbio(ssl)));
-        if (count > 0)
+        if (count > 0) {
             out.append(std::span<const uint8_t>(chunk.first(count)));
-        else if (error != SSL_ERROR_WANT_RENEGOTIATE || !us_ssl_renegotiate(ssl)) {
+            if (!SSL_has_pending(ssl) && !BIO_pending(SSL_get_rbio(ssl)))
+                break;
+        } else if (error != SSL_ERROR_WANT_RENEGOTIATE || !us_ssl_renegotiate(ssl)) {
             if (error != SSL_ERROR_WANT_READ)
                 end = error == SSL_ERROR_ZERO_RETURN ? Value(true) : Value(failureReason());
             break;
@@ -420,7 +438,6 @@ static Value tlsEvents(uint64_t id)
 // Takes up to 80 KB. Returns 0 if a handshake has to go on first, or an errno.
 static int tlsWrite(uint64_t id, Bytes bytes, size_t from)
 {
-    ncrypto::ClearErrorOnReturn clears;
     SSL* ssl = sslToDrive(id);
     if (!ssl || from >= bytes.size())
         return -EINVAL;
@@ -429,7 +446,10 @@ static int tlsWrite(uint64_t id, Bytes bytes, size_t from)
     if (BUF_MEM* output; BIO_get_mem_ptr(SSL_get_wbio(ssl), &output))
         BUF_MEM_reserve(output, output->length + size + size / 256);
     int count = SSL_write(ssl, &bytes[from], size);
-    return count > 0 || SSL_get_error(ssl, count) == SSL_ERROR_WANT_READ ? std::max(count, 0) : -(SSL_get_shutdown(ssl) ? EPIPE : EPROTO);
+    if (count > 0)
+        return count;
+    bool waits = SSL_get_error(ssl, count) == SSL_ERROR_WANT_READ;
+    return ERR_clear_error(), waits ? 0 : -(SSL_get_shutdown(ssl) ? EPIPE : EPROTO);
 }
 static void tlsShutDown(uint64_t id)
 {
@@ -526,7 +546,7 @@ static Value tlsAsk(uint64_t id, std::string what, int number, std::string label
 
 extern "C" void* Bun__StaticHTTP__new(uint32_t lenientFlags, uint32_t maxHeaderSize, bool isOfServer);
 extern "C" void Bun__StaticHTTP__free(void*);
-extern "C" void Bun__StaticHTTP__step(void*, uint32_t operation, const uint8_t*, size_t, uint32_t maxFields, List*, void (*add)(List*, const Latin1Character*, size_t));
+extern "C" void Bun__StaticHTTP__step(void*, uint32_t operation, const uint8_t*, size_t, uint32_t maxFields, Items*, void (*add)(Items*, const Latin1Character*, size_t));
 struct Parser {
     us_unique_ptr<void, Bun__StaticHTTP__free> state;
 };
@@ -535,16 +555,13 @@ static uint64_t responseParser(uint32_t lenientFlags, uint32_t maxHeaderSize, bo
     return Handles<Parser>::add(std::unique_ptr<Parser>(new Parser { decltype(Parser::state)(Bun__StaticHTTP__new(lenientFlags, maxHeaderSize, isOfServer)) }));
 }
 static void responseParserFree(uint64_t id) { Handles<Parser>::remove(id); }
-static void addFact(List* out, const Latin1Character* text, size_t n)
+static void addFact(Items* out, const Latin1Character* text, size_t n)
 {
-    if (text)
-        out->emplace_back(n ? String(std::span(text, n)) : String());
-    else
-        out->emplace_back(n);
+    text ? out->add(Items::Latin1, 0, { byteCast<uint8_t>(text), n }) : out->add(Items::Number, n);
 }
-static List responseParserStep(uint64_t id, uint32_t operation, Bytes input, uint32_t maxFields)
+static Items responseParserStep(uint64_t id, uint32_t operation, Bytes input, uint32_t maxFields)
 {
-    List out;
+    Items out;
     static constexpr uint8_t nothing = 0;
     if (auto* parser = Handles<Parser>::get(id))
         Bun__StaticHTTP__step(parser->state.get(), operation, input.empty() ? &nothing : input.data(), input.size(), maxFields, &out, addFact);
@@ -553,7 +570,7 @@ static List responseParserStep(uint64_t id, uint32_t operation, Bytes input, uin
 
 extern "C" void* Bun__StaticHTTP__newForServer(uint32_t defaultHeaderSize);
 extern "C" void Bun__StaticHTTP__freeForServer(void*);
-extern "C" void Bun__StaticHTTP__readForServer(void*, const uint8_t*, size_t, size_t start, uint32_t maxHeaderSize, uint32_t maxFields, uint32_t leniency, List*, decltype(addFact));
+extern "C" void Bun__StaticHTTP__readForServer(void*, const uint8_t*, size_t, size_t start, uint32_t maxHeaderSize, uint32_t maxFields, uint32_t leniency, Items*, decltype(addFact));
 struct RequestParser {
     us_unique_ptr<void, Bun__StaticHTTP__freeForServer> state;
 };
@@ -567,8 +584,7 @@ static Value requestParserRead(uint64_t id, Bytes input, uint32_t start, uint32_
     auto* parser = Handles<RequestParser>::get(id);
     if (!parser || start >= input.size())
         return {};
-    List out;
-    out.reserve(64);
+    Items out;
     Bun__StaticHTTP__readForServer(parser->state.get(), input.data(), input.size(), start, maxHeaderSize, maxFields, leniency, &out, addFact);
     return out;
 }
@@ -590,6 +606,8 @@ std::span<const Native> all()
         STATIC_NATIVE(socketWouldDropOutput),
         STATIC_NATIVE(socketOption),
         STATIC_NATIVE(socketKeepAlive),
+        STATIC_NATIVE(socketSendFile),
+        STATIC_NATIVE(socketPair),
         STATIC_NATIVE(socketResetOnClose),
         STATIC_NATIVE(socketDeliverOnClose),
         STATIC_NATIVE(socketName),

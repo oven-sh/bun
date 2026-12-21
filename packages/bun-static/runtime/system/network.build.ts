@@ -39,6 +39,7 @@ export const patches: Area["patches"] = {
   "thirdparty/ws": [
     [/Bun\.SHA1\.hash\((.*?) \+ GUID, "base64"\)/g, "$sys.framesAcceptValue($1)"],
     [/globalThis\.(?=(set|clear)Timeout)/g, ""],
+    ["value instanceof Blob", "!$$isPlainBytes(value) && $&"],
     [/error\.\$detail/g, `require("./frames").detailOf(error)`],
     ["Buffer.from(crypto.getRandomValues(new Uint8Array(16)).buffer)", `require("node:crypto").randomBytes(16)`],
   ],

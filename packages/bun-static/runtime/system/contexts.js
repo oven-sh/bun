@@ -14,6 +14,7 @@ const MAX_RECENT = 8;
 const defaults = { __proto__: null, ca: undefined, ciphers: undefined };
 /** Native code cannot see the bytes of a DataView, or of an object of the engine. */
 function ownBytes(x) {
+  if ($prelude.isPlainBytes(x)) return x;
   if (x instanceof Uint8Array) {
     if ($prelude.isHost(x)) return Buffer.concat([x]);
     // Framing goes by the real length.

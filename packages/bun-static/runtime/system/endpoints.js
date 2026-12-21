@@ -41,14 +41,15 @@ function isInert(o) {
   }
   return true;
 }
+const asksForTLS = (tls, listens) => (tls ?? false) !== false && !(listens && require("./tlsOptions").isBlank(tls));
 /** The sockets of a listener share it. */
-function configOf(given) {
+function configOf(given, listens) {
   if (!isInert(given) || $isInModuleGraph()) return;
   const options = $optionsIn(given);
   if (!isInert(options.socket)) return;
   const { data, allowHalfOpen, exclusive, reusePort, ipv6Only, unix, tls, fd } = options;
   const handlers = handlersOf(options.socket);
-  if (!handlers || (tls ?? false) !== false || fd !== undefined || options.localAddress || options.localPort) return;
+  if (!handlers || asksForTLS(tls, listens) || fd !== undefined || options.localAddress || options.localPort) return;
   if (![allowHalfOpen, exclusive, reusePort, ipv6Only].every(x => x === undefined || typeof x === "boolean")) return;
   const [flags, pauses] = [flagsOf({ exclusive, reusePort, ipv6Only }), !!options.pauseOnConnect];
   const config = { __proto__: null, handlers, data, allowHalfOpen, flags, pauses };
@@ -78,7 +79,8 @@ const withServerName = (tls, name) =>
   );
 /** Calls back with a socket of the engine, and the descriptor of its peer. */
 function withScratchSocket(f) {
-  const [near, far] = $engineNative("socket_body.bind.ts:createSocketPair")();
+  const [near, far] = $sys.socketPair() ?? [];
+  if (far === undefined) throw new Error("Failed to open a socket");
   const socket = socketOfEngine(near, { data: nothing });
   try {
     return f(socket, far);
@@ -581,7 +583,7 @@ class Listener {
 $likeNativeClass(Listener);
 
 $provide("Bun.listen", function listen(options) {
-  const config = configOf(options);
+  const config = configOf(options, true);
   if (!config) return $leaveToEngine("Bun.listen", options);
   const { unix, hostname: address = unix, port } = config;
   const fd = $sys.socketListen(address, port ?? -1, config.flags);

@@ -1286,7 +1286,7 @@ function bridge(roots, units, open) {
       // The error is the same for all of them.
       if (at !== undefined && holdsNoParameters(args[at])) args[at] = new Map();
       if (GIVERS.has(f)) return give(f, Reflect.apply(f, self, args));
-      if (finisher && f === finisher && args[0]) ((fullLimit = 0), relieve(false));
+      if (finisher && f === finisher && args[0]) (beforeCollection(), (fullLimit = 0), relieve(false));
       return at === undefined ? call(f, self, ...args) : Reflect.apply(f, self, args);
     },
     read: callWithCopies,

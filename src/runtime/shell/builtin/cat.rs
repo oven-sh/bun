@@ -10,14 +10,20 @@ use crate::shell::interpreter::{Interpreter, NodeId, shell_openat};
 use crate::shell::io_reader::{ChildPtr as ReaderChildPtr, IOReader, ReaderTag};
 use crate::shell::yield_::Yield;
 
+enum Ended {
+    Eof,
+    Failed(bun_sys::Error),
+}
+
 /// One input on its way to stdout.
 pub(crate) struct Cat {
     reader: Rc<IOReader>,
+    /// As messages name the input.
+    name: Arg,
     files: Args,
     /// Chunks queued on stdout and not written yet.
     pending: usize,
-    /// What the reader finished with, 0 at EOF.
-    ended: Option<ExitCode>,
+    ended: Option<Ended>,
 }
 
 pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &mut Vec<Arg>) -> Yield {
@@ -30,7 +36,7 @@ pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &mut Vec<Arg>) 
     let stdin = &mut Builtin::of_mut(interp, cmd).stdin;
     if let BuiltinInput::Fd(reader) = stdin {
         let reader = Rc::clone(reader);
-        return Cat::read(interp, cmd, reader, Args::default());
+        return Cat::read(interp, cmd, reader, b"-".to_vec(), Args::default());
     }
     let stdin = core::mem::replace(stdin, BuiltinInput::Ignore);
     let input = match &stdin {
@@ -73,21 +79,34 @@ impl Cat {
             return Builtin::done(interp, cmd, 0);
         };
         path.push(0);
-        let path = ZStr::from_slice_with_nul(&path);
-        match shell_openat(Builtin::cwd(interp, cmd), path, bun_sys::O::RDONLY, 0) {
+        let opened = shell_openat(
+            Builtin::cwd(interp, cmd),
+            ZStr::from_slice_with_nul(&path),
+            bun_sys::O::RDONLY,
+            0,
+        );
+        match opened {
             Ok(fd) => {
                 let reader = interp.init_exclusive_reader(bun_sys::File::from_fd(fd));
-                Self::read(interp, cmd, reader, files)
+                path.pop();
+                Self::read(interp, cmd, reader, path, files)
             }
             Err(e) => Builtin::finish(interp, cmd, IoKind::Stderr, &Kind::Cat.task_error(&e), 1),
         }
     }
 
-    fn read(interp: &mut Interpreter, cmd: NodeId, reader: Rc<IOReader>, files: Args) -> Yield {
+    fn read(
+        interp: &mut Interpreter,
+        cmd: NodeId,
+        reader: Rc<IOReader>,
+        name: Arg,
+        files: Args,
+    ) -> Yield {
         reader.add_reader(listener(cmd));
         let next = reader.start();
         Builtin::of_mut(interp, cmd).state = State::Cat(Cat {
             reader,
+            name,
             files,
             pending: 0,
             ended: None,
@@ -99,14 +118,17 @@ impl Cat {
         let Some(cat) = Self::of(interp, cmd) else {
             return Yield::suspended();
         };
-        match cat.ended {
+        match &cat.ended {
             _ if cat.pending > 0 => Yield::suspended(),
             None => cat.reader.resume(),
-            Some(0) => {
+            Some(Ended::Eof) => {
                 let files = core::mem::take(&mut cat.files);
                 Self::open(interp, cmd, files)
             }
-            Some(errno) => Builtin::done(interp, cmd, errno),
+            Some(Ended::Failed(err)) => {
+                let message = Kind::Cat.task_error(&err.with_path(&cat.name));
+                Builtin::finish(interp, cmd, IoKind::Stderr, &message, 1)
+            }
         }
     }
 
@@ -162,7 +184,12 @@ impl Cat {
     ) -> Yield {
         // A read error ends the input like EOF does: the chunks already queued are still written.
         if let Some(cat) = Self::of(interp, cmd) {
-            cat.ended = Some(err.map_or(0, |e| e.get_errno() as ExitCode));
+            cat.ended = Some(err.map_or(Ended::Eof, |err| {
+                Ended::Failed(bun_sys::Error::from_code(
+                    err.get_errno(),
+                    bun_sys::Tag::read,
+                ))
+            }));
         }
         Self::step(interp, cmd)
     }

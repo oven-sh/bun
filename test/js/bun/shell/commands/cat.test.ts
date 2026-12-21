@@ -46,6 +46,19 @@ describe.concurrent("cat (builtin) sharing one stdin reader", () => {
     expect(await runScript(script, input, quiet)).toEqual({ stdout: `${expected}exit=0\n`, stderr: "", exitCode: 0 });
   });
 
+  test.skipIf(isWindows)("cat says that it can't read a directory", async () => {
+    const fd = openSync(import.meta.dir, "r");
+    try {
+      expect(await runScript("cat; cat .; cat < .", fd, false)).toEqual({
+        stdout: "exit=1\n",
+        stderr: "cat: -: Is a directory\ncat: .: Is a directory\ncat: -: Is a directory\n",
+        exitCode: 0,
+      });
+    } finally {
+      closeSync(fd);
+    }
+  });
+
   test("a later cat also fails after the first cat failed to read", async () => {
     // read() fails on a directory.
     const fd = openSync(import.meta.dir, "r");
@@ -65,12 +78,16 @@ describe.concurrent("cat (builtin) sharing one stdin reader", () => {
 describe.concurrent("cat (builtin) after a read error", () => {
   // A directory opens but cannot be read. Linux reports that while the read starts.
   test.skipIf(isWindows).each([
-    ["cat . || echo failed", false, "failed\n"],
-    ["true | cat . || echo failed", true, "failed\n"],
-    ["cat . | cat . || echo failed", false, "failed\n"],
-    ["cat .; cat .; cat .; cat .; echo after", false, "after\n"],
-  ] as const)("an operand that cannot be read: %s (quiet %p)", async (script, quiet, expected) => {
-    expect(await runScript(script, "", quiet)).toEqual({ stdout: `${expected}exit=0\n`, stderr: "", exitCode: 0 });
+    ["cat . || echo failed", false, "failed\n", 1],
+    ["true | cat . || echo failed", true, "failed\n", 0],
+    ["cat . | cat . || echo failed", false, "failed\n", 2],
+    ["cat .; cat .; cat .; cat .; echo after", false, "after\n", 4],
+  ] as const)("an operand that cannot be read: %s (quiet %p)", async (script, quiet, expected, messages) => {
+    expect(await runScript(script, "", quiet)).toEqual({
+      stdout: `${expected}exit=0\n`,
+      stderr: Buffer.alloc(23 * messages, "cat: .: Is a directory\n").toString(),
+      exitCode: 0,
+    });
   });
 
   test.skipIf(!isLinux)("writes what it read before the error", async () => {
@@ -86,8 +103,8 @@ describe.concurrent("cat (builtin) after a read error", () => {
     closeSync(slave[0]);
     try {
       expect(await runScript("cat", master[0], false)).toEqual({
-        stdout: "read before the errorexit=5\n",
-        stderr: "",
+        stdout: "read before the errorexit=1\n",
+        stderr: "cat: -: Input/output error\n",
         exitCode: 0,
       });
     } finally {

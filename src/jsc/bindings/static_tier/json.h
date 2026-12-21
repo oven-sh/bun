@@ -61,18 +61,31 @@ struct JSONWriter {
   u64 gap, postponed = 0, gaps = 0;
   u32 wide = 0, kind = 0;
   Sheet draft { DESK.sheets[0], std::end(DESK.sheets[0]) };
+  // An item that starts in front of this has room, and needs no line of its own.
+  P limit = gap ? 0 : draft.limit() - MEMBER_ROOM;
   [[gnu::noinline]] P characters(P at, P s) {
     if (LEN(s) <= MAX_DRAFTED * !IS_WIDE(s)) return escape(at, false, s, 0, LEN(s));
     return postponed += LEN(s), gaps++, wide |= IS_WIDE(s), __builtin_prefetch(R_P(((Sequence*)s)->data)), *at = 0, UNTYPED(R, at + 1) = P_R(s), at + 5;
   }
+  [[gnu::noinline]] P any_string(P at, P s) {
+    // A compressed one stays as it is.
+    if (is_rope(s) && !is_compressed(s)) flatten(s);
+    return *at = '"', *(at = characters(at + 1, s)) = '"', at + 1;
+  }
   ALWAYS_INLINE P string(P at, P s) {
     u64 length = LEN(s);
-    // A compressed one is too long to be plain, and stays as it is.
-    Chunk c = UNLIKELY(is_rope(s)) && is_compressed(s) ? Chunk {} : CHUNK(CHARS(s));
-    B is_plain = length <= 16 && !IS_WIDE(s) && !hits_of((Chunk)((c < 32) | (c == '"') | (c == '\\')) & first_bytes(length));
-    *at++ = '"', CHUNK(at) = c;
-    at = LIKELY(is_plain) ? at + length : characters(at, s);
-    return *at = '"', at + 1;
+    // No rope is this short.
+    if (UNLIKELY(length > 32 || IS_WIDE(s))) return any_string(at, s);
+    P data = DATA(s);
+    auto copy = [&](u64 n) __attribute__((always_inline)) {
+      Chunk c = CHUNK(at + 1 + n) = CHUNK(data + n);
+      return (Chunk)(((c ^ 2) <= 32) | (c == '\\'));
+    };
+    u64 n = 0;
+    Chunk odd {};
+    if (UNLIKELY(length > 16)) odd = copy(0), n = 16;
+    if (UNLIKELY(hits_of(odd | (copy(n) & first_bytes(length - n))))) return any_string(at, s);
+    return *at = at[length + 1] = '"', at + length + 2;
   }
   [[gnu::noinline]] static P fraction(P at, f64 x) {
     if (!isfinite(x)) return (P)memcpy(at, "null", 4) + 4;
@@ -89,7 +102,12 @@ struct JSONWriter {
   // These return null to give up.
   ALWAYS_INLINE P value(P at, V v, u32 depth, V ancestor) {
     if (V_is_ref(v)) return is_text(v) ? string(at, V_P(v)) : members(at, v, depth, ancestor);
-    if (V_is_number(v)) return number(at, V_f64(v));
+    if (V_is_number(v)) {
+      u64 n = V_i64(v);
+      if (n >= 1000000 || i64_V(n) != v) return number(at, V_f64(v));
+      Numeral digits = numeral_of(n, false);
+      return CHUNK(at) = digits.chunk, at + digits.length;
+    }
     static constexpr char words[][8] = { "null", "null", "false", "true" };
     return (P)memcpy(at, words[v & 3], 8) + 4 + (v == 2);
   }
@@ -100,24 +118,36 @@ struct JSONWriter {
     B is_array = is_regular(v);
     V given = v;
     if (depth > MAX_JSON_DEPTH || v == ancestor || !(is_array || is_in_order(v, ACCESSOR) || is_in_order(v = unpacked(v), ACCESSOR)) || look(given, parts.to_json_key)) return date(at, given);
+    ancestor = depth & (depth - 1) ? ancestor : given;
+    return is_array ? items<true>(at, v, depth, ancestor) : items<false>(at, v, depth, ancestor);
+  }
+  [[gnu::noinline]] P before_item(P at, u32 depth) {
+    // The prelude knows what is too long.
+    if (UNLIKELY(at - draft.start >= draft.most)) return 0;
+    if (gap) return line(at, depth);
+    return at = draft.reserve(at, MEMBER_ROOM), note_limit(), at;
+  }
+  void note_limit() { limit = gap ? 0 : std::min(draft.limit() - MEMBER_ROOM, draft.start + draft.most); }
+  template<B is_array> ALWAYS_INLINE P items(P at, V v, u32 depth, V ancestor) {
     const Property* p = is_array ? 0 : PROPERTIES(SHAPE(BODY(v)));
-    *at++ = is_array ? '[' : '{', ancestor = depth & (depth - 1) ? ancestor : given;
-    for (P slot = is_array ? DATA(v) : R_P(BODY(v)->slots), end = slot + 8ul * (is_array ? LEN(v) : SHAPE(BODY(v))->count); slot < end; slot += 8, p += !!p) {
+    *at++ = is_array ? '[' : '{';
+    for (P slot = is_array ? DATA(v) : R_P(BODY(v)->slots), end = slot + 8ul * (is_array ? LEN(v) : SHAPE(BODY(v))->count); slot < end; slot += 8, p += !is_array) {
       V item = UNTYPED(V, slot);
-      if (p && UNLIKELY(!is_listed(*p))) {
+      if (!is_array && UNLIKELY(!is_listed(*p))) {
         if (p->key == parts.primitive_key) return 0;
         continue;
       }
-      if (!is_text(item) && is_omitted(item) && (item = 1, p)) continue;
-      // The prelude knows what is too long.
-      if (UNLIKELY(at - draft.start >= draft.most)) return 0;
-      at = UNLIKELY(gap) ? line(at, depth + 1) : draft.reserve(at, MEMBER_ROOM);
-      if (p) at = (P)memcpy(string(at, R_P(p->key)), ": ", 2) + 1 + !!gap;
-      if (!(at = value(at, item, depth + 1, ancestor))) return 0;
+      B is_string = is_text(item);
+      if (!is_string && UNLIKELY(is_omitted(item)) && (item = 1, !is_array)) continue;
+      if (UNLIKELY(at >= limit) && !(at = before_item(at, depth + 1))) return 0;
+      if (!is_array) at = (P)memcpy(string(at, R_P(p->key)), ": ", 2) + 1 + !!gap;
+      if (is_string) at = string(at, V_P(item));
+      else if (!(at = V_is_ref(item) ? members(at, item, depth + 1, ancestor) : value(at, item, 0, 0))) return 0;
       *at++ = ',';
     }
     if (at[-1] == ',' && (at--, UNLIKELY(gap))) at = line(at, depth);
-    return keep(v), *(at = draft.reserve(at, 32)) = is_array ? ']' : '}', at + 1;
+    if (UNLIKELY(at >= limit)) at = draft.reserve(at, 32), note_limit();
+    return keep(v), *at = is_array ? ']' : '}', at + 1;
   }
   V fill_in(P end) {
     Sheet sheet { DESK.sheets[1], std::end(DESK.sheets[1]) };
@@ -214,6 +244,7 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
   V source, stack;
   u64 at { 0 };
   B has_changed { false }, is_refused { false };
+  u8 last_leap { 0 };
   u32 next_look { 0 };
   static constexpr u64 STRETCH = 1 << 16, MARGIN = 4 << 20;
   [[gnu::noinline, gnu::cold]] B finds_room(u64 bytes) {
@@ -326,7 +357,12 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
         if (c == '.' || (c | 32) == 'e') break;
         return n += k, i64_V(whole);
       }
-    V v = (at = n, value(depth));
+    if (sizeof(Unit) == 1 && n + 5 <= end && c >= 'f' && c <= 't') {
+      if (!memcmp(units + n, "true", 4)) return n += 4, boolean(true);
+      if (!memcmp(units + n, "false", 5)) return n += 5, boolean(false);
+      if (!memcmp(units + n, "null", 4)) return n += 4, 1;
+    }
+    V v = is_tight || (c | 32) != '{' || depth >= 8 ? (at = n, value(depth)) : (at = n + 1, c == '[' ? array(depth) : record(depth));
     return n = at, v;
   }
   // Copies up to what is neither plain nor an escape of one letter, or until the room is used up.
@@ -463,7 +499,8 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
     if (peek() != ']')
       for (u64 n = at, end = LEN(source);;) {
         if (!push(stack, value_at(units, n, end, depth + 1))) return HOLE;
-        if (n < end && units[n] == ',') n++;
+        if (LIKELY(n < end && units[n] == ',')) n++;
+        else if (n < end && units[n] == ']' && (at = n)) break;
         else if (at = n; eat(',')) n = at;
         else break;
         if (n < end && units[n] <= ' ') at = n, peek(), n = at;
@@ -515,7 +552,7 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
       for (; n < end; n++) if (Unit b = units[n]; LIKELY(b > 32) || (b != 32 && b != 10 && b != 13 && b != 9)) return b == c;
       return false;
     };
-    for (u8 number = 0; comes('"') && count < std::size(values);) {
+    while (comes('"') && count < std::size(values)) {
       const Unit* key = units + n + 1;
       auto leaps = [&](auto& leap) __attribute__((always_inline)) {
         u64 size = leap.size, head = std::min(size, 16ul);
@@ -523,10 +560,10 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
         if (UNLIKELY(leap.from != shape || n + (sizeof(Unit) == 1 ? size : std::max(size, 8ul)) >= end || hits_of((differences(0) | differences(size - head)) & first_bytes(head)))) return false;
         return shape = leap.to, n += size + 1, true;
       };
-      // The keys of a record were mostly learned in a row. That guess need not wait for the text.
-      if (!count || !leaps(json_leaps[++number])) {
+      // The keys of a text were mostly learned in a row. That guess need not wait for the text.
+      if (!leaps(json_leaps[++last_leap])) {
         u32 start = sizeof(Unit) == 1 ? UNTYPED(u32, key) & 0xffffff : key[0] | key[1] << 8 | (u32)key[2] << 16, place = (shape * 0x85ebca6b + start) * 0x9e3779b1 >> 21;
-        if (!leaps(json_leaps[number = json_leap_numbers[place]])) {
+        if (!leaps(json_leaps[last_leap = json_leap_numbers[place]])) {
           R next = (at = n + 1, learn_leap(shape, place));
           if (!next) break;
           shape = next, n = at;

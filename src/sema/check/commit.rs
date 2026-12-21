@@ -1775,6 +1775,11 @@ impl Checker<'_, '_> {
     /// Whether the visit waits for what other tasks evaluate, and they for what it does. See `Evaluations`. Only for a task that
     /// other threads don't wait for, unless they can wait for it to end.
     pub fn wait_for_evaluations(&mut self, waits: bool) {
+        // The last statement may have evaluated what another task waits for. That one looks for it as soon as the evaluation is
+        // removed.
+        if !waits && self.is_evaluation_awaited() {
+            self.idle_between_statements();
+        }
         self.end_evaluations();
         self.awaits_evaluations = waits;
     }

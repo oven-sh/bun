@@ -33,11 +33,13 @@ async function check(files: Record<string, string>, threads: number) {
 }
 
 // A call has the type of a union of all that the function returns, each member compared with the others.
-const returns = Array.from(
-  { length: 400 },
-  (_, i) => `  if (n === ${i}) return { name: "n${i}", size: n, next: { p${i}: ${i} } };`,
-);
-const costly = `export function costly(n: number) {\n${returns.join("\n")}\n  return null;\n}\n`;
+const returning = (name: string, count: number) => {
+  const returns = Array.from(
+    { length: count },
+    (_, i) => `  if (n === ${i}) return { name: "n${i}", size: n, next: { ${name}${i}: ${i} } };`,
+  );
+  return `export function ${name}(n: number) {\n${returns.join("\n")}\n  return null;\n}\n`;
+};
 const callers = Object.fromEntries(
   Array.from({ length: 16 }, (_, i) => [
     `caller${i + 10}.ts`,
@@ -46,7 +48,11 @@ const callers = Object.fromEntries(
 );
 
 // Without it, 16 threads took 30 times the processor time of one. With it they take twice as much.
-test("16 threads work out the type of a function that 16 files call about as often as one", async () => {
+test.each([
+  ["", returning("costly", 400)],
+  // The check of the file itself gets to the function after one of the callers, whose last statement is the call.
+  [", first in one of them", `${returning("before", 200)}${returning("costly", 600)}`],
+])("16 threads work out the type of a function that 16 files call about as often as one%s", async (_, costly) => {
   const files = { "costly.ts": costly, ...callers };
   const one = await check(files, 1);
   expect({ errors: one.errors, exitCode: one.exitCode }).toEqual({

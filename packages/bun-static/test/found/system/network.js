@@ -142,6 +142,24 @@ const CASES = {
       (secret.fill(0), log(await textOf(session.fetch("https://localhost:" + port))));
     }
   },
+  async falseLengths() {
+    let bytes;
+    const server = http.createServer(({ url }, response) => {
+      response.sendDate = false;
+      url === "/write" ? (response.write(bytes), response.end()) : response.end(bytes);
+    });
+    const port = await portOf(server);
+    for (const { prototype } of [Uint8Array, Buffer])
+      for (const length of [30000, 200000])
+        for (const path of ["/write", "/end"]) {
+          bytes = new Uint8Array(70000).fill(122);
+          Object.setPrototypeOf(bytes, Object.create(prototype, { length: { get: () => length } }));
+          const socket = net.connect(port, host).setEncoding("latin1");
+          socket.write(`GET ${path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n`);
+          const text = (await socket.toArray()).join("");
+          log(text.length, text.replaceAll("z", "").slice(0, 120));
+        }
+  },
   async inheritedNames() {
     Object.prototype.isHttp = Object.prototype.interned = 1;
     for (const module of [http, https]) {

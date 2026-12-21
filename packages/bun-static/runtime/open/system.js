@@ -763,6 +763,13 @@ function releaseUnused(isForced) {
   survivorLimit = 2 * tokens.length + 128;
 }
 
+/** Whether it is a Uint8Array whose `length` is not up to a property or a subclass. */
+const tellsItsLength = x =>
+  $is(x, "typed") &&
+  x.$$size === 1 &&
+  ($prototypeOf(x) === Buffer.prototype || $prototypeOf(x) === Uint8Array.prototype) &&
+  $c_dyn_flags(x, "length") < 0;
+
 /** "$prelude" of the library. */
 const SYSTEM = {
   hooks: SYSTEM_HOOKS,
@@ -866,7 +873,8 @@ const SYSTEM = {
       promise.$$state === FULFILLED ? onValue(promise.$$value) : onError?.(rejectionOf(promise)),
     ),
   /** Whether it is a Uint8Array that natives can take as it is. */
-  isPlainBytes: x => !engineLeads && isBytes(x) && $c_dyn_flags(x, "length") < 0,
+  isPlainBytes: x => !engineLeads && tellsItsLength(x),
+  tellsItsLength,
   copyOfRange(bytes, from, to) {
     const copy = allocUnsafe(to - from);
     if ($is(copy, "typed") && $is(bytes, "typed"))

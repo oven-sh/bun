@@ -843,13 +843,15 @@ __attribute__((minsize)) static void findLoadedESModule(Zig::GlobalObject* globa
     auto specifierIdent = JSC::Identifier::fromString(vm, specifierString->value(globalObject));
     RETURN_IF_EXCEPTION(scope, );
     auto* loader = Bun::testFileModuleLoader(globalObject);
-    auto* entry = loader->registryEntry(specifierIdent);
+    using Type = JSC::ScriptFetchParameters::Type;
+    // The loader keeps no entry for a compiled source file that has run. registryEntry() would answer with the entry of `import(file, { with: { type: "text" } })`, which is another module.
+    auto compiledFile = vm.hasCompiledCode() ? Bun::compiledModuleForPath(specifierIdent.string()) : std::nullopt;
+    auto* entry = compiledFile && !JSC::AOT::isDataFile(*compiledFile) ? loader->getRegisteredMayBeNull(specifierIdent, Type::JavaScript) : loader->registryEntry(specifierIdent);
     if (!entry)
         return;
 
     loaded.staleESMEntry = true;
     // Registered under several import types (with and without `type: "json"`, say): a patch would only reach one, so treat it as stale.
-    using Type = JSC::ScriptFetchParameters::Type;
     unsigned types = 0;
     for (Type type : { Type::JavaScript, Type::HostDefined, Type::JSON, Type::Text, Type::WebAssembly, Type::None })
         types += !!loader->getRegisteredMayBeNull(specifierIdent, type);

@@ -147,6 +147,37 @@ test("one more test file", () => console.log("SAID 11", Object.keys(all).join(),
   expect(compiled).toEqual(plain);
 });
 
+// The binding of the import statement is not printed: plain bun leaves it while the loader holds the file under two types.
+test.concurrent("mock.module() of the file in a later test file reaches import() and require()", async () => {
+  const { plain, compiled } = await both(
+    {
+      "mock.ts": preloads["mock.ts"],
+      "shared.ts": `export const alpha = () => "real";\n`,
+      "uses.ts": `import "./shared";\n`,
+      "1.test.ts": `import { test } from "bun:test";
+test("reads text", async () => {
+  const { default: text } = await import(process.cwd() + "/shared.ts", { with: { type: "text" } });
+  console.log("SAID 1", text.includes("alpha"));
+});
+`,
+      "2.test.ts": `import { mock, test } from "bun:test";
+import { alpha } from "./shared";
+mock.module("./shared", () => ({ alpha: () => "mocked" }));
+test("mocks the module", async () => {
+  console.log("SAID 2", typeof alpha, (await import("./shared")).alpha(), require("./shared").alpha());
+});
+`,
+      "3.test.ts": `import { test } from "bun:test";
+import * as all from "./shared";
+test("after the mock", () => console.log("SAID 3", Object.keys(all).join(), all.alpha()));
+`,
+    },
+    preloads.args("./uses.ts"),
+  );
+  expect(plain).toEqual({ said: ["SAID 1 true", "SAID 2 function mocked mocked", "SAID 3 alpha real"], exitCode: 0 });
+  expect(compiled).toEqual(plain);
+});
+
 // The text of a file that the loader has not fetched comes in a later turn. An entry of the text under the same path is not that fetch.
 test.concurrent("import() of a file that was imported as text settles in the turn of a file that was not", async () => {
   const { plain, compiled } = await both({

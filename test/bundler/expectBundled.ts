@@ -635,7 +635,6 @@ function expectBundled(
     "dce",
     "snapshotSourceMap",
     "expectExactFilesize",
-    "bundleWarnings",
     "cjs2esm",
     "dceKeepMarkerCount",
     "matchesReference",

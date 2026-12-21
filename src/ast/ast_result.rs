@@ -39,6 +39,8 @@ pub struct Ast<'a> {
     /// `force_cjs_to_esm` for a file with no ES module syntax: its exports were
     /// lifted from `exports.foo = ...`, so its `module.exports` is the namespace.
     pub commonjs_lifted_to_esm: bool,
+    /// Holds the path or the folder of its source as text, in place of `import.meta.path` and the like.
+    pub inlines_own_path: bool,
     /// An ES module whose code may store names on `exports`, its namespace object, at run time.
     pub stores_on_own_namespace: bool,
     /// An ES module that reads more from `exports` than the names in `commonjs_named_exports`.
@@ -130,6 +132,7 @@ impl<'a> Ast<'a> {
             uses_require_ref: false,
             commonjs_module_exports_assigned_deoptimized: false,
             force_cjs_to_esm: false,
+            inlines_own_path: false,
             commonjs_lifted_to_esm: false,
             stores_on_own_namespace: false,
             reads_any_own_export: false,

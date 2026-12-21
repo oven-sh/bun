@@ -140,7 +140,9 @@ bitflags::bitflags! {
         const READS_ANY_OWN_EXPORT = 1 << 7;
         /// See `Ast::commonjs_lifted_to_esm`.
         const COMMONJS_LIFTED_TO_ESM = 1 << 9;
-        // _padding: u6 fills the rest
+        /// See `Ast::inlines_own_path`.
+        const INLINES_OWN_PATH = 1 << 10;
+        // _padding: u5 fills the rest
     }
 }
 
@@ -206,6 +208,7 @@ impl<'arena> BundledAst<'arena> {
         flags.set(Flags::READS_ANY_OWN_EXPORT, ast.reads_any_own_export);
         flags.set(Flags::FORCE_CJS_TO_ESM, ast.force_cjs_to_esm);
         flags.set(Flags::COMMONJS_LIFTED_TO_ESM, ast.commonjs_lifted_to_esm);
+        flags.set(Flags::INLINES_OWN_PATH, ast.inlines_own_path);
         flags.set(Flags::HAS_LAZY_EXPORT, ast.has_lazy_export);
         flags.set(
             Flags::COMMONJS_MODULE_EXPORTS_ASSIGNED_DEOPTIMIZED,

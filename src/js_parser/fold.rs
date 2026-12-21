@@ -676,6 +676,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         || (p.options.bundle
                             && p.options.output_format == js_parser::options::Format::Cjs)
                     {
+                        p.inlines_own_path |=
+                            matches!(name, b"dir" | b"dirname" | b"path" | b"url");
                         if name == b"dir" || name == b"dirname" {
                             // Inline import.meta.dir
                             return Some(

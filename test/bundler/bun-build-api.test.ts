@@ -3391,17 +3391,6 @@ describe.concurrent("Bun.build with a path longer than the path buffer", () => {
     ).toEqual({ stdout: "false [ true ]\n", stderr: "", exitCode: 0 });
   });
 
-  // A build with assertions stops at the NUL.
-  test.skipIf(isWindows || isDebug || isASAN)("an outdir that is too long is refused behind a NUL too", async () => {
-    using dir = tempDir("bun-build-api-outdir-nul", { "entry.js": "" });
-    const outdir = join(String(dir), "x/y") + "\0" + Buffer.alloc(MAX_PATH_BYTES, "/a").toString();
-
-    const { success } = await Bun.build({ entrypoints: [join(String(dir), "entry.js")], outdir, throw: false });
-
-    expect(success).toBe(false);
-    expect(readdirSync(String(dir))).toEqual(["entry.js"]);
-  });
-
   test("fails the build when compile.outfile is too long", async () => {
     const { stdout, stderr, exitCode } = await run(`
       const build = await Bun.build({
@@ -3414,6 +3403,32 @@ describe.concurrent("Bun.build with a path longer than the path buffer", () => {
     `);
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "false\n", stderr: "", exitCode: 0 });
   });
+});
+
+test.each([
+  ["outdir", path => ({ outdir: path })],
+  ["root", path => ({ root: path })],
+  ["tsconfig", path => ({ tsconfig: path })],
+  ["naming", path => ({ naming: path })],
+  ["naming.entry", path => ({ naming: { entry: path } })],
+  ["naming.chunk", path => ({ naming: { chunk: path } })],
+  ["naming.asset", path => ({ naming: { asset: path } })],
+  ["metafile", path => ({ metafile: path })],
+  ["metafile.json", path => ({ metafile: { json: path } })],
+  ["metafile.markdown", path => ({ metafile: { markdown: path } })],
+  ["compile.outfile", path => ({ compile: { outfile: path } })],
+  ["compile.executablePath", path => ({ compile: { executablePath: path } })],
+  ["compile.windows.icon", path => ({ compile: { windows: { icon: path } } })],
+  ["compile.assets", path => ({ compile: { assets: [path] } })],
+  ["compile.bytecodeOrder", path => ({ compile: { bytecodeOrder: path } })],
+] as [string, (path: string) => Partial<Bun.BuildConfig>][])("%s with a NUL is refused", async (option, build) => {
+  using dir = tempDir("bun-build-api-nul", { "entry.js": "" });
+  const path = join(String(dir), "entry.js");
+
+  expect(async () => Bun.build({ entrypoints: [path], throw: false, ...build(path + "\0.js") })).toThrow(
+    `${option} must be a string without null bytes`,
+  );
+  expect(readdirSync(String(dir))).toEqual(["entry.js"]);
 });
 
 test("the hash in a chunk's name follows everything that the chunk reaches, through a chain and round a cycle", async () => {

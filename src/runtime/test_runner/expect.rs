@@ -1456,6 +1456,20 @@ impl Expect {
 
         Err(global_this.throw_value(arg))
     }
+
+    /// Vitest's `expect.fail(message?)`. The message is chai's `message || "expect.fail()"`; the error is an `Error` with an own `name`, like `unreachable`'s.
+    pub(crate) fn static_fail(cx: &mut JsScope<'_>, message: JsLocal<'_>) -> JsResult<()> {
+        let global_this = cx.global();
+        let arg = message.to_js();
+
+        let error_value = if arg.to_boolean() {
+            arg.to_bun_string(global_this)?.to_error_instance(global_this)
+        } else {
+            global_this.create_error_instance(format_args!("expect.fail()"))
+        };
+        error_value.put(global_this, b"name", bun_core::String::static_("AssertionError").to_js(global_this)?);
+        Err(global_this.throw_value(error_value))
+    }
 }
 
 pub(crate) struct CustomMatcherParamsFormatter {

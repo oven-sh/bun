@@ -1,7 +1,7 @@
 // Tests for the behavior of bake-harness.ts and client-fixture.mjs themselves.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows } from "harness";
-import { devTest, emptyHtmlFile } from "../bake-harness";
+import { devTest, emptyHtmlFile, WAIT_MULTIPLIER } from "../bake-harness";
 
 async function rejectionMessage(promise: Promise<unknown>): Promise<string> {
   try {
@@ -82,18 +82,38 @@ devTest("disposing a client reports an exit code it produces while it is being d
   },
 });
 
-test.skipIf(isWindows)("a case beside others fails when its server ends, and its client ends with it", async () => {
+async function runFixture(name: string) {
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "test", require.resolve("./harness-server-ends-fixture.ts")],
+    cmd: [bunExe(), "test", require.resolve(name)],
     env: bunEnv,
     stdout: "ignore",
     stderr: "pipe",
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-  expect(stderr).toContain("DevServer ended with SIGTERM");
-  expect(Array.from(stderr.matchAll(/^\((pass|fail)\).*: ([a-z ]+) \[/gm), it => `${it[2]}: ${it[1]}`).sort()).toEqual([
-    "goes on: pass",
-    "loses its server: fail",
-  ]);
-  expect(exitCode).toBe(1);
-});
+  const cases = Array.from(stderr.matchAll(/^\((pass|fail)\).*: ([a-z ]+) \[/gm), it => `${it[2]}: ${it[1]}`).sort();
+  return { stderr, cases, exitCode };
+}
+// Longer than the cases of a fixture may take, so that they report first.
+const timeOfFixture = 60_000 * WAIT_MULTIPLIER;
+
+// On Windows cases run one by one, and the two of the fixture wait for each other.
+test.skipIf(isWindows)(
+  "a case beside others fails when its server ends, and its client ends with it",
+  async () => {
+    const { stderr, cases, exitCode } = await runFixture("./harness-server-ends-fixture.ts");
+    expect(stderr).toContain("DevServer ended with SIGTERM");
+    expect(cases).toEqual(["goes on: pass", "loses its server: fail"]);
+    expect(exitCode).toBe(1);
+  },
+  timeOfFixture,
+);
+
+test(
+  "a case that is out of time leaves the server of the next one alone",
+  async () => {
+    const { cases, exitCode } = await runFixture("./harness-out-of-time-fixture.ts");
+    expect(cases).toEqual(["comes next: pass", "hangs: fail"]);
+    expect(exitCode).toBe(1);
+  },
+  timeOfFixture,
+);

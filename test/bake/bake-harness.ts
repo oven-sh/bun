@@ -2099,9 +2099,9 @@ function testImpl<T extends DevServerTest>(
       `,
     );
 
+    // Its own alone: a case that is out of time gets here when the next one has begun.
     let startedClients: Set<Client> | undefined;
-    const killClients = () => startedClients?.forEach(client => client.kill());
-    using _ = { [Symbol.dispose]: concurrentFiles.has(basename) ? killClients : killDanglingProcesses };
+    using _ = { [Symbol.dispose]: () => startedClients?.forEach(client => client.kill()) };
 
     await using devProcess = Bun.spawn({
       cwd: path.join(root, options.cwd ?? "."),

@@ -3004,6 +3004,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if self.is_deferred(ty) {
             let constraint = self.base_constraint(ty);
+            // A conditional type without type variables that couldn't be resolved is its own constraint.
+            if constraint == ty {
+                return ty;
+            }
             let actual = self.instantiated_type_part(constraint, node, own, found);
             return if actual == constraint { ty } else { actual };
         }

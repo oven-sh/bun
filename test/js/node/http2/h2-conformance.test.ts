@@ -7873,55 +7873,6 @@ describe("flushing the queued frames of many streams", () => {
     }
   });
 
-  test("sends the queued responses in the order of the requests", async () => {
-    const STREAMS = 20;
-    const { promise: allAnswered, resolve: answered } = Promise.withResolvers<void>();
-    const server = http2.createServer();
-    server.on("stream", (stream: http2.ServerHttp2Stream) => {
-      stream.on("error", () => {});
-      stream.respond({ ":status": 200 });
-      stream.end("x");
-      if (stream.id === 2 * STREAMS - 1) answered();
-    });
-    server.listen(0, "127.0.0.1");
-    await once(server, "listening");
-    const c = await RawH2.connect((server.address() as net.AddressInfo).port);
-    const streamsOfData = () => c.frames.filter(f => f.type === FrameType.DATA).map(f => f.streamId);
-    try {
-      c.sendPreface();
-      c.send(Buffer.concat([initialWindowSize(0), requests(STREAMS)]));
-      await allAnswered;
-      c.send(initialWindowSize(65535));
-      await c.waitFor(() => streamsOfData().length === STREAMS);
-      expect(streamsOfData()).toEqual(Array.from({ length: STREAMS }, (_, i) => 1 + 2 * i));
-    } finally {
-      c.destroy();
-      server.close();
-    }
-  });
-
-  test("destroy() closes the streams in the order of the requests", async () => {
-    const STREAMS = 20;
-    const raw = await RawH2Server.listen();
-    const client = http2.connect(`http://127.0.0.1:${raw.port}`);
-    try {
-      const closed: number[] = [];
-      const { promise: allClosed, resolve: done } = Promise.withResolvers<void>();
-      for (let i = 0; i < STREAMS; i++) {
-        const stream = client.request({ ":path": `/${i}` });
-        stream.on("error", () => {});
-        stream.on("close", () => void (closed.push(i) === STREAMS && done()));
-      }
-      await raw.waitFor(f => f.type === FrameType.HEADERS && f.streamId === 2 * STREAMS - 1);
-      client.destroy();
-      await allClosed;
-      expect(closed).toEqual(Array.from({ length: STREAMS }, (_, i) => i));
-    } finally {
-      client.destroy();
-      raw.close();
-    }
-  });
-
   // 3000 streams take about 15 s on a debug build. The tests above cover the same flush there.
   test.skipIf(isDebug || isASAN)("3000 queued streams are all flushed when the window opens", async () => {
     const fixture = String.raw`

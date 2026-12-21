@@ -11,7 +11,6 @@ use bun_http_types::h2::frame::ErrorCode;
 use bun_http_types::h2::stream::{Event, State, TransitionError, transition};
 use bun_jsc::{JSGlobalObject, JSValue, StrongOptional, Weak};
 use bun_ptr::JsCell;
-use bun_sort::SortByNumber;
 
 /// Request methods that change how the response body is framed (nghttp2's METH_HEAD and METH_CONNECT flags).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -434,19 +433,9 @@ impl StreamTable {
         drop(self.forgettable.take());
     }
 
-    /// Every entry by id, so oldest first, for a loop that runs JS. A stream added meanwhile isn't visited.
+    /// Every entry, for a loop that runs JS. A stream added meanwhile isn't visited.
     pub(crate) fn snapshot(&self) -> Vec<Rc<Stream>> {
-        self.snapshot_where(|_| true)
-    }
-
-    /// As [`snapshot`](Self::snapshot), of the entries that `is_wanted`, which must not run JS or change the table.
-    pub(crate) fn snapshot_where(&self, is_wanted: impl Fn(&Stream) -> bool) -> Vec<Rc<Stream>> {
-        let mut streams: Vec<_> = (self.map.get().values())
-            .filter(|stream| is_wanted(stream))
-            .cloned()
-            .collect();
-        streams.sort_by_number(|stream| stream.id);
-        streams
+        self.map.get().values().cloned().collect()
     }
 
     /// Calls `f` for every entry. `f` must not run JS or change the table.

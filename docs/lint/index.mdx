@@ -264,7 +264,9 @@ With an oxlint config, `--tsconfig` does what it does in oxlint. It sets the `ts
 bun lint --staged --fix
 ```
 
-If a file has both staged and unstaged changes, Bun lints the staged version, which is what the commit gets. `--fix` doesn't write such a file, because staging it again would commit the rest. If it has something to fix, Bun names the file and exits with code `2`.
+If a file has both staged and unstaged changes, Bun lints the staged version, which is what the commit gets. `--fix` writes the fixed text of that version to the index only, so your unstaged changes stay unstaged. It then fixes the file on disk separately. That pass looks at the file alone, so a fix that needs types or other files is only in the staged version.
+
+If the file on disk can't be fixed, for example because a line you're still typing has a syntax error, or because a processor or the `eslint` package lints it, Bun leaves it as it is and prints a warning. The staged version is still fixed.
 
 The same goes for the files that a staged file imports, which the type-aware rules and the `import` rules read. A file you staged and then deleted is still linted. Config files, such as `bunfig.toml` and `eslint.config.js`, are read from disk.
 

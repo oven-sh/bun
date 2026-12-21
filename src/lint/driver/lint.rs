@@ -216,13 +216,6 @@ impl Context<'_, '_> {
         self.options.fix || self.options.fix_dry_run
     }
 
-    /// True if fixes are applied to the file at `path`. A partly staged file won't be written, so its problems are
-    /// reported unfixed.
-    pub(crate) fn fixes_file(&self, path: &[u8]) -> bool {
-        let writes_files = self.options.fix;
-        self.fixes() && !(writes_files && self.only.is_some_and(|it| it.is_partly_staged(path)))
-    }
-
     /// oxlint's `--fix-suggestions` and `--fix-dangerously`: a suggestion of a kind they allow is treated as a fix.
     /// `--fix-suggestions` on its own applies nothing else, except JavaScript plugins' fixes, which oxlint applies
     /// under any of the three flags. `--fix-dangerously` applies everything.
@@ -532,7 +525,7 @@ impl Context<'_, '_> {
         let display_path = std::mem::take(&mut result.path);
         // The other files' exports are known now, so all the rules can run on the fixed text. Its types are gone.
         let mut fixable = linted.messages.iter().filter(|it| it.fix.is_some());
-        let is_fixed_now = self.fixes_file(&path) && !had_types;
+        let is_fixed_now = self.fixes() && !had_types;
         *result = match is_fixed_now && fixable.any(|it| self.should_fix(it)) {
             true => {
                 let mut verify = |text: &[u8], is_fixed: bool| match framework {
@@ -782,7 +775,7 @@ impl Context<'_, '_> {
         on_circular_fixes: &dyn Fn(&[u8]),
         verify: &mut dyn FnMut(&[u8], bool) -> LintResult,
     ) -> FileResult {
-        let (result, text, is_fixed, fixes) = match self.fixes_file(path_to_verify) {
+        let (result, text, is_fixed, fixes) = match self.fixes() {
             false => (verify(&text, false), text, false, 0),
             true if config.language.is_oxlint() => {
                 let mut result = verify(&text, false);
@@ -926,36 +919,48 @@ impl Context<'_, '_> {
             }
         };
         self.timing.add(&self.timing.read, started);
+        Ok(self.lint_text(target, config, text, on_circular_fixes, waiting))
+    }
+
+    /// [`Self::lint_file`] for `text`, which is linted as the file of `target`. `config` is that file's.
+    pub(crate) fn lint_text(
+        &self,
+        target: &Target,
+        config: &Arc<ResolvedConfig>,
+        text: Vec<u8>,
+        on_circular_fixes: &dyn Fn(&[u8]),
+        waiting: Option<&Guarded<Vec<Vec<u8>>>>,
+    ) -> Option<FileResult> {
         let display_path = paths::to_native(target.path.clone());
         if let Some(framework) = target.framework() {
-            return Ok(Some(self.verify_text_by(
+            return Some(self.verify_text_by(
                 display_path,
                 &target.path,
                 (text, false),
                 config,
                 on_circular_fixes,
                 &mut |text, _| self.verify_scripts(framework, &target.path, text, config),
-            )));
+            ));
         }
         // With another parser, whether the file can be parsed here is only known once it's read.
         if target.route() != Route::Native || config.language.parser == Parser::Other {
-            return Ok(self.verify_processed_text(
+            return self.verify_processed_text(
                 &target.loaded,
                 display_path,
                 &target.path,
                 text,
                 config,
                 on_circular_fixes,
-            ));
+            );
         }
         let Some(waiting) = waiting else {
-            return Ok(Some(self.verify_text(
+            return Some(self.verify_text(
                 display_path,
                 &target.path,
                 text,
                 config,
                 on_circular_fixes,
-            )));
+            ));
         };
         let result = self.verify_text_without_types(
             display_path,
@@ -967,7 +972,7 @@ impl Context<'_, '_> {
         if result.is_none() {
             waiting.lock().push(target.path.clone());
         }
-        Ok(result)
+        result
     }
 }
 

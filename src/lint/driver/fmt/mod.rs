@@ -1179,8 +1179,6 @@ enum Done {
     Different(Duration),
     /// The same, with what is written once the search for files has succeeded.
     Unwritten(Unwritten),
-    /// Skipped: neither formatted nor written. See [`git::Files::is_partly_staged`].
-    PartlyStaged,
     /// It has Tailwind CSS classes whose order isn't known yet.
     Deferred,
     /// A message to print. The exit code is 2.
@@ -1824,15 +1822,22 @@ impl Run<'_> {
             let linked = target.linked.filter(|_| !is_read_only);
             linked.map(|(_, inode)| link_locks[inode as usize % link_locks.len()].lock())
         };
-        let write = |target: &Target, formatted: &[u8], began: Instant, before: Duration| {
-            match fs::write_atomically(&written_files, cwd, &target.path, formatted) {
-                Ok(()) => Done::Different(before + began.elapsed()),
+        let write =
+            |target: &Target, formatted: &[u8], began: Instant, before: Duration| match git::save(
+                only.as_ref(),
+                &written_files,
+                cwd,
+                &target.path,
+                formatted,
+            ) {
+                Ok(_) => Done::Different(before + began.elapsed()),
                 Err(why) => {
                     let name = paths::relative(cwd, &target.path);
                     Done::Failed([b"Unable to write file \"", &name[..], b"\":\n", &why].concat())
                 }
-            }
-        };
+            };
+        // Why the file on disk of a partly staged file keeps its text: a path, and what completes "because it ..".
+        let unchanged_on_disk: Guarded<Vec<(Vec<u8>, Vec<u8>)>> = Guarded::new(Vec::new());
         let unwritten_bytes = AtomicUsize::new(0);
         // Leaves the warnings in `scratch`. `None` if it's to be called again with `may_write`.
         let format_target =
@@ -1880,7 +1885,46 @@ impl Run<'_> {
                 }
                 if !is_read_only {
                     if is_partly_staged(target) {
-                        return Some(Done::PartlyStaged);
+                        if !may_write {
+                            scratch.warnings.clear();
+                            return None;
+                        }
+                        // `formatted` goes into the index. The file on disk has other text, which is formatted on
+                        // its own and before anything is written, because its classes can be unknown too.
+                        let warnings = std::mem::take(&mut scratch.warnings);
+                        let on_disk = git::read_unstaged(&target.path).map(|text| {
+                            let text = text.map_err(|error| {
+                                [b"could not be read: ", &fs::describe(&error)[..]].concat()
+                            })?;
+                            let atoms: (&dyn Intern, &Session) = (&atoms, &memory);
+                            match format(&target.path, &text, &options, atoms, scratch, false) {
+                                Ok((formatted, _)) => Ok((formatted != text).then_some(formatted)),
+                                Err(Failure::Syntax(_) | Failure::Unread(_)) => {
+                                    Err(b"has a syntax error".to_vec())
+                                }
+                                Err(Failure::Bug | Failure::Changed(_)) => {
+                                    Err(b"could not be printed. This is a bug in Bun".to_vec())
+                                }
+                            }
+                        });
+                        scratch.warnings = warnings;
+                        if (options.options.tailwind.as_deref()).is_some_and(Tailwind::has_missed) {
+                            scratch.warnings.clear();
+                            return Some(Done::Deferred);
+                        }
+                        let done = write(target, &formatted, began, Duration::ZERO);
+                        let written = match (&done, on_disk) {
+                            (Done::Different(_), Some(Ok(Some(formatted)))) => {
+                                fs::write_atomically(&written_files, cwd, &target.path, &formatted)
+                                    .map_err(|why| [b"could not be written: ", &why[..]].concat())
+                            }
+                            (Done::Different(_), Some(Err(why))) => Err(why),
+                            _ => Ok(()),
+                        };
+                        if let Err(why) = written {
+                            unchanged_on_disk.lock().push((target.path.clone(), why));
+                        }
+                        return Some(done);
                     }
                     if may_write {
                         return Some(write(target, &formatted, began, Duration::ZERO));
@@ -2210,12 +2254,15 @@ impl Run<'_> {
                 let display_name = paths::relative(cwd, &target.path);
                 let config = configs.config_file_path(&target.scope);
                 let file = (&target.path[..], &display_name[..]);
-                let writes = !is_read_only && !is_partly_staged(target);
-                let formatted = bridge.format_file(file, config, writes, only.as_ref());
+                let formatted = bridge.format_file(file, config, !is_read_only, only.as_ref());
                 results.lock()[index] = Some(match formatted {
-                    Ok(true) if !is_read_only && !writes => Done::PartlyStaged,
-                    Ok(true) => Done::Different(began.elapsed()),
-                    Ok(false) => Done::Unchanged,
+                    Ok((true, unchanged)) => {
+                        if let Some(why) = unchanged {
+                            unchanged_on_disk.lock().push((target.path.clone(), why));
+                        }
+                        Done::Different(began.elapsed())
+                    }
+                    Ok((false, _)) => Done::Unchanged,
                     Err(error) => Done::Failed(error),
                 });
             });
@@ -2226,7 +2273,7 @@ impl Run<'_> {
 
         let (mut different, mut failed) = (0usize, 0usize);
         let mut unchanged = meanwhile.unchanged.load(Ordering::Relaxed);
-        let (mut written_paths, mut partly_staged) = (Vec::new(), Vec::new());
+        let mut written_paths = Vec::new();
         let mut warnings = std::mem::take(warnings.get_mut());
         sort_slice_by(&mut warnings[..], |a, b| a.0.cmp(&b.0));
         let mut warnings = warnings.into_iter().peekable();
@@ -2301,10 +2348,6 @@ impl Run<'_> {
                     let text = unknown_class_order_error(&display_name);
                     self.error(&[&text[..], b" It was not formatted."].concat());
                 }
-                Some(Done::PartlyStaged) => {
-                    failed += 1;
-                    partly_staged.push(target.path.clone());
-                }
                 Some(Done::Different(took)) => {
                     different += 1;
                     if !is_read_only && only.is_some() {
@@ -2332,10 +2375,12 @@ impl Run<'_> {
             }
         }
         if let Some(only) = &only {
-            if !partly_staged.is_empty() {
-                self.error(&only.partly_staged_error(&mut partly_staged, "formatted"));
+            let mut unchanged_on_disk = std::mem::take(&mut *unchanged_on_disk.lock());
+            sort_slice_by(&mut unchanged_on_disk[..], |a, b| a.0.cmp(&b.0));
+            for (path, why) in unchanged_on_disk {
+                self.warn(&only.unchanged_on_disk_warning(&path, "formatted", &why));
             }
-            if let Err(Fatal(error)) = only.stage(&written_paths) {
+            if let Err(Fatal(error)) = only.finish(&written_paths) {
                 self.error(&error);
             }
         }

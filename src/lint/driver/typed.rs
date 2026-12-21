@@ -1026,7 +1026,7 @@ pub(crate) fn lint(
                 result.fixes = fixes.unwrap_or(0);
                 done[index] = Some(result);
             };
-            let has_fixes = context.fixes_file(file.path)
+            let has_fixes = context.fixes()
                 && !state.is_done
                 && result.messages.iter().any(|it| it.fix.is_some());
             let (true, Some(text)) = (has_fixes, &text) else {

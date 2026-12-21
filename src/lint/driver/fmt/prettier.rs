@@ -85,15 +85,16 @@ impl<'e> Prettier<'e> {
         self.host.for_each(count, is_heavy, work);
     }
 
-    /// Formats the file at `path`. With `writes`, the file is written if it changes. Returns whether it changed. `Err`
-    /// is the message to print.
+    /// Formats the file at `path`. With `writes`, the file is written if it changes. Returns whether it changed. For a
+    /// partly staged file, also returns why the file on disk keeps its text: what completes "because it ..". `Err` is
+    /// the message to print.
     pub(crate) fn format_file(
         &self,
         (path, display_name): (&[u8], &[u8]),
         config: Option<&[u8]>,
         writes: bool,
         only: Option<&git::Files>,
-    ) -> Result<bool, Vec<u8>> {
+    ) -> Result<(bool, Option<Vec<u8>>), Vec<u8>> {
         let fail =
             |what: &[u8], why: &[u8]| [what, b" file \"", display_name, b"\":\n", why].concat();
         let text = git::read(only, path)
@@ -101,13 +102,34 @@ impl<'e> Prettier<'e> {
         let formatted = (self.format(Some(path), config, &text))
             .map_err(|why| [display_name, b": ", &describe(why)].concat())?;
         if formatted == text {
-            return Ok(false);
+            return Ok((false, None));
         }
-        if writes {
-            fs::write_atomically(&self.written_files, &self.cwd, path, &formatted)
-                .map_err(|why| fail(b"Unable to write", &why))?;
+        if !writes {
+            return Ok((true, None));
         }
-        Ok(true)
+        let saved = git::save(only, &self.written_files, &self.cwd, path, &formatted)
+            .map_err(|why| fail(b"Unable to write", &why))?;
+        let unchanged = match saved {
+            git::Saved::OnDisk => None,
+            git::Saved::InIndex => self.format_unstaged(path, config).err(),
+        };
+        Ok((true, unchanged))
+    }
+
+    /// Formats the text on disk of the file at `path`, whose staged text went into the index.
+    fn format_unstaged(&self, path: &[u8], config: Option<&[u8]>) -> Result<(), Vec<u8>> {
+        let Some(text) = git::read_unstaged(path) else {
+            return Ok(());
+        };
+        let text =
+            text.map_err(|error| [b"could not be read: ", &fs::describe(&error)[..]].concat())?;
+        let formatted = (self.format(Some(path), config, &text))
+            .map_err(|why| [b"could not be formatted: ", &describe(why)[..]].concat())?;
+        if formatted == text {
+            return Ok(());
+        }
+        fs::write_atomically(&self.written_files, &self.cwd, path, &formatted)
+            .map_err(|why| [b"could not be written: ", &why[..]].concat())
     }
 
     /// Returns Prettier's output for `text`, the contents of the file at `path`. `path` is `None` if it has no file

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, nodeExe, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
 import { readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, parse } from "node:path";
@@ -206,6 +206,33 @@ describe.concurrent("names", () => {
     });
     await build(dir, "a.js", "--sourcemap", "--minify", "--outdir=out", "--keep-names");
     expect(await (await load(dir, "out/a.js")).origins("static")).toEqual([expect.stringMatching(/:\d+:\d+$/)]);
+  });
+
+  test("the declaration of a first private field has its name", async () => {
+    using dir = tempDir("sourcemap", { "a.js": `export class Long {\n#count = 0; }` });
+    await build(dir, "a.js", "--sourcemap", "--minify", "--outdir=out");
+    expect(await (await load(dir, "out/a.js")).origins("#")).toEqual(["../a.js:2:0 #count"]);
+  });
+
+  test.skipIf(!nodeExe()).each([
+    [
+      "#onClick",
+      `class View { constructor() { this.run = this.#onClick } async #onClick() { trace() } } new View().run();`,
+    ],
+    [
+      "save",
+      `export const save = () => { trace() }; const all = { save }; globalThis.run = save => all[save](); run("save");`,
+    ],
+  ])("Node.js names the frame of %s as it does for the source", async (name, code) => {
+    using dir = tempDir("sourcemap", {
+      "package.json": `{ "type": "module" }`,
+      "a.js": `globalThis.trace = () => console.log(new Error().stack.split("\\n")[2].match(/([#\\w]+) [([]/)[1]);\n${code}`,
+    });
+    await build(dir, "a.js", "--sourcemap", "--minify", "--target=bun", "--outdir=out");
+    for (const file of ["a.js", "out/a.js"]) {
+      await using proc = Bun.spawn({ cmd: [nodeExe()!, "--enable-source-maps", file], cwd: String(dir), env: bunEnv });
+      expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual([`${name}\n`, 0]);
+    }
   });
 
   test("without minification, only a name that collides is there", async () => {

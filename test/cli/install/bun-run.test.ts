@@ -7,12 +7,15 @@ import {
   canHideFdPaths,
   dirWithoutFdPaths,
   forEachLine,
+  isLinux,
+  isMusl,
   isWindows,
   substDrive,
   tempDir,
   tempDirWithFiles,
 } from "harness";
 import { basename, dirname, join } from "path";
+import { cc, envWithoutExePath } from "../no-exe-path";
 
 const bunEnv: typeof bunEnv_ = {
   ...bunEnv_,
@@ -1786,27 +1789,32 @@ describe.concurrent("bun run", () => {
   // absolute path, `bun x.js`), `-e`, `-p` and a `.sh` file never got it.
   describe("--bun gives child processes bun as node", () => {
     const nodeVersion = `Bun.spawnSync({ cmd: ["node", "-p", "process.versions.bun"] }).stdout.toString().trim()`;
-    const probeExpression = `(() => { try { return ${nodeVersion}; } catch { return "no node"; } })()`;
     const files = {
-      "probe.js": `console.log(${probeExpression});`,
+      "probe.js": `console.log(${nodeVersion});`,
       "probe.sh": `node -p "process.versions.bun"`,
-      "path.js": `console.log(JSON.stringify({ PATH: process.env.PATH, NODE: process.env.NODE ?? null }));`,
-      // No `node` in here.
-      "bin/.keep": "",
+      "env.js": `console.log(JSON.stringify({
+        PATH: process.env.PATH,
+        NODE: process.env.NODE ?? null,
+        npm_node_execpath: process.env.npm_node_execpath ?? null,
+      }));`,
+      // The `node` that is installed. `--bun` has to win over it.
+      ...(isWindows
+        ? { "bin/node.cmd": "@echo installed node\r\n" }
+        : { "bin/node": "#!/bin/sh\necho installed node\n" }),
+    };
+    const setUp = (extraFiles: Record<string, string> = {}) => {
+      const dir = tempDir("bun-run-node-shim", { ...files, ...extraFiles });
+      if (!isWindows) chmodSync(join(String(dir), "bin", "node"), 0o755);
+      return dir;
     };
     // Windows env keys are case-insensitive, and an outer `bun run` exports NODE.
-    const envWithoutNode = (dir: string) => ({
-      ...Object.fromEntries(
-        Object.entries(bunEnv).filter(([k]) => !["PATH", "NODE", "NPM_NODE_EXECPATH"].includes(k.toUpperCase())),
-      ),
-      PATH: join(dir, "bin"),
-    });
-    const run = async (dir: string, args: string[], stdin?: string) => {
+    const envWithout = (...names: string[]) =>
+      Object.fromEntries(Object.entries(bunEnv).filter(([k]) => !names.includes(k.toUpperCase())));
+    const run = async (dir: string, args: string[], env: Record<string, string> = {}) => {
       await using proc = Bun.spawn({
         cmd: [bunExe(), ...args],
         cwd: dir,
-        env: envWithoutNode(dir),
-        stdin: stdin === undefined ? "ignore" : Buffer.from(stdin),
+        env: { ...envWithout("PATH", "NODE", "NPM_NODE_EXECPATH"), PATH: join(dir, "bin"), ...env },
         stdout: "pipe",
         stderr: "pipe",
       });
@@ -1824,38 +1832,31 @@ describe.concurrent("bun run", () => {
       ["bun --bun ./probe.js", () => ["--bun", "./probe.js"]],
       ["bun --bun <absolute>/probe.js", dir => ["--bun", join(dir, "probe.js")]],
       ["bun --bun -e", () => ["--bun", "-e", files["probe.js"]]],
-      ["bun --bun -p", () => ["--bun", "-p", probeExpression]],
+      ["bun --bun -p", () => ["--bun", "-p", nodeVersion]],
       ["bun run --bun ./probe.sh", () => ["run", "--bun", "./probe.sh"]],
       ["bun --bun ./probe.sh", () => ["--bun", "./probe.sh"]],
     ];
     for (const [name, args] of entryPoints) {
       it(name, async () => {
-        using dir = tempDir("bun-run-node-shim-entry", files);
+        using dir = setUp();
         expect(await run(String(dir), args(String(dir)))).toEqual(ranBun);
       });
     }
 
     for (const args of [["probe.js"], ["./probe.js"], ["run", "./probe.js"], ["-e", files["probe.js"]]]) {
       it(`[run] bun = true in bunfig.toml: bun ${args[0] === "-e" ? "-e" : args.join(" ")}`, async () => {
-        using dir = tempDir("bun-run-node-shim-bunfig", { ...files, "bunfig.toml": "[run]\nbun = true\n" });
+        using dir = setUp({ "bunfig.toml": "[run]\nbun = true\n" });
         expect(await run(String(dir), args)).toEqual(ranBun);
       });
     }
 
-    it("bun repl --bun", async () => {
-      using dir = tempDir("bun-run-node-shim-repl", files);
-      const { stdout, exitCode } = await run(
-        String(dir),
-        ["repl", "--bun"],
-        `console.log("node is " + ${probeExpression})\n`,
-      );
-      expect(stdout).toContain("node is " + process.versions.bun);
-      expect(exitCode).toBe(0);
+    it.skipIf(isWindows)("without the flag, a file that is opened directly runs the installed node", async () => {
+      using dir = setUp();
+      expect(await run(String(dir), ["./probe.js"])).toEqual({ ...ranBun, stdout: "installed node" });
     });
 
     it.skipIf(isWindows)("a child with a `#!/usr/bin/env node` line", async () => {
-      using dir = tempDir("bun-run-node-shim-shebang", {
-        ...files,
+      using dir = setUp({
         "child.js": `#!/usr/bin/env node\nconsole.log(process.versions.bun);\n`,
         "parent.js": `
           const child = Bun.spawnSync({ cmd: [import.meta.dir + "/child.js"], stderr: "inherit" });
@@ -1867,31 +1868,109 @@ describe.concurrent("bun run", () => {
       expect(await run(String(dir), ["run", "--bun", "./parent.js"])).toEqual(ranBun);
     });
 
-    it("puts the shim on PATH once, and node_modules/.bin only for bun run <name>", async () => {
-      using dir = tempDir("bun-run-node-shim-once", files);
-      const pathOf = async (...args: string[]) => {
-        const { stdout, stderr, exitCode } = await run(String(dir), args);
+    it("puts the shim first on PATH, once, and NODE names the node in it", async () => {
+      using dir = setUp();
+      const installedNode = join(String(dir), "bin", isWindows ? "node.cmd" : "node");
+      const envOf = async (...args: string[]) => {
+        // As under `npm run`, which exports the node that it runs on.
+        const { stdout, stderr, exitCode } = await run(String(dir), args, {
+          NODE: installedNode,
+          npm_node_execpath: installedNode,
+        });
         expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
-        const { PATH, NODE } = JSON.parse(stdout) as { PATH: string; NODE: string | null };
-        const entries = PATH.split(isWindows ? ";" : ":");
+        const { PATH, NODE, npm_node_execpath } = JSON.parse(stdout);
+        const shims = PATH.split(isWindows ? ";" : ":").map((entry: string) => /bun-node/.test(entry));
         return {
-          shims: entries.filter(entry => /bun-node/.test(entry)).length,
-          hasBinOfNodeModules: entries.some(entry => /node_modules[\\/]\.bin$/.test(entry)),
-          hasNode: NODE !== null,
+          shims: shims.filter(Boolean).length,
+          shimIsFirst: shims[0],
+          NODE:
+            NODE === installedNode
+              ? "installed"
+              : /[\\/]bun-node[^\\/]*[\\/]node(\.exe)?$/.test(NODE) && statSync(NODE).isFile()
+                ? "shim"
+                : NODE,
+          sameExecpath: NODE === npm_node_execpath,
         };
       };
+      const shim = { shims: 1, shimIsFirst: true, NODE: "shim", sameExecpath: true };
       expect({
-        "run --bun path.js": await pathOf("run", "--bun", "path.js"),
-        "run --bun ./path.js": await pathOf("run", "--bun", "./path.js"),
-        "--bun path.js": await pathOf("--bun", "path.js"),
-        "path.js": await pathOf("path.js"),
+        "run --bun env.js": await envOf("run", "--bun", "env.js"),
+        "run --bun ./env.js": await envOf("run", "--bun", "./env.js"),
+        "--bun env.js": await envOf("--bun", "env.js"),
+        "env.js": await envOf("env.js"),
       }).toEqual({
-        "run --bun path.js": { shims: 1, hasBinOfNodeModules: true, hasNode: true },
-        "run --bun ./path.js": { shims: 1, hasBinOfNodeModules: false, hasNode: true },
-        "--bun path.js": { shims: 1, hasBinOfNodeModules: false, hasNode: true },
+        "run --bun env.js": shim,
+        "run --bun ./env.js": shim,
+        "--bun env.js": shim,
         // Without the flag a file that is opened directly starts with the environment as it is.
-        "path.js": { shims: 0, hasBinOfNodeModules: false, hasNode: false },
+        "env.js": { shims: 0, shimIsFirst: false, NODE: "installed", sameExecpath: true },
       });
+    });
+
+    // `bun run <name>` reads PATH after the `--env-file` files. So does a file that is opened directly.
+    it.skipIf(isWindows)("puts the shim before a PATH from --env-file", async () => {
+      using dir = setUp({ "path.env": "" });
+      const bin = join(String(dir), "bin");
+      await Bun.write(join(String(dir), "path.env"), `PATH=${bin}\n`);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "--bun", "--env-file=path.env", "./env.js"],
+        cwd: String(dir),
+        env: envWithout("PATH", "NODE", "NPM_NODE_EXECPATH"),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toBe("");
+      expect(JSON.parse(stdout).PATH.split(":")).toEqual([expect.stringMatching(/\/bun-node[^/]*$/), bin]);
+      expect(exitCode).toBe(0);
+    });
+  });
+
+  // The node alias links to this bun. Without /proc the kernel gives no path for it, and `argv[0]` is no path when the
+  // shell found bun in PATH.
+  describe.skipIf(!isLinux || isMusl || !cc)("when bun cannot read the path of its executable", () => {
+    async function runBun(args: string[]) {
+      using dir = tempDir("bun-run-node-alias-no-exe-path", {
+        "package.json": JSON.stringify({
+          name: "alias-no-exe-path",
+          scripts: { go: "echo PATH=$PATH NODE=$NODE npm_node_execpath=$npm_node_execpath" },
+        }),
+        "file.js": `console.log("ran");`,
+      });
+      const pathBinDir = join(String(dir), "path-bin");
+      await $`mkdir -p ${pathBinDir} && ln -sf ${bunExe()} ${pathBinDir}/bun`.quiet();
+
+      // No `node` is in this PATH, so the script needs the alias with and without `--bun`.
+      await using proc = Bun.spawn({
+        cmd: ["bun", ...args],
+        cwd: String(dir),
+        env: { ...(await envWithoutExePath(String(dir))), PATH: pathBinDir },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    }
+    const noAlias = /^error: failed to create node alias in \S+: the path of the bun executable is not known$/m;
+
+    it("--bun fails before the script runs", async () => {
+      const { stdout, stderr, exitCode } = await runBun(["--bun", "run", "--shell=bun", "go"]);
+      expect(stderr).toMatch(noAlias);
+      expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
+    });
+
+    it("--bun fails before a file that is opened directly runs", async () => {
+      const { stdout, stderr, exitCode } = await runBun(["--bun", "./file.js"]);
+      expect(stderr).toMatch(noAlias);
+      expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
+    });
+
+    it("without --bun the script runs, and nothing in its environment names the alias", async () => {
+      const { stdout, stderr, exitCode } = await runBun(["run", "--shell=bun", "go"]);
+      expect(stderr).toMatch(/^warn: failed to create node alias in \S+, scripts that run node will not find it$/m);
+      expect(stdout).toStartWith("PATH=");
+      expect(stdout).not.toContain("bun-node");
+      expect(exitCode).toBe(0);
     });
   });
 });

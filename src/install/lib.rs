@@ -539,7 +539,7 @@ impl RunCommand {
     /// `node` + `bun` inside a temp dir and prepends that dir to `path`.
     ///
     /// `#[cold]`: only reached on the `bun run <script>` / lifecycle-script
-    /// slow path, never on plain `bun foo.js` startup. Forcing it into
+    /// slow path and with `--bun`, never on plain `bun foo.js` startup. Forcing it into
     /// `.text.unlikely.*` keeps it out of the hot fault-around windows that
     /// the startup/dot benches page in (belt-and-suspenders alongside
     /// `startup.order` regen — survives mangling-hash drift).

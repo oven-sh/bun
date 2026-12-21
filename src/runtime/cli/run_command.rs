@@ -1989,18 +1989,44 @@ impl RunCommand {
         let mut new_path: Vec<u8> = Vec::with_capacity(new_path_len);
 
         if let Some(bun_node_exe) = bun_node_exe {
-            match Self::create_fake_temporary_node_executable(
+            let has_alias_target = match Self::create_fake_temporary_node_executable(
                 &mut new_path,
                 &mut optional_bun_self_path,
             ) {
-                Ok(()) => {}
+                Ok(()) => true,
                 Err(crate::Error::Alloc(bun_alloc::AllocError)) => bun_core::out_of_memory(),
-                Err(other) => return Err(other),
-            }
+                Err(_) => {
+                    let alias_dir = bstr::BStr::new(if cfg!(windows) {
+                        paths::dirname(bun_node_exe).unwrap_or(bun_node_exe)
+                    } else {
+                        bun_node_exe
+                    });
+                    // `--bun` asks for bun as `node`, so nothing may run with another `node`.
+                    if force_using_bun {
+                        bun_core::err_generic!(
+                            "failed to create <b>node<r> alias in {}: the path of the bun executable is not known",
+                            alias_dir,
+                        );
+                        Global::exit(1);
+                    }
+                    bun_core::run_once! {{
+                        bun_core::warn!(
+                            "failed to create <b>node<r> alias in {}, scripts that run <b>node<r> will not find it",
+                            alias_dir,
+                        );
+                    }}
+                    false
+                }
+            };
 
             if force_using_bun {
+                // `NODE` names the executable. On POSIX `bun_node_exe` is the directory it is in.
+                #[cfg(not(windows))]
+                let node = Path::from_parts(&[bun_node_exe, b"node"]);
+                #[cfg(not(windows))]
+                let bun_node_exe = node.as_bytes();
                 let _ = env_loader.load_node_js_config(fs, bun_node_exe);
-            } else {
+            } else if has_alias_target {
                 env_loader.map.put(b"NODE", bun_node_exe);
                 env_loader.map.put(b"npm_node_execpath", bun_node_exe);
                 env_loader.map.put(b"npm_execpath", optional_bun_self_path);

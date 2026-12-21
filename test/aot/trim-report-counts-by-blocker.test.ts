@@ -98,7 +98,7 @@ describe.concurrent("one reason to keep more", () => {
       languageAnd(105),
       "dynamic-import runtime-code",
     ],
-    ["Bun.plugin", "main.mjs", `Bun.plugin({ name: "made up", setup() {} });`, allBut(58), everyBlocker],
+    ["Bun.plugin", "main.mjs", `Bun.plugin({ name: "made up", setup() {} });`, allBut(59), everyBlocker],
     ["process.dlopen", "main.mjs", `process.dlopen({ exports: {} }, ${fromOutside});`, languageAnd(101), "native-code"],
   ]);
 });

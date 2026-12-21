@@ -68,6 +68,10 @@ impl File {
         self.0.is_on_disk
     }
 
+    pub(super) fn stat(&self) -> Option<sys::Stat> {
+        sys::fstat(self.0.fd.fd).ok()
+    }
+
     pub(super) fn set_offset(&self, offset: u64) {
         self.0.offset.set(Some(offset));
     }

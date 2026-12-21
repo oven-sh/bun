@@ -36,11 +36,11 @@ pub struct FileReader {
     pub(crate) pending_value: Strong,
     /// Read-only after construction (set via struct literal in `from_blob_*`).
     pub(crate) start_offset: Option<usize>,
-    /// Length of the slice window at `start_offset`; the reader is limited to it when it is started and ends the stream there. Read-only after init.
-    pub(crate) max_size: Option<usize>,
+    /// `blob::part_of_stream`: how much is read from `start_offset`; the reader is limited to it when it is started and ends the stream there.
+    pub(crate) max_size: Cell<Option<usize>>,
     /// `blob::part_of_pipe`: takes the place of `max_size` when the file is found to be a pipe. Read-only after init.
     pub(crate) max_size_of_pipe: Option<usize>,
-    /// `Blob::is_file_slice` of the blob that this reads.
+    /// `blob::is_slice_of_its_own` of the blob that this reads.
     pub(crate) is_file_slice: bool,
     /// Bytes in front of `start_offset` that a native sink still has to skip: a pipe cannot seek.
     pub(crate) bytes_to_skip: Cell<usize>,
@@ -69,7 +69,7 @@ impl Default for FileReader {
             pending: streams::Pending::default(),
             pending_value: Strong::empty(),
             start_offset: None,
-            max_size: None,
+            max_size: Cell::new(None),
             max_size_of_pipe: None,
             is_file_slice: false,
             bytes_to_skip: Cell::new(0),
@@ -237,6 +237,11 @@ impl Lazy {
     }
 }
 
+pub(crate) fn is_stdin(file: &blob::store::File) -> bool {
+    matches!(&file.pathlike, PathOrFileDescriptor::Fd(fd)
+        if fd.stdio_tag() == Some(bun_core::Stdio::StdIn))
+}
+
 /// Where the program that had this stdin before has stopped. `None` if it's no file on disk.
 fn position_on_disk(stdin: Fd) -> Option<usize> {
     let stat = sys::fstat(stdin).ok()?;
@@ -313,8 +318,7 @@ impl FileReader {
                 }
                 blob::store::Data::File(file) => {
                     let open_result = Lazy::open_file_blob(file);
-                    let is_stdin = matches!(&file.pathlike, PathOrFileDescriptor::Fd(fd)
-                        if fd.stdio_tag() == Some(bun_core::Stdio::StdIn));
+                    let is_stdin = is_stdin(file);
                     // drop the RefPtr<Store>; `lazy` was already cleared above
                     drop(store);
                     match open_result {
@@ -369,7 +373,7 @@ impl FileReader {
             }
             let limit = match pollable {
                 true => self.max_size_of_pipe,
-                false => self.max_size,
+                false => self.max_size.get(),
             };
             self.reader
                 .set_limit(limit.map(|limit| limit.saturating_add(self.bytes_to_skip.get())));
@@ -467,6 +471,14 @@ impl FileReader {
         match self.on_start() {
             streams::Start::Ready | streams::Start::Empty | streams::Start::ChunkSize(_) => None,
             other => Some(other),
+        }
+    }
+
+    /// Of the file that is read, or will be opened. `None` once it has been closed.
+    pub(crate) fn stat_file(&self) -> Option<sys::Stat> {
+        match self.lazy.get() {
+            Lazy::Blob(store) => blob::stat_file(store.data.as_file()).ok(),
+            Lazy::None => self.reader.stat(),
         }
     }
 

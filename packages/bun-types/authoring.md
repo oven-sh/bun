@@ -95,6 +95,23 @@ declare module "bun" {
 
 The internal namespace is mostly used for declaring things that shouldn't be globally accessible on the `bun` namespace, but are still used in public apis. You can see a pretty good example of that in the [`./fetch.d.ts`](./fetch.d.ts) file.
 
+### Loader Modules
+
+`extensions.d.ts` and `ts7.1/import-attributes.d.ts` declare what an import of a file gives, such as `declare module "*.txt"`. Write the module as the namespace object that `import * as ns` gives at run time. Run it and look at `Object.keys(ns)`.
+
+If the namespace has only `default`, use `export default`. The text, file, Markdown, and bytes loaders do this:
+
+```typescript
+declare module "*.txt" {
+  var text: string;
+  export default text;
+}
+```
+
+`export = text` is wrong there. It makes TypeScript type `import * as ns` as the string itself.
+
+The TOML, YAML, JSONC, JSON5, XML, and `bun.lock` loaders also export the keys of the value by name. They use `export =`, so `ns.key` has a type and `ns.default` does not. The HTML and SQLite modules use `export =` too.
+
 ## Testing Types
 
 We test our type definitions using a special test file at `fixture/index.ts`. This file contains TypeScript code that exercises our type definitions, but is never actually executed - it's only used to verify that the types work correctly.

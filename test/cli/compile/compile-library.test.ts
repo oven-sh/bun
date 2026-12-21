@@ -1762,6 +1762,48 @@ export { default as json } from "./a.json" with { type: "json" };`,
     expect(built.exitCode).toBe(0);
   });
 
+  test("the type of an import() of a file that a pattern of an installed package declares is written beside the bundle", async () => {
+    const types = "node_modules/@types/loaders";
+    using dir = tempDir("library-import-call-of-installed-pattern", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { module: "preserve", types: ["loaders"] } }),
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      [`${types}/package.json`]: JSON.stringify({ name: "@types/loaders", version: "1.0.0", types: "index.d.ts" }),
+      [`${types}/index.d.ts`]: `declare module "*.txt" {\n  const text: string;\n  export default text;\n}
+declare module "*" with { type: "file" } {\n  const path: string;\n  export default path;\n}\n`,
+      "a.txt": "a",
+      "index.ts": `export const text = () => import("./a.txt");
+export const path = () => import("./a.txt", { with: { type: "file" } });\n`,
+    });
+    const built = await bun(String(dir), "build", "--library");
+    expect(text(join(String(dir), "dist/index.d.ts"))).toBe(
+      `export declare const text: () => Promise<typeof import("./_.txt.js")>;
+export declare const path: () => Promise<typeof import("./_.js")>;\n`,
+    );
+    expect(text(join(String(dir), "dist/_.txt.d.ts"))).toBe(`declare const text: string;\nexport default text;\n`);
+    expect(text(join(String(dir), "dist/_.d.ts"))).toBe(`declare const path: string;\nexport default path;\n`);
+    expect(built.exitCode).toBe(0);
+  });
+
+  test("the type of an import() of a module that stays outside keeps the name of its installed pattern", async () => {
+    const host = "node_modules/host";
+    using dir = tempDir("library-import-call-of-external-pattern", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { module: "preserve", types: ["host/client"] } }),
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", peerDependencies: { host: "*" } }),
+      [`${host}/package.json`]: JSON.stringify({ name: "host", version: "1.0.0" }),
+      [`${host}/client.d.ts`]: `declare module "v:*" {\n  class Router {\n    private secret: number;\n  }\n}\n`,
+      "index.ts": `export const load = () => import("v:routes");\n`,
+    });
+    const built = await bun(String(dir), "build", "--library", "--external", "v:routes");
+    expect(text(join(String(dir), "dist/index.d.ts"))).toBe(
+      `export declare const load: () => Promise<{
+    Router: typeof import("v:*").Router;
+    default: typeof import("v:*");
+}>;\n`,
+    );
+    expect(readdirSync(join(String(dir), "dist")).filter(it => it.endsWith(".d.ts"))).toEqual(["index.d.ts"]);
+    expect(built.exitCode).toBe(0);
+  });
+
   test("a pattern of a linked package names what it imports by the name of the package", async () => {
     const real = "node_modules/.bun/images@1.0.0/node_modules/images";
     using dir = tempDir("library-pattern-of-linked-package", {

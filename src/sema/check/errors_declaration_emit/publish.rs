@@ -261,7 +261,15 @@ impl<'p, 's> Checker<'p, 's> {
             let mut declaring = self.ambient_blocks(module).map(|it| it.0);
             // `node:fs`, and `virtual:routes` of a framework, which the application has too.
             let stays = match strings::contains_char(name, b'*') {
-                true => is_external || !is_bundled && declaring.all(|it| self.is_installed(it)),
+                true => {
+                    // `typeof import("*.txt")` is the printed type of what the pattern matched.
+                    let stands_for_bundled =
+                        name == specifier && self.imports_bundled(file, module, &attributes);
+                    is_external
+                        || !is_bundled
+                            && !stands_for_bundled
+                            && declaring.all(|it| self.is_installed(it))
+                }
                 false => declaring.any(|it| self.is_installed(it)),
             };
             Some(match kind {
@@ -353,6 +361,24 @@ impl<'p, 's> Checker<'p, 's> {
             }
             _ => DeclaredImport::Package(None),
         }
+    }
+
+    /// True if `file` names a file of its own package that the pattern ambient module `pattern` types where it is
+    /// imported with `attributes`, those of the printed `typeof import("*", { with: { .. } })`.
+    fn imports_bundled(&self, file: FileId, pattern: Sym, attributes: &[ImportAttribute]) -> bool {
+        let (files, pattern) = (self.files(), self.files().canonical(pattern));
+        self.hir(file).specifier_uses.iter().any(|it| {
+            let specifier = self.atoms().bytes(it.spec);
+            if !is_relative(specifier) && !specifier.starts_with(b"#") {
+                return false;
+            }
+            let mode = match it.kind {
+                SpecifierKind::Require => files.mode_of_require(file),
+                _ => files.mode_of_import(file, it.mode),
+            };
+            let module = files.module_of_specifier_with(file, it.spec, mode, attributes);
+            module.map(|it| files.canonical(it)) == Some(pattern)
+        })
     }
 
     pub fn why_untyped(&self, file: FileId, specifier: &[u8]) -> Untyped {

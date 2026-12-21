@@ -122,6 +122,9 @@ impl<'s> Files<'s> {
 
     /// `getTypeOfModuleImportAttributes`
     pub fn attributes_of_module(&self, module: Sym) -> &'s [ModuleAttribute<'s>] {
+        // The symbol of an `import * as ns` has the declarations of the module that it clones, and isn't the symbol of a
+        // pattern.
+        let module = self.target_of_module_clone(module).unwrap_or(module);
         let Some((file, attributes)) = self.attributes_type_literal_of_module(module) else {
             return &[];
         };

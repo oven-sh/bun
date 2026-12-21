@@ -1,6 +1,6 @@
 declare module "*.txt" {
   var text: string;
-  export = text;
+  export default text;
 }
 
 declare module "*.toml" {

@@ -415,6 +415,8 @@ These differences are rare, and most of them come without a warning.
 | `require("./notes.txt")`                            | An object with the text as `default`    | The text                             |
 | `import()` in an ES module that `require()` loads   | Runs during the `require()`             | Runs after it returns, as in Node.js |
 
+`@types/bun` types `import notes = require("./notes.txt")` as the object that `bun run` gives. So does `require("./notes.txt")` in a JavaScript file that is type checked. `bun build --check` reports `notes.length` as an error, though the bundle gives the text. A default import, `import notes from "./notes.txt"`, is the text in both, and in a bundle.
+
 ## Not supported
 
 | Feature                                                         | Instead                                                                                    |

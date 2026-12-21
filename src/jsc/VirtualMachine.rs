@@ -2443,8 +2443,10 @@ pub struct WorkerExecArgvFlags {
     pub allow_addons: bool,
     /// `!--no-ffi-cc`
     pub allow_ffi_cc: bool,
-    /// A process-wide flag, which cannot be passed to a Worker
-    /// (`ERR_WORKER_INVALID_EXEC_ARGV`): `--disallow-code-generation-from-strings`.
+    /// The files of `--require` and `-r`, then those of `--import`.
+    pub preloads: Vec<Box<[u8]>>,
+    /// What is wrong (`ERR_WORKER_INVALID_EXEC_ARGV`): a process-wide flag, which cannot be passed to a Worker
+    /// (`--disallow-code-generation-from-strings`), or a flag without its file.
     pub invalid: Option<bun_core::ZBox>,
 }
 

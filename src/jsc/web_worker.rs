@@ -384,6 +384,8 @@ impl WebWorker {
                 transform_options.allow_addons = Some(parent_allows_addons && flags.allow_addons);
                 let parent_allows_ffi_cc = transform_options.allow_ffi_cc.unwrap_or(true);
                 transform_options.allow_ffi_cc = Some(parent_allows_ffi_cc && flags.allow_ffi_cc);
+                // The Worker resolves them, as the main thread does those of its command line.
+                preloads.extend(flags.preloads);
             }
         }
         // The worker's `process.env` starts as a copy of the parent's now (as in

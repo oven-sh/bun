@@ -46,6 +46,7 @@ use bun_resolver::node_fallbacks;
 use bun_resolver::{GlobalCache, ResultUnion as ResolveResultUnion};
 
 use crate::api::SSLContextCache::SSLContextCache;
+use crate::cli::startup_options;
 use crate::cli::upgrade_command::FileSystemTmpdirExt as _;
 use crate::generated_bindgen::jsc_hooks::{Bun__onRejectPreload, Bun__onResolvePreload};
 use crate::node::node_fs_stat_watcher::StatWatcherScheduler;
@@ -1285,17 +1286,18 @@ fn parse_worker_exec_argv_flags(
     let mut flags = WorkerExecArgvFlags {
         allow_addons: true,
         allow_ffi_cc: true,
+        preloads: Vec::new(),
         invalid: None,
     };
-    if crate::cli::startup_options::may_refuse_options() {
-        let words = exec_argv.iter().map(|arg| arg.to_owned_slice_z());
-        let words: Vec<_> = words.collect();
+    let words: Vec<_> = exec_argv.iter().map(|arg| arg.to_owned_slice_z()).collect();
+    let may_refuse_options = startup_options::may_refuse_options();
+    if may_refuse_options {
         let words: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
-        crate::cli::startup_options::warn_of_ignored_options(&words);
+        startup_options::warn_of_ignored_options(&words);
     }
-    for arg in exec_argv {
-        let owned = arg.to_owned_slice_z();
-        let bytes = owned.as_bytes();
+    let mut imports = Vec::new();
+    let mut words = words.iter().map(|word| word.as_bytes());
+    while let Some(bytes) = words.next() {
         if bytes.first() != Some(&b'-') {
             break;
         }
@@ -1310,9 +1312,41 @@ fn parse_worker_exec_argv_flags(
             bytes.strip_prefix(b"--disallow-code-generation-from-strings".as_slice()),
             Some([] | [b'=', ..])
         ) {
-            flags.invalid.get_or_insert(owned);
+            flags
+                .invalid
+                .get_or_insert_with(|| bun_core::ZBox::from_bytes(bytes));
+        }
+
+        let (name, value) = match bun_core::strings::index_of_char_usize(bytes, b'=') {
+            Some(at) => (&bytes[..at], Some(&bytes[at + 1..])),
+            None => (bytes, None),
+        };
+        let files = match name {
+            b"-r" | b"--require" => &mut flags.preloads,
+            b"--import" => &mut imports,
+            _ => {
+                if value.is_none() && startup_options::takes_next_word(name) {
+                    words.next();
+                }
+                continue;
+            }
+        };
+        let next_word = || words.next().filter(|word| !word.starts_with(b"-"));
+        match value.or_else(next_word) {
+            Some(file) => {
+                if !may_refuse_options || startup_options::can_preload(name) {
+                    files.push(Box::from(file));
+                }
+            }
+            None => {
+                let message = [name, b" requires an argument"].concat();
+                flags
+                    .invalid
+                    .get_or_insert_with(|| bun_core::ZBox::from_bytes(&message));
+            }
         }
     }
+    flags.preloads.append(&mut imports);
     Some(flags)
 }
 

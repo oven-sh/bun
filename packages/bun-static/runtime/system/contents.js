@@ -132,8 +132,8 @@ class MemoryFeed {
 }
 
 const { parse } = JSON;
-function jsonOf(text) {
-  if (!text) throw new SyntaxError("Unexpected end of JSON input");
+function jsonOf(text, wasEmpty = !text) {
+  if (wasEmpty) throw new SyntaxError("Unexpected end of JSON input");
   return parse(text);
 }
 /** A Uint8Array that has all of its buffer. Bytes that are "own" are given away, and so need no copy. */
@@ -141,17 +141,22 @@ function arrayOf(bytes, isOwn) {
   if (!isOwn || bytes.buffer.byteLength !== bytes.length || !bytes.length) return copyOf(bytes);
   return Object.getPrototypeOf(bytes) === Uint8Array.prototype ? bytes : new Uint8Array(bytes.buffer);
 }
+const hasMark = bytes => bytes.length > 2 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
 /** "how" is the name of the method that reads them. */
 function valueOfBytes(bytes, how, isOwn) {
   if (how === "bytes") return arrayOf(bytes, isOwn);
   if (how === "arrayBuffer") return arrayOf(bytes, isOwn).buffer;
   if (how === "blob") return require("./blobs").blobOf(partOfBytes(bytes));
-  const from = bytes.length > 2 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
-  if (how === "text") return decodeText(bytes, from);
-  return $prelude.parseBytes(bytes, from, bytes.length) ?? jsonOf(decodeText(bytes, from));
+  const from = hasMark(bytes) ? 3 : 0;
+  const value =
+    how === "text"
+      ? decodeText(bytes, from)
+      : ($prelude.parseBytes(bytes, from, bytes.length) ?? jsonOf(decodeText(bytes, from), !bytes.length));
+  return (isOwn && $sys.freeBytes(bytes), value);
 }
 /** Unlike a body, a Blob heeds the mark of UTF-16. */
 function valueOfBlobBytes(bytes, how, isOwn) {
+  if (how === "json" && bytes.length === 3 && hasMark(bytes)) return jsonOf("");
   if (bytes.length < 3 || bytes[0] !== 0xff || bytes[1] !== 0xfe || (how !== "text" && how !== "json"))
     return valueOfBytes(bytes, how, isOwn);
   const text = Buffer.from(bytes).toString("utf16le", 2);

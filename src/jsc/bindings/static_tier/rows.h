@@ -66,7 +66,9 @@ ONLY_COUNTED(sqlite_rows, V f, V id, V flags, V names, V model, V rows) {
     Step step = Databases::takeStep(statement);
     if (step <= Step::End) return step == Step::End ? 1 : boolean(false);
     if (step == Step::RowWithOtherNames) LEN(names) = 0;
-    V row = *throwing || is_stopping() ? 0 : make_row(statement, how, names, model);
+    // No handler will run, and a write that stayed on its row would keep the database locked.
+    if (UNLIKELY(is_stopping())) return Databases::reset(statement), *throwing ? 0 : overflow_counted(0);
+    V row = *throwing ? 0 : make_row(statement, how, names, model);
     if (!row) return 0;
     // For INSERT ... RETURNING, the reset is the commit.
     if (!rows) return how & ONE_ROW && !Databases::reset(statement) ? boolean(false) : row;

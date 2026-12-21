@@ -40,7 +40,6 @@ struct Reply {
     void (*adoptDescriptor)(List*, int) = [](List* to, int fd) { to->emplace_back(static_cast<double>(fd)); };
 };
 extern "C" int Bun__StaticFiles__call(Request&, const Reply&);
-extern "C" void Bun__StaticFiles__prepare(bool isEmbedded);
 
 static bool isDescriptor(const Argument& file) { return file.text.isNull() && !file.bytes.data(); }
 static void prepare(const Argument& file)

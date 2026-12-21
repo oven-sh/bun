@@ -169,12 +169,13 @@ function piecesOfFile(fd, size, at, limit) {
   /** Bun sees the end along with the last piece, so what is appended because of that piece is not read. */
   const isAtEnd = count => count && count < CHUNK && at === size && binding.fstatSync(fd).size === size;
   function pull(callback) {
-    const bytes = Buffer.allocUnsafe(Math.min(Math.max(size - at, 4096), CHUNK, limit));
+    const wanted = Math.min(Math.max(size - at, 4096), CHUNK, limit);
+    const bytes = $sys.roomFor(wanted) ?? Buffer.allocUnsafe(wanted);
     reading = binding.read(fd, bytes, 0, bytes.length, at).then(
       count => (
         (at = at === null ? at : at + count),
         (limit = isAtEnd(count) ? 0 : limit - count),
-        callback(count ? bytes.subarray(0, count) : (close(), null))
+        callback(!count ? (close(), null) : count < wanted ? $sys.copyOfBytes(bytes, 0, count) : bytes)
       ),
       error => (close(), callback(null, error)),
     );

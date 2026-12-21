@@ -80,7 +80,9 @@ class Dirent {
 tagged($standsFor(Dirent, "node:fs.Dirent").prototype, "Dirent");
 function entriesOf(r) {
   const entries = [];
-  for (let n = 0; n < r.length; n += 3) entries.push(new Dirent(r[n], r[n + 1], r[n + 2]));
+  // 0 stands for the path of the one before.
+  for (let n = 0, path; n < r.length; n += 3)
+    entries.push(new Dirent(r[n], r[n + 1], r[n + 2] === 0 ? path : (path = r[n + 2])));
   return entries;
 }
 

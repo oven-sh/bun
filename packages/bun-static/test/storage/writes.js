@@ -151,6 +151,18 @@ show(
   () => fs.fdatasyncSync(999),
   () => console.write("a", Buffer.from("b\n")),
 );
+const [both, room] = [fs.openSync("ranges", "w+"), Buffer.alloc(8, 46).subarray(1, 7)];
+for (const file of [both, fs.openSync("directory"), fs.openSync("/dev/full", "w"), 999])
+  for (const f of [
+    () => ["ab", "é", "日本", "a".repeat(40) + file * 0, room].map(data => fs.writeSync(file, data)),
+    () => [fs.writeSync(file, Buffer.from("wxyz"), 1, 2, 1), fs.writeSync(file, new Uint16Array([0x6261]), 1, 1)],
+    () => [room[1], fs.readSync(file, room, 1, 5, 0), room[1], new Uint8Array(room.buffer)],
+    () => [fs.readSync(file, room), fs.readSync(file, room, 0, 1, 2 ** 40), fs.readSync(file, room, 6, 0, 0)],
+    () => new Promise((resolve, reject) => fs.write(file, "é", 3, (error, n) => (error ? reject(error) : resolve(n)))),
+    () => new Promise((resolve, reject) => fs.read(file, (error, n) => (error ? reject(error) : resolve(n)))),
+  ])
+    await showLater(() => Promise.try(f).catch(error => [error.message, Object.keys(error), error.fd === file]));
+show(() => [room[0], fs.readSync(fs.openSync("ranges"), room), room[0], contents("ranges")]);
 for (const last of ["stop", "é"]) for await (const line of console) if ((show(() => line), line === last)) break;
 
 out.write("at the end\n");

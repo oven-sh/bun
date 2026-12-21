@@ -1165,6 +1165,7 @@ function getReleaseStep(releasePlatforms: Platform[], kind: "canary" | "draft"):
 interface Pipeline {
   steps?: Step[];
   priority?: number;
+  env?: Record<string, string>;
 }
 
 /**
@@ -2001,7 +2002,9 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
     }
   }
 
-  return { priority, steps: mergedSteps };
+  // git writes the files of a checkout from one process unless it is told, and 0 is one for each core.
+  const env = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "checkout.workers", GIT_CONFIG_VALUE_0: "0" };
+  return { priority, env, steps: mergedSteps };
 }
 
 function isMordantFile(filename: string) {

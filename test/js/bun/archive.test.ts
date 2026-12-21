@@ -3480,7 +3480,14 @@ describe("Bun.Archive", () => {
       });
       await using proc = Bun.spawn({
         // Blocks of 512 bytes. The sh of macOS counts blocks of 1024. SIGXFSZ must not end the child.
-        cmd: ["sh", "-c", `trap '' XFSZ; ulimit -f ${isMacOS ? 1024 : 2048} && exec "$@"`, "sh", bunExe(), "extract.mjs"],
+        cmd: [
+          "sh",
+          "-c",
+          `trap '' XFSZ; ulimit -f ${isMacOS ? 1024 : 2048} && exec "$@"`,
+          "sh",
+          bunExe(),
+          "extract.mjs",
+        ],
         env: bunEnv,
         cwd: String(dir),
         stdout: "pipe",

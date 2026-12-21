@@ -78,7 +78,7 @@ describe.skipIf(!compiler)("Node-API calls that throw", () => {
   async function compile(source: string, output: string) {
     const functionsOfTheHost = join(folder, "functions-of-the-host.h");
     if (isWindows) {
-      const called = new Set(readFileSync(join(sources, source), "utf8").match(/\bnapi_\w+(?=\()/g));
+      const called = new Set(readFileSync(join(sources, source), "utf8").match(/\b(?:node_api|napi)_\w+(?=\()/g));
       writeFileSync(
         functionsOfTheHost,
         `#include <node_api.h>\nvoid* GetModuleHandleW(const void*);\nvoid* GetProcAddress(void*, const char*);\n#define HOST(function) ((__typeof__(&function))GetProcAddress(GetModuleHandleW(NULL), #function))\n` +

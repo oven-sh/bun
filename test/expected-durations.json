@@ -7639,7 +7639,7 @@
     "windows-aarch64": 800
   },
   "bundler/bun-build-compile.test.ts": {
-    "default": 20000,
+    "default": 64400,
     "asan": 60000,
     "musl": 20000,
     "windows": 47100,
@@ -7751,7 +7751,7 @@
     "windows-aarch64": 19500
   },
   "bundler/bundler_compile_splitting.test.ts": {
-    "default": 6000,
+    "default": 13300,
     "asan": 15000,
     "musl": 6000,
     "windows": 31900,
@@ -14122,7 +14122,7 @@
     "windows-aarch64": 100
   },
   "js/bun/typescript/type-export.test.ts": {
-    "default": 2000,
+    "default": 44400,
     "asan": 6000,
     "musl": 2000,
     "windows": 17200,
@@ -49405,7 +49405,7 @@
     "windows-aarch64": 100
   },
   "bundler/bundler_compile_prelinked.test.ts": {
-    "default": 8000,
+    "default": 37300,
     "asan": 20000,
     "musl": 8000,
     "windows": 54300,
@@ -49727,7 +49727,7 @@
     "asan": 600,
     "musl": 10100,
     "windows": 13100,
-    "windows-aarch64": 25000
+    "windows-aarch64": 13900
   },
   "cli/check/differential.test.ts": {
     "default": 39000,

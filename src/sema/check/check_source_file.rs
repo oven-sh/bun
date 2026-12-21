@@ -128,6 +128,7 @@ impl<'s> Checker<'_, 's> {
         self.import_types_with_arguments.clear();
         self.names_resolved_on_demand.clear();
         self.unvisited_type_nodes.clear();
+        self.unvisited_initializers.clear();
         let hir = self.hir(file);
         // `parseDeclaration`, `parseClassElement`: outside a declaration file only a `declare`
         // sets `NodeFlagsAmbient`.
@@ -210,6 +211,7 @@ impl<'s> Checker<'_, 's> {
                 self.cached_type_of_expr(file, e).is_some()
                     || self.checked_with_contextual_type.contains(&(file, e))
                     || (self.p.deferred_nodes.get(&self.task, &(file, e))).is_some()
+                    || self.is_initializer_visited(file, e)
             });
             unvisited = rest;
             if visited.is_empty() {
@@ -219,6 +221,13 @@ impl<'s> Checker<'_, 's> {
                 self.check_expression(file, e);
             }
             self.check_deferred_nodes(file);
+        }
+        // The check of an earlier file may still visit one.
+        if unvisited
+            .iter()
+            .any(|it| self.unvisited_initializers.contains(&it.1))
+        {
+            self.discard_task_unless_first();
         }
         for (start, e) in unvisited {
             let range = (start, self.end_of_expr(file, e));
@@ -237,6 +246,33 @@ impl<'s> Checker<'_, 's> {
         if self.never_checked.borrow().len() != never_checked {
             // The check of an earlier file that refers to this one may still resolve what's left.
             (self.task).wait_for_earlier_files(self.files().module(file).is_closed());
+        }
+    }
+
+    /// True if a query of a task of this file or an earlier one has computed the type of a parameter from its initializer `e`.
+    /// The function has no body. The entry of a later file's task may have come first.
+    fn is_initializer_visited(&self, file: FileId, e: ExprId) -> bool {
+        if !self.unvisited_initializers.contains(&e) {
+            return false;
+        }
+        let rank = self.files().rank_of_file(file);
+        let ranks = self.p.ranks_of_bodiless_initializers.lock();
+        ranks.get(&(file, e)).is_some_and(|&first| first <= rank)
+    }
+
+    /// See `is_initializer_visited`.
+    pub(super) fn note_initializer_visited(&mut self, file: FileId, p: ParamId) {
+        let func = self.bound(file).param_fn[p.idx()];
+        if func.is_some()
+            && !has_body(&self.hir(file)[func])
+            && let Some(visited) = self.task.file
+        {
+            let rank = self.files().rank_of_file(visited);
+            let mut ranks = self.p.ranks_of_bodiless_initializers.lock();
+            let known = ranks
+                .entry((file, self.hir(file)[p].default))
+                .or_insert(rank);
+            *known = rank.min(*known);
         }
     }
 
@@ -862,6 +898,9 @@ impl<'s> Checker<'_, 's> {
         }
         if exits || self.is_binding_pattern_in_ambient_or_type_node(file, name) {
             self.leave_unvisited(file, initializer);
+            if exits && !self.is_checking_in_flow_loop {
+                self.unvisited_initializers.push(initializer);
+            }
         } else {
             self.check_expression(file, initializer);
         }

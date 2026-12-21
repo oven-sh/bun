@@ -5191,6 +5191,7 @@ impl<'p, 's> Checker<'p, 's> {
         p: ParamId,
         check_mode: CheckMode,
     ) -> TypeId {
+        self.note_initializer_visited(file, p);
         let param = &self.hir(file)[p];
         let ty = match check_mode.contains(CheckMode::REST_BINDING_ELEMENT) {
             true => self.check_declaration_initializer_for_rest(file, param.default),

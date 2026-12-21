@@ -379,6 +379,8 @@ pub struct Program<'s> {
     serial_variances: Guarded<FxHashMap<Sym, &'s [u8]>>,
     /// The symbols whose variances were measured in a cycle of several symbols, each with a hash of its name.
     variances_of_cycles: Guarded<FxHashMap<Sym, u64>>,
+    /// The rank of the first file whose task has visited the initializer. See `is_initializer_visited`.
+    ranks_of_bodiless_initializers: Guarded<FxHashMap<(FileId, ExprId), u32>>,
     /// See `Checker::measures_again`.
     variances_of_discarded_visits: Guarded<FxHashMap<Sym, FileId>>,
     /// See `commit`.
@@ -918,6 +920,7 @@ impl<'s> Program<'s> {
             no_trees: session.arena().alloc(ModuleTrees::empty_in(session)),
             serial_variances: Guarded::default(),
             variances_of_cycles: Guarded::default(),
+            ranks_of_bodiless_initializers: Guarded::default(),
             variances_of_discarded_visits: Guarded::default(),
             commits: commit::Commits::new_in(session.arena())
                 .for_files(files.ranks(), session.arena()),
@@ -1062,6 +1065,7 @@ impl<'s> Program<'s> {
         *self.serial_variances.get_mut() = FxHashMap::default();
         *self.instantiated_below_import_type_arguments.get_mut() = Default::default();
         *self.variances_of_cycles.get_mut() = Default::default();
+        *self.ranks_of_bodiless_initializers.get_mut() = FxHashMap::default();
         *self.variances_of_discarded_visits.get_mut() = FxHashMap::default();
         *self.properties_referenced_before.get_mut() = Default::default();
         *self.imports_referenced_before.get_mut() = Default::default();
@@ -1576,6 +1580,7 @@ impl<'s> Program<'s> {
             import_types_with_arguments: Vec::new(),
             names_resolved_on_demand: Vec::new(),
             unvisited_type_nodes: Vec::new(),
+            unvisited_initializers: Vec::new(),
             checked_with_contextual_type: Vec::new(),
             contextual_signatures_at_check: Vec::new(),
             call_resolution_errors: None,
@@ -3564,6 +3569,8 @@ pub struct Checker<'p, 's> {
     /// The type nodes in the type arguments of import types in the file being checked whose members or signature are only
     /// resolved if something needs them.
     unvisited_type_nodes: Vec<TypeNodeId>,
+    /// Those that are initializers of parameters of functions without a body.
+    unvisited_initializers: Vec<ExprId>,
     /// The initializers in the parameters of functions without a body that `getTypeFromBindingElement`
     /// has checked. `checkExpressionWithContextualType` doesn't store a type, and with a type parameter in scope nothing
     /// else does either.

@@ -303,20 +303,33 @@ impl<'s> Checker<'_, 's> {
         }
     }
 
-    /// True if the function `e` is an argument of a call that fails. `inferTypeArguments` calls `checkNodeDeferred` for it
-    /// under `CheckModeSkipContextSensitive`, before `getCandidateForOverloadFailure` does for the call, whose deferred
-    /// check is the one that assigns types to the function's parameters.
+    /// True if the function `e` is an argument of a call that fails, or in an object or array that is one.
+    /// `inferTypeArguments` calls `checkNodeDeferred` for it under `CheckModeSkipContextSensitive`, before
+    /// `getCandidateForOverloadFailure` does for the call, whose deferred check is the one that assigns types to the
+    /// function's parameters.
     fn is_checked_before_failed_call(&mut self, file: FileId, e: ExprId, func: FnId) -> bool {
-        let hir = self.hir(file);
-        let Parent::Expr(call) = self.bound(file).parent_of_expr(e) else {
-            return false;
-        };
-        let (ExprKind::Call(c) | ExprKind::New(c)) = hir[call].kind else {
-            return false;
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        // `isContextSensitive` looks for `e` in these.
+        let mut argument = e;
+        let (call, c) = loop {
+            let Some(parent) = bound.parent_expr(argument) else {
+                return false;
+            };
+            match hir[parent].kind {
+                ExprKind::Call(c) | ExprKind::New(c) => break (parent, c),
+                ExprKind::Object(_)
+                | ExprKind::Array(_)
+                | ExprKind::Cond { .. }
+                | ExprKind::Binary {
+                    op: BinOp::Or | BinOp::Nullish,
+                    ..
+                } => argument = parent,
+                _ => return false,
+            }
         };
         // With another number of arguments or type arguments, `resolveCall` doesn't check any of them.
         let is_of_arity = |code: u32| matches!(code, 2554..=2558 | 2575 | 2743);
-        hir[c].callee != e
+        hir[c].callee != argument
             && (self.p.call_diagnostics.get_ref(&self.task, &(file, call)))
                 .is_some_and(|reported| !reported.iter().any(|it| is_of_arity(it.code)))
             && self.is_context_sensitive(file, e)

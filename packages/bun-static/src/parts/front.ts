@@ -44,6 +44,8 @@ export interface PartOptions {
   withRecords?: boolean;
   /** Shorter pauses of the collector, for some memory and time. See static_tier/tour.h. */
   withTours?: boolean;
+  /** See static_tier/pages.h. */
+  mapByPage?: boolean;
   /** The text of the signatures. */
   rules?: string;
   /** Make an executable that enforces no annotations, but notes in this file which would hold. See proposals.ts. */

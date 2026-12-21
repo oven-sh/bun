@@ -105,8 +105,6 @@ export interface CompileOptions extends PartOptions {
   assets?: string[];
   /** Options of Bun to build in, one word each. Only for a program with the system library. */
   execArgv?: string[];
-  /** See static_tier/pages.h. */
-  mapByPage?: boolean;
   /** The path of a signature file. */
   signatures?: string;
   without?: string[];

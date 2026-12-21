@@ -287,6 +287,8 @@ impl Entry {
             return Ok(());
         }
         let result = fs.resolve_kind(self.dir, self.base(), self.fd(), store_fd, paths.symlink);
+        // Its target can come later, and that doesn't change the directory of the link.
+        let is_dangling = matches!(&result, Ok(stat) if stat.kind == EntryKind::Dangling);
         if let Ok(stat) = &result {
             paths.has_symlink = !stat.symlink.is_empty();
             if paths.has_symlink {
@@ -296,7 +298,7 @@ impl Entry {
             self.kind.store(stat.kind as u8, Ordering::SeqCst);
         }
         // Release: a reader that sees `false` reads `kind` without the lock.
-        self.need_stat.store(false, Ordering::Release);
+        self.need_stat.store(is_dangling, Ordering::Release);
         result.map(drop)
     }
 }

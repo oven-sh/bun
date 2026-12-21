@@ -1860,24 +1860,54 @@ describe("bundler", () => {
     run: { file: "/out/main.js", stdout: "main 1\n1,200" },
   });
 
-  // m2.js reads x ahead of "export *" of impl.cjs in both orders, so none is safe. The chunk still leaves the order of
-  // e1.js, which does not serve the read of v1 in m0.js either.
-  itBundled("splitting/SharedChunkOwnerReadsOfBindingsComeFirst", {
+  // No order serves every read that the barrel could need: each has m0.js ahead of the "export *" of impl2.cjs, and the
+  // one of e3.js has m1.js ahead of all. But impl.cjs gives x, and m1.js reads no name of ns.
+  itBundled("splitting/SharedChunkOwnerLikelyReadsOfRunTimeNames", {
     files: {
-      "/e1.js": `import { v1 } from "./m1.js"; console.log("e1", v1);`,
+      "/e1.js": `import { v0 } from "./m0.js"; console.log("e1", v0);`,
       "/e2.js": `import { v0 } from "./m0.js"; console.log("e2", v0);`,
-      "/m0.js": `import { v1 } from "./m1.js"; export const v0 = 1 + v1;`,
-      "/m1.js": `import { y } from "./barrel.js"; export const v1 = 2 + y;`,
-      "/m2.js": `import { x } from "./barrel.js"; export let v2 = 3 + x;`,
-      "/barrel.js": `export * from "./m2.js"; export * from "./m0.js"; export * from "./impl.cjs";`,
-      "/impl.cjs": `module.exports = { x: 200, y: 3 };`,
+      "/e3.js": `import { v1 } from "./m1.js"; console.log("e3", v1);`,
+      "/m0.js": `import { x } from "./barrel.js"; export let v0 = 1 + x;`,
+      "/m1.js": `import * as ns from "./barrel.js"; export const captured = [ns]; export const v1 = 2;`,
+      "/barrel.js": `export * from "./m0.js"; export * from "./inner.js"; export * from "./impl2.cjs";`,
+      "/inner.js": `export * from "./impl.cjs"; export * from "./m1.js";`,
+      "/impl.cjs": `module.exports = { x: 200 };`,
+      "/impl2.cjs": `module.exports = { z: 1 };`,
     },
-    entryPoints: ["/e1.js", "/e2.js"],
+    entryPoints: ["/e1.js", "/e2.js", "/e3.js"],
     splitting: true,
     outdir: "/out",
     format: "esm",
-    run: { file: "/out/e2.js", stdout: "e2 6" },
+    run: [
+      { file: "/out/e1.js", stdout: "e1 201" },
+      { file: "/out/e2.js", stdout: "e2 201" },
+      { file: "/out/e3.js", stdout: "e3 2" },
+    ],
   });
+
+  // m2.js reads x ahead of "export *" of impl.cjs in both orders, so none is safe. The chunk still leaves the order of
+  // e1.js, which does not serve the read of v1 in m0.js either.
+  for (const [name, m2] of Object.entries({
+    "": `export let v2 = 3 + x;`,
+    "ThroughFunction": `export const getX = () => x; export let v2 = 3 + getX();`,
+  })) {
+    itBundled("splitting/SharedChunkOwnerReadsOfBindingsComeFirst" + name, {
+      files: {
+        "/e1.js": `import { v1 } from "./m1.js"; console.log("e1", v1);`,
+        "/e2.js": `import { v0 } from "./m0.js"; console.log("e2", v0);`,
+        "/m0.js": `import { v1 } from "./m1.js"; export const v0 = 1 + v1;`,
+        "/m1.js": `import { y } from "./barrel.js"; export const v1 = 2 + y;`,
+        "/m2.js": `import { x } from "./barrel.js"; ${m2}`,
+        "/barrel.js": `export * from "./m2.js"; export * from "./m0.js"; export * from "./impl.cjs";`,
+        "/impl.cjs": `module.exports = { x: 200, y: 3 };`,
+      },
+      entryPoints: ["/e1.js", "/e2.js"],
+      splitting: true,
+      outdir: "/out",
+      format: "esm",
+      run: { file: "/out/e2.js", stdout: "e2 6" },
+    });
+  }
 
   // x.js and y.js read each other at load, so no order serves both and the chunk stays with a.js.
   itBundled("splitting/SharedChunkOwnerKeepsChunkWhenFilesReadEachOther", {

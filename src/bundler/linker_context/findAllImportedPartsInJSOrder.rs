@@ -378,22 +378,30 @@ fn find_safe_walks<'a>(
             let scratch = ReadsScratch::new(&reads);
             (reads, scratch)
         });
-        if reads.is_broken_by(c, &owned.runs, ReadsOf::Both, scratch) {
+        if reads.is_broken_by(c, &owned.runs, ReadsOf::All, scratch) {
             broken.push(owned);
         }
     }
     let Some((reads, scratch)) = &mut reads else {
         return Vec::new();
     };
-    let (mut safe, mut broken) =
-        find_safe_walks_for(c, plan, chunks, edges, reads, broken, ReadsOf::Both);
-    // No order serves every read. If the owner's serves neither kind, one that serves the bindings is better.
+    let mut safe = Vec::new();
+    let mut find = |broken, of| {
+        let (walks, broken) = find_safe_walks_for(c, plan, chunks, edges, reads, broken, of);
+        safe.extend(walks);
+        broken
+    };
+    // No order serves every read: the first that serves the likely ones is next, or else one that serves the bindings,
+    // if the owner's serves neither kind.
+    broken = find(broken, ReadsOf::All);
+    broken.retain(|owned| reads.is_broken_by(c, &owned.runs, ReadsOf::Likely, scratch));
+    broken = find(broken, ReadsOf::Likely);
     broken.retain(|owned| {
-        [ReadsOf::RunTimeNames, ReadsOf::Bindings]
+        [ReadsOf::LikelyRunTimeNames, ReadsOf::Bindings]
             .into_iter()
             .all(|of| reads.is_broken_by(c, &owned.runs, of, scratch))
     });
-    safe.extend(find_safe_walks_for(c, plan, chunks, edges, reads, broken, ReadsOf::Bindings).0);
+    find(broken, ReadsOf::Bindings);
     safe
 }
 
@@ -550,7 +558,7 @@ impl ReadOrder {
         let mut node_of_part: HashMap<u32, u32> = HashMap::default();
         while let Some((node, id)) = pending.pop() {
             for &dependent in reads.dependents_of(id) {
-                if !reads.is_edge_of(of, id, dependent) {
+                if !reads.is_edge_of(of, id, dependent, false) {
                     continue;
                 }
                 let file = reads.file_of_part[dependent as usize];
@@ -651,11 +659,13 @@ impl<'a> Trial<'a> {
 /// Which reads a check is about.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadsOf {
-    /// A part gives its declarations a value.
+    /// Of bindings and of run-time names, which `__reExport(exports_barrel, ...)` gives to `exports_barrel`.
+    All,
+    /// `All`, but a use of a namespace object reads no run-time name, and the first `__reExport()` of a file gives all.
+    Likely,
+    /// The run-time names of `Likely`.
+    LikelyRunTimeNames,
     Bindings,
-    /// `__reExport(exports_barrel, ...)` gives `exports_barrel` its run-time names.
-    RunTimeNames,
-    Both,
 }
 
 /// What the live parts do at load, and which parts name a binding of which.
@@ -671,8 +681,8 @@ struct LoadTimeReads {
     /// `dependents[dependents_start[id]..dependents_start[id + 1]]`: the parts that name a binding of part `id`.
     dependents_start: Vec<u32>,
     dependents: Vec<u32>,
-    /// The ids that stand for a `DependencyTarget::RunTimeNames`.
-    run_time_names: FxHashSet<u32>,
+    /// The ids that stand for a `DependencyTarget::RunTimeNames`, with the part of the first `__reExport()` of the file.
+    run_time_names: FxHashMap<u32, u32>,
 }
 
 struct ReadsScratch {
@@ -711,7 +721,7 @@ impl LoadTimeReads {
         let mut edges: Vec<(u32, u32)> = Vec::new();
         // For a `DependencyTarget` that gets an id of its own.
         let mut id_of_target: FxHashMap<(IndexInt, DependencyTarget), u32> = FxHashMap::default();
-        let mut run_time_names = FxHashSet::default();
+        let mut run_time_names = FxHashMap::default();
         let exports_kind = c.graph.ast.items_exports_kind();
         let mut seen = FxHashSet::default();
         let mut id_of = |other: IndexInt, target: DependencyTarget| {
@@ -745,7 +755,7 @@ impl LoadTimeReads {
                     for star in run_time_export_stars_of(c, file, part) {
                         effects[id as usize] = LoadEffect::Evaluates;
                         let names_of_this = id_of(file as IndexInt, DependencyTarget::RunTimeNames);
-                        run_time_names.insert(names_of_this);
+                        run_time_names.entry(names_of_this).or_insert(id);
                         edges.push((id, names_of_this));
                         edges.push((
                             names_of_this,
@@ -808,15 +818,21 @@ impl LoadTimeReads {
         }
     }
 
-    /// `dependent` names what part `id` gives to a read `of` that kind, or a function that leads to one.
-    fn is_edge_of(&self, of: ReadsOf, id: u32, dependent: u32) -> bool {
+    /// `dependent` names part `id` in a way that counts for `of`. `is_given`: the search starts at `id`.
+    fn is_edge_of(&self, of: ReadsOf, id: u32, dependent: u32, is_given: bool) -> bool {
+        if of == ReadsOf::All {
+            return true;
+        }
+        let first_export_star = self.run_time_names.get(&dependent);
+        let is_likely_name = first_export_star == Some(&id);
         match of {
-            ReadsOf::Both => true,
-            ReadsOf::Bindings => !self.run_time_names.contains(&dependent),
-            ReadsOf::RunTimeNames => {
-                self.effects[id as usize] == LoadEffect::Hoisted
-                    || self.run_time_names.contains(&dependent)
+            ReadsOf::LikelyRunTimeNames if is_given => is_likely_name,
+            ReadsOf::Bindings => first_export_star.is_none(),
+            _ if self.run_time_names.contains_key(&id) => {
+                let file = self.file_of_part[id as usize];
+                dependent != self.first_part_id[file as usize] + NAMESPACE_EXPORT_PART_INDEX
             }
+            _ => first_export_star.is_none() || is_likely_name,
         }
     }
 
@@ -872,7 +888,7 @@ impl LoadTimeReads {
             queue.push(written);
             while let Some(id) = queue.pop() {
                 for &dependent in self.dependents_of(id) {
-                    if !self.is_edge_of(of, id, dependent) {
+                    if !self.is_edge_of(of, id, dependent, id == written) {
                         continue;
                     }
                     if self.effects[dependent as usize] == LoadEffect::Evaluates {

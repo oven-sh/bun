@@ -622,7 +622,15 @@ template<B keys, B values> OUTLINE V list_unordered(SIX) {
   NEED(SHAPE(BODY(a))->count <= 4 * live + 64);
   return list_with_indices(a, keys, values);
 }
+// The keys of a short plain array. The prelude is as quick for a long one.
+template<Home home> OUTLINE V list_positions(SIX) {
+  NEED(is_plain_list(a) && LEN(a) <= 64);
+  V out = new_list<home>(LEN(a) - std::count((V*)DATA(a), (V*)DATA(a) + LEN(a), HOLE));
+  for (u32 n = 0; n < LEN(a); n++) if (ELEMENT(a, n) != HOLE) part_push(out, numeral(i64_V(n)));
+  return out;
+}
 template<B keys, B values, Home home, Home inner> static V list_properties(SIX) {
+  if (!values && UNLIKELY(is_tagged(a, ARRAY_TAG, ARRAY_TAG))) TAIL list_positions<home>(f, self, a, b, c, d);
   if (V_is_ref(a)) a = values ? unpacked(a) : with_same_keys(a);
   if (UNLIKELY(!is_in_order(a, values ? ACCESSOR : 0))) TAIL list_unordered<keys, values>(f, self, a, b, c, d);
   Shape* s = SHAPE(BODY(a));
@@ -657,6 +665,7 @@ SHORTCUT(lend_keys) {
 }
 #include "for_in.h"
 SHORTCUT(names_of) {
+  if (b == 3 && UNLIKELY(is_plain_list(a)) && !dyn_inherits_keys(V_P(a))) TAIL list_positions<IN_HEAP>(f, self, a, b, c, d);
   NEED(b == 3 && is_record(with_same_keys(a)));
   if (UNLIKELY(dyn_inherits_keys(V_P(a)))) TAIL names_with_inherited(f, self, a, b, c, d);
   TAIL part_lend_keys(f, self, a, b, c, d);
@@ -734,6 +743,7 @@ template<B is_method> static V has_own(SIX) {
   TAIL search_own<is_method>(f, self, a, b, c, d);
 }
 constexpr auto part_has_own = has_own<false>, part_has_own_property = has_own<true>;
+SHORTCUT(prepare_private) { NEED(is_tagged(a, OBJECT_TAG, OBJECT_TAG) && b == boolean(false)); return 0; }
 SHORTCUT(lookup_getter) {
   NEED(is_plain_name(a) && !may_be_unseen(a));
   for (V o = self; is_record(o) && !is_packed(V_P(o)); o = BODY(o)->proto)
@@ -1006,7 +1016,12 @@ SHORTCUT(code_at) {
   NEED(code >> 10 != 0x36);
   return f64_V(code);
 }
-SHORTCUT(char_at) { NEED(is_text(self) && (u64)V_i64(a) < LEN(self)); return P_V(str_unit(str_lone_code(V_P(self), V_i64(a)))); }
+SHORTCUT(char_at) {
+  NEED(is_text(self));
+  if (LIKELY((u64)V_i64(a) < LEN(self))) return P_V(str_unit(str_lone_code(V_P(self), V_i64(a))));
+  NEED(V_f64(a) >= LEN(self) || V_f64(a) <= -1);
+  return P_V(EMPTY);
+}
 #define NEED_TEXTS NEED(is_text(self) && is_text(a) && is_position(b))
 SHORTCUT(from_code) { NEED(state.call == 1 && V_is_number(a)); return P_V(str_unit(to_int32(V_f64(a)))); }
 SHORTCUT(from_point) { NEED(state.call == 1 && i64_V((u16)V_i64(a)) == a); return P_V(str_unit(V_i64(a))); }
@@ -1102,6 +1117,7 @@ WITH_HOMES(trim, trim, true, true)
 constexpr auto part_trim_start = trim<true, false>, part_trim_end = trim<false, true>;
 SHORTCUT(same_text) { NEED(is_text(self)); return self; }
 SHORTCUT(substr) {
+  if (u64 from = V_i64(a), count = V_i64(b); LIKELY(is_text(self) && from < LEN(self) && count <= LEN(self) - from)) return slice_of(self, from, from + count);
   NEED(is_text(self) && is_position(a) && is_position(b));
   i64 from = relative(a, LEN(self), 0);
   return slice_of(self, from, from + clamped(b, LEN(self) - from, LEN(self) - from));

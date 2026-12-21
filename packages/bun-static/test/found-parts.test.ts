@@ -46,6 +46,7 @@ test.concurrent.skipIf(!hasTier).each([
   ["a direct eval", "console.log((text => eval(text))(process.argv[2]));"],
   ["a formula", "for (const { length } of process.argv) console.log(isFinite(Math.fround(length)));"],
   ["the name of a rare formula", "for (const { tanh, length } of process.argv) console.log(tanh(length * 2));"],
+  ["an argument by name", "console.log(process.argv.map(function (name) { return arguments[name]; }));"],
   ["import.meta", "console.log(typeof import.meta[process.argv[2]]);"],
 ])(
   "%s does not compile the prelude twice",

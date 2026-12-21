@@ -45,7 +45,7 @@ OUTLINE V mapped_positions(V source, V map, V self) {
 }
 MAKER(array_from) {
   // The prelude has a loop for typed arrays.
-  NEED(self == parts.array_constructor && (!b || can_call(b)) && !is_tagged(a, I8_TAG, BYTES_TAG));
+  NEED((self == parts.array_constructor || !self || is_record(self)) && (!b || can_call(b)) && !is_tagged(a, I8_TAG, BYTES_TAG));
   if (!b && (is_text(a) ? texts_iterate_plainly() : has_plain_steps(a) || are_plain_matches(a))) {
     V list = append_items(new_list<home>(home == IN_HEAP ? 4 : OWNED_ROOM), a);
     PROPAGATE;

@@ -2962,8 +2962,7 @@ export class PartEmitter {
       this.#byTag("i", object, index, tags, need, (tag, at) => this.#loadElement(i, tags, tag, at, need)) as Line;
     const ofList = (need: Need) => this.#element(o, this.#index(o, index, need), need);
 
-    const ofString = (need: Need) =>
-      this.#letter(this.#intrinsic("String.prototype.charCodeAt", object, index, need)!.line!, need);
+    const ofString = (need: Need) => this.#character(object, index, need);
     const isList = tag === TAG.array || tag === TAG.arguments;
     const tryTags = (tags: number[], otherwise: () => Line) =>
       tags.length ? this.#either("i", need => ofTags(tags, need), otherwise) : otherwise();
@@ -3218,7 +3217,7 @@ export class PartEmitter {
     const standard = () => {
       if (this.#isWarm && SHORTCUTS.get(code) === "code_at")
         return this.#either("i", need => this.#as(this.#intrinsic(code, self, args[0], need)!, "V"), shortly);
-      const onList = this.#onList(code, self, args);
+      const onList = this.#onList(code, self, args) ?? this.#onText(code, self, args);
       if (onList) return this.#either("i", onList, shortly);
       const affix = this.#isWarm && /sWith$/.test(code) && args.length === 1 && args[0].constant;
       if (typeof affix === "string" && /^[\0-~]{1,8}$/.test(affix) && this.#fuses)
@@ -3502,6 +3501,14 @@ export class PartEmitter {
             this.#onHeap(() => this.#call(i)),
           ),
       );
+  }
+  #character(text: Value, index: Value, need: Need) {
+    return this.#letter(this.#intrinsic("String.prototype.charCodeAt", text, index, need)!.line!, need);
+  }
+  /** The common case of `charAt`, in a loop. */
+  #onText(builtin: string, self: Value, args: Value[]) {
+    if (SHORTCUTS.get(builtin) !== "char_at" || !this.#isHot || !this.#isInLoop || !(args[0]?.type & NUMBER)) return;
+    return (need: Need) => this.#character(self, args[0], need);
   }
   /** A rope has none. */
   #characters(text: Line, need: Need) {
@@ -3912,7 +3919,7 @@ export class PartEmitter {
         (this.#isHot && accessOf(this.#writer, SHORTCUTS.get(builtin)!, self, args)) ||
         this.#shortcut(SHORTCUTS.get(builtin)!, args);
       if (quickly) return this.#either("i", quickly, () => directly(SHORTCUTS.get(builtin)));
-      const onList = this.#onList(builtin, self, args);
+      const onList = this.#onList(builtin, self, args) ?? this.#onText(builtin, self, args);
       if (onList) return this.#either("i", onList, () => directly(SHORTCUTS.get(builtin)));
       const result = this.#isHot && args.length === 1 && this.#intrinsic(builtin, self, args[0], need);
 
@@ -4671,12 +4678,20 @@ export class PartEmitter {
       case "ge":
         return this.#arithmetic(i, a, b);
       case "leq": {
-        if (!this.#isHot || !(a.type & b.type & OBJECT) || !this.around.forecast?.areObjects(this.flow, i))
-          return this.#arithmetic(i, a, b);
-        const quickly = (need: Need) => {
+        const ofTexts = (need: Need) => (
+          this.#needReference(a.type === STRING ? b : a, need, TAGS.string),
+          this.#equals(a, b)
+        );
+        const ofObjects = (need: Need) => {
           for (const v of [a, b]) this.#needReference(v, need, TAGS["%object"]);
           return this.#op("Equal", this.#as(a, "V"), this.#as(b, "V"));
         };
+        const both = this.#isHot ? a.type & b.type : 0;
+        const quickly =
+          both & STRING && (a.type === STRING || b.type === STRING)
+            ? ofTexts
+            : both & OBJECT && this.around.forecast?.areObjects(this.flow, i) && ofObjects;
+        if (!quickly) return this.#arithmetic(i, a, b);
         return this.#made(
           this.#either("w", quickly, () => this.#test("leq", a, b)),
           "B",

@@ -695,30 +695,55 @@ pub mod registry {
         key: Box<[u8]>,
         pub(crate) certfile: Box<[u8]>,
         pub(crate) keyfile: Box<[u8]>,
-        /// Set by the first request under the key: `None` if a file doesn't exist, which as in
-        /// npm means no certificate. The HTTP thread reads the two files when that request
-        /// connects, and keeps one `SSL_CTX` and one socket pool per value.
+        /// Set by the first request under the key, which reads the two files: `None` if one
+        /// doesn't exist, which as in npm means no certificate. The HTTP thread keeps one
+        /// `SSL_CTX` and one socket pool per value.
         pub(crate) tls: OnceCell<Option<http::ssl_config::SharedPtr>>,
         /// Each request under the key fails for the same reason, which is said once.
         pub(crate) was_reported: Cell<bool>,
     }
 
+    /// A `certfile` or a `keyfile` that can't be read.
+    pub(crate) struct UnreadableFile<'a> {
+        pub(crate) option: &'static str,
+        pub(crate) path: &'a [u8],
+        pub(crate) error: bun_sys::Error,
+    }
+
     /// Displays as `could not load the .npmrc keyfile '<path>': <BoringSSL's reason>`.
     pub(crate) struct UnusableClientCertificate {
-        problem: &'static str,
+        option: &'static str,
         path: Box<[u8]>,
-        /// Of BoringSSL's error queue.
-        error: u32,
+        cause: UnusableCause,
         /// In `Options::client_certificates`.
         pub(crate) index: usize,
     }
 
+    enum UnusableCause {
+        Read(bun_sys::Error),
+        /// Of BoringSSL's error queue.
+        Load(u32),
+    }
+
     impl core::fmt::Display for UnusableClientCertificate {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            let mut buf = [0u8; 256];
-            let reason = bun_boringssl_sys::error_string(self.error, &mut buf);
-            let (problem, path) = (self.problem, bstr::BStr::new(&self.path));
-            write!(f, "{problem} '{path}': {}", bstr::BStr::new(reason))
+            let (option, path) = (self.option, bstr::BStr::new(&self.path));
+            match &self.cause {
+                UnusableCause::Read(error) => write!(
+                    f,
+                    "could not read the .npmrc {option} '{path}': {}",
+                    bstr::BStr::new(error.name()),
+                ),
+                UnusableCause::Load(error) => {
+                    let mut buf = [0u8; 256];
+                    let reason = bun_boringssl_sys::error_string(*error, &mut buf);
+                    write!(
+                        f,
+                        "could not load the .npmrc {option} '{path}': {}",
+                        bstr::BStr::new(reason),
+                    )
+                }
+            }
         }
     }
 
@@ -733,35 +758,48 @@ pub mod registry {
             }
         }
 
-        /// The option whose file doesn't exist, and its path. As in npm, that is `ENOENT` only: a
-        /// path that can't be reached for another reason is loaded, which fails the request.
-        pub(crate) fn missing_file(&self) -> Option<(&'static str, &[u8])> {
-            [("certfile", &*self.certfile), ("keyfile", &*self.keyfile)]
-                .into_iter()
-                .find(|(_, path)| {
-                    let mut with_drive = bun_paths::Path::from(*path);
-                    with_drive.add_current_drive();
-                    matches!(
-                        bun_sys::access(&with_drive, 0),
-                        Err(err) if err.get_errno() == bun_sys::E::ENOENT
-                    )
+        /// The PEM text of the certificate and of the key. BoringSSL reads a file by its path too,
+        /// but on Windows its `fopen` is narrow, and the path of an `.npmrc` can be anything.
+        pub(crate) fn read(&self) -> Result<[Vec<u8>; 2], UnreadableFile<'_>> {
+            let read = |option, path| {
+                let mut with_drive = bun_paths::Path::from(path);
+                with_drive.add_current_drive();
+                (File::read_from(Fd::cwd(), &with_drive)).map_err(|error| UnreadableFile {
+                    option,
+                    path,
+                    error,
                 })
+            };
+            Ok([
+                read("certfile", &*self.certfile)?,
+                read("keyfile", &*self.keyfile)?,
+            ])
         }
 
-        /// Which of the two files an `SSL_CTX` cannot be built from, and why. `index` is of `self`.
+        /// Which of the two files an `SSL_CTX` cannot be built from, and why. `index` is of `self`,
+        /// and `tls` is `self.tls`.
         #[cold]
-        pub(crate) fn why_unusable(&self, index: usize) -> Option<UnusableClientCertificate> {
+        pub(crate) fn why_unusable(
+            &self,
+            index: usize,
+            tls: &http::ssl_config::SSLConfig,
+        ) -> Option<UnusableClientCertificate> {
             use bun_boringssl_sys::{ERR_clear_error, ERR_get_error};
-            use bun_core::ZBox;
-            let (certfile, keyfile) = (
-                ZBox::from_bytes(&self.certfile),
-                ZBox::from_bytes(&self.keyfile),
-            );
-            // The error of the `SSL_CTX` that `key_file_name` and the certificate don't make.
-            let load_error = |key_file_name| {
+            let (Some(cert), Some(key)) = (tls.cert.as_deref(), tls.key.as_deref()) else {
+                // `Options::tls_config` could not read a file, and left both to the HTTP thread.
+                let file = self.read().err()?;
+                return Some(UnusableClientCertificate {
+                    option: file.option,
+                    path: file.path.into(),
+                    cause: UnusableCause::Read(file.error),
+                    index,
+                });
+            };
+            // The error of the `SSL_CTX` that `key` and the certificate don't make.
+            let load_error = |key: Option<&[bun_core::SensitiveCString]>| {
                 let options = bun_uws::socket_context::BunSocketContextOptions {
-                    cert_file_name: Some((&*certfile).into()),
-                    key_file_name,
+                    cert: Some(cert).into(),
+                    key: key.into(),
                     ..Default::default()
                 };
                 let mut err = bun_uws::create_bun_socket_error_t::none;
@@ -773,18 +811,14 @@ pub mod registry {
                 ERR_clear_error();
                 error
             };
-            let (problem, path, error) = match load_error(None) {
-                Some(error) => ("could not load the .npmrc certfile", &self.certfile, error),
-                None => (
-                    "could not load the .npmrc keyfile",
-                    &self.keyfile,
-                    load_error(Some((&*keyfile).into()))?,
-                ),
+            let (option, path, error) = match load_error(None) {
+                Some(error) => ("certfile", &self.certfile, error),
+                None => ("keyfile", &self.keyfile, load_error(Some(key))?),
             };
             Some(UnusableClientCertificate {
-                problem,
+                option,
                 path: path.clone(),
-                error,
+                cause: UnusableCause::Load(error),
                 index,
             })
         }

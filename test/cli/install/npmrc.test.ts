@@ -5998,6 +5998,24 @@ describe.concurrent("certfile + keyfile are the TLS client certificate of the re
     });
   });
 
+  // Bun reads the two files, and not BoringSSL, whose `fopen` takes no path like this one on Windows.
+  test("a pair in a directory whose name is not ASCII", async () => {
+    using server = await mtlsServer(registry());
+    const { host } = server;
+    const result = await run(["install"], {
+      "project/.npmrc": trusting(host) + pair(host, "../certs/jürgen/client.pem", "../certs/jürgen/client.key"),
+      "certs/jürgen/client.pem": tls.cert,
+      "certs/jürgen/client.key": tls.key,
+    });
+    expect(result.stderr).not.toContain("warn:");
+    expect(result.stderr).not.toContain("error:");
+    expect({ ...result, stderr: "", certificates: server.seen.map(seen => seen.certificate) }).toEqual({
+      ...installed,
+      stderr: "",
+      certificates: [true, true],
+    });
+  });
+
   // As in npm. The warning is Bun's.
   test.each([
     ["certfile", "certs/client.pem"],
@@ -6218,7 +6236,10 @@ describe.concurrent("certfile + keyfile are the TLS client certificate of the re
     function causeIn(stderr: string, [, , option, extension, reason]: Case, level = "error") {
       const line = `${level}: could not load the .npmrc ${option} '<dir>/certs/client.${extension}'`;
       const whole = new RegExp(`^${RegExp.escape(line)}: error:\\w+:[^:\\n]+:OPENSSL_internal:${reason}$`, "m");
-      return { named: whole.test(stderr), lines: stderr.match(/could not (find|load) the \.npmrc/g)?.length ?? 0 };
+      return {
+        named: whole.test(stderr),
+        lines: stderr.match(/could not (find|read|load) the \.npmrc/g)?.length ?? 0,
+      };
     }
     const once = { named: true, lines: 1 };
 
@@ -6260,16 +6281,16 @@ describe.concurrent("certfile + keyfile are the TLS client certificate of the re
     });
 
     // As in npm, only a file that doesn't exist is no certificate. Here a file is in the place of a directory.
+    // Not on Windows, which says that such a path doesn't exist (`ERROR_PATH_NOT_FOUND`).
     test.skipIf(isWindows)("a certfile whose path can't be reached is not one that doesn't exist", async () => {
       using server = await mtlsServer(registry());
       const { host } = server;
       const result = await run(["install"], {
         "project/.npmrc": trusting(host) + pair(host, "../certs/client.key/client.pem"),
       });
-      expect(result.stderr).toMatch(
-        /^error: could not load the \.npmrc certfile '<dir>\/certs\/client\.key\/client\.pem': error:\w+:/m,
-      );
-      expect(result.stderr).not.toContain("could not find");
+      expect(result.stderr.split("\n").filter(line => line.includes("could not"))).toEqual([
+        "error: could not read the .npmrc certfile '<dir>/certs/client.key/client.pem': ENOTDIR",
+      ]);
       expect({ exitCode: result.exitCode, seen: server.seen }).toEqual({ exitCode: 1, seen: [] });
     });
 

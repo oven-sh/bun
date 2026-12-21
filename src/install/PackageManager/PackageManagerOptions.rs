@@ -367,7 +367,7 @@ impl Options {
 
     /// Why `request` failed, if that is a `.npmrc` client certificate that the HTTP thread cannot
     /// load. No other attempt changes that. The HTTP thread only says `FailedToOpenSocket`, which
-    /// is also its name for a `connect(2)` that fails at once, so this loads the two files again.
+    /// is also its name for a `connect(2)` that fails at once, so this loads the pair again.
     pub(crate) fn unusable_client_certificate(
         &self,
         request: Option<&bun_http::AsyncHTTP<'_>>,
@@ -380,7 +380,7 @@ impl Options {
         let index = self.client_certificates.iter().position(|entry| {
             matches!(entry.tls.get(), Some(Some(own)) if core::ptr::eq(&raw const **own, &raw const **tls))
         })?;
-        self.client_certificates[index].why_unusable(index)
+        self.client_certificates[index].why_unusable(index, tls)
     }
 
     /// Each request under one `.npmrc` key fails for the same reason, which is said once. True
@@ -398,21 +398,31 @@ impl Options {
     ) -> Option<bun_http::ssl_config::SharedPtr> {
         use bun_core::SensitiveCString;
         use bun_http::ssl_config::{Builder, CertificateList, global_registry};
-        if let Some((option, path)) = certificate.missing_file() {
-            // In auto-install, stderr is the script's.
-            if !self.runtime_auto_install && self.log_level != LogLevel::Silent {
-                bun_core::warn!(
-                    "could not find the .npmrc {} '{}', so no client certificate is sent",
-                    option,
-                    bstr::BStr::new(path),
-                );
-            }
-            return None;
-        }
         let mut config = Builder::default();
         config.requires_custom_request_ctx = true;
-        config.cert_file_name = Some(SensitiveCString::new(&certificate.certfile));
-        config.key_file_name = Some(SensitiveCString::new(&certificate.keyfile));
+        match certificate.read() {
+            Ok([cert, key]) => {
+                config.cert = Some(vec![SensitiveCString::new(&cert)].into_boxed_slice());
+                config.key = Some(vec![SensitiveCString::new(&key)].into_boxed_slice());
+            }
+            // As in npm, only this is no certificate.
+            Err(file) if file.error.get_errno() == bun_sys::E::ENOENT => {
+                // In auto-install, stderr is the script's.
+                if !self.runtime_auto_install && self.log_level != LogLevel::Silent {
+                    bun_core::warn!(
+                        "could not find the .npmrc {} '{}', so no client certificate is sent",
+                        file.option,
+                        bstr::BStr::new(file.path),
+                    );
+                }
+                return None;
+            }
+            // The HTTP thread can't read the file either, and `why_unusable` says why.
+            Err(_) => {
+                config.cert_file_name = Some(SensitiveCString::new(&certificate.certfile));
+                config.key_file_name = Some(SensitiveCString::new(&certificate.keyfile));
+            }
+        }
         // Auto-install starts the HTTP thread without `ca` and `cafile`, so the default context
         // has neither.
         if !self.runtime_auto_install {

@@ -1678,7 +1678,7 @@ export class Emitter {
         return once(as(a, "V"), x => {
           // Both zeros are one key, and so is every NaN.
           const isOdd = and(this.isKind(a, "number"), unlikely(not(isNonzero(unbox(x)))));
-          const other = choose(isOdd, int(0), hashOfBits(x));
+          const other = choose(isOdd, int(0), hashOfBits(x, this.isKind(a, "number")));
           return this.made(choose(this.isKind(a, "string"), primitive("str_hash", x), other), "i64");
         });
       case "native": {

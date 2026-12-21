@@ -24,6 +24,9 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_is_record: pure("v", BOOLEAN),
   dyn_stamp: pure("oo", VOID),
   dyn_count_keys: pure("o", () => T.int(-1, T.MAX_LENGTH)),
+  dyn_find_key: pure("vv", () => T.int(-33, 2 ** 29)),
+  dyn_entry_steps: pure("ovv", (inference, i) => T.join(OBJECT(inference, i), VOID())),
+  dyn_next_entry: pure("vvv", ANY),
   dyn_instance: runs("o", OBJECT),
   dyn_exotic: pure("oi", ({ dynamic }, { args: [o, isHost] }) => {
     const [proxy, handle] =

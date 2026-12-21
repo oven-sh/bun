@@ -679,6 +679,9 @@ INLINE i64 str_plain_end(P s, u64 at) {
   return i64_min(at, LEN(s));
 }
 INLINE i64 mix(u64 bits) { return (bits ^ bits >> 32) * 0x9e3779b97f4a7c15 >> 35; }
+// For the keys of a Map or a Set, as "hashOfBits" in src/primitives.ts. With the factor of "mix", 6000 integers in a row take 5.5 steps each.
+// This one, found by search, takes 1.2 at every size up to a million. It is worse for some distances between addresses.
+INLINE i64 hash_bits(V v) { return V_is_number(v) ? (v ^ v >> 32) * 0xc375d3390972e715 >> 35 : mix(v); }
 // image.ts computes the same.
 OUTLINE i64 str_rehash(P s) {
   // The mover indexes a table again, and the hash of a shelved key happens to be zero.

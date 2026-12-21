@@ -19,7 +19,7 @@ INLINE u32 width_of(u32 kind) { return kind != SET_TABLE; }
 INLINE u32 room_in(V t, u32 width) { return EXTRA(t) >> 2 >> width; }
 INLINE V normal_key(V key) { return LIKELY(!V_is_number(key)) ? key : f64_V(purify(V_f64(key) + 0.0)); }
 INLINE B has_content(V key) { return V_is_ref(key) && (SHORT_TAG(key) == STRING_TAG || SHORT_TAG(key) >= BIGINT_TAG); }
-INLINE u32 table_hash(V key) { return !has_content(key) ? mix(key) : str_hash(SHORT_TAG(key) == STRING_TAG ? V_P(key) : R_P(UNTYPED(R, key + 4))); }
+INLINE u32 table_hash(V key) { return !has_content(key) ? hash_bits(key) : str_hash(SHORT_TAG(key) == STRING_TAG ? V_P(key) : R_P(UNTYPED(R, key + 4))); }
 // A word of the index has the number of an entry plus one, and the rest of its hash above that.
 INLINE u32* index_in(V t) { return (u32*)(DATA(t) + 8ul * (EXTRA(t) >> 2)); }
 // For a table without an index, a byte for each entry: the print of its key if that has content. It is in front of the entries.
@@ -82,7 +82,7 @@ template<Effort effort> INLINE P find_entry(V t, V key, u32 width) {
     }
     return 0;
   }
-  u32 hash = compares ? table_hash(key) : !has_content(key) ? mix(key) : SHORT_TAG(key) == STRING_TAG ? EXTRA(key) >> 3 : 0;
+  u32 hash = compares ? table_hash(key) : !has_content(key) ? hash_bits(key) : SHORT_TAG(key) == STRING_TAG ? EXTRA(key) >> 3 : 0;
   if (!compares && !hash) return UNSURE;
   u32 mask = 2 * room_in(t, width) - 1;
   for (Probe probe { index_in(t), mask, hash }; u32 word = *probe;) {

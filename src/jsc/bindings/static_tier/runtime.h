@@ -108,10 +108,10 @@ static B loose_equals(V a, V b) {
   return is_string(a) && is_string(b) ? str_equals(V_P(a), V_P(b)) : to_number(a) == to_number(b);
 }
 INLINE i64 hash_value(V v) {
-  if (V_is_number(v)) return f64_truthy(V_f64(v)) ? mix(v) : 0;
+  if (V_is_number(v)) return f64_truthy(V_f64(v)) ? hash_bits(v) : 0;
   // The collector only knows how to mend the tables of tables.h.
   if (UNLIKELY(program.moves) && !is_string(v)) program.moves = false;
-  return is_string(v) ? str_hash(V_P(v)) : mix(v);
+  return is_string(v) ? str_hash(V_P(v)) : hash_bits(v);
 }
 
 #include "object.h"
@@ -513,6 +513,7 @@ static f64 sys_random(void) {
 #include "views.h"
 #include "calls.h"
 #include "equality.h"
+#include "chained_tables.h"
 #include "web.h"
 #include "files.h"
 #include "rows.h"

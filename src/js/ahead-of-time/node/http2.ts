@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a7be142041bc65f0d4dc43056ec9dbb86b3b31fce2bef8a1cbbc72e8c509440a.
+// Written against that file with the SHA-256 36cefe9e9915161d2111f89bf1cc7d5c7449d3c14dea34f018d6d3bd121f4fed.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -2754,9 +2754,8 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
     );
   }
   close(code?: number, callback?: () => void) {
-    // Closed by the program before 'end' is over, so a destroy(error) that follows keeps the code.
-    this[bunHTTP2StreamStatus] &= ~StreamState.EndsAtClose;
-    if ((this[bunHTTP2StreamStatus] & StreamState.Closed) === 0) {
+    const endsAtClose = (this[bunHTTP2StreamStatus] & StreamState.EndsAtClose) !== 0 && !this.destroyed;
+    if ((this[bunHTTP2StreamStatus] & StreamState.Closed) === 0 || endsAtClose) {
       const session = this[bunHTTP2Session];
       assertSession(session);
       if (code === undefined) code = 0;
@@ -2771,6 +2770,12 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
       if (typeof callback !== "undefined") {
         validateFunction(callback, "callback");
         this.once("close", callback);
+      }
+      if (endsAtClose) {
+        // All of it has been sent and received, so only the code is left to set.
+        this[bunHTTP2StreamStatus] &= ~StreamState.EndsAtClose;
+        this.rstCode = code;
+        return;
       }
       // An 'aborted' listener such as pipeline()'s can destroy the stream, and _destroy() resets it with this code.
       this.rstCode = code;

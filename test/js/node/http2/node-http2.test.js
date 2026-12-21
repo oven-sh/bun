@@ -11157,6 +11157,34 @@ describe.concurrent("RST_STREAM from the peer while the readable side is open", 
       expect(code).toBe(NGHTTP2_NO_ERROR);
     });
 
+    it.each([NGHTTP2_NO_ERROR, NGHTTP2_CANCEL])(
+      "is the code of close(%d) if its 'end' listener calls that and then destroys it",
+      async expected => {
+        const onClose = mock();
+        const code = await rstCodeAfter(req => {
+          req.resume();
+          req.on("end", () => {
+            req.close(expected, onClose);
+            req.destroy(new Error("enough"));
+          });
+        });
+        expect(code).toBe(expected);
+        expect(onClose).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("is the code of the first valid close() if its 'end' listener only closes it", async () => {
+      const code = await rstCodeAfter(req => {
+        req.resume();
+        req.on("end", () => {
+          expect(() => req.close("8")).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }));
+          req.close(NGHTTP2_CANCEL);
+          req.close(NGHTTP2_NO_ERROR);
+        });
+      });
+      expect(code).toBe(NGHTTP2_CANCEL);
+    });
+
     it("is CANCEL if its 'end' listener aborts its signal", async () => {
       const code = await rstCodeAfter((req, controller) => {
         req.resume();

@@ -2677,9 +2677,8 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
     );
   }
   close(code?, callback?) {
-    // Closed by the program before 'end' is over, so a destroy(error) that follows keeps the code.
-    this[bunHTTP2StreamStatus] &= ~StreamState.EndsAtClose;
-    if ((this[bunHTTP2StreamStatus] & StreamState.Closed) === 0) {
+    const endsAtClose = (this[bunHTTP2StreamStatus] & StreamState.EndsAtClose) !== 0 && !this.destroyed;
+    if ((this[bunHTTP2StreamStatus] & StreamState.Closed) === 0 || endsAtClose) {
       const session = this[bunHTTP2Session];
       assertSession(session);
       if (code === undefined) code = 0;
@@ -2694,6 +2693,12 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
       if (typeof callback !== "undefined") {
         validateFunction(callback, "callback");
         this.once("close", callback);
+      }
+      if (endsAtClose) {
+        // All of it has been sent and received, so only the code is left to set.
+        this[bunHTTP2StreamStatus] &= ~StreamState.EndsAtClose;
+        this.rstCode = code;
+        return;
       }
       // An 'aborted' listener such as pipeline()'s can destroy the stream, and _destroy() resets it with this code.
       this.rstCode = code;

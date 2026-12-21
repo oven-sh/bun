@@ -118,6 +118,13 @@ function createWindow(windowUrl) {
     if (typeof url === "string") {
       url = new URL(url, windowUrl).href;
     }
+    // happy-dom's fetch does not handle cross-realm ArrayBuffer bodies cleanly
+    // when POSTing binary error reports to /_bun/report_error.
+    if (options?.body && Object.prototype.toString.call(options.body) === "[object ArrayBuffer]") {
+      const headers = new Headers(options.headers);
+      if (!headers.has("origin")) headers.set("origin", window.location.origin);
+      return await fetch(url, { ...options, body: Buffer.from(options.body), headers });
+    }
     return await original_window_fetch(url, options);
   };
 

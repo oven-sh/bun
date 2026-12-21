@@ -1,6 +1,7 @@
 // Where the text that is compiled came from. The stages that edit a bundle keep no record of that, so their result is compared with it.
 
 import { relative } from "node:path";
+import { types } from "node:util";
 
 export interface SourceMap {
   /** Relative to the directory of the build. */
@@ -36,11 +37,29 @@ export function lineStarts(text: string) {
   return starts;
 }
 
+/** Without running any of the program's code. */
+function inheritedText(o: object | null, key: string): string | undefined {
+  if (!o || types.isProxy(o)) return;
+  const d = Object.getOwnPropertyDescriptor(o, key);
+  return !d ? inheritedText(Object.getPrototypeOf(o), key) : typeof d.value === "string" ? d.value : undefined;
+}
+/** The header and the frames, as Bun writes them. In a context, `Error.captureStackTrace` is JavaScriptCore's, which has no header. */
+function linesOfStack(error: { stack: string }, file: string) {
+  const lines = error.stack.split("\n    at ");
+  if (lines.length > 1 || !error.stack.includes(`@${file}:`)) return lines;
+  const header = [inheritedText(error, "name") ?? "Error", inheritedText(error, "message")].filter(Boolean).join(": ");
+  const frames = error.stack.split("\n").flatMap(frame => {
+    const [name, place] = frame.split(/@(.*)/);
+    if (name === "global code") return [];
+    return `${name || "<anonymous>"} (${place === "[native code]" ? "unknown" : place || "native:1:11"})`;
+  });
+  return [header, ...frames];
+}
 /** Puts original positions in the stack of an error that `script` has made during the build, and leaves out the compiler's frames. */
 export function stackMender(origins: Origins, script: string, file: string) {
   const [find, starts] = [origins.finder(script), lineStarts(script)];
   return (error: any) => {
-    const [header, ...frames] = (error.stack as string).split("\n    at ");
+    const [header, ...frames] = linesOfStack(error, file);
     let first: Origin | undefined;
     const end = frames.findIndex(frame => frame.startsWith("runInContext "));
     const shown = frames.slice(0, end >>> 0).flatMap(frame => {

@@ -76,7 +76,8 @@ function misreadsRedefined(plan: Plan, i: Instr) {
       .some(({ op, x, args }) => op === "set" && x && !constantOf(args[1].type) && args[0].type.cls.includes(c));
   });
 }
-export const exposesHash = (plan: Plan) => sentClasses(plan, "exposed").some(c => c.fields.has(HIDDEN + "algorithm"));
+export const exposesHash = (plan: Plan) => sentClasses(plan, "exposed").some(isHash);
+export const isHash = (c: Class) => c.fields.has(HIDDEN + "algorithm");
 
 /** Whether the program reads the bytes of a file, and only measures, hashes or writes whatever bytes it has. */
 export function onlyPassesFiles({ instances, owner, inference }: Plan) {
@@ -146,6 +147,29 @@ function unsettledStores({ inference: { objects, snapshot }, owner }: Plan) {
   );
 }
 
+/** What the program does that a closed one cannot do with the engine, as far as that is known without inference. */
+export function spoilsEngine(snapshot: Snapshot): string | false {
+  const { realm } = snapshot;
+  return (
+    (/\bnew Worker\(|"(node:)?worker_threads"/.test(snapshot.source) && "starts a worker") ||
+    (/\btransfer: \[|"byob"|postMessage\(.*, \[/.test(snapshot.source) && "transfers a buffer") ||
+    (realm.__mentions.matchesPrivately && "compares objects with private fields") ||
+    (/"bun:test"|\bBun\.jest\b/.test(snapshot.source) && "uses the test runner") ||
+    (/getBuiltinModule\([^"]/.test(snapshot.source) && "computes the name of a module") ||
+    (snapshot.changedHosts.values().some(o => o !== realm.console) && "changes a host API") ||
+    (realm.__mentions.parsesArguments && CHANGES_ARGUMENTS.test(snapshot.source) && "changes its arguments") ||
+    // Static jobs do not carry the context that they were queued in.
+    (/"(node:)?async_hooks"|"node:domain"/.test(snapshot.source) && "uses asynchronous context")
+  );
+}
+export const KEPT_OBJECT = "a dependency that keeps an object of the engine";
+/** This one is right, but the engine always starts, and each use of the object is a trip there. */
+export const keepsObjectOfEngine = (i: Instr) =>
+  i.op === "gset" &&
+  i.x.v.postponed &&
+  rootOf(i.node.right)?.type === "NewExpression" &&
+  i.args[0].type.cls.some(c => c.host);
+
 /** What the two tiers together would get wrong without stopping. */
 function unfaithful(plan: Plan): [Instr, string][] {
   const { inference } = plan;
@@ -212,19 +236,11 @@ function unfaithful(plan: Plan): [Instr, string][] {
   );
   const everywhere =
     (hidesGlobals && "computes the name of a global variable") ||
-    (/\bnew Worker\(|"(node:)?worker_threads"/.test(snapshot.source) && "starts a worker") ||
-    (/\btransfer: \[|"byob"|postMessage\(.*, \[/.test(snapshot.source) && "transfers a buffer") ||
-    (realm.__mentions.matchesPrivately && "compares objects with private fields") ||
-    (/"bun:test"|\bBun\.jest\b/.test(snapshot.source) && "uses the test runner") ||
+    spoilsEngine(snapshot) ||
     (exposes && /"(node:)?vm"/.test(snapshot.source) && "makes other realms") ||
-    (/getBuiltinModule\([^"]/.test(snapshot.source) && "computes the name of a module") ||
     (changesEnvironment && "changes process.env") ||
     (isExtended && "adds to built-in objects") ||
-    (snapshot.changedHosts.values().some(o => o !== realm.console) && "changes a host API") ||
-    (realm.__mentions.parseArgs && CHANGES_ARGUMENTS.test(snapshot.source) && "changes its arguments") ||
-    (losesProperties && "adds to a date, a promise, a pattern or a buffer") ||
-    // Static jobs do not carry the context that they were queued in.
-    (/"(node:)?async_hooks"|"node:domain"/.test(snapshot.source) && "uses asynchronous context");
+    (losesProperties && "adds to a date, a promise, a pattern or a buffer");
   for (const [i, { fn }] of plan.owner) {
     if (
       !fn.prelude &&
@@ -368,14 +384,7 @@ function unfaithful(plan: Plan): [Instr, string][] {
       out.push([i, "changing a prototype at run time"]);
     if (!fn.prelude && /,definePropert(y|ies)$/.test(callee) && i.args[2]?.type.only === realm.process)
       out.push([i, "changing a built-in object at run time"]);
-    // This one is right, but the engine always starts, and each use of the object is a trip there.
-    if (
-      i.op === "gset" &&
-      i.x.v.postponed &&
-      rootOf(i.node.right)?.type === "NewExpression" &&
-      operand.some(c => c.host)
-    )
-      out.push([i, "a dependency that keeps an object of the engine"]);
+    if (keepsObjectOfEngine(i)) out.push([i, KEPT_OBJECT]);
     if (changesEnvironment && fn.prelude && /^(zoneOffset|parseDate|timeOf)$/.test(fn.name))
       out.push([i, "a date, in a program that changes process.env"]);
     if (

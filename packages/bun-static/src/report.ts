@@ -16,6 +16,9 @@ export function locate(plan: Plan, source: string, i: Instr): string {
     if (!call) return `built-in ${instance.fn.name}`;
     i = call;
   }
+  return placeOf(i, instance, source);
+}
+export function placeOf(i: Instr, instance: Instance, source: string) {
   if (!i.node) return instance.fn.name;
   const text = source.slice(i.node.start, i.node.end).replace(/\s+/g, " ");
   return `${instance.fn.name || (instance.fn.parent ? "<anonymous>" : "<top level>")}: \`${text.slice(0, 70)}\``;

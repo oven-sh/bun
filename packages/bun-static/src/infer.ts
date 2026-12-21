@@ -3,6 +3,7 @@
 import { types } from "node:util";
 import { directionOf } from "./direction";
 import { admits, ANY_KEY, isFinite, isNumeric, keysOf, type Keys } from "./keys";
+import { Lookout } from "./lookout";
 import {
   ABOVE,
   awaitedEntries,
@@ -258,7 +259,6 @@ const MAX_CONTEXT = 12;
 const MAX_INSTANCES = 40000;
 const MAX_COPIES = 40;
 const MAX_WORK = 1.5e8;
-const PATIENT_WORK = 1e6;
 const CLASSES_PER_WORK = 32;
 /** Built-ins that neither change nor keep their arguments. */
 const READERS =
@@ -410,6 +410,8 @@ export class Inference {
 
   constructor(public snapshot: Snapshot) {
     T.forgetClasses();
+    // How far an earlier attempt got must not show in the image.
+    [this.thrown.id, this.#definesAccessors.id, nextSlot] = [0, 1, 2];
     this.#environment = snapshot.prelude("ENVIRONMENT");
     this.#accessor = snapshot.prelude("Accessor").prototype;
     this.#steps = snapshot.prelude("Steps").prototype;
@@ -512,25 +514,9 @@ export class Inference {
   get hasTooManyCopies() {
     return this.instances.size > MAX_INSTANCES;
   }
-  #checkpoint = { work: PATIENT_WORK, failed: new Set<Instr>() };
-  /** Something unsupported that has outlasted much work is there to stay, and the rest would be in vain. As in `obstacles`, what only the engine leads to does not count. */
-  #checkErrors() {
-    const [reached, failed] = [new Set([this.roots.main]), new Set<Instr>()];
-    for (const f of reached)
-      for (const i of f.instrs()) {
-        if (i.error && this.#checkpoint.failed.has(i))
-          throw new Error(
-            `unsupported: ${i.error}\n  in ${f.fn.prelude ? "the built-in " : ""}${f.fn.name || "<anonymous>"}`,
-          );
-        if (i.error) failed.add(i);
-        for (const { target } of i.arms)
-          if (target && !reached.has(target) && target.fn.name !== "awaitEngine") reached.add(target);
-      }
-    this.#checkpoint = { work: (failed.size ? 1.3 : 2) * this.snapshot.work, failed };
-  }
+  #lookout = new Lookout(this);
   protected checkBudget() {
-    if (this.snapshot.mixed && !this.snapshot.isSigned && this.snapshot.work > this.#checkpoint.work)
-      this.#checkErrors();
+    if (this.snapshot.mixed && !this.snapshot.isSigned) this.#lookout.check();
     // Unless the build is strict, there is another way.
     if (
       this.snapshot.work > (this.snapshot.mixed && !this.snapshot.isSigned ? MAX_WORK / 10 : MAX_WORK) ||
@@ -608,6 +594,7 @@ export class Inference {
   protected fail(what: string, arm?: Arm) {
     if (arm) Object.assign(arm, { how: "trap", error: what, steps: undefined, target: undefined, creates: undefined });
     this.instr.error = what;
+    this.#lookout.noteFailure(this.instr);
     return NEVER;
   }
 
@@ -1260,23 +1247,26 @@ export class Inference {
       [Promise, RegExp, ArrayBuffer].some(C => c.proto === C.prototype)
     );
   }
-  /** The prelude takes built-in objects to behave as specified. */
-  #isChangeable(arm: Arm, key?: Key) {
-    const c = arm.type.cls[0];
+  /** Whether it can be changed under no key. */
+  isFixed(c: Class) {
     const { library, hosts, standIns } = this.snapshot;
-    if (!c || c.kind === "symbol" || c.kind === "bigint")
-      this.#refuse(arm, this.instr.op === "delete" ? "deleteFromPrimitive" : undefined);
-    else if (c.inherited) this.#refuse(arm, "throwLocked");
-    // A closure is made with its captures, but not with the slots that a built-in may give any receiver.
-    else if (key !== undefined && isHidden(key)) return (c.code && !c.singleton && c.unsure.add(key), true);
-    else if (
+    return (
       library.has(c.singleton) ||
       hosts.has(c.singleton) ||
       this.snapshot.isOfHost(c.singleton) ||
       standIns.has(c.singleton) ||
       this.inherits(c, this.#steps)
-    )
-      this.fail("changing a built-in object at run time", arm);
+    );
+  }
+  /** The prelude takes built-in objects to behave as specified. */
+  #isChangeable(arm: Arm, key?: Key) {
+    const c = arm.type.cls[0];
+    if (!c || c.kind === "symbol" || c.kind === "bigint")
+      this.#refuse(arm, this.instr.op === "delete" ? "deleteFromPrimitive" : undefined);
+    else if (c.inherited) this.#refuse(arm, "throwLocked");
+    // A closure is made with its captures, but not with the slots that a built-in may give any receiver.
+    else if (key !== undefined && isHidden(key)) return (c.code && !c.singleton && c.unsure.add(key), true);
+    else if (this.isFixed(c)) this.fail("changing a built-in object at run time", arm);
     else if (
       c.proto === this.#environment &&
       this.instr.op !== "delete" &&

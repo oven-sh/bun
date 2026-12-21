@@ -101,8 +101,12 @@ void solve(const char* path)
 {
     string directory = string(path) + "/";
     auto progress = [start = std::chrono::steady_clock::now()](const string& what) {
-        if (getenv("BUN_STATIC_STATS"))
-            fprintf(stderr, "solver, %.2f s: %s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), what.c_str());
+        if (!getenv("BUN_STATIC_STATS"))
+            return;
+        char head[64];
+        snprintf(head, sizeof head, "solver, %.2f s: ", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        // fprintf may write a long line in pieces, and other processes of the build would get in between.
+        fputs((head + what + "\n").c_str(), stderr);
     };
     // Protocols such as that of JSON recurse through nested objects.
     if (rlimit stack; !getrlimit(RLIMIT_STACK, &stack))

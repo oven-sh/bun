@@ -242,7 +242,7 @@ Functions of the prelude, small functions and base constructors get an instance 
 and, if they are variadic, by the number of arguments. Copying stops where the context is deep or an operand has many classes (`#call` in `src/infer.ts`).
 
 Past `MAX_INSTANCES`, inference starts once more, and calls of a built-in on mixed operands then share their instances.
-Past it again, past `MAX_WORK`, or when an error has outlasted much work, inference gives up and the program is compiled as an open one. The two usual causes are a shared helper, such as a deep clone, that mixes unrelated types,
+Past it again, past `MAX_WORK`, or once the program reaches something unsupported (`src/lookout.ts`), inference gives up and the program is compiled as an open one. An error that a wider type may lift, and any error in a program that makes a hash, first has to outlast much work. The two usual causes are a shared helper, such as a deep clone, that mixes unrelated types,
 and a value from the engine (section 9).
 
 ## 5. Memory management

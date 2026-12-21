@@ -29,7 +29,7 @@ import { COMMON_JS_ENTRY } from "./loader";
 import { declarationsOf, makerOf, WATCH_FUNCTION } from "./made";
 import { mayName, renamedFor } from "./open/eval";
 import { stackMender, UNWRITTEN, type Origins } from "./origins";
-import { parse, statementsOf } from "./parse";
+import { mentions, parse, statementsOf } from "./parse";
 import { inputsOf, isModuleLevel, postpone, resultsOf } from "./postpone";
 import {
   functions as allFunctions,
@@ -46,6 +46,7 @@ import {
   privateMembers,
   resolve,
   says,
+  UNDECLARED,
   type Fn,
   type Node,
   type Var,
@@ -183,7 +184,10 @@ const SPELLINGS = {
     /\bstack\b.{0,9}\.(split|match|replace|includes)\(|\.(exec|test)\(.*\bstack\)|prepareStackTrace|getCallSites/i,
   errorPlace: /\.(line|column|sourceURL)\b/,
   hooksTraces: /prepare|StackTrace\b(?<!captureStackTrace)/,
-  embedded: /"(file:\/\/)?\/\$bunfs\/|\bargv(\[1\]|\.(at|slice)\(1\b)|\[\w*, \w+\b.*\] = \w+\.argv;/,
+  embedded: (text: ProgramText) =>
+    text.has(/"(file:\/\/)?\/\$bunfs\/|\bargv(\[1\]|\.(at|slice)\(1\b)/) ||
+    // Without looking ahead, this would take quadratic time on a long line of arrays.
+    (text.has(".argv;") && text.has(/^(?=.*\.argv;).*\[\w*, \w+\b.*\] = \w+\.argv;/m)),
   gifts: takesGifts,
   messages: postsMessages,
   warning: /"warning"/,
@@ -244,7 +248,7 @@ function watchHeap(growth: number, known: number) {
   const limit = fullGC() + growth;
   let last = Infinity;
   return (done: number) => {
-    const looks = (done > known && done < 100) || performance.now() > last + 5;
+    const looks = done > known && (done < 100 || performance.now() > last + 5);
     const hasGrown = looks && edenGC() > limit && fullGC() > limit;
     return ((last = performance.now()), hasGrown);
   };
@@ -263,7 +267,7 @@ const takesName = (f: Node) =>
 function givesStack(n: Node) {
   const p = n.parent;
   if (p.init === n) return p.id?.properties?.some((q: Node) => q.key?.name === "stack");
-  if (p.object !== n || p.property.name !== "stack" || n.type === "Super") return false;
+  if (p.object !== n || p.property?.name !== "stack" || n.type === "Super") return false;
   // The call must neither end a chain nor be taken for what `new` constructs.
   let whole = p;
   while (whole.parent.object === whole || whole.parent.callee === whole) {
@@ -304,6 +308,26 @@ function privateAccessors(n: Node) {
   return text;
 }
 
+/** What is instrumented spells one of these, or has a variable that is postponed or undeclared. */
+const INSTRUMENTED = /[{`#]|=>|import|eval|stack|\\u/;
+/** Of the source that is being instrumented: whether a node spells any of that. Most do not. */
+let mayBeInstrumented: (n: Node) => boolean;
+function instrumentAll(program: Node, source: string, filter: typeof mayBeInstrumented): string[] {
+  mayBeInstrumented = filter;
+  return program.body.map((s: Node) => instrument(s, source));
+}
+/** The text of each statement. */
+function instrumented(program: Node, source: string, watched: Set<string>) {
+  const pattern = [INSTRUMENTED.source, ...watched.values().map(RegExp.escape)].join("|");
+  const known = templates.length;
+  const texts = instrumentAll(program, source, mentions(source, new RegExp(pattern, "g")));
+  if (process.env.BUN_STATIC_VERIFY) {
+    templates.length = known;
+    if (instrumentAll(program, source, () => true).some((text, n) => text !== texts[n]))
+      throw new TypeError("something is missing from INSTRUMENTED");
+  }
+  return texts;
+}
 function instrument(n: Node, source: string): string {
   const text = idleParameter(n, n.parent) ?? instrumentUses(n, source);
   return n.parent.savedKey && n.parent.key === n ? `__build_fieldKey(${n.parent.start},(${text}))` : text;
@@ -345,6 +369,7 @@ function instrumentUses(n: Node, source: string): string {
 }
 function instrumentParts(n: Node, source: string): string {
   if ((n.type === "Identifier" || n.type === "Literal") && n.parent.body !== n) return source.slice(n.start, n.end);
+  if (!mayBeInstrumented(n) && n.parent.body !== n && !n.savedKey) return source.slice(n.start, n.end);
   // A private method cannot be reached without an instance, so it starts as a public one. See `privateAccessors`.
   if (n.private && !n.private.field && n.parent.key === n) return `[Symbol.for("${n.slot}")]`;
   if (n.type === "TaggedTemplateExpression") {
@@ -419,23 +444,30 @@ function override(layers: string[]) {
 function load(source: string, prelude: boolean, open: boolean, forEngine: string[] = []) {
   const program: Node = parse(source);
   const main = resolve(program, prelude, open);
-  program.async = awaits(program);
+  program.async = source.includes("await") && awaits(program);
   const tracked: Node[] = [];
   const moved: [string, Fn][] = [];
+  const watched = new Set<string>();
+  const mayBeTracked = mentions(prelude ? "" : source, /[{]|=>/g);
   const track = (n: Node) => {
     const name =
       isFunction(n) && (/^__(commonJS|esm)$/.test(n.parent.callee?.name) ? n.parent.parent.id?.name : n.fn.name);
     if (forEngine.includes(name)) n.isForEngine = moved.push([name, n.fn]);
     if ((isModuleLevel(n) && !n.directive) || n.parent?.block === n) n.ordinal = tracked.push(n) - 1;
-    if (n.callee?.name === "__later" && !n.callee.v) for (const v of resultsOf(n.arguments[0])) v.postponed = true;
+    if (n.callee?.name === "__later" && !n.callee.v)
+      for (const v of resultsOf(n.arguments[0])) ((v.postponed = true), watched.add(v.name));
+    if (!mayBeTracked(n) && n !== program) return;
     // What these helpers catch is thrown again.
     if (!/^__(commonJS|make|evaluate)$/.test(n.id?.name)) children(n).forEach(track);
   };
   if (!prelude) track(program);
   const texts = new Map<Node, string>();
-  for (const s of program.body) {
-    const text = instrument(s, source);
-    texts.set(s, awaits(s) || s.kind === "using" ? `__outside();${text}` : text);
+  if (source.includes(UNDECLARED))
+    for (const fn of allFunctions.slice(main.id))
+      for (const v of fn.scope.vars.values()) if (v.isUndeclared) watched.add(v.name);
+  for (const [n, text] of instrumented(program, source, watched).entries()) {
+    const s = program.body[n];
+    texts.set(s, (program.async && awaits(s)) || s.kind === "using" ? `__outside();${text}` : text);
   }
   const script = (run: Node[]) => {
     const rest = [...new Set<Node>(program.body).difference(new Set(run))];
@@ -772,8 +804,10 @@ export class Snapshot {
       }
     return changed;
   }
+  #text?: ProgramText;
   get text() {
-    return this.parts?.text ?? new ProgramText(this.source);
+    if (this.parts) return this.parts.text;
+    return this.#text?.source === this.source ? this.#text : (this.#text = new ProgramText(this.source));
   }
   /** A large program in parts spells too much for some guesses. */
   get isSmall() {
@@ -1536,7 +1570,9 @@ export class Snapshot {
     if (types.isArrayBuffer(o) && o.resizable) this.refuse("resizable buffers");
     if (types.isGeneratorObject(o)) this.refuse("a generator object made during the build");
     for (const source of [...hidden.filter(Boolean), visible]) {
-      for (const key of Reflect.ownKeys(source)) {
+      // Its elements come first, and can have no attributes.
+      const elements = source === o && types.isTypedArray(o) ? Reflect.get(Uint8Array.prototype, "length", o) : 0;
+      for (const key of Reflect.ownKeys(source).slice(elements)) {
         if (
           indexed &&
           typeof key === "string" &&

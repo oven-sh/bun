@@ -465,6 +465,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
     for (const [name, { format }] of inputs) {
       const path = resolve(name);
       lessons.hasDevelopment ||= hasDevelopment(path);
+      if (hasWith && format === "esm" && isScriptByWith(path)) lessons.wrapped.add(path);
       if (format !== "cjs" || !unwrapped.has(name)) continue;
       const text = await Bun.file(path).text();
       // The bundler does not declare the object of a file whose exports it has made variables, unless another file needs it.
@@ -586,6 +587,20 @@ const MARKED = /^(#!.*\n)?\/\/ @bun\b(?!.*@bun-cjs)/;
 /** In CommonJS, that is `exports`. */
 const hasThis = (n: Node): boolean =>
   n.type === "ThisExpression" || (!/^(Function|ClassBody)/.test(n.type) && children(n).some(hasThis));
+const OF_MODULE = /^(import|export)(?![\w$(])|\bimport\.meta\b/gm;
+/** A `with` makes a file CommonJS for Bun, but not for the bundler. */
+function isScriptByWith(path: string) {
+  const text = path.endsWith(".js") && existsSync(path) ? readFileSync(path, "utf8") : "";
+  if (!/(?<![.\w$])with\s*\(/.test(text)) return false;
+  try {
+    const code = new Bun.Transpiler({ loader: "jsx", trimUnusedImports: false, ...MACROS }).transformSync(text);
+    return hasInCode(code, WITH) && !hasInCode(code, OF_MODULE);
+  } catch (error: any) {
+    failOnMacro(error.errors ?? [error]);
+    // The bundler has been given another text.
+    return false;
+  }
+}
 /** The entry, if it can do without the bundler. */
 async function transpileAlone(entry: string, open: boolean) {
   const loader = /\.[cm]?js$/.test(entry) ? "jsx" : loaderOf(entry);
@@ -598,8 +613,8 @@ async function transpileAlone(entry: string, open: boolean) {
   const alone = origins.text;
   const mayBeScript =
     !/\.m[jt]s$/.test(entry) &&
-    !hasInCode(alone, /^(import|export)(?![\w$(])|\bimport\.meta\b/gm) &&
-    (/\.c[jt]s$/.test(entry) || !isInModulePackage(entry));
+    !hasInCode(alone, OF_MODULE) &&
+    (/\.c[jt]s$/.test(entry) || !isInModulePackage(entry) || hasInCode(alone, WITH));
   const isMarked = MARKED.test(text);
   const needsBundler =
     loader === "tsx" ||

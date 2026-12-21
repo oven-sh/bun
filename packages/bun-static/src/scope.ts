@@ -100,6 +100,7 @@ export function children(n: Node): Node[] {
   switch (n.type) {
     case "Identifier":
     case "Literal":
+    case "ThisExpression":
       return [];
     case "MemberExpression":
       return [n.object, n.property];
@@ -111,6 +112,23 @@ export function children(n: Node): Node[] {
       return [n.left, n.right];
     case "ExpressionStatement":
       return [n.expression];
+    case "VariableDeclaration":
+      return n.declarations.slice();
+    case "VariableDeclarator":
+      return n.init ? [n.id, n.init] : [n.id];
+    case "BlockStatement":
+      return n.body.slice();
+    case "IfStatement":
+    case "ConditionalExpression":
+      return n.alternate ? [n.test, n.consequent, n.alternate] : [n.test, n.consequent];
+    case "ReturnStatement":
+    case "UnaryExpression":
+    case "UpdateExpression":
+      return n.argument ? [n.argument] : [];
+    case "ObjectExpression":
+      return n.properties.slice();
+    case "Property":
+      return [n.key, n.value];
   }
   const out: Node[] = [];
   for (const key in n) {

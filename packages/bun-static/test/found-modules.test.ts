@@ -56,6 +56,31 @@ describe.skipIf(!hasTier)("found in modules and scopes", () => {
   for (const flags of [[], OPEN, PARTS]) {
     agrees("scopes", found("scopes.cjs"), ...flags);
     agrees(
+      "with makes a script of a file that is bundled",
+      {
+        "main.js": `import "./other.js"; console.log("main");`,
+        "other.js": `function f(o) { with (o) return [a, typeof this]; } console.log(f({ a: process.argv.length }));`,
+      },
+      ...flags,
+    );
+    agrees(
+      "with makes a script of a file in node_modules",
+      {
+        "main.js": `import "lib"; console.log("main");`,
+        "node_modules/lib/package.json": `{ "name": "lib" }`,
+        "node_modules/lib/index.js": `function f(o) { with (o) return [a, typeof this]; } console.log(f({ a: process.argv.length }));`,
+      },
+      ...flags,
+    );
+    agrees(
+      "with makes a script of a file in a package of modules",
+      {
+        "main.js": `function f(o) { with (o) return [a, typeof this]; } console.log(f({ a: process.argv.length }));`,
+        "package.json": `{ "type": "module" }`,
+      },
+      ...flags,
+    );
+    agrees(
       "nested finalizers",
       {
         "main.mjs": `let steps = 0; function f(n) { ${finalizers} } for (const n of [0, 9, 40]) console.log(f(n + process.argv.length), steps);`,

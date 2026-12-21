@@ -306,10 +306,21 @@ RARE UNSANITIZED B has_blank_buffers(void) {
     if (Page& page = *PAGE_OF(at); page_state[at / PAGE] == USED && !page.size && state.pages[page.head].is_bytes) blank += !*(u64*)at;
   return blank > samples / 3;
 }
+// Of free pages, by samples. Clearing them would then cost more than the few faults of the next buffer.
+OUTLINE UNSANITIZED B were_hardly_used(u64 from, u64 to) {
+  i32 excess = 0;
+  for (u64 k = 1; k < 16; k += 2)
+    if (u64 n = from + (to - from) * k / 16, at = n * PAGE; page_state[n] == DIRTY) {
+      while (at < (n + 1) * PAGE && !*(u64*)at) at += 8;
+      excess += at < (n + 1) * PAGE ? -3 : 1;
+    }
+  return excess > 0;
+}
 // All that have been taken, whether or not they are still in use. See rest.h.
 static u64 pages_since_rest;
 static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
   if (to > PAGE_LIMIT - 1) die("out of memory");
+  if (zeroed && UNLIKELY(refilled_pages) && to - from >= (256 << 10) / PAGE && were_hardly_used(from, to)) stop_refilling();
   for (u64 n = from; n < to; n++) {
     if (page_state[n] == DIRTY) {
       dirty_pages -= !!dirty_pages;

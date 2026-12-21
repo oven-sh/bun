@@ -70,4 +70,16 @@ describe.skipIf(!hasTier)("room", () => {
     },
     300_000,
   );
+
+  test.concurrent.skipIf(isASAN || isDebug)(
+    "large buffers that are hardly used stay untouched",
+    async () => {
+      using cwd = tempDir("bun-static-room", {});
+      await run(cwd, [bunExe(), CLI, join(import.meta.dir, "room/blank.mjs"), "-o", "main", "--without=inference"]);
+      const [total, growth] = (await run(cwd, ["./main", "32"]))[0].split(" ").map(Number);
+      expect(total).toBe(4950);
+      expect(growth).toBeLessThan(20);
+    },
+    300_000,
+  );
 });

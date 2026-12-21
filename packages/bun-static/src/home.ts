@@ -6,12 +6,15 @@ const told = process.env.BUN_STATIC_HOME;
 /** "compiler" is the file that bootstrap.ts has made, if this runs from there. "dist" is for dist.ts. */
 export const HOME: {
   bun: string;
+  execArgv: string[];
   sources: string;
   compiler?: string;
   temporary?: string;
   dist?: string;
   started: number;
-} = told ? JSON.parse(told) : { bun: process.execPath, sources: import.meta.dir, started: performance.timeOrigin };
+} = told
+  ? JSON.parse(told)
+  : { bun: process.execPath, execArgv: process.execArgv, sources: import.meta.dir, started: performance.timeOrigin };
 
 /** The Bun that the program will run on. A build with the sanitizer would be a slow compiler. */
 export const TARGET = process.env.BUN_STATIC_TARGET || HOME.bun;

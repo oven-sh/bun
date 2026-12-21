@@ -46,18 +46,24 @@ export function currentDist() {
   return join(DIST, Bun.hash.xxHash3(hashes.join("\n")).toString(16).padStart(16, "0"));
 }
 
-const LIST = "list";
-const listOf = (directory: string) =>
+/** The files that list the others, and what each says of them. Only build.ts has the time for the second. */
+const LISTS = {
+  sizes: (path: string) => statSync(path).size,
+  hashes: (path: string) => Bun.hash.xxHash3(readFileSync(path)),
+};
+const listOf = (directory: string, list: keyof typeof LISTS) =>
   readdirSync(directory, { recursive: true, withFileTypes: true })
-    .filter(file => file.isFile() && file.name !== LIST)
-    .map(({ parentPath, name }) => `${name} ${statSync(join(parentPath, name)).size}\n`)
+    .filter(file => file.isFile() && !Object.hasOwn(LISTS, file.name))
+    .map(({ parentPath, name }) => `${name} ${LISTS[list](join(parentPath, name))}\n`)
     .sort()
     .join("");
-export const seal = (directory: string) => writeFileSync(join(directory, LIST), listOf(directory));
-/** Whether no file has been lost or cut short since. */
-export function isWhole(directory: string) {
+export function seal(directory: string) {
+  for (const list of ["sizes", "hashes"] as const) writeFileSync(join(directory, list), listOf(directory, list));
+}
+/** Whether that list still holds. */
+export function isWhole(directory: string, list: keyof typeof LISTS = "sizes") {
   try {
-    return readFileSync(join(directory, LIST), "utf8") === listOf(directory);
+    return readFileSync(join(directory, list), "utf8") === listOf(directory, list);
   } catch {
     return false;
   }

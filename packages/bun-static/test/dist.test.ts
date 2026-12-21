@@ -35,6 +35,8 @@ describe.concurrent.skipIf(!hasTier)("dist", () => {
     dist = tempDir("bun-static-dist", { "0123456789abcdef/compiler": "", "other": "" });
     // It has to replace a damaged one, and none of these settings may show.
     const current = (await run(PACKAGE, [bunExe(), "-p", 'require("./src/dist").currentDist()'])).stdout.trim();
+    await Bun.write(join(current, "compiler"), "correct");
+    seal(current);
     await Bun.write(join(current, "compiler"), "damaged");
     using cwd = tempDir("bun-static-dist", {
       ".env": "BUN_STATIC_VERIFY=1",
@@ -165,6 +167,17 @@ describe.concurrent.skipIf(!hasTier)("dist", () => {
     expect(await build(cwd)).toMatchObject({ ways: [], output: "1\n" });
   });
 
+  // Without that flag, resolving the program's names may download packages.
+  test("a return to plain Bun keeps --no-install", async () => {
+    using cwd = tempDir("bun-static-dist", {
+      "main.mjs": 'import { flags } from "./macro.mjs" with { type: "macro" }; console.log(flags());',
+      "macro.mjs": "export const flags = () => process.execArgv.join();",
+    });
+    const cmd = [bunExe(), "--no-install", join(PACKAGE, "cli.ts"), "main.mjs", "-o", "main"];
+    expect((await run(cwd, cmd, { BUN_STATIC_STATS: "1" })).stderr).toContain("does without the compiled command");
+    expect(await run(cwd, ["./main"])).toEqual({ stdout: "--no-install\n", stderr: "", exitCode: 0 });
+  });
+
   test("an error is the same", async () => {
     using cwd = tempDir("bun-static-dist", { "main.mjs": 'import "./missing.mjs";' });
     const cmd = [bunExe(), join(PACKAGE, "cli.ts"), "main.mjs", "-o", "main"];
@@ -197,6 +210,22 @@ describe.concurrent.skipIf(!hasTier)("dist", () => {
     expect(isWhole(root)).toBe(false);
     rmSync(file);
     expect(isWhole(root)).toBe(false);
+  });
+
+  test("a small container compiles one stock at a time", async () => {
+    using cwd = tempDir("bun-static-dist", {
+      "main.mjs": `
+        import { compileStocks } from ${JSON.stringify(join(PACKAGE, "src/parts/stock"))};
+        let [running, most] = [0, 0];
+        process.constrainedMemory = () => 4e9;
+        Bun.spawn = () => {
+          most = Math.max(most, ++running);
+          return { stderr: new Blob(), exited: Promise.resolve(0).finally(() => running--) };
+        };
+        await compileStocks(".");
+        console.log(most);`,
+    });
+    expect(await run(cwd, [bunExe(), "main.mjs"])).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
   });
 
   test("a named pipe is read only once", async () => {

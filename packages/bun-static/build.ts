@@ -49,7 +49,8 @@ if (process.argv[2] !== "--isolated") {
 }
 
 const directory = currentDist();
-if (existsSync(directory) && !isWhole(directory)) rmSync(directory, { recursive: true, force: true });
+if (existsSync(directory) && !(isWhole(directory) && isWhole(directory, "hashes")))
+  rmSync(directory, { recursive: true, force: true });
 if (!existsSync(directory)) {
   const unfinished = (HOME.dist = `${directory}.${crypto.randomUUID()}`);
   mkdirSync(unfinished, { recursive: true });

@@ -116,7 +116,7 @@ export async function compileFastest(entry: string, options: CompileOptions): Re
       const reason = NEEDS_PLAIN_BUN.exec(`${error?.errors ?? error}`);
       if (!reason) throw error;
       progress(`does without the compiled command: ${reason}`);
-      become([HOME.bun, ownFile("../cli.ts")]);
+      become([HOME.bun, ...HOME.execArgv, ownFile("../cli.ts")]);
     });
   const isAllowed = !options.without?.includes("bootstrap");
   const values = [entry, ...Object.values(options)].flat().filter(value => typeof value === "string");

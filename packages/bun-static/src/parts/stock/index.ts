@@ -41,7 +41,9 @@ export async function compileStocks(dist: string) {
   async function work() {
     for (const n of numbers) await finishStock(startStock(directory, n));
   }
-  const length = Math.max(Math.min(navigator.hardwareConcurrency / CPUS, freemem() / MEMORY), 1);
+  // The first of these is that of the whole machine, also in a container.
+  const memory = Math.min(freemem(), process.constrainedMemory());
+  const length = Math.max(Math.min(navigator.hardwareConcurrency / CPUS, memory / MEMORY), 1);
   await Promise.all(Array.from({ length }, work));
 }
 

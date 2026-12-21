@@ -2258,6 +2258,8 @@ export class Emitter {
       when(ne(load(waiting), id), ret(rep === "void" ? undefined : result.code)),
       store(waiting, 0),
       params.map(p => wordsOf(p.value.code).map((word, at) => set(word, load(p.saved[at])))),
+      // They would be roots for good if a variable that shares their card is ever written.
+      params.map(p => wordsOf(p.given).map((word, at) => word.kind === "i" && store(p.saved[at], 0))),
       goto("again"),
     );
     return { name: `loop_${nameOf(f)}`, params: params.flatMap(p => wordsOf(p.given)), body, inline: false };

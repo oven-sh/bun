@@ -49,6 +49,14 @@ describe.concurrent.skipIf(!hasTier)("stale words", () => {
       expect(await run("env", `BUN_STATIC_STRESS=${seed}`, "./main", "100")).toEqual(["done", ""]);
   }, 600_000);
 
+  test("are not left by deep tail calls", async () => {
+    using cwd = tempDir("bun-static-stale", {});
+    const run = (...cmd: string[]) => runIn(`${cwd}`, "env", "BUN_STATIC_INSPECT=1", ...cmd);
+    const source = join(import.meta.dir, "stale", "tails.mjs");
+    await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", "main", "--without=closed");
+    expect(await run("./main", "2000000")).toEqual(["4321", ""]);
+  }, 600_000);
+
   test
     .skipIf(isASAN)
     .each([

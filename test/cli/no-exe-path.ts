@@ -1,4 +1,5 @@
-import { bunEnv, tmpdirSync } from "harness";
+import { afterAll } from "bun:test";
+import { bunEnv, tempDir } from "harness";
 import { join } from "node:path";
 
 // The kernel gives a process no path for its executable when /proc is not mounted. This LD_PRELOAD library fails that
@@ -29,14 +30,14 @@ ssize_t readlink(const char *path, char *buf, size_t len) {
 
 export const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
 
+let dir: ReturnType<typeof tempDir> | undefined;
 let library: Promise<string> | undefined;
 
 async function compile(): Promise<string> {
-  const dir = tmpdirSync("no-exe-path-");
-  const library = join(dir, "no-exe-path.so");
-  await Bun.write(join(dir, "no-exe-path.c"), source);
+  dir = tempDir("no-exe-path", { "no-exe-path.c": source });
+  const library = join(String(dir), "no-exe-path.so");
   await using compiler = Bun.spawn({
-    cmd: [cc!, "-shared", "-fPIC", "-o", library, join(dir, "no-exe-path.c"), "-ldl"],
+    cmd: [cc!, "-shared", "-fPIC", "-o", library, join(String(dir), "no-exe-path.c"), "-ldl"],
     env: bunEnv,
     stdout: "pipe",
     stderr: "pipe",
@@ -49,6 +50,12 @@ async function compile(): Promise<string> {
   if (exitCode !== 0) throw new Error(`cc failed: ${stderr || stdout}`);
   return library;
 }
+
+// The library has to outlive every child that preloads it.
+afterAll(() => {
+  dir?.[Symbol.dispose]();
+  dir = library = undefined;
+});
 
 /**
  * Returns the environment of a child that cannot read the path of its executable. Compiles the library the first time

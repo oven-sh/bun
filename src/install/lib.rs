@@ -501,7 +501,8 @@ impl RunCommand {
         } else {
             let exe_dir = bun_paths::dirname(image_path)?;
             // In a nested `bun run` the process is the `bun.exe` link, which is in the directory.
-            let is_in_dir = bun_paths::basename(exe_dir) == bun_core::w!("bun-node");
+            let is_in_dir = (bun_paths::basename(exe_dir).iter().copied())
+                .eq(BESIDE_EXE_DIR_NAME.bytes().map(u16::from));
             (exe_dir, if is_in_dir { "" } else { BESIDE_EXE_DIR_NAME })
         };
 

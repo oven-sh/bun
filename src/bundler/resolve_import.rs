@@ -20,6 +20,21 @@ pub(crate) fn stands_for_disabled_file(path: &fs::Path) -> bool {
     path.namespace == DISABLED_NAMESPACE || path.text == DISABLED_URL
 }
 
+/// `node:` or `bun:` with a name that is a builtin of neither Bun nor Node.js, so importing it throws.
+pub(crate) fn is_unknown_builtin(specifier: &[u8]) -> bool {
+    use bun_resolve_builtins::HardcodedModule::Alias;
+    (specifier.starts_with(b"node:") || specifier.starts_with(b"bun:"))
+        && !Alias::has(specifier, bun_ast::Target::Bun, Default::default())
+        && Alias::bun_prefixed_builtin(specifier).is_none()
+        && !bun_sema::resolve::is_node_core_module(specifier)
+}
+
+/// Unused named imports are still dropped: they may be of a builtin that is newer than Bun.
+pub(crate) fn is_bare_import_of_unknown_builtin(record: &ImportRecord) -> bool {
+    (record.flags).contains(bun_ast::ImportRecordFlags::WAS_ORIGINALLY_BARE_IMPORT)
+        && is_unknown_builtin(record.path.text)
+}
+
 pub(crate) fn resolve_import<'a>(
     transpiler: &mut Transpiler<'_>,
     arena: &'a bun_alloc::Arena,
@@ -37,6 +52,10 @@ pub(crate) fn resolve_import<'a>(
             }
             result => result?,
         };
+
+    if result.flags.is_external() && is_bare_import_of_unknown_builtin(record) {
+        result.primary_side_effects_data = SideEffects::HasSideEffects;
+    }
 
     // Force disabled modules to be empty. The rest is left to the printer: code calls the stub
     // that `require()` returns, and falls back when `import()` fails.

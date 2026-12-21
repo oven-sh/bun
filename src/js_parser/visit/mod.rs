@@ -1118,70 +1118,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         {
             self.functions_kept_in_switch.push(name);
         } else {
-            self.reserve_name_of_function_in_case(name.ref_);
+            self.declare_temp_var(name.ref_);
         }
-    }
-
-    /// In sloppy output the engine also makes the function a variable of the function around it, so its name must be
-    /// free there. Functions in other cases can have the same name, because nothing reads that variable.
-    fn reserve_name_of_function_in_case(&mut self, ref_: Ref) {
-        let ref_ = js_ast::symbol::follow_symbols(self.symbols.as_slice(), ref_);
-        let scope = &*self.current_scope;
-        if self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
-            || self.react_compiler_may_replace_body
-            || scope.contains_direct_eval
-            || scope.contains_with
-        {
-            self.declare_temp_var(ref_);
-            return;
-        }
-        let name = self.symbols[ref_.inner_index() as usize].original_name;
-        let mut scopes = self.open_scopes().skip_while(|scope| !scope.is_var_scope());
-        let body = scopes.next().unwrap();
-        let key = (core::ptr::from_ref(&**body).addr(), name);
-        let same_name = match self.declaration_that_stops_hoisting(name, body, scopes.next()) {
-            Some(declaration) => {
-                // It has to stay for that, also after a jump
-                self.names_that_stop_block_fn.insert(declaration, ());
-                declaration
-            }
-            None => *self.functions_in_cases.entry(key).or_insert(ref_),
-        };
-        let same_name = js_ast::symbol::follow_symbols(self.symbols.as_slice(), same_name);
-        if same_name == ref_ {
-            self.declare_temp_var(ref_);
-        } else {
-            self.symbols[ref_.inner_index() as usize]
-                .link
-                .set(same_name);
-        }
-    }
-
-    /// The engine makes no variable if a parameter or a `let`, `const` or class of the function has the name. One in a
-    /// block does not count, because it can be inlined.
-    fn declaration_that_stops_hoisting(
-        &self,
-        name: &[u8],
-        body: &js_ast::Scope<'a>,
-        around_body: Option<&&'a mut js_ast::Scope<'a>>,
-    ) -> Option<Ref> {
-        let hash = js_ast::Scope::get_member_hash(name);
-        let find = |scope: &js_ast::Scope<'a>| {
-            let ref_ = scope.get_member_with_hash(name, hash)?.ref_;
-            Some((ref_, self.symbols[ref_.inner_index() as usize].kind))
-        };
-        if let Some(arguments) = around_body
-            && arguments.kind == ScopeKind::FunctionArgs
-            && let Some((parameter, SymbolKind::Hoisted)) = find(arguments)
-        {
-            return Some(parameter);
-        }
-        let (ref_, kind) = find(body)?;
-        matches!(
-            kind,
-            SymbolKind::Other | SymbolKind::Constant | SymbolKind::Class
-        )
-        .then_some(ref_)
     }
 
     pub(crate) fn visit_single_stmt(&mut self, stmt: Stmt, kind: StmtsKind) -> Stmt {

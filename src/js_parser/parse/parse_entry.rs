@@ -518,6 +518,44 @@ impl<'a, 'log> Parser<'a, 'log> {
         }))
     }
 
+    /// Parses, and visits nothing. Returns each string, template piece, regular expression, JSX text and comment, in order.
+    /// `Err`: the source does not parse.
+    #[cold]
+    pub fn literals_and_comments(mut self) -> Result<Vec<bun_ast::Range>, Error> {
+        // `init` has read the first token already.
+        self.lexer.restart_with_literals()?;
+        match self.options.ts {
+            true => self.literals_and_comments_in::<true>(),
+            false => self.literals_and_comments_in::<false>(),
+        }
+    }
+
+    #[cold]
+    fn literals_and_comments_in<const TS: bool>(self) -> Result<Vec<bun_ast::Range>, Error> {
+        let p = &mut P::<TS>::init(
+            self.bump,
+            self.source,
+            self.define,
+            self.lexer,
+            self.options,
+        );
+        // `P::init` has set it as `options` ask.
+        p.lexer.track_comments = true;
+        if p.lexer.token == js_lexer::T::THashbang {
+            p.lexer.next()?;
+        }
+        let mut opts = ParseStatementOptions {
+            scope: StatementScope::Module,
+            allow_directive_prologue: true,
+            ..Default::default()
+        };
+        p.parse_stmts_up_to(js_lexer::T::TEndOfFile, &mut opts)?;
+        if p.log().errors.get() > self.orig_error_count {
+            return Err(crate::Error::SyntaxError);
+        }
+        Ok(core::mem::take(&mut p.lexer.all_comments))
+    }
+
     /// Bundler-only scan pass (see `bundler/cache.rs`). Never reached from
     /// `bun run`, so keep the `_scan_imports` monomorphizations out of the hot
     /// `.text` between the lexer and the live `_parse` bodies.

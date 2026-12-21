@@ -39,7 +39,7 @@ import { basename, dirname, join, parse, posix, sep, win32 } from "node:path";
 import { endChildren, spawn } from "../children";
 import { configurations } from "./oracle/plugins/oxlint/compare-options";
 import whatOxlintReports from "./oracle/plugins/oxlint/expected.json";
-import { directoryOf, filesOf, cases as fixCases, flagSets } from "./oracle/plugins/oxlint/fixes";
+import { directoryOf, filesOf, cases as fixCases, flagSets, withoutHeldBack } from "./oracle/plugins/oxlint/fixes";
 import whatOxlintFixes from "./oracle/plugins/oxlint/fixes.expected.json";
 import whatOxlintMarks from "./oracle/plugins/oxlint/labels.json";
 import { filesOf as filesOfMessages, helpsOf, entries as messages, messagesOf } from "./oracle/plugins/oxlint/messages";
@@ -283,6 +283,27 @@ describe.concurrent("bun lint", () => {
           "c/a.js:4:11 process no-redeclare",
         ].sort(),
       );
+    });
+
+    test("globals behind a `/// <reference`, with a tab or in capitals", async () => {
+      const { stdout } = await lint(
+        {
+          "tsconfig.json": JSON.stringify({
+            compilerOptions: { lib: ["es2022"], types: [], checkJs: true, noEmit: true },
+            include: ["src"],
+          }),
+          "lib/space.d.ts": "declare var space: number;\n",
+          "lib/tab.d.ts": "declare var tab: number;\n",
+          "lib/capitals.d.ts": "declare var capitals: number;\n",
+          "src/declares.d.ts": "declare var declared: number;\n",
+          "src/space.ts": `/// <reference path="../lib/space.d.ts" />\nexport {};\n`,
+          "src/tab.ts": `/// <reference\tpath="../lib/tab.d.ts" />\nexport {};\n`,
+          "src/capitals.ts": `/// <Reference path="../lib/capitals.d.ts" />\nexport {};\n`,
+          "src/uses.js": "export const all = [declared, space, tab, capitals, nothing];\n",
+        },
+        ["-f", "unix", "--infer-globals", "src/uses.js"],
+      );
+      expect(reports(stdout)).toEqual(["src/uses.js:1:53 nothing no-undef"]);
     });
 
     // TypeScript defines these three in JavaScript files without a declaration.
@@ -3784,6 +3805,21 @@ describe.concurrent("bun lint", () => {
         isDebug || isASAN ? 120_000 : 30_000,
       );
 
+      // oxlint 1.87 sorts them with --fix, but `Object.keys()` has the order of the source.
+      test("only --fix-dangerously sorts the keys that sort-keys reports", async () => {
+        const rules = { "sort-keys": "error" };
+        const oxlintrc = JSON.stringify({ plugins: [], categories: { correctness: "off" }, rules });
+        const code = "console.log(Object.keys({ b: 1, a: 2 }));\n";
+        const files = { ".oxlintrc.json": oxlintrc, "a.js": code };
+        for (const flags of [["--fix"], ["--fix", "--fix-suggestions"]]) {
+          const result = await lint(files, [...flags, "a.js"], { reads: ["a.js"] });
+          expect(result.files["a.js"]).toBe(code);
+          expect(result.stdout).toContain("sort-keys");
+        }
+        const result = await lint(files, ["--fix-dangerously", "a.js"], { reads: ["a.js"] });
+        expect(result.files["a.js"]).toBe("console.log(Object.keys({ a: 2, b: 1 }));\n");
+      });
+
       // oxlint 1.87 removes it with --fix, but then the function no longer yields to its caller.
       test("only --fix-dangerously removes an await that unicorn/no-unnecessary-await reports", async () => {
         const code = "async function worker() {\n  await null;\n  const retries = await 3;\n  return retries;\n}\n";
@@ -4818,14 +4854,14 @@ maybe(() => { return f; });
         "a fix that removes a type keeps what follows it apart, with %s",
         async (_, config) => {
           const rows = [
-            ["const x1 = a as string\n(o as any).p = 2", "const x1 = a;\n(o as any).p = 2"],
+            ["const x1 = a as string\n(o).p = 2", "const x1 = a;\n(o).p = 2"],
             ["const x2 = l as number[] // d\n[0].toFixed()", "const x2 = l; // d\n[0].toFixed()"],
             ["const x3 = a as string /* d */\n`${b}`.trim()", "const x3 = a; /* d */\n`${b}`.trim()"],
-            ["const x4 = a as unknown as string\n(o as any).p = 2", "const x4 = a;\n(o as any).p = 2"],
-            ["const x5 = () => a as string\n(o as any).p = 2", "const x5 = () => a;\n(o as any).p = 2"],
-            ["if (b) a as string\n(o as any).p = 2", "if (b) a;\n(o as any).p = 2"],
+            ["const x4 = a as unknown as string\n(o).p = 2", "const x4 = a;\n(o).p = 2"],
+            ["const x5 = () => a as string\n(o).p = 2", "const x5 = () => a;\n(o).p = 2"],
+            ["if (b) a as string\n(o).p = 2", "if (b) a;\n(o).p = 2"],
             ["class A {\n  p = a as string\n  [a] = 1\n}", "class A {\n  p = a;\n  [a] = 1\n}"],
-            ["const x6 = a as string\n;(o as any).p = 2", "const x6 = a\n;(o as any).p = 2"],
+            ["const x6 = a as string\n;(o).p = 2", "const x6 = a\n;(o).p = 2"],
             ["const x7 = `${a as string}`", "const x7 = `${a}`"],
             // Both fixes are applied at once.
             ["const x8 = a as string\nb + c as number * 2", "const x8 = a\n;(b + c) * 2"],
@@ -4852,7 +4888,8 @@ maybe(() => { return f; });
             ...config,
             "a.ts": file(0),
           };
-          const result = await lint(texts, ["--type-aware", "--fix", "a.ts"], { reads: ["a.ts"] });
+          // `--fix` doesn't remove `as G`, because `g<string>` has another type.
+          const result = await lint(texts, ["--type-aware", "--fix-dangerously", "a.ts"], { reads: ["a.ts"] });
           expect(result.files["a.ts"]).toBe(file(1));
         },
       );
@@ -6588,7 +6625,9 @@ maybe(() => { return f; });
             Object.fromEntries(
               some.map(({ it, directory }) => [
                 `${directory}/${it.file}`,
-                whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags],
+                flags === "fix"
+                  ? withoutHeldBack(it, whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags])
+                  : whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags],
               ]),
             ),
           );

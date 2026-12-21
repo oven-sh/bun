@@ -926,20 +926,6 @@ impl DeclaredSymbolList {
         self.entries.clear_retaining_capacity();
     }
 
-    pub fn retain(&mut self, mut keep: impl FnMut(Ref) -> bool) {
-        let mut kept = 0;
-        for i in 0..self.len() {
-            let entry = *self.entries.get(i);
-            if keep(entry.ref_) {
-                self.entries.set(kept, entry);
-                kept += 1;
-            }
-        }
-        while self.len() > kept {
-            self.entries.pop();
-        }
-    }
-
     // `deinit` → Drop on MultiArrayList; no explicit body needed.
 
     pub fn init_capacity(

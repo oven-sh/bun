@@ -41,6 +41,7 @@ const HOOKS =
   /\b_(extensions|resolveFilename)\b|\b(require\.extensions|prototype\.require|Module\._cache)\b|\bmodule\.constructor\b|"createRequire"|^(?!import |(var|let|const) \{[\w, ]+\}).*\bcreateRequire\b(?!\)?\()/m;
 const GETTERS = /\bget( [\w$["]|\(\) \{|: )|\bProxy\b|Getter__/;
 const quote = JSON.stringify;
+const readOnly = (value: string) => `({ get value() { return ${value}; } }).value`;
 
 /** Whether `require` gives its namespace. */
 const isModule = (file: File) => file.format === "esm" || (file.loader === "text" && file.isOwn);
@@ -236,7 +237,7 @@ class ModuleLinker {
   #editImport(file: File, n: Node, imported: Import) {
     if (n.written) {
       const value = this.#read(this.#names.follow(imported, n.name), file, n.name);
-      return this.#replace(file, n, `({ get value() { return ${value}; } }).value`);
+      return this.#replace(file, n, readOnly(value));
     }
     let [found, written] = [this.#names.follow(imported, n.name), n.name];
     for (let key; found.candidates[0]?.isNamespace && (key = memberOf(n)) !== undefined; n = n.parent) {
@@ -268,7 +269,9 @@ class ModuleLinker {
       this.#out.edit(file, start, start, whole.operator ? `(${check}` : `{ ${check}0; `);
       this.#out.edit(file, end, end, whole.operator ? ")" : "}");
     }
-    this.#replace(file, n, b.name);
+    // Such a module declares its constants with `var`.
+    const isRefused = n.written && /const|using/.test(v.kind) && !this.#flat.has(file);
+    this.#replace(file, n, isRefused ? readOnly(b.name) : b.name);
   }
   #isWrapper(file: File) {
     return file.format === "cjs" && !this.#flat.has(file);

@@ -258,6 +258,22 @@ describe.skipIf(!hasTier)("found in modules and scopes", () => {
     "load.mjs": `export default async function (name) { return import("./lib/" + name + ".mjs"); }`,
     "lib/a.mjs": `export const value = 1;`,
   });
+  for (const flags of [[], PARTS])
+    agrees(
+      "stores to the constants of a module on demand",
+      {
+        "main.cjs": `console.log(require("./other.mjs").count);`,
+        "other.mjs": `${ATTEMPT}
+          attempt(() => (count = 1));
+          export const count = process.argv.length;
+          attempt(() => (count = 1));
+          attempt(() => count++);
+          attempt(() => (count ||= 1));
+          attempt(() => ({ count = 1 } = {}));
+          attempt(() => { for (count of [1]); });`,
+      },
+      ...flags,
+    );
   agrees("import.meta in CommonJS", {
     "main.cjs": `require(process.argv[9] ?? "./other.js");`,
     "other.js": `const meta = import.meta; __dirname = 1; console.log(typeof meta.url);`,

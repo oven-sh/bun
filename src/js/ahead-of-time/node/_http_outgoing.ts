@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 6ae1a34885a269a77952fec718f8ab657aa630632b6a3e3fd74862767869cce9.
+// Written against that file with the SHA-256 9666b02d50269a391cc89bbc12ad65fce157db61ba4bbb2029f9e960550710f7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -2327,7 +2327,12 @@ OutgoingMessage.prototype.end = function end(
       this[kSocket].cork();
     }
 
-    if (maybePrepareFinalChunk(this, chunk, encoding)) finish = onFinish.bind(undefined, this);
+    if (maybePrepareFinalChunk(this, chunk, encoding)) {
+      // The write can finish the message synchronously.
+      if (typeof callback === "function") queueEndCallback(this, callback);
+      callback = undefined;
+      finish = onFinish.bind(undefined, this);
+    }
 
     write_(this, chunk, encoding, finish, true);
   } else if (this.finished) {

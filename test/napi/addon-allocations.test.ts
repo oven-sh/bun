@@ -108,7 +108,7 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
       exitCode: 0,
       signalCode: null,
     });
-  }, 120_000);
+  });
 
   describe.each(Object.keys(variants))("with %s", variant => {
     const { env, callsExit } = variants[variant];

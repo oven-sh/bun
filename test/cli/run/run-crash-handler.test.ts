@@ -33,6 +33,8 @@ const noReportEnv = { ...bunEnv, BUN_CRASH_REPORT_URL: "", BUN_ENABLE_CRASH_REPO
 // without it the fallback printer has no Rust symbol names to assert on.
 const hasSymbolizer = !!(Bun.which("llvm-symbolizer") || Bun.which("llvm-symbolizer-23"));
 
+const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
+
 test.if(isDebug && isLinux && hasSymbolizer)(
   "crash trace starts at the crash site, not inside the crash handler",
   async () => {
@@ -358,7 +360,7 @@ test.if(isMacOS && !isASAN)(
 
 // The inserted library makes it fail in the executable's first call of `isatty`, which every command makes when it starts.
 // The system's libraries get the library's `isatty` as well, and may call it before `main`.
-test.if(isMacOS && !isASAN)(
+test.if(isMacOS && !isASAN && !!cc)(
   "operator new of the C++ library that fails in a command without JavaScript reports out of memory",
   async () => {
     using dir = tempDir("failed-operator-new", {
@@ -880,7 +882,6 @@ describe.if(isPosix)("process.kill() aimed at the process itself is not reported
 });
 
 // A preloaded shim fails the syscall. The `ulimit -n` value that makes the loop fail first differs between builds.
-const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
 describe.skipIf(!isGlibc || !cc)("at a system limit while creating the event loop", () => {
   const shim = /* c */ `
 #define _GNU_SOURCE

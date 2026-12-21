@@ -255,6 +255,13 @@ describe.concurrent("an archive whose numbers are cut to 32 bits, as by macOS", 
       expect(listing(String(dir))).toEqual(["first"]);
     });
 
+    test("and it does not replace another one in vain", async () => {
+      using dir = tempDir("zip-wrapped", { a: "as it was" });
+      const archive = new Bun.Archive(build([longer("a")]), { maxExtractedSize: zeros.length + wrap });
+      expect(await failure(archive.extract(String(dir)))).toEqual(beyond("a"));
+      expect(readFileSync(join(String(dir), "a"), "utf8")).toBe("as it was");
+    });
+
     // 5 MiB where the header says 2 MiB. To the reader, an encrypted file that is not right can have another password.
     test("with the same error for a file that is encrypted", async () => {
       const stored = deflateRawSync(Buffer.alloc(5 * MiB, "a"), { level: 0 });
@@ -4008,9 +4015,13 @@ describe.concurrent("the maxExtractedSize option", () => {
       const files = await archive.files();
       expect(Buffer.from(await files.get("first.bin")!.bytes()).equals(first)).toBe(true);
       expect(Buffer.from(await files.get("second.bin")!.bytes()).equals(second)).toBe(true);
-      expect(await archive.extract(join(String(dir), "out"))).toBe(2);
-      expect(readFileSync(join(String(dir), "out", "first.bin")).equals(first)).toBe(true);
-      expect(readFileSync(join(String(dir), "out", "second.bin")).equals(second)).toBe(true);
+      // The second time, it replaces what is there.
+      for (let round = 0; round < 2; round++) {
+        expect(await archive.extract(join(String(dir), "out"))).toBe(2);
+        expect(readFileSync(join(String(dir), "out", "first.bin")).equals(first)).toBe(true);
+        expect(readFileSync(join(String(dir), "out", "second.bin")).equals(second)).toBe(true);
+        truncateSync(join(String(dir), "out", "first.bin"), 1);
+      }
       expect(await failure(new Bun.Archive(data, { maxExtractedSize: 10 * MiB - 1 }).files())).toEqual(
         tooLarge(10 * MiB - 1),
       );

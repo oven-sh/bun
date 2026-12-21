@@ -650,11 +650,11 @@ impl Queue {
         let index = self.first_failure.into_inner();
         let mut failed = self.files.iter().filter(|it| it.index == index);
         match with_name(error, archive, index) {
-            Failure::Zip(error)
-                if matches!(error.problem, Problem::InflatesBeyond(_))
-                    && failed.any(|it| it.with.is_held_to_header) =>
-            {
-                Err(Failure::LongerThanHeader(Box::new(error)))
+            Failure::Zip(bun_zip::Error {
+                problem: Problem::InflatesBeyond(size),
+                entry: Some(name),
+            }) if failed.any(|it| it.with.is_held_to_header) => {
+                Err(Failure::LongerThanHeader(name, size))
             }
             error => Err(error),
         }
@@ -684,8 +684,9 @@ impl Extraction {
             reader.read(&input, buffer, PIECE_LEN)
         };
         let mut progress = read(reader, buffer)?;
-        // Only the end tells for sure that it is the right password.
-        if progress == Progress::More && file.contents.encryption.is_some() && self.disk.has(path) {
+        // Only the end tells for sure that it is the right password, or that the file is not longer than its header says.
+        let is_in_doubt = file.contents.encryption.is_some() || file.with.is_held_to_header;
+        if progress == Progress::More && is_in_doubt && self.disk.has(path) {
             while read(reader, buffer)? == Progress::More {}
             reader.start(file.contents, Checksum::Verify)?;
             progress = read(reader, buffer)?;

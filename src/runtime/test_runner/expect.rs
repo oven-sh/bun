@@ -1760,6 +1760,36 @@ impl ExpectArrayContaining {
     }
 }
 
+macro_rules! impl_asymmetric_match {
+    ($($matcher:ident),+ $(,)?) => {$(
+        impl $matcher {
+            pub(crate) fn asymmetric_match(
+                &self,
+                this_value: JsWrapper<'_, Self>,
+                cx: &mut JsScope<'_>,
+                received: JsLocal<'_>,
+            ) -> JsResult<bool> {
+                let pass = Pass::barrier();
+                let _entered = pass.enter();
+                let (matcher, received, global_this) = (this_value.to_js(), received.to_js(), cx.global());
+                bun_jsc::from_js_host_call_generic(global_this, || {
+                    Expect__matchBuiltInMatcher(global_this, matcher, received)
+                })
+            }
+        }
+    )+};
+}
+
+impl_asymmetric_match!(
+    ExpectAny,
+    ExpectAnything,
+    ExpectArrayContaining,
+    ExpectCloseTo,
+    ExpectObjectContaining,
+    ExpectStringContaining,
+    ExpectStringMatching,
+);
+
 /// An instantiated asymmetric custom matcher, returned from calls to `expect.toCustomMatch(...)`
 ///
 /// Reference: `AsymmetricMatcher` in https://github.com/jestjs/jest/blob/main/packages/expect/src/types.ts
@@ -2461,6 +2491,12 @@ unsafe extern "C" {
     safe fn ExpectMatcherUtils__getSingleton(global_this: &JSGlobalObject) -> JSValue;
 
     safe fn ExpectStringMatching__compile(global: &JSGlobalObject, source: JSValue) -> JSValue;
+
+    safe fn Expect__matchBuiltInMatcher(
+        global: &JSGlobalObject,
+        matcher: JSValue,
+        received: JSValue,
+    ) -> bool;
 
     safe fn Expect__getPrototype(global_this: &JSGlobalObject) -> JSValue;
     safe fn ExpectStatic__getPrototype(global_this: &JSGlobalObject) -> JSValue;

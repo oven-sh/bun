@@ -4902,6 +4902,66 @@ describe("expect()", () => {
   });
 
   describe("asymmetric matchers", () => {
+    test("asymmetricMatch()", () => {
+      class Animal {}
+      class Dog extends Animal {}
+      /** @type {[any, unknown[], unknown[]][]} */
+      const matchers = [
+        [expect.any(Number), [1, NaN, Infinity], ["1", null, undefined, 1n]],
+        [expect.any(Animal), [new Dog()], [{}, Animal, undefined]],
+        [expect.anything(), [0, "", false, {}], [null, undefined]],
+        [expect.stringContaining("b"), ["b", "abc"], ["", "a", 1, undefined, ["b"]]],
+        [expect.stringMatching(/^b+$/), ["b", "bb"], ["abc", 1, null]],
+        [expect.stringMatching("b"), ["abc"], ["a"]],
+        [
+          expect.arrayContaining([1, expect.any(String)]),
+          [
+            ["a", 1],
+            [1, "", 2],
+          ],
+          [[1], ["a"], "1a", undefined],
+        ],
+        [
+          expect.objectContaining({ a: expect.any(Number), b: { c: 1 } }),
+          [{ a: 0, b: { c: 1 }, d: 1 }],
+          [{ a: 0 }, {}, 1],
+        ],
+        [expect.closeTo(1, 2), [1, 1.001], [1.1, 2]],
+      ];
+      for (const [matcher, matching, others] of matchers) {
+        expect(matching.map(value => matcher.asymmetricMatch(value))).toEqual(matching.map(() => true));
+        expect(others.map(value => matcher.asymmetricMatch(value))).toEqual(others.map(() => false));
+      }
+    });
+
+    test("asymmetricMatch() after expect.not", () => {
+      expect(expect.not.stringContaining("b").asymmetricMatch("abc")).toBe(false);
+      expect(expect.not.stringContaining("b").asymmetricMatch("ac")).toBe(true);
+      expect(expect.not.objectContaining({ a: 1 }).asymmetricMatch({ a: 1, b: 2 })).toBe(false);
+      expect(expect.not.objectContaining({ a: 1 }).asymmetricMatch({ a: 2 })).toBe(true);
+      expect(expect.not.arrayContaining([1]).asymmetricMatch([1, 2])).toBe(false);
+      expect(expect.not.arrayContaining([1]).asymmetricMatch([2])).toBe(true);
+    });
+
+    test("asymmetricMatch() throws what a getter of the value throws", () => {
+      const value = {
+        get a() {
+          throw new RangeError("from the getter");
+        },
+      };
+      expect(() => expect.objectContaining({ a: 1 }).asymmetricMatch(value)).toThrow("from the getter");
+    });
+
+    test("two matchers with asymmetricMatch() are compared as before", () => {
+      const { asymmetricMatch } = expect.any(Number);
+      expect(typeof asymmetricMatch).toBe("function");
+      expect(Object.keys(expect.any(Number))).not.toContain("asymmetricMatch");
+      expect(Bun.inspect([expect.arrayContaining([1]), expect.any(Number)])).not.toContain("asymmetricMatch");
+      expect(Bun.inspect(expect.arrayContaining([1]))).toBe("ExpectArrayContaining {}");
+      const any = expect.any(Number);
+      expect({ a: any }).toEqual({ a: any });
+    });
+
     test("expect.any", () => {
       class Thing {}
 

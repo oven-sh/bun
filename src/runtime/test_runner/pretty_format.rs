@@ -2831,6 +2831,9 @@ impl JestPrettyFormat {
                 digits,
                 if digits == 1 { "" } else { "s" },
             ));
+        } else if value.as_class_ref::<expect::ExpectArrayContaining>().is_some() {
+            this.amf_add_for_new_line(b"ExpectArrayContaining {}".len());
+            writer.write_all(b"ExpectArrayContaining {}");
         } else if let Some(matcher) = value.as_class_ref::<expect::ExpectObjectContaining>() {
             let Some(object_value) =
                 js_ExpectObjectContaining::object_value_get_cached(value)

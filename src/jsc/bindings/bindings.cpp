@@ -602,6 +602,12 @@ AsymmetricMatcherResult matchAsymmetricMatcher(JSGlobalObject* globalObject, JSV
     return result;
 }
 
+extern "C" bool Expect__matchBuiltInMatcher(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue matcher, JSC::EncodedJSValue received)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    RELEASE_AND_RETURN(scope, matchAsymmetricMatcher(globalObject, JSValue::decode(matcher), JSValue::decode(received), scope) == AsymmetricMatcherResult::PASS);
+}
+
 template<typename PromiseType, bool isInternal>
 static void handlePromise(PromiseType* promise, JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue ctx, Zig::FFIFunction resolverFunction, Zig::FFIFunction rejecterFunction)
 {

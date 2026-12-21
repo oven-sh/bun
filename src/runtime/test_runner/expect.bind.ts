@@ -14,36 +14,54 @@ const matcherWithNthExpected = { ...matcher, args: { nth: b.any, expected: b.any
 const chainable = { ...matcher, returns: b.any.returning("this", "undefined", "Promise") } as const;
 const chainableWithExpected = { ...chainable, args: { expected: b.any } } as const;
 
-export const ExpectAnything = b.class({ rustPath: "crate::test_runner::ExpectAnything" });
+/** `expect.any(Number).asymmetricMatch(1)`. Tests call it to compare a part of a value themselves, as in Jest and Vitest. */
+const asymmetricMatch = {
+  args: { received: b.any },
+  returns: b.bool,
+  passThis: true,
+  enumerable: false,
+  ...js,
+} as const;
+
+export const ExpectAnything = b.class({
+  rustPath: "crate::test_runner::ExpectAnything",
+  proto: { asymmetricMatch },
+});
 
 export const ExpectAny = b.class({
   rustPath: "crate::test_runner::ExpectAny",
   internalFields: ["constructorValue"],
+  proto: { asymmetricMatch },
 });
 
 export const ExpectArrayContaining = b.class({
   rustPath: "crate::test_runner::ExpectArrayContaining",
   internalFields: ["arrayValue"],
+  proto: { asymmetricMatch },
 });
 
 export const ExpectCloseTo = b.class({
   rustPath: "crate::test_runner::ExpectCloseTo",
   internalFields: ["numberValue", "digitsValue"],
+  proto: { asymmetricMatch },
 });
 
 export const ExpectObjectContaining = b.class({
   rustPath: "crate::test_runner::ExpectObjectContaining",
   internalFields: ["objectValue"],
+  proto: { asymmetricMatch },
 });
 
 export const ExpectStringContaining = b.class({
   rustPath: "crate::test_runner::ExpectStringContaining",
   internalFields: ["stringValue"],
+  proto: { asymmetricMatch },
 });
 
 export const ExpectStringMatching = b.class({
   rustPath: "crate::test_runner::ExpectStringMatching",
   internalFields: ["testValue", "pattern"],
+  proto: { asymmetricMatch },
 });
 
 /** `expect.any(Number)`, and the same after `expect.not`. */
@@ -227,9 +245,7 @@ export const applyCustomMatcher = b.fn({
 export const ExpectCustomAsymmetricMatcher = b.class({
   rustPath: "crate::test_runner::ExpectCustomAsymmetricMatcher",
   internalFields: ["matcherFn", "capturedArgs"],
-  proto: {
-    asymmetricMatch: { args: { received: b.any }, returns: b.bool, passThis: true, ...js },
-  },
+  proto: { asymmetricMatch },
 });
 
 /** The `this` of a matcher of `expect.extend()`. */

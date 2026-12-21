@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { readFileSync, realpathSync } from "fs";
-import { bunEnv, bunExe, bunRun, compileFixture, isGlibc, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, compileFixture, isGlibc, isLinux, isWindows, tempDir } from "harness";
 import { isIPv4, isIPv6 } from "node:net";
 import * as os from "node:os";
 import { join } from "node:path";
@@ -455,6 +455,219 @@ it("userInfo ignores options that are not an object, like Node", () => {
     expect(os.userInfo(options)).toEqual(info);
   }
   expect(() => os.userInfo(Object.defineProperty({}, "encoding", encoding))).toThrow("encoding was read");
+});
+
+describe("userInfo with an encoding", () => {
+  const texts = isWindows ? ["homedir", "username"] : ["homedir", "username", "shell"];
+  // As Node answers: for "buffer" a text is a Buffer of its bytes, and for another encoding it is what that Buffer prints as.
+  const inEncoding = (info, encoding) => {
+    const encode = text => (encoding === "buffer" ? Buffer.from(text) : Buffer.from(text).toString(encoding));
+    return { ...info, ...Object.fromEntries(texts.map(name => [name, encode(info[name])])) };
+  };
+
+  it.each([
+    ["buffer", "buffer"],
+    ["BUFFER", "buffer"],
+    ["Buffer", "buffer"],
+    ["utf8", "utf8"],
+    ["utf-8", "utf8"],
+    ["UTF-8", "utf8"],
+    ["latin1", "latin1"],
+    ["binary", "latin1"],
+    ["ascii", "ascii"],
+    ["hex", "hex"],
+    ["HEX", "hex"],
+    ["base64", "base64"],
+    ["base64url", "base64url"],
+    ["utf16le", "utf16le"],
+    ["utf-16le", "utf16le"],
+    ["ucs2", "utf16le"],
+    ["ucs-2", "utf16le"],
+    // Node's ParseEncoding knows none of these, and a name that it does not know is utf8.
+    ["nope", "utf8"],
+    ["", "utf8"],
+    [" buffer", "utf8"],
+    ["buffer ", "utf8"],
+    ["utf16-le", "utf8"],
+    ["b", "utf8"],
+    // It reads a name up to the first NUL.
+    ["buffer\0junk", "buffer"],
+  ])("the encoding %j is %s", (name, encoding) => {
+    expect(os.userInfo({ encoding: name })).toEqual(inEncoding(os.userInfo(), encoding));
+  });
+
+  it("for buffer, each text is in a Buffer of its own", () => {
+    const buffers = [1, 2].flatMap(() => {
+      const info = os.userInfo({ encoding: "buffer" });
+      return texts.map(name => info[name]);
+    });
+    for (const buffer of buffers) {
+      expect(buffer).toBeInstanceOf(Buffer);
+      expect({ byteOffset: buffer.byteOffset, backing: buffer.buffer.byteLength }).toEqual({
+        byteOffset: 0,
+        backing: buffer.length,
+      });
+    }
+    expect(new Set(buffers.map(buffer => buffer.buffer)).size).toBe(buffers.length);
+  });
+
+  it.each([
+    ["a number", 5],
+    ["a boolean", true],
+    ["null", null],
+    ["undefined", undefined],
+    ["a symbol", Symbol("buffer")],
+    ["a bigint", 1n],
+    ["an array", ["buffer"]],
+    ["a String object", new String("buffer")],
+    ["an object without a prototype", Object.create(null)],
+  ])("an encoding that is %s is utf8", (_, encoding) => {
+    expect(os.userInfo({ encoding })).toEqual(os.userInfo());
+  });
+
+  it("an encoding that is an object is utf8, and nothing converts it", () => {
+    let conversions = 0;
+    const convert = () => (conversions++, "buffer");
+    const encoding = { toString: convert, valueOf: convert, [Symbol.toPrimitive]: convert };
+    expect(os.userInfo({ encoding })).toEqual(os.userInfo());
+    expect(conversions).toBe(0);
+  });
+
+  class OptionsWithGetter {
+    get encoding() {
+      return "buffer";
+    }
+  }
+  it.each([
+    ["inherited from a prototype object", Object.create({ encoding: "buffer" })],
+    ["answered by a getter of a class", new OptionsWithGetter()],
+    ["of an object without a prototype", Object.assign(Object.create(null), { encoding: "buffer" })],
+    ["of an array", Object.assign([], { encoding: "buffer" })],
+  ])("an encoding %s counts", (_, options) => {
+    expect(os.userInfo(options)).toEqual(inEncoding(os.userInfo(), "buffer"));
+  });
+
+  it("a Proxy is asked for the encoding once", () => {
+    const asked = [];
+    const options = new Proxy({}, { get: (_, name) => (asked.push(name), "hex") });
+    expect(os.userInfo(options)).toEqual(inEncoding(os.userInfo(), "hex"));
+    expect(asked).toEqual(["encoding"]);
+  });
+
+  it("with new, and without a receiver", () => {
+    const { userInfo } = os;
+    const expected = inEncoding(os.userInfo(), "base64");
+    expect(new os.userInfo({ encoding: "base64" })).toEqual(expected);
+    expect(userInfo({ encoding: "base64" })).toEqual(expected);
+  });
+
+  it.skipIf(!isWindows)("on Windows the shell is null and the ids are -1, whatever the encoding", () => {
+    for (const encoding of ["buffer", "hex", "utf16le", "nope"]) {
+      expect(os.userInfo({ encoding })).toMatchObject({ shell: null, uid: -1, gid: -1 });
+    }
+  });
+});
+
+// In a user namespace and a mount namespace of its own, `passwd` is /etc/passwd, and only that file says who a user is.
+const unshare = ["unshare", "--user", "--map-root-user", "--mount", "--propagation", "private"];
+const withPasswd = command => `
+  mount --bind "$1/passwd" /etc/passwd &&
+  { [ ! -e /etc/nsswitch.conf ] || mount --bind "$1/nsswitch.conf" /etc/nsswitch.conf; } &&
+  ${command}
+`;
+const nsswitch = "passwd: files\n";
+// Not in every container. `id` prints the number of a user whom the file does not list.
+const canReplacePasswd = () => {
+  if (!isLinux || !Bun.which("unshare")) return false;
+  using dir = tempDir("os-passwd", { passwd: "", "nsswitch.conf": nsswitch });
+  const cmd = [...unshare, "sh", "-c", withPasswd('[ "$(id -un 2>/dev/null)" = 0 ]'), "sh", String(dir)];
+  return Bun.spawnSync({ cmd, stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+};
+
+describe.concurrent.skipIf(!canReplacePasswd())("userInfo and homedir in a user namespace", () => {
+  // Prints what homedir() answers, what userInfo() answers, and what it answers with each of `encodings`. In JSON a Buffer is { type: "Buffer", data }.
+  const program = encodings => `
+    const os = require("os");
+    const answer = ask => {
+      try {
+        return ask();
+      } catch ({ code, syscall }) {
+        return { code, syscall };
+      }
+    };
+    const answers = { homedir: answer(() => os.homedir()), plain: answer(() => os.userInfo()) };
+    for (const encoding of ${JSON.stringify(encodings)}) answers[encoding] = answer(() => os.userInfo({ encoding }));
+    console.log(JSON.stringify(answers));
+  `;
+  // Text that is no JSON stays as it is, for the message of the test.
+  const parse = stdout => {
+    try {
+      return JSON.parse(stdout, (_, value) => (value?.type === "Buffer" ? Buffer.from(value.data) : value));
+    } catch {
+      return stdout;
+    }
+  };
+  const latin1 = text => Buffer.from(text, "latin1");
+  const user = (homedir, username, shell) => ({ homedir, username, shell, uid: 0, gid: 0 });
+  const nobodyElse = "daemon:x:1:1::/:/sbin/nologin\n";
+  const noHome = { code: "ENOENT", syscall: "uv_os_homedir" };
+
+  it.each([
+    [
+      "an entry that is not UTF-8",
+      latin1("jos\xe9:x:0:0::/home/jos\xe9:/bin/\xe9sh\n"),
+      { HOME: "/elsewhere", USER: "other", SHELL: "/bin/other" },
+      {
+        homedir: "/elsewhere",
+        plain: user("/home/jos\ufffd", "jos\ufffd", "/bin/\ufffdsh"),
+        buffer: user(latin1("/home/jos\xe9"), latin1("jos\xe9"), latin1("/bin/\xe9sh")),
+        latin1: user("/home/jos\xe9", "jos\xe9", "/bin/\xe9sh"),
+        ascii: user("/home/josi", "josi", "/bin/ish"),
+        hex: user("2f686f6d652f6a6f73e9", "6a6f73e9", "2f62696e2fe97368"),
+        base64: user("L2hvbWUvam9z6Q==", "am9z6Q==", "L2Jpbi/pc2g="),
+      },
+    ],
+    [
+      "an entry with an empty shell, and no HOME",
+      "somebody:x:0:0::/home/somebody:\n",
+      { HOME: undefined, USER: "other", SHELL: "/bin/other" },
+      {
+        homedir: "/home/somebody",
+        plain: user("/home/somebody", "somebody", ""),
+        buffer: user(Buffer.from("/home/somebody"), Buffer.from("somebody"), Buffer.alloc(0)),
+        hex: user("2f686f6d652f736f6d65626f6479", "736f6d65626f6479", ""),
+      },
+    ],
+    [
+      "no entry: HOME, USER and SHELL",
+      nobodyElse,
+      { HOME: "/home/of/jos\xe9", USER: "jos\xe9", SHELL: "/bin/sh" },
+      {
+        homedir: "/home/of/jos\xe9",
+        plain: user("/home/of/jos\xe9", "jos\xe9", "/bin/sh"),
+        buffer: user(Buffer.from("/home/of/jos\xe9"), Buffer.from("jos\xe9"), Buffer.from("/bin/sh")),
+        latin1: user("/home/of/jos\xc3\xa9", "jos\xc3\xa9", "/bin/sh"),
+        hex: user("2f686f6d652f6f662f6a6f73c3a9", "6a6f73c3a9", "2f62696e2f7368"),
+      },
+    ],
+    [
+      "neither an entry nor HOME",
+      nobodyElse,
+      { HOME: undefined, USER: "somebody", SHELL: "/bin/sh" },
+      { homedir: noHome, plain: noHome, buffer: noHome },
+    ],
+  ])("%s", async (_, passwd, env, expected) => {
+    using dir = tempDir("os-passwd", { passwd, "nsswitch.conf": nsswitch });
+    const encodings = Object.keys(expected).filter(name => name !== "homedir" && name !== "plain");
+    await using proc = Bun.spawn({
+      cmd: [...unshare, "sh", "-c", withPasswd('exec "$2" -e "$3"'), "sh", String(dir), bunExe(), program(encodings)],
+      env: { ...bunEnv, ...env },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: parse(stdout), stderr, exitCode }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
+  });
 });
 
 it("setPriority with an undefined priority takes the first argument as the priority", () => {

@@ -92,6 +92,13 @@ const { uid, ...user } = os.userInfo();
 console.log(typeof uid, Object.keys(user).sort(), Object.keys(os.cpus()[0]).sort(), os.cpus().length === os.cpus().length);
 console.log(Object.values(os.networkInterfaces()).flat().map(it => Object.keys(it).sort().join()), typeof os.hostname());
 `,
+  // It prints one text and names no Buffer, so that the printer of console.log() brings no Buffer for it.
+  "os.userInfo() with an encoding": `
+import { userInfo } from "node:os";
+const { uid, gid, ...texts } = userInfo({ encoding: "buffer" });
+const seen = Object.entries(texts).map(([name, text]) => (text === null ? name : [name, text.constructor.name, text.toString("hex"), text.toJSON().data.length === text.length].join(" ")));
+console.log([typeof uid, typeof gid, ...seen.sort(), userInfo({ encoding: "hex" }).username === texts.username.toString("hex")].join(", "));
+`,
   "MIME types": `
 import { MIMEType, MIMEParams } from "node:util";
 const type = new MIMEType("text/html; charset=utf-8; a=b");

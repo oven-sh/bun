@@ -24,7 +24,7 @@ export const totalmem = b.fn({ returns: b.u64 });
 export const uptime = b.fn({ returns: b.f64, throws: true });
 
 export const UserInfoOptions = b.dictionary(
-  { encoding: b.string.loose.utf8.default("") },
+  { encoding: b.string.otherAsNull },
   { allowArray: true, nonObjectAsEmpty: "typeof" },
 );
 export const userInfo = b.fn({

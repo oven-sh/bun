@@ -332,7 +332,7 @@ These make a bug of memory a little harder to use, and cost a few system calls (
 
 - The top of the stack is lower by up to 4 MB (18 bits), and the heap starts behind a gap of up to 512 MB.
   That is made of huge pages, so that time and memory do not depend on it. It has only 8 bits, but what counts against input is its width: a guess hits at best 1 run in 256, or 1 in 512 for each MB that the input and its copies take.
-  A store to either gap faults. A heap that has passed half of its addresses takes its gap back, but only cells that fit into it can use it.
+  A store to either gap faults. A load must not, since [hoisted loads](#7-code-generation) may go anywhere in the stack or the heap. A heap that has passed half of its addresses takes its gap back, but only cells that fit into it can use it.
 - The runtime's buffers for text, JSON, paths and reads from pipes are on the _desk_, at any page that the code has left. Put new ones there (`Desk` in `layout.h`).
 - The table of runtime functions is read-only. No page is both writable and executable, and as in AOT, `PR_SET_MDWE` keeps it so from the start (Linux 6.7; children do not inherit it).
 - **Still fixed:** the code, the snapshot, the prebuilt heap, the cards and the allocator's state. All but the code are writable, and hold addresses of code or of the heap.
@@ -341,6 +341,8 @@ These make a bug of memory a little harder to use, and cost a few system calls (
 - Hashes are in the image, and so have no seed. After 64 neighbors, a search in an index goes on in steps that depend on the key and a secret of the process (`Probe` in `object.h`).
   So keys that were chosen to collide cost a constant factor. That covers properties, and `Map` and `Set` in parts. An index from the build gets it once it has grown.
   With inference, a `Map` or a `Set` has chains, and hashes its strings with the secret once a chain has 32 entries.
+  Its numbers have no such defense. They are hashed by one multiplication, whose factor spreads consecutive integers but not every stride (`hash_bits` and `hashOfBits`, which have to agree).
+  If it is dynamic, the usual lookups and steps are in C++ (`chained_tables.h`), which relies on the order of its slots and leaves the rest to the prelude.
 
 ### Values
 
@@ -389,7 +391,7 @@ The tag is the class. Dispatch is a switch on it. Only parts use the bits above 
 `src/emit.ts` turns SSA, arms and loans into the trees of `src/lir.ts`. `src/linearize.ts` inlines and splits stack slots, since the back end does neither, and prints text.
 `compileStaticCode` in WebKit's `aot/image/AOTStaticCode.cpp` hands that to AOT's back end, `aot/machine`, and links the result for the fixed address.
 It knows nothing of JavaScript, and uses neither B3 nor AOT's own IR. The back end expects optimized SSA, so `AOTStaticFunction.cpp` places the phis and simplifies the branches first.
-Loads are reused along the dominator tree, but nothing is hoisted out of a loop. `t_followsCConvention` frees the registers that AOT pins.
+Loads are reused along the dominator tree, but the back end hoists nothing out of a loop. `t_followsCConvention` frees the registers that AOT pins.
 
 Functions use the C calling convention. They call the C++ runtime through a table that is filled at startup. The compiler learns that table, with signatures and effects, from
 `bun --static-tier --describe`, so **it only works under the Bun that it compiles for**.
@@ -400,7 +402,10 @@ Functions use the C calling convention. They call the C++ runtime through a tabl
   The build asks the real built-in how it refuses a receiver.
 - **Stack overflow** is checked at one call on each cycle of the call graph.
 - **A tail call** is an ordinary one until 8 MB of stack are in use. From then on, one on a ring of tail calls returns to a loop that makes it (`src/tails.ts`). In parts, the runtime's functions for calls enter that loop from the check of the stack that they make anyway, and find tail calls in the table of frames (`src/parts/tails.ts`). Only a direct call that may close a ring has a test of its own. A sealed program has no such loop.
-- **Integers that could not be proven** are guessed in loops (`src/integers.ts`). The function is emitted twice, and a failed guess jumps to the same point of the general copy. An element that an innermost loop computes with is guessed to exist. An open program guesses in the same way that the operands of arithmetic are numbers.
+- **Integers that could not be proven** are guessed in loops (`src/integers.ts`). The function is emitted twice, and a failed guess jumps to the same point of the general copy. An element that an innermost loop computes with is guessed to exist. Operands of arithmetic that may be anything, such as dynamic values or parts of JSON, are guessed in the same way to be numbers.
+- **What does not change in an innermost loop is hoisted** in closed and open programs (`src/hoisting.ts`, `--without hoisting`). The usual paths are copied into a _track_, and a _ramp_ in front of it computes what is the same in each round, tests included. A rare path or a failed test leads to the original loop.
+  The loop may never get to a load that the ramp makes, whose address may then be anything. So the ramp checks that it can be read, and the value is only used where the load was. There is no hoisting under ASan.
+- **A tail call of the function itself is a jump** in parts, if the function is not cold and has nothing in its frame that the next round would overwrite (`canStartAgain` in `src/parts/tails.ts`). It checks that the callee is the same closure.
 - **A literal of constants** that is only looked into is made once, during the build (`src/tables.ts`).
 - **Regular expressions** are compiled to instructions by `runtime/regexp.js`. Those that the build knows become machine code (`src/patterns.ts`), once for Latin-1 and once for UTF-16, which a pattern made at run time with the same instructions uses too. `static_tier/text.h` interprets the rest. Both skip the starts that lead into a first repetition that has failed, and machine code keeps the last failed stretch of a few more. Neither remembers anything else, so a search has a budget of about half a millisecond, plus up to a microsecond for each character of the text. Rounds of groups and runs that may be read again spend it, over all attempts. Then Yarr finishes the search (`re_hand_over`), so the tier never gives up where the engine finds a match. It is asked to keep a table of failures from the start. Much earlier, it is asked where the texts of every match leave room for one, and takes over only if it can skip some. The budget grows with the whole text because Yarr's table does, and only the early part is left for the later matches in a text that has used it up.
   A search that goes on for long skips to a text that every match has (`re_require`).
@@ -978,6 +983,9 @@ either through `#factsOf`, and checks both alike, so a wrong forecast costs only
 - **An instance under construction is expected to have one shape.** An access is then a comparison with a constant, as with a profile, and a run of stores has one check.
 - **Other objects are looked up in a _roster_** (`rosters.ts`, `rosters.h`), since subclasses and later keys give them shapes that nobody can name in advance. A roster claims that a shape has certain keys in certain slots, or that it inherits a certain method or getter. Like a column, it has an entry for the low bits of a shape's address. The slow path tests the claim and then enters the shape. All accesses of a function to such an object share one check, and have constant offsets.
   Unlike the claims about a named shape, those of different rosters do not fail together. A roster takes about 50 bytes. A unique shape is entered once it is watched, and forgotten with the memos of its keys.
+  The entries of different rosters overlap, so they can evict each other. The first 512 lie further apart. A _learning_ roster finds the slots of its keys at run time.
+- **A call that may go to one of several inherited methods uses a _menu_,** which has the method that each shape inherits under one key. Only instances of structs get on it. Others have the site.
+- **`instanceof` remembers frequent answers** by prototype and function (`descents`). It watches the prototypes, and a change that could alter an answer empties the table. Since watching takes memory, only one miss in 23 is noted.
 - **A read whose shapes have the key in different places uses its column.** Where nothing is predicted, it has a site. So has one that also meets objects of unknown origin, such as JSON, beside a literal.
 - **An access to an element has a way for the kinds of arrays that are predicted.** In a short loop, its slow path still has those that it would have had otherwise.
 - **A miss is a call,** which costs what a site that meets many shapes does. A class may get no struct, as when it is evaluated twice, so the stores of a constructor and a method or getter in a short loop have a site to fall back on.
@@ -991,6 +999,8 @@ In parts, what a coroutine needs has one owner, who drops it (`src/parts/futures
 - **A call that is awaited at once has no promise.** The caller offers its frame, and the callee takes that as its _sink_: it stores its result there and queues the frame. So does `next` of an async generator, which gives a loop the value without a result object.
   If the callee is not known, the offer depends on its description. An error or a thenable turns the sink into the promise that it stood for.
 - **A generator that is iterated at once** is dropped with its frame, unless the program has given it a method that would see it.
+- **A promise usually keeps one shape,** by which `steps.h` knows it. It has four slots: the state, whether it is handled, the reaction and the value. The reason of a rejected one is in place of the value, and several reactions are in a list.
+  Inferred programs have other slots for those, so code for both uses `rejectionOf` and `addReaction`.
 
 Borrows cross a suspension (`coroutines.ts`). A generator holds its operands as an iterator holds its list, and an async function may keep one if each caller up to the owner awaits it at once.
 What a coroutine makes and needs across a suspension is a box in a slot of its frame, and is dropped at the first suspension or exit that does not need it.
@@ -1239,6 +1249,7 @@ loads and stores (`src/parts/audit.ts`) and one for its owners (`drops.ts`), and
 13. **An instruction that may reach a hook, an accessor or an entry is marked `"runs"`.** It ends every loan that a store could end, and may throw.
 14. **A cache keeps its prototype alive, and a watched shape is not reused** until every cache has been cleared.
 15. **No JavaScript of the engine runs while a message to the program is being written**, and nothing allocates in its heap on the program's stack.
+16. **Everything from `STACK_BOTTOM` to `HEAP_END` can be read.** Hoisted loads rest on it. A page there may be read-only or given back with `madvise`, but never unmapped or `PROT_NONE`, so there are no unreadable guard pages.
 
 ## 12. Decisions, and what was rejected
 

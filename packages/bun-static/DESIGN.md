@@ -719,7 +719,7 @@ Each live cell is read by exactly one of two paths: a pinned one word by word in
 
 Only the page says whether a cell can go unread, since numbers can spell any header.
 
-A stale word on the stack keeps garbage alive, and from a linked queue all that has been added since. So **a full collection of over 4 MB first clears the dead words** of the outermost frames (`stale.h`): 256, and one more for every four pages of the heap. So does a smaller one that was asked for, as by `Bun.gc(true)`. `--check` and the inspector do that at every collection. Any collection of over 4 MB also clears what ended calls have left below its own frame (`wipe_ended_frames`).
+A stale word on the stack keeps garbage alive, and from a linked queue all that has been added since. So **a full collection of over 1 MB first clears the dead words** of the outermost frames (`stale.h`): 256, and one more for every four pages of the heap. So does a smaller one that was asked for, as by `Bun.gc(true)`. `--check` and the inspector do that at every collection. Any collection of over 4 MB also clears what ended calls have left below its own frame (`wipe_ended_frames`).
 
 - For each call, the back end says which words of the frame and which saved registers may still be read, by a handler too. `stale.ts` packs that into a table. A frame whose return address is not in it is left alone.
 - A word that is read again stays, whatever it holds, so the table need not know what points where.

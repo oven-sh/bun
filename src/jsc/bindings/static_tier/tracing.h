@@ -638,7 +638,7 @@ struct Marker {
   void search_stack(P from) {
     List<P> skipped;
     // A small heap has not leaked much yet.
-    if (reason & FULLY && (STRESSING || reason & ON_REQUEST || careful_switches || state.used_pages > (4 << 20) / PAGE)) work += each_stale_word([&](P at) { if (at >= from && is_inside(UNTYPED(R, at))) skipped.append(at); });
+    if (reason & FULLY && (STRESSING || reason & ON_REQUEST || careful_switches || state.used_pages > (1 << 20) / PAGE)) work += each_stale_word([&](P at) { if (at >= from && is_inside(UNTYPED(R, at))) skipped.append(at); });
     std::ranges::sort(skipped), skipped.append(first_frame);
     for (P to : skipped) each_pointee(std::exchange(from, to + 4), to, [&](R cell) { work += 32, pinned.append(cell), may_be_pinned[cell / 16 % 4096] = true; });
     if (STRESSING && stress.seed && reason & AMID_OBJECT && !stress.below(4)) invent_stale_words();

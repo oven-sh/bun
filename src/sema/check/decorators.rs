@@ -617,10 +617,6 @@ impl<'p, 's> Checker<'p, 's> {
             from: self.start_of(file, node),
             to: self.end_of_expr(file, node),
         };
-        let is_written_as_path = |node: ExprId| {
-            let written = self.source_text(file, hir[node].pos, hir[node].end);
-            bun_core::strings::split(&written, b".").all(bun_core::lexer::is_identifier)
-        };
         let (mut node, mut can_have_call, mut found) = (e, true, None);
         loop {
             if let Some(read) = read_of_hoisted_import(hir, node) {
@@ -650,8 +646,6 @@ impl<'p, 's> Checker<'p, 's> {
                     (node, can_have_call) = (obj, false);
                 }
                 ExprKind::Ident(_) => return found,
-                // In TypeScript, `--define a.b=c` turns both `@a.b` and the invalid `@a?.b` into a cast of `c`.
-                _ if hir.is_replaced_by_parser(node) && is_written_as_path(node) => return found,
                 _ => return Some(whole(node)),
             }
         }

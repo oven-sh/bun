@@ -416,7 +416,7 @@ impl<'a> DispatchedRequest<'a> {
                 return (Self(request.wrap(global)), exception);
             }
         };
-        let this = Self(request.wrap_for_route(heap, params));
+        let this = Self(request.wrap_for_route(global, params));
         let response_value = (ServerRouteList::handler(list, heap, index).to_js())
             .call(global, server_js, &[this.to_js(), server_js])
             .unwrap_or_else(|err| global.take_exception(err));

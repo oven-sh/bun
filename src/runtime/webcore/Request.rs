@@ -331,11 +331,18 @@ impl Request {
     ) -> bun_jsc::WrapperGuard<'_, Self> {
         self.calculate_estimated_byte_size();
         let this = js::wrap(self, global_object);
-        this.set_js_ref_weak();
+        Self::hand_over_to_wrapper(&this, global_object);
+        this
+    }
 
+    /// The stream of the body and the signal's object can lead back to the wrapper, so only the wrapper keeps them.
+    pub(crate) fn hand_over_to_wrapper(
+        this: &bun_jsc::WrapperGuard<'_, Self>,
+        global_object: &JSGlobalObject,
+    ) {
+        this.set_js_ref_weak();
         this.check_body_stream_ref(global_object);
         this.keep_signal_object(this.to_js(), global_object);
-        this
     }
 
     /// Only its JS object keeps `signal.reason` alive, and the stores that a listener is called with.

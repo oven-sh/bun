@@ -59,14 +59,27 @@ pub(crate) fn sync(vm: &VirtualMachine) -> JsResult<()> {
     sync_to(vm, vm.has_globals_of_vitest())
 }
 
-/// Nothing transpiles a compiled test file, so `test_file_imports_vitest` does not say what it imports. Call after the reset for the file.
+/// Nothing transpiles a compiled test file, so `test_file_imports_vitest` does not say what it imports.
+fn is_compiled_test_file(vm: &VirtualMachine) -> bool {
+    (vm.main()).is_some_and(bun_jsc::compiled_program::is_compiled_module)
+}
+
+fn test_file_has_globals_of_vitest(vm: &VirtualMachine) -> bool {
+    vm.has_globals_of_vitest()
+        || (is_compiled_test_file(vm) && jest::compiled_test_file_imports_vitest(vm))
+}
+
+/// Call after the reset for the file. A test file that is transpiled decides at its transpile.
 pub(crate) fn will_load_test_file(vm: &VirtualMachine) -> JsResult<()> {
-    if !(vm.main()).is_some_and(bun_jsc::compiled_program::is_compiled_module) {
+    if !is_compiled_test_file(vm) {
         return Ok(());
     }
-    let has_globals_of_vitest =
-        vm.has_globals_of_vitest() || jest::compiled_test_file_imports_vitest(vm);
-    sync_to(vm, has_globals_of_vitest)
+    sync_to(vm, test_file_has_globals_of_vitest(vm))
+}
+
+/// A file that failed before its transpile was done has not said what it imports.
+pub(crate) fn did_fail_to_load_test_file(vm: &VirtualMachine) -> JsResult<()> {
+    sync_to(vm, test_file_has_globals_of_vitest(vm))
 }
 
 fn sync_to(vm: &VirtualMachine, has_globals_of_vitest: bool) -> JsResult<()> {

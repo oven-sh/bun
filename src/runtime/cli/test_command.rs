@@ -3908,8 +3908,9 @@ impl TestCommand {
             if failed_to_load {
                 let global = vm.global();
                 vm.unhandled_rejection(global, promise.result(global.vm()), promise.to_js());
-                // A file that failed before its transpile was done has not said what it imports.
-                crate::dispatch::fold(crate::test_runner::vitest_scope::sync(vm));
+                crate::dispatch::fold(
+                    crate::test_runner::vitest_scope::did_fail_to_load_test_file(vm),
+                );
             }
 
             'blk: {

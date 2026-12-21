@@ -5903,6 +5903,40 @@ describe.concurrent("process.env.VITEST", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each([
+    ["process.env that takes no new variable", `process.env.HOME; Object.preventExtensions(process.env);`],
+    ["a frozen object in the place of process.env", `process.env = Object.freeze({ ...process.env });`],
+  ])("%s keeps what it has, and the files still run", async (_, preload) => {
+    const { log, results, exitCode } = await runTests(
+      {
+        "preload.js": preload,
+        "a.test.js": `import { test } from "vitest"; test("a", () => { console.log("a", String(process.env.VITEST)); ${showChild("a")} });`,
+        "b.test.js": `import { test } from "bun:test"; test("b", () => { console.log("b", String(process.env.VITEST)); });`,
+      },
+      ["--preload", "./preload.js"],
+      { VITEST: undefined },
+    );
+    expect({ log, results }).toEqual({
+      log: ["a undefined", "a child true", "b undefined"],
+      results: ["(pass) a", "(pass) b"],
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  // test/aot/runner-suites runs this compiled too. There no transpile says what the file imports.
+  test(`a file that imports "vitest" and throws while it loads has it for the hooks after it`, async () => {
+    const { log, exitCode } = await runTests(
+      {
+        "preload.js": `import { afterAll } from "bun:test"; afterAll(() => { console.log("afterAll", String(process.env.VITEST)); });`,
+        "a.test.js": `import { test } from "vitest"; test("a", () => {}); throw new Error("at the top");`,
+      },
+      ["--preload", "./preload.js"],
+      { VITEST: undefined },
+    );
+    expect(log).toEqual(["afterAll true"]);
+    expect(exitCode).toBe(1);
+  });
+
   test("what a setter throws at the store of the variable fails the file", async () => {
     const { log, errors, results, exitCode } = await runTests(
       {

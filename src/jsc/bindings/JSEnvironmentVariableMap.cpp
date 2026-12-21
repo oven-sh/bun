@@ -1073,7 +1073,7 @@ static JSObject* objectInPlaceOf(Zig::GlobalObject* globalObject, JSObject* proc
 }
 
 // `process.env[name] = value` for the test runner, or `delete process.env[name]` for a dead `value`. With `onlyIf`, only while the variable has
-// that value. `previous` gets what the variable was, dead if the object did not have it. False: nothing was stored, or the store threw.
+// that value. `previous` gets what the variable was, dead if the object did not have it. False: nothing was stored, or script threw.
 // `inItsPlace`: not the object that this global made for `process.env`, but the one that a test has put in its place.
 // The object's own methods read and store, so each kind of it keeps what it holds beside its properties. They can run script: the traps of
 // windowsEnv() are script, and so is a setter that the program has put on `Object.prototype`.
@@ -1108,18 +1108,20 @@ extern "C" bool Bun__ProcessEnv__exchange(JSGlobalObject* lexicalGlobalObject, b
         return false;
     *previous = current.isNull() ? BunString { .tag = BunStringTag::Dead } : Bun::toStringRef(current).leak();
 
+    // An object that takes no store, because the program froze it or made the variable read-only, keeps what it has: not strict, so that is no error.
+    bool isStored;
     if (value->tag == BunStringTag::Dead) {
-        JSCell::deleteProperty(env, globalObject, propertyName);
+        isStored = JSCell::deleteProperty(env, globalObject, propertyName);
     } else {
-        PutPropertySlot putSlot(env, true);
-        env->methodTable()->put(env, globalObject, propertyName, jsString(vm, value->toWTFString(BunString::NonNull)), putSlot);
+        PutPropertySlot putSlot(env, false);
+        isStored = env->methodTable()->put(env, globalObject, propertyName, jsString(vm, value->toWTFString(BunString::NonNull)), putSlot);
     }
     RETURN_IF_EXCEPTION(scope, false);
     // Each delete and each store after one adds to the object's chain of structures. Past the limit of that chain the object is a dictionary that
     // no inline cache reads, and JSC flattens one only once.
     if (env->structure()->isUncacheableDictionary())
         env->flattenDictionaryObject(vm);
-    return true;
+    return isStored;
 }
 
 extern "C" void Bun__ProcessEnv__createFrom(JSGlobalObject* lexicalGlobalObject, FfiSlice<std::array<StringImpl*, 2>> variables)

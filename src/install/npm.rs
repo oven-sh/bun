@@ -769,12 +769,13 @@ pub mod registry {
                 ERR_clear_error();
                 error
             };
-            let (problem, path, error) = if let Some(error) = load_error(None) {
-                ("could not load the .npmrc certfile", &self.certfile, error)
-            } else if let Some(error) = load_error(Some((&*keyfile).into())) {
-                ("could not load the .npmrc keyfile", &self.keyfile, error)
-            } else {
-                return None;
+            let (problem, path, error) = match load_error(None) {
+                Some(error) => ("could not load the .npmrc certfile", &self.certfile, error),
+                None => (
+                    "could not load the .npmrc keyfile",
+                    &self.keyfile,
+                    load_error(Some((&*keyfile).into()))?,
+                ),
             };
             Some(UnusableClientCertificate {
                 problem,

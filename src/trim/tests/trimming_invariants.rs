@@ -604,8 +604,8 @@ fn close_over_followed_edges(
 
 fn features_opened_by(cause: UnseenCodeCause) -> FeatureSet {
     use UnseenCodeCause::{
-        EvaluatesText, LoadsCodeByName, LoadsModuleByName, ReportMissing, RunsMachineCode,
-        RunsUnseenCode,
+        EvaluatesText, LoadsCodeByName, LoadsCodeWithoutJSAccess, LoadsModuleByName, ReportMissing,
+        RunsMachineCode, RunsUnseenCode,
     };
 
     let program_features = Feature::all_entered_from(EnteredFrom::Program);
@@ -613,6 +613,9 @@ fn features_opened_by(cause: UnseenCodeCause) -> FeatureSet {
     let only_when_named = bun_trim::features_retained_by_name();
     match cause {
         LoadsModuleByName => FeatureSet::from_features(&[Feature::DataFileLoaders]),
+        LoadsCodeWithoutJSAccess => {
+            FeatureSet::from_features(&[Feature::NativeAddons, Feature::RegExp, Feature::Date])
+        }
         LoadsCodeByName => {
             let mut features = features_opened_by(EvaluatesText);
             features.union_with(&FeatureSet::from_features(&[

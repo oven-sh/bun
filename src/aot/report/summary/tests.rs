@@ -371,11 +371,13 @@ fn trim_causes_are_all_listed_if_none_has_a_place() {
         unseen(UnseenCodeCause::EvaluatesText, None),
         unseen(UnseenCodeCause::EvaluatesText, None),
         unseen(UnseenCodeCause::RunsMachineCode, None),
+        unseen(UnseenCodeCause::LoadsCodeWithoutJSAccess, None),
     ];
     let lines = [
         TRIM_HEADING,
         "                   the program calls eval() or new Function()\n",
         "                   the program loads a native addon or a shared library\n",
+        "                   the program loads a shared library with bun:ffi\n",
     ];
     assert_eq!(trim_causes(&fixture), lines.concat());
 }

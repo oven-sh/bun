@@ -4160,6 +4160,10 @@ declare module "bun" {
      *
      * Use it when something the compiler can't see uses an API: a string passed to `eval()`, a
      * native addon, or a module loaded at run time.
+     *
+     * `"native-addons"` also covers a shared library that `bun:ffi` loads and that calls JavaScript
+     * through the V8 symbols that Bun exports: the build then keeps the language features that
+     * code from `eval()` could use.
      */
     allow?: Bun.Build.TrimFeature[];
     /**

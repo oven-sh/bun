@@ -128,5 +128,6 @@ if (__mentions.weak)
   HOST.Bun.gc = function gc(isFull) {
     $runtimeOnly();
     const size = engineLeads ? forward(gc, undefined, isFull) : 0;
+    if (isFull && !watches.length) $c_collect_all();
     return (dropTargets(), size + 32768 * $c_dyn_used_pages());
   };

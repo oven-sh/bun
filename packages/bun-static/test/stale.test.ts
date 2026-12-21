@@ -59,12 +59,15 @@ describe.concurrent.skipIf(!hasTier)("stale words", () => {
     600_000,
   );
 
-  test.skipIf(isASAN)(
-    "do not show through what a frame has not written",
-    async () => {
+  test.skipIf(isASAN).each([
+    ["do not show through what a frame has not written", "holes.mjs"],
+    ["are not left by the earlier steps of an iterator", "steps.mjs"],
+  ])(
+    "%s",
+    async (_, file) => {
       using cwd = tempDir("bun-static-stale", {});
       const run = async (...cmd: string[]) => (await runIn(`${cwd}`, ...cmd))[0];
-      const source = join(import.meta.dir, "stale/holes.mjs");
+      const source = join(import.meta.dir, "stale", file);
       await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", "main", "--without=inference");
       const leaking = [];
       for (const name of (await run("./main")).split(",")) {

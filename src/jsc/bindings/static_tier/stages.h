@@ -40,6 +40,7 @@ INLINE V advance_stage(V stage) {
     // What is dropped is not read.
     if (rule == f64_V(STAGE_DROPS) && V_f64(count_on(stage, -1)) > 0) {
       if (next_element(upstream) == HOLE && (helper(SKIP, upstream) != boolean(true) || *throwing)) return HOLE;
+      if (is_protocol_steps(upstream)) FIELD(upstream, STEPS_LAST) = 0;
       continue;
     }
     V item = pull(upstream);
@@ -55,6 +56,8 @@ OUTLINE V step_stage(V stage) {
     return value == parts.helpers[NEXT] ? HOLE : value;
   }
   for (u32 n : { STAGE_HAS_BEGUN, STAGE_IS_RUNNING, STAGE_IS_DONE }) FIELD(stage, n) = boolean(true);
+  // A step of the prelude leaves its value there, which may lead to all later ones.
+  UNTYPED(V, &FIELD(stage, STAGE_LAST)) = 0;
   V value = advance_stage(stage);
   FIELD(stage, STAGE_IS_RUNNING) = boolean(false);
   if (value != HOLE) FIELD(stage, STAGE_IS_DONE) = boolean(false);

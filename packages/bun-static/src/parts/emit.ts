@@ -325,7 +325,7 @@ interface InlinedGenerator {
   state: number;
   above: number;
   item: number;
-  /** By suspension. */
+  /** By suspension. Those that keep the same register share its entry. */
   kept: { r: Reg; type: number; rep: Rep; variable: number }[][];
 }
 const makesCalls = (blocks: Block[]) => blocks.some(b => b.instrs.some(i => i.op === "call" || i.op === "new"));
@@ -4217,7 +4217,8 @@ export class PartEmitter {
         return { r, type: flow.types[r] || ANY, rep, variable: variable(rep) };
       };
       const [state, above, item] = [variable("I", IS_MADE), variable(), variable()];
-      const kept = flow.kept.map(regs => regs.map(keep));
+      const all = new Map<Reg, ReturnType<typeof keep>>();
+      const kept = flow.kept.map(regs => regs.map(r => all.getOrInsertComputed(r, keep)));
       const generator = { flow, call: i, count: this.#count, state, above, item, kept };
       (this.#body.generators ??= new Map()).set(start.dst, generator);
       this.#inlined += this.#costOf(flow)!.size;
@@ -4261,6 +4262,9 @@ export class PartEmitter {
       void this.#line(`Set ${this.#as(this.#value(r), rep)} ${variable}`);
     const suspend = (n: number) => {
       for (const { r, rep, variable } of kept[n]) set(variable, r, rep);
+      // The others are live too, since the next step may seem to go on from any suspension.
+      for (const { type, variable } of new Set(kept.flat()).difference(new Set(kept[n])))
+        if (type & (STRING | OBJECT | BIGINT)) this.#line(`Set ${this.#int(0)} ${variable}`);
       this.#line(`Set ${this.#int(n)} ${state}`);
     };
     const resume = (regs: (typeof kept)[0], n: number) => {

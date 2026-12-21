@@ -198,7 +198,7 @@ enum { STEPS_TEXT, STEPS_TO, STEPS_FROM };
 INLINE B texts_iterate_plainly(void) { return look(parts.string_prototype, parts.iterator_symbol) == parts.text_iterator && look(parts.text_steps_prototype, parts.next_key) == parts.text_next; }
 INLINE B is_text_steps(V steps) { return has_shape(steps, shapes.text_steps) && BODY(steps)->proto == parts.text_steps_prototype && is_text(FIELD(steps, STEPS_TEXT)); }
 // A ProtocolSteps, which stands for any other iterator.
-enum { STEPS_ITERATOR, STEPS_NEXT };
+enum { STEPS_ITERATOR, STEPS_NEXT, STEPS_LAST };
 INLINE B is_protocol_steps(V steps) { return LAYOUT(steps + 4) == layout_of(shapes.protocol, parts.protocol_prototype); }
 // Its Symbol.iterator, if that is a method of the program. Otherwise 0.
 INLINE V own_iterator_method(V v) {

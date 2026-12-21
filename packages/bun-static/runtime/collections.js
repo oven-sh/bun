@@ -176,8 +176,8 @@ implement(Iterator.prototype, {
     const steps = stepsFor(this, combine, "reduce", "reducer argument must be a function");
     let sum = initial.length
       ? initial[0]
-      : steps.$$step()
-        ? steps.$$current()
+      : hasStep(steps)
+        ? valueOfStep(steps)
         : throwTypeError("Iterator.prototype.reduce requires an initial value or an iterator that is not done.");
     for (let n = +!initial.length; hasStep(steps); n++) sum = guarded(steps, combine, sum, valueOfStep(steps), n);
     return sum;

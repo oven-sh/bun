@@ -321,7 +321,7 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
     bool isMapped = !errno
         && mmap((P)IMAGE, header.data_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + SEGMENT) != MAP_FAILED
         && mmap((P)CODE, header.code_size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, offset + SEGMENT + header.data_size) != MAP_FAILED
-        && (!header.notes_size || (notes = (u8*)mmap(nullptr, header.notes_size + header.prebuilt_size, PROT_READ, MAP_PRIVATE, fd, offset + SEGMENT + header.data_size + header.code_size)) != MAP_FAILED)
+        && (!header.notes_size || (notes = (u8*)map_askew(fd, offset + SEGMENT + header.data_size + header.code_size, header.notes_size + header.prebuilt_size)) != MAP_FAILED)
         && !mprotect((P)LARGE_TABLES, sizeof(LargeTables), PROT_READ | PROT_WRITE)
         && !mprotect((P)WIDE_UNITS, CODE - WIDE_UNITS, PROT_READ | PROT_WRITE)
         && !mprotect((P)STATE, sizeof(State), PROT_READ | PROT_WRITE)

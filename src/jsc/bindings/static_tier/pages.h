@@ -102,3 +102,10 @@ static void plan_reads(void) {
   map_sparsely((u64)notes, kept + program.prebuilt_size);
   read_soon(kept, kept + program.prebuilt_size);
 }
+
+// The kernel would align the mapping with the file. This way a folio of 2 MB lies across two page tables, and is never mapped whole.
+static void* map_askew(int fd, u64 offset, u64 size) {
+  P room = (P)(size < HUGE_PAGE ? MAP_FAILED : mmap(0, size + HUGE_PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  if (room == MAP_FAILED) return mmap(0, size, PROT_READ, MAP_PRIVATE, fd, offset);
+  return mmap(room + (offset + SEGMENT - (u64)room) % HUGE_PAGE, size, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, offset);
+}

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/bun/ffi.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4aacef79e7dd2406545b4cc3d38d89a588b135cff3d0a0fcd9bf344d9ce54b26.
+// Written against that file with the SHA-256 86a6fe21060c1ef1770437dfaf872060318fff1e7d0486f8de4a913ffc9d2eae.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 const FFIType = {
   "0": 0,
@@ -68,8 +68,8 @@ const FFIType = {
 const suffix = process.platform === "win32" ? "dll" : process.platform === "darwin" ? "dylib" : "so";
 
 var ffi: $Node.FFIObject = globalThis.Bun.FFI;
-const ptr = (arg1: ArrayBufferView | ArrayBufferLike, arg2?: number) =>
-  typeof arg2 === "undefined" ? ffi.ptr(arg1) : ffi.ptr(arg1, arg2);
+// Not wrapped: it keeps the buffer alive until the function that calls it returns.
+const ptr = ffi.ptr;
 const toBuffer = ffi.toBuffer;
 const toArrayBuffer = ffi.toArrayBuffer;
 // These throw the errors that the `Bun.FFI` functions of the same name return. Those that load machine code are asked for where they are called.

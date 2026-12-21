@@ -909,7 +909,7 @@ impl CssHash for VendorPrefix {
 // slice / isCompatible
 // ───────────────────────────────────────────────────────────────────────────────
 
-/// Uniform `.as_slice()` over the three list container shapes the CSS parser uses.
+/// Uniform `.as_slice()` over `ArrayList` and `SmallList`.
 pub trait ListContainer {
     type Item;
     fn slice(&self) -> &[Self::Item];
@@ -920,13 +920,6 @@ impl<'bump, T> ListContainer for ArrayList<'bump, T> {
     #[inline]
     fn slice(&self) -> &[T] {
         self.as_slice()
-    }
-}
-impl<T> ListContainer for Vec<T> {
-    type Item = T;
-    #[inline]
-    fn slice(&self) -> &[T] {
-        self.slice_const()
     }
 }
 impl<T, const N: usize> ListContainer for SmallList<T, N> {
@@ -1092,23 +1085,6 @@ impl<'bump, T: Parse<'bump>> Parse<'bump> for Vec<T> {
     }
 }
 impl<'bump, T: Parse<'bump>> ParseWithOptions<'bump> for Vec<T> {
-    #[inline]
-    fn parse_with_options(
-        input: &mut Parser<'_, 'bump>,
-        _options: &ParserOptions,
-    ) -> CssResult<'bump, Self> {
-        <Self as Parse>::parse(input)
-    }
-}
-
-// Parse the pointee then heap-allocate.
-impl<'bump, T: Parse<'bump>> Parse<'bump> for Box<T> {
-    #[inline]
-    fn parse(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
-        T::parse(input).map(Box::new)
-    }
-}
-impl<'bump, T: Parse<'bump>> ParseWithOptions<'bump> for Box<T> {
     #[inline]
     fn parse_with_options(
         input: &mut Parser<'_, 'bump>,

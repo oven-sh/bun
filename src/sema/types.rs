@@ -5617,12 +5617,6 @@ impl<T: Follow> Follow for Option<T> {
     }
 }
 
-impl<T: Follow> Follow for Box<T> {
-    fn visit<V: Visitor>(&self, visitor: &mut V) {
-        (**self).visit(visitor);
-    }
-}
-
 impl<T: Follow> Follow for [T] {
     fn visit<V: Visitor>(&self, visitor: &mut V) {
         visitor.plain(&self.len());
@@ -5638,12 +5632,6 @@ impl<T: Follow> Follow for [T] {
 impl<T: Follow + ?Sized> Follow for ArenaBox<'_, T> {
     fn visit<V: Visitor>(&self, visitor: &mut V) {
         (**self).visit(visitor);
-    }
-}
-
-impl<T: Follow> Follow for ArenaVec<'_, T> {
-    fn visit<V: Visitor>(&self, visitor: &mut V) {
-        self[..].visit(visitor);
     }
 }
 
@@ -6083,13 +6071,6 @@ impl<T: CloneIn> CloneIn for List<'_, T> {
     type In<'t> = List<'t, T::In<'t>>;
     fn clone_in<'t>(&self, arena: &'t Arena) -> Self::In<'t> {
         self[..].clone_in(arena)
-    }
-}
-
-impl<T: CloneIn> CloneIn for ArenaVec<'_, T> {
-    type In<'t> = ArenaVec<'t, T::In<'t>>;
-    fn clone_in<'t>(&self, arena: &'t Arena) -> Self::In<'t> {
-        vec_from_iter_in(self.iter().map(|it| it.clone_in(arena)), arena)
     }
 }
 

@@ -1599,15 +1599,6 @@ impl<V, A: MapAllocator> Default for StringHashMap<V, A> {
     }
 }
 
-impl<V, A: MapAllocator> IntoIterator for StringHashMap<V, A> {
-    type Item = (StringHashMapKey<A>, V);
-    type IntoIter = hashbrown::hash_map::IntoIter<StringHashMapKey<A>, V, A>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.inner.into_iter()
-    }
-}
-
 impl<V, A: MapAllocator> Deref for StringHashMap<V, A> {
     type Target = StringHashMapInner<V, A>;
     fn deref(&self) -> &Self::Target {

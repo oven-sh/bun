@@ -72,12 +72,6 @@ impl From<ErrorCode> for &'static str {
     }
 }
 
-impl core::fmt::Display for ErrorCode {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.code_str())
-    }
-}
-
 // safe fn: `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle (`&` is
 // ABI-identical to non-null `*mut`); `bun_core::String` is `#[repr(C)]` and
 // the C++ side reads it in-place (clones the impl into a JSString); `ErrorCode`

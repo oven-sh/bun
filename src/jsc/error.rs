@@ -74,8 +74,6 @@ pub enum Error {
     ToJS(#[from] bun_ast::ToJSError),
     #[error(transparent)]
     Url(#[from] bun_url::Error),
-    #[error("{0}")]
-    ErrorCode(crate::error_code::ErrorCode),
 }
 
 impl Error {
@@ -119,15 +117,7 @@ impl Error {
             Self::Patch(e) => e.name(),
             Self::ToJS(e) => <&'static str>::from(e),
             Self::Url(e) => e.name(),
-            Self::ErrorCode(e) => <&'static str>::from(*e),
         }
-    }
-}
-
-impl From<crate::error_code::ErrorCode> for Error {
-    #[inline]
-    fn from(e: crate::error_code::ErrorCode) -> Self {
-        Self::ErrorCode(e)
     }
 }
 

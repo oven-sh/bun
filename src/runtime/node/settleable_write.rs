@@ -2,7 +2,6 @@
 //!
 //! `fs.Utf8Stream.flushSync()` uses them, because what it writes has to come after the data of the running write.
 
-use core::cell::RefCell;
 use core::convert::Infallible;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -63,8 +62,9 @@ impl Progress {
     }
 }
 
+/// The writes of one JS thread whose callback is still to be called.
 #[derive(Default)]
-struct UnsettledWrites {
+pub(crate) struct UnsettledWrites {
     last_number: u32,
     writes: Vec<(u32, Arc<Progress>)>,
 }
@@ -83,13 +83,11 @@ impl UnsettledWrites {
     }
 }
 
-thread_local! {
-    /// The writes of this JS thread whose callback is still to be called.
-    static UNSETTLED: RefCell<UnsettledWrites> = RefCell::default();
-}
-
 fn remove_unsettled(number: u32) -> Option<Arc<Progress>> {
-    UNSETTLED.with_borrow_mut(|unsettled| unsettled.remove(number))
+    crate::jsc_hooks::runtime_state()
+        .unsettled_writes
+        .borrow_mut()
+        .remove(number)
 }
 
 struct SettleableWrite {
@@ -163,7 +161,10 @@ pub(super) fn start(
     let tracker = AsyncTaskTracker::init(global.bun_vm());
     tracker.did_schedule(global);
     let progress = Arc::new(Progress::default());
-    let number = UNSETTLED.with_borrow_mut(|unsettled| unsettled.add(Arc::clone(&progress)));
+    let number = crate::jsc_hooks::runtime_state()
+        .unsettled_writes
+        .borrow_mut()
+        .add(Arc::clone(&progress));
     Job::<SettleableWrite>::schedule(
         cx,
         SettleableWrite {

@@ -32,7 +32,7 @@ function parse(name, input) {
   const isEmpty = name === "JSONC" && !source.length;
   const tokens = isEmpty ? [ERROR, "Unexpected end of input"] : $sys.dataTokens(KINDS.indexOf(name), source);
   if (tokens?.[0] === ERROR) throw new SyntaxError(`${name} Parse error: ${tokens[1]}`);
-  return tokens && (tokens[0] === AS_JSON ? JSON.parse(tokens[1]) : fromTokens(tokens));
+  return tokens && (tokens[0] === AS_JSON ? $prelude.parseJSON(tokens[1]) : fromTokens(tokens));
 }
 
 // The writers cannot share Bun's code, which works on the engine's values. They read the same properties in the same order.

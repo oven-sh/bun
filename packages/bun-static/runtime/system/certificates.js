@@ -8,7 +8,7 @@ function nameObject(entries) {
 function accessObject(text) {
   const out = { __proto__: null };
   for (const [, key, value] of text.matchAll(/([^:]*):([^\n]*)\n?/g))
-    (out[key] ??= []).push(value[0] === '"' ? JSON.parse(value) : value);
+    (out[key] ??= []).push(value[0] === '"' ? $prelude.parseJSON(value) : value);
   return out;
 }
 const hexOf = bytes => bytes.toString("hex").replace(/^0/, "");

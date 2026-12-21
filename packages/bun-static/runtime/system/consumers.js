@@ -56,7 +56,6 @@ function readFeed(source, how) {
     },
   );
 }
-const { parse } = JSON;
 const isDetached = chunk => chunk?.byteLength === 0 && (chunk.buffer ?? chunk).detached;
 function joinArray(chunks) {
   if (chunks.length > 1 && chunks.some(isDetached) && !chunks.some(chunk => typeof chunk === "string"))
@@ -72,7 +71,7 @@ function consume(source, how) {
   if (source.isDisturbed) return refusal("ReadableStream has already been used");
   const whole = how !== "array" && how !== "json" && readFeed(source, how);
   if (whole) return whole;
-  if (how === "json") return converted(consume(source, "text"), parse);
+  if (how === "json") return converted(consume(source, "text"), $prelude.parseJSON);
   if (how === "blob") return upon(consume(source, "array"), joinBlob);
   if (how === "array") return chunksOf(source);
   if (source.feed?.ownsChunks)

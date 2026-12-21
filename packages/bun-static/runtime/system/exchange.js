@@ -201,20 +201,21 @@ class Link {
 }
 const closerOf = link => () => link.close();
 
-/** Connections with the same key can stand in for each other. */
+/** Connections with the same key can stand in for each other. An array would inherit a "toJSON". */
 const keyOf = ({ url, unix }, tls, proxy, proxyLines = "") =>
   !unix && !tls && !proxy
     ? url.origin
-    : JSON.stringify([
-        url.origin,
+    : $prelude.stringify({
+        __proto__: null,
+        origin: url.origin,
         unix,
-        proxy?.origin,
+        proxy: proxy?.origin,
         proxyLines,
-        tls?.context.id,
-        tls?.servername,
-        tls?.rejectUnauthorized,
-        !tls?.checkServerIdentity,
-      ]);
+        context: tls?.context.id,
+        servername: tls?.servername,
+        verifies: tls?.rejectUnauthorized,
+        hasOwnCheck: !!tls?.checkServerIdentity,
+      });
 function proxyFor({ url, unix, proxies }) {
   const named =
     !unix && (proxies.secure || proxies.plain) && (url.protocol === "https:" ? proxies.secure : proxies.plain);

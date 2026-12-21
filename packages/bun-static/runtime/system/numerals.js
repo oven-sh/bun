@@ -128,7 +128,7 @@ const prepared = new Map();
 const prepareNumbers = require("./intl").withRecent((locales, given) => {
   const state = stateWithDigits(locales, given, OPTIONS);
   if (!state) return;
-  const key = state.tag + JSON.stringify(state.options);
+  const key = state.tag + $prelude.stringify(state.options);
   if (prepared.size > 64) prepared.clear();
   return prepared.get(key) ?? prepared.set(key, prepare(state)).get(key);
 });

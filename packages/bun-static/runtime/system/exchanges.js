@@ -196,7 +196,7 @@ class Exchange {
       const text = $isObject(result)
         ? Bun.inspect(result)
         : typeof result === "string"
-          ? JSON.stringify(result)
+          ? $prelude.stringify(result)
           : String(result);
       $prelude.printError(`error: Expected a Response object, but received '${text}'\n`);
     } catch (error) {

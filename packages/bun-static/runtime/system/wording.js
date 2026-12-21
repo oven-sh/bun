@@ -107,7 +107,9 @@ const FIELDS = {
 function makeError(number, ...args) {
   const at = TABLE.indexOf(`\n${number} `);
   if (at < 0) return;
-  const [code, type, name, pieces] = JSON.parse(TABLE.slice(TABLE.indexOf("[", at), TABLE.indexOf("\n", at + 1)));
+  const [code, type, name, pieces] = $prelude.parseJSON(
+    TABLE.slice(TABLE.indexOf("[", at), TABLE.indexOf("\n", at + 1)),
+  );
   if (!(type in CLASSES) || !(pieces || code in MESSAGES)) return;
   const message = pieces ? pieces.reduce((text, piece, n) => `${text}${args[n - 1]}${piece}`) : MESSAGES[code](...args);
   return Object.assign(codedError(CLASSES[type], code, message, name), FIELDS[code]?.(...args));

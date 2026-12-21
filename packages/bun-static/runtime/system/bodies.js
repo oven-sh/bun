@@ -277,7 +277,6 @@ function makeRealResponse() {
     return amended(real, status, url, redirected, state.fields?.facts, facts, sizeHint);
   });
 }
-const { stringify } = JSON;
 let stateOfResponse;
 class Response {
   #state;
@@ -295,7 +294,7 @@ class Response {
   static json(value = undefined, init) {
     if (typeof value === "bigint" && typeof value.toJSON !== "function")
       throw new TypeError("Do not know how to serialize a BigInt");
-    const text = arguments.length ? stringify(value) : "";
+    const text = arguments.length ? $prelude.stringify(value) : "";
     if (text === undefined) throw new TypeError("Value is not JSON serializable");
     const reply = $isObject(init) ? replyFrom(init, 200) : new Reply();
     if (typeof init === "number") reply.status = Math.min(Math.max(Math.trunc(init) || 0, 0), 65535);

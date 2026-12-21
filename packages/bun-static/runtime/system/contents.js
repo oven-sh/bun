@@ -131,10 +131,9 @@ class MemoryFeed {
   }
 }
 
-const { parse } = JSON;
 function jsonOf(text, wasEmpty = !text) {
   if (wasEmpty) throw new SyntaxError("Unexpected end of JSON input");
-  return parse(text);
+  return $prelude.parseJSON(text);
 }
 /** A Uint8Array that has all of its buffer. Bytes that are "own" are given away, and so need no copy. */
 function arrayOf(bytes, isOwn) {
@@ -160,7 +159,7 @@ function valueOfBlobBytes(bytes, how, isOwn) {
   if (bytes.length < 3 || bytes[0] !== 0xff || bytes[1] !== 0xfe || (how !== "text" && how !== "json"))
     return valueOfBytes(bytes, how, isOwn);
   const text = Buffer.from(bytes).toString("utf16le", 2);
-  return how === "text" ? text : parse(text);
+  return how === "text" ? text : $prelude.parseJSON(text);
 }
 
 // prettier-ignore

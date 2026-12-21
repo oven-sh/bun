@@ -4,7 +4,7 @@
 const isBlank = c => c === 32 || c === 10 || c === 13 || c === 9;
 function parseText(text) {
   try {
-    return JSON.parse(text);
+    return $prelude.parseJSON(text);
   } catch {}
 }
 /** Undefined for what is left to the engine. */
@@ -46,7 +46,7 @@ function parseLines(input, start, end) {
     if (length < 0) return failed(result, at + ~length === to);
     last = at + length;
     if (!isText && !$sys.bytesAreText(source.subarray(at, last))) return;
-    result.values.push(JSON.parse(isText ? source.slice(at, last) : source.toString("utf8", at, last)));
+    result.values.push($prelude.parseJSON(isText ? source.slice(at, last) : source.toString("utf8", at, last)));
     result.read = at = last;
     isNewLine = false;
   }

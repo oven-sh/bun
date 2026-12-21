@@ -14,6 +14,7 @@ describe.concurrent.skipIf(!hasTier)("without the engine", () => {
   test("other digits and weeks", () => expectSameAsBun("surroundings/digits.js"));
   test("bytes in base64 and hex", () => expectSameAsBun("surroundings/bytetext.js"));
   test("Intl takes no elements from Object.prototype", () => expectSameAsBun("surroundings/inherited.js"));
+  test("a program that replaces the functions of JSON", () => expectSameAsBun("surroundings/json.js"));
   test("looking into require.cache", () => expectSameAsBun("surroundings/cache.js"));
   test("classes that are native in Bun", () => expectSameAsBun("surroundings/classes.js"));
 });

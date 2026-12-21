@@ -342,6 +342,7 @@ fn kind_of(flavor: Flavor) -> (&'static [u8], &'static str) {
 
 /// Adds advice about rules that run in JavaScript though an ESLint config uses the built-in rules of their plugin: the
 /// built-in rule with that name is a port of oxlint's version. `javascript` has the rule IDs by source.
+#[optimize(size)]
 fn advise_about_oxlint_ports(loader: &Loader, javascript: &[(Vec<u8>, Vec<Vec<u8>>)]) {
     let registry = loader.linter.registry();
     for (source, ids) in javascript {

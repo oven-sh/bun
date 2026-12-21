@@ -1091,6 +1091,18 @@ fn spawn_maybe_sync(
     let spawned_stderr = spawned.stderr.take();
     let mut spawned_extra_pipes = core::mem::take(&mut spawned.extra_pipes);
     let process = spawned.to_process_handle(loop_handle);
+    if flavor == Flavor::Async {
+        let options = [
+            &spawn_options.stdin,
+            &spawn_options.stdout,
+            &spawn_options.stderr,
+        ];
+        for option in (options.into_iter()).chain(spawn_options.extra_fds.iter()) {
+            if let SpawnOptionsStdio::Pipe(fd) = option {
+                jsc_vm.rare_data().add_fd_of_child(*fd, process.pid);
+            }
+        }
+    }
 
     #[cfg(unix)]
     let posix_ipc_fd = if flavor == Flavor::Async && maybe_ipc_mode.is_some() {

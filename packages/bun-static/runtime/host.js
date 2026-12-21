@@ -323,6 +323,7 @@ function sweepTables() {
   if (handleCount < sweepAt) return;
   $c_host_tidy();
   $c_settle();
+  forgetContexts();
   for (let id = 0; id < handles.length; id++) {
     const handle = $at(handles, id);
     if (handle === undefined) continue;
@@ -350,6 +351,7 @@ const sendable = x => x;
 const sendableOrAsItIs = x => x;
 const giveContext = () => {};
 const takeContext = () => {};
+const forgetContexts = () => {};
 /** The error is the reply in any case. */
 function giveContextWithError() {
   "use reserve";

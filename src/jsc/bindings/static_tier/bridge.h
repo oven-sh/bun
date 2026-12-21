@@ -1056,11 +1056,12 @@ static i64 host_context(void) {
   JSObject* context = !is_connected() ? nullptr : BRIDGE.realm->m_asyncContextData->getInternalField(0).getObject();
   return context ? host_id(context) : 0;
 }
-// How many storages are disabled in that frame.
-static i64 host_masks(void) {
+// How many storages are disabled in that frame, or -1 if another one is in place.
+static i64 host_masks(u64 id) {
   auto& vm = BRIDGE.realm->vm();
   JSObject* context = BRIDGE.realm->m_asyncContextData->getInternalField(0).getObject();
-  JSValue masked = context ? context->getDirect(vm, WebCore::builtinNames(vm).maskedPublicName()) : JSValue();
+  if (!context || context != BRIDGE.hosts[id].get()) return -1;
+  JSValue masked = context->getDirect(vm, WebCore::builtinNames(vm).maskedPublicName());
   return masked && JSC::isJSArray(masked) ? JSC::asArray(masked)->length() : 0;
 }
 static void host_enter(u64 id) { if (is_connected()) BRIDGE.realm->m_asyncContextData->putInternalField(BRIDGE.realm->vm(), 0, BRIDGE.hosts[id].get() ?: JSC::jsUndefined()); }

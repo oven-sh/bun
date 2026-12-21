@@ -177,21 +177,26 @@ function changeFrame(context) {
   if (context && !context.$$lent) (changeFrame(undefined), pairWith(makeFrame, context));
   ((sharedContext = context), (sharedFrame = context?.$$lent));
   $c_host_enter(sharedFrame ? sharedFrame.$$id | 0 : 0);
-  if (sharedFrame) sharedFrame.$$masks ??= $c_host_masks();
+  if (sharedFrame) sharedFrame.$$masks ??= $c_host_masks(sharedFrame.$$id | 0);
 }
 /** After a message of the engine's. */
 function takeContext() {
   "use reserve";
-  const id = $c_host_context();
-  if (sharedFrame ? id !== sharedFrame.$$id || $c_host_masks() !== sharedFrame.$$masks : id) changeContext(id);
+  if (sharedFrame ? $c_host_masks(sharedFrame.$$id | 0) !== sharedFrame.$$masks : $c_host_context()) changeContext();
 }
-function changeContext(id) {
+function frameOfEngine() {
+  "use reserve";
+  const id = $c_host_context();
+  return id ? handleFor(id, false) : undefined;
+}
+function changeContext() {
   "use reserve";
   "use shared";
-  const frame = id ? handleFor(id, false) : undefined;
+  const frame = frameOfEngine();
   if (isPairing) return;
   ((sharedContext = null), (sharedFrame = frame));
-  if (frame && frame.$$masks !== $c_host_masks()) pairWith(frame.$$lender ? noteMask : makeContext, frame);
+  if (frame && frame.$$masks !== $c_host_masks(frame.$$id | 0))
+    pairWith(frame.$$lender ? noteMask : makeContext, frame);
   $c_dyn_enter((sharedContext = frame?.$$lender));
 }
 /** This only fails if a stack is full. The error then takes the place of the message. */
@@ -236,14 +241,25 @@ function makeContext(frame) {
   const lender = hasMadeFrames ? engine("lenderOf", frame) : undefined;
   const context = contextFor(frame, lender);
   if (engineFrameIn(lender)) engine("setLender", frame, context);
-  (((context.$$lent = frame).$$lender = context), (frame.$$masks = $c_host_masks()));
+  (((context.$$lent = frame).$$lender = context), (frame.$$masks = $c_host_masks(frame.$$id | 0)));
+}
+/** A context that only its frame has can be made again. The two would keep each other until a collection of cycles. */
+function forgetContexts() {
+  "use reserve";
+  let count = 0;
+  for (let id = 0; id < handles.length; id++) {
+    const frame = $at(handles, id);
+    if (frame?.$$lender && $c_has_one_owner(frame.$$lender)) ((frame.$$lender = frame.$$masks = undefined), count++);
+  }
+  // A few frames can wait for the next time.
+  if (4 * count > handleCount) $c_settle();
 }
 // "disable" changes a context or a frame in place, and that outlasts a "run" of the other side.
 function noteMask(frame) {
   const context = frame.$$lender;
   if (context.storage === ENGINE_STORAGE) context.value = frame;
   else context.prev = contextFor(frame, context.prev);
-  (SYSTEM_HOOKS.disabled?.(), (frame.$$masks = $c_host_masks()));
+  (SYSTEM_HOOKS.disabled?.(), (frame.$$masks = $c_host_masks(frame.$$id | 0)));
 }
 function tellOfMask() {
   if (engineFrameIn($c_dyn_context())) pairWith(countMask, $c_dyn_context());
@@ -254,8 +270,7 @@ function countMask(context) {
 }
 /** The engine's task that stands for those of the program has the frame of whichever one has asked for it. */
 function serveOwnTask(request, values) {
-  const id = $c_host_context();
-  const outer = id ? handleFor(id, false) : undefined;
+  const outer = frameOfEngine();
   try {
     return (leaveContexts(undefined), serve(request, values));
   } finally {

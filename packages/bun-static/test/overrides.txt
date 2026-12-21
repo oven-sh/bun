@@ -74,6 +74,7 @@ flagsToSend host.js open/host.js
 flattenedSteps collections.js open/parts.js
 flavorOf host.js open/host.js
 followsProtocol open/parts.js open/patterns.js regexp.js
+forgetContexts host.js open/system.js
 framesOf open/parts.js open/traces.js prelude.js
 functionOfText evaluator/entry.js open/host.js
 giveContext host.js open/system.js

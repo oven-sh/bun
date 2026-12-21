@@ -6481,12 +6481,20 @@ impl<'p, 's> Checker<'p, 's> {
     /// `allTypesAssignableToKind(getBaseConstraintOrType(ty), TypeFlagsPrimitive | TypeFlagsNever)`
     fn is_all_primitive_or_never(&mut self, ty: TypeId) -> bool {
         let base = self.base_constraint_of(ty).unwrap_or(ty);
-        base.is_never()
-            || self.every_type(base, |c, m| match c.data(m) {
+        for &member in self.parts(base) {
+            let is_primitive = match self.data(member) {
                 // `string & { tag: 1 }` is a string.
-                TypeData::Intersection(parts) => parts.iter().any(|&p| c.is_primitive(p)),
-                _ => c.is_primitive(m),
-            })
+                TypeData::Intersection(parts) => parts.iter().any(|&p| self.is_primitive(p)),
+                _ => self.is_primitive(member),
+            };
+            if !is_primitive {
+                // `isTypeAssignableTo(source, c.neverType)` of `isTypeAssignableToKindEx` normalizes the source, which
+                // requests the base types of a class or interface.
+                self.normalized(member, false);
+                return false;
+            }
+        }
+        true
     }
 
     /// `getPropertyOfType`, and `getTypeOfSymbol` of that: the type of the property `name` of `ty`,

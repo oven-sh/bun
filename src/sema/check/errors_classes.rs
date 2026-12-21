@@ -279,6 +279,8 @@ impl<'p> Checker<'p, '_> {
         let class = &hir[c];
         // Otherwise only members with `override` are visited.
         let visits_all = self.module_options(file).no_implicit_override;
+        // `typeWithThis` and `baseWithThis` of `checkClassLikeDeclaration`, from the first member that reads them.
+        let mut with_this = None;
         for m in class.members.iter() {
             let member = &hir[m];
             // `getSymbolOfDeclaration(member) == nil`
@@ -312,7 +314,14 @@ impl<'p> Checker<'p, '_> {
                     member: m,
                     param: ParamId::NONE,
                 };
-                self.check_member_for_override_modifier(file, c, sym, base, overrider);
+                self.check_member_for_override_modifier(
+                    file,
+                    c,
+                    sym,
+                    base,
+                    overrider,
+                    &mut with_this,
+                );
                 continue;
             }
             for p in hir[member.func].params.iter() {
@@ -330,7 +339,14 @@ impl<'p> Checker<'p, '_> {
                     member: m,
                     param: p,
                 };
-                self.check_member_for_override_modifier(file, c, sym, base, overrider);
+                self.check_member_for_override_modifier(
+                    file,
+                    c,
+                    sym,
+                    base,
+                    overrider,
+                    &mut with_this,
+                );
             }
         }
     }
@@ -343,6 +359,7 @@ impl<'p> Checker<'p, '_> {
         sym: Sym,
         base: ClassBase,
         member: Overrider,
+        with_this: &mut Option<[TypeId; 2]>,
     ) {
         let is_js = self.hir(file).is_js();
         let code = |code: u32| if is_js { js_override_code(code) } else { code };
@@ -378,15 +395,27 @@ impl<'p> Checker<'p, '_> {
             return;
         };
         let is_static = member.param.is_none() && member.flags.contains(Flags::STATIC);
-        let this_type = if is_static {
-            self.type_of_symbol(sym)
+        let [type_with_this, base_with_this] = match *with_this {
+            Some(known) => known,
+            None => {
+                let declared = self.declared_type(sym);
+                let this = self.intern(TypeData::ThisParam(sym));
+                let known = [
+                    self.type_with_this_argument(declared, this),
+                    self.base_type_with_this(sym, base),
+                ];
+                *with_this = Some(known);
+                known
+            }
+        };
+        let (this_type, base_type) = if is_static {
+            (self.type_of_symbol(sym), constructor)
         } else {
-            self.declared_type(sym)
+            (type_with_this, base_with_this)
         };
         if self.get_property_of_type(this_type, name).is_none() {
             return;
         }
-        let base_type = if is_static { constructor } else { base };
         // A class's `#x` isn't its base class's `#x`.
         let base_prop = if matches!(member.key, PropKey::Private(_)) {
             None
@@ -397,15 +426,14 @@ impl<'p> Checker<'p, '_> {
         let Some(base_prop) = base_prop else {
             if has_override && !self.stands_below_undeclared_class(sym) {
                 let at = self.span_of_overrider(file, member);
-                let base = self.base_type_with_this(sym, base);
                 match self.suggested_member(base_type, name) {
                     Some(suggestion) => {
                         let suggestion = self.prop_to_string(suggestion);
-                        let args = [Arg::Type(base), Arg::Bytes(&suggestion)];
+                        let args = [Arg::Type(base_with_this), Arg::Bytes(&suggestion)];
                         self.error_at(at, code(4117), &args);
                     }
                     None => {
-                        self.error_at(at, code(4113), &[Arg::Type(base)]);
+                        self.error_at(at, code(4113), &[Arg::Type(base_with_this)]);
                     }
                 }
             }
@@ -420,12 +448,11 @@ impl<'p> Checker<'p, '_> {
             return;
         };
         let at = self.span_of_overrider(file, member);
-        let base = self.base_type_with_this(sym, base);
         if declarations == BaseDeclarations::Concrete {
             let must = if member.param.is_some() { 4115 } else { 4114 };
-            self.error_at(at, code(must), &[Arg::Type(base)]);
+            self.error_at(at, code(must), &[Arg::Type(base_with_this)]);
         } else if member.flags.contains(Flags::ABSTRACT) {
-            self.error_at(at, 4116, &[Arg::Type(base)]);
+            self.error_at(at, 4116, &[Arg::Type(base_with_this)]);
         }
     }
 

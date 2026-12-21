@@ -1915,6 +1915,39 @@ devTest("a re-exported namespace of a module in a top-level await that imports t
     expect(await c.js`globalThis.read()`).toBe("a late a late a late late");
   },
 });
+// `b.ts` closes the cycle with `a.ts` before the loader gets to `d.ts`. So the
+// runtime makes `d.ts` and `f.ts`, which are a cycle too, without the loader.
+devTest("import cycle: a re-exported namespace of a module that the loader did not reach yet", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import './a';
+    `,
+    "a.ts": `
+      import './b';
+      import './d';
+    `,
+    "b.ts": `
+      import './a';
+    `,
+    "d.ts": `
+      import { ns } from './f';
+      export function name() { return 'd'; }
+      await Promise.resolve();
+      console.log(ns?.name());
+    `,
+    "f.ts": `
+      import './d';
+      export * as ns from './d';
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("d");
+  },
+});
 // A barrel that is instantiated for a cycle before its CommonJS star import
 // ran gives the same names as one outside a cycle: the later star import wins.
 devTest("import cycle: a later CommonJS star import wins for a duplicate name", {
@@ -1959,9 +1992,8 @@ devTest("a module that imports a module in a top-level await reads null", {
       import { above } from './above';
       import { seen as beside } from './beside';
       import { seen as second } from './second';
-      import { seen as reexported } from './reexported';
       import { waited } from './awaits';
-      console.log([waited, above(), beside, second, reexported].join(' '));
+      console.log([waited, above(), beside, second].join(' '));
     `,
     "awaits.ts": `
       export function early() { return 'early'; }
@@ -1983,9 +2015,29 @@ devTest("a module that imports a module in a top-level await reads null", {
       try { seen = 'second:' + typeof awaits.early; } catch (error) { seen = 'second:' + error.constructor.name; }
       export { seen };
     `,
-    "reexported.ts": `
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("waited above:waited beside:TypeError second:TypeError");
+  },
+});
+devTest("a re-export of the namespace of a module in a top-level await reads null", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import './awaits';
+      import { seen } from './reads';
+      console.log(seen);
+    `,
+    "awaits.ts": `
+      await Promise.resolve();
+      export const late = 'late';
+    `,
+    "reads.ts": `
       import { default as byDefault, ns } from './namespaces';
-      export const seen = 'reexported:' + byDefault + ',' + ns;
+      export const seen = byDefault + ' ' + ns;
     `,
     "namespaces.ts": `
       import * as awaits from './awaits';
@@ -1995,7 +2047,7 @@ devTest("a module that imports a module in a top-level await reads null", {
   },
   async test(dev) {
     await using c = await dev.client("/");
-    await c.expectMessage("waited above:waited beside:TypeError second:TypeError reexported:null,null");
+    await c.expectMessage("null null");
   },
 });
 // `link` makes a record for `c.ts` when it instantiates the cycle. The load

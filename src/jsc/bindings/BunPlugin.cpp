@@ -3344,6 +3344,94 @@ bool JSModuleMock::defineOwnProperty(JSObject* object, JSC::JSGlobalObject* glob
     return exports && exports->methodTable()->defineOwnProperty(exports, globalObject, propertyName, descriptor, shouldThrow);
 }
 
+// Whether `defaultValue`, from the factory's object, is the `default` of the module itself, as in `{ ...require("./module"), name: mock }`. Loads nothing:
+// a factory that has the original's `default` has loaded it. False if `module.exports` is a function, as its callers need a function and the object isn't one,
+// and if the object lacks something that `default` has, as in `{ __esModule: true, default: fs, existsSync: mock }`.
+__attribute__((minsize)) static bool hasDefaultOfOriginal(Zig::GlobalObject* globalObject, JSModuleMock* mock, JSValue defaultValue)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+#if ENABLE(AOT)
+    // With compiled code, require() always returns the `default`.
+    if (vm.hasCompiledCode())
+        return false;
+#endif
+
+    // With `default` alone there is no other export that require() would lose.
+    JSObject* result = mock->result.get();
+    JSC::PropertyNameArrayBuilder names(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
+    result->methodTable()->getOwnPropertyNames(result, globalObject, names, DontEnumPropertiesMode::Exclude);
+    RETURN_IF_EXCEPTION(scope, false);
+    bool hasOtherExport = false;
+    for (auto& name : names)
+        hasOtherExport |= name != vm.propertyNames->__esModule && name != vm.propertyNames->defaultKeyword;
+    if (!hasOtherExport)
+        return false;
+
+    if (JSObject* defaultObject = defaultValue.getObject(); defaultObject && !defaultObject->isCallable()) {
+        JSC::PropertyNameArrayBuilder namesOfDefault(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
+        defaultObject->getPropertyNames(globalObject, namesOfDefault, DontEnumPropertiesMode::Include);
+        RETURN_IF_EXCEPTION(scope, false);
+        for (auto& name : namesOfDefault) {
+            bool isInResult = name == vm.propertyNames->__esModule || result->hasProperty(globalObject, name);
+            RETURN_IF_EXCEPTION(scope, false);
+            if (!isInResult)
+                return false;
+        }
+    }
+
+    String specifier = mock->specifier->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, false);
+
+    bool hasSameDefault = false;
+    bool isFunction = false;
+    auto compareWith = [&](JSValue original) {
+        JSObject* exports = original ? original.getObject() : nullptr;
+        if (!exports)
+            return;
+        isFunction |= exports->isCallable();
+        JSValue originalDefault = exports->getIfPropertyExists(globalObject, vm.propertyNames->defaultKeyword);
+        bool isSame = !scope.exception() && originalDefault && JSC::sameValue(globalObject, originalDefault, defaultValue);
+        // A getter threw, or the variable isn't initialized.
+        if (scope.exception()) [[unlikely]] {
+            (void)scope.tryClearException();
+            return;
+        }
+        hasSameDefault |= isSame;
+    };
+
+    compareWith(mock->originalCommonJSExports.get());
+    RETURN_IF_EXCEPTION(scope, false);
+    compareWith(mock->originalExports.get());
+    RETURN_IF_EXCEPTION(scope, false);
+    compareWith(mock->originalNamespace.get());
+    RETURN_IF_EXCEPTION(scope, false);
+
+    if (isBuiltinModuleKey(specifier)) {
+        compareWith(Bun::loadedBuiltinModule(globalObject, Bun::toString(specifier)));
+        RETURN_IF_EXCEPTION(scope, false);
+        return hasSameDefault && !isFunction;
+    }
+
+    JSValue entry = JSValue::decode(JSC__JSMap__get(Bun::testFileRequireMap(globalObject), globalObject, JSValue::encode(jsString(vm, originalModuleKey(specifier)))));
+    RETURN_IF_EXCEPTION(scope, false);
+    if (auto* required = entry ? dynamicDowncast<Bun::JSCommonJSModule>(entry) : nullptr) {
+        JSValue exports = required->exportsObject();
+        RETURN_IF_EXCEPTION(scope, false);
+        compareWith(exports);
+        RETURN_IF_EXCEPTION(scope, false);
+    }
+
+#if ENABLE(AOT)
+    JSObject* imported = loadedOriginalNamespace(globalObject, specifier);
+    RETURN_IF_EXCEPTION(scope, false);
+    compareWith(imported);
+    RETURN_IF_EXCEPTION(scope, false);
+#endif
+    return hasSameDefault && !isFunction;
+}
+
 __attribute__((minsize)) static void overrideLoadedModuleExports(Zig::GlobalObject* globalObject, JSModuleMock* mock, const LoadedModule& loaded)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -9900,6 +9988,9 @@ JSC::JSValue runVirtualModule(Zig::GlobalObject* globalObject, BunString* specif
     }
 
     if (!globalObject->onLoadPlugins.hasVirtualModules()) {
+        // The factory of the first mock can ask for the original of a loaded builtin before that mock is registered.
+        if (auto builtin = isBunTest ? Zig::builtinModuleOfOriginalKey(specifierString) : std::nullopt)
+            *specifier = Bun::toStringView(*builtin);
         return fallback();
     }
     auto& virtualModules = *globalObject->onLoadPlugins.virtualModules;
@@ -10048,6 +10139,12 @@ JSC::JSObject* resultOfModuleMock(JSC::JSObject* moduleMock)
 {
     auto* mock = dynamicDowncast<Zig::JSModuleMock>(moduleMock);
     return mock && mock->state == Zig::JSModuleMock::State::Settled ? mock->result.get() : nullptr;
+}
+
+bool hasDefaultOfOriginal(Zig::GlobalObject* globalObject, JSC::JSObject* moduleMock, JSC::JSValue defaultValue)
+{
+    auto* mock = dynamicDowncast<Zig::JSModuleMock>(moduleMock);
+    return mock && Zig::hasDefaultOfOriginal(globalObject, mock, defaultValue);
 }
 
 static bool hasUncalledAsyncFactory(Zig::JSModuleMock* mock)

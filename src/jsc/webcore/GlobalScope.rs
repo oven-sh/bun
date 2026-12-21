@@ -7,7 +7,7 @@ use strum::VariantArray as _;
 use super::event::{Event, EventType};
 use super::event_target::{Change, EventTarget, Overrides, Target};
 use super::message_port::MessagePortRef;
-use crate::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result};
+use crate::bindgen::{Callable, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result};
 use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::event_target::{OptionsToAdd, OptionsToRemove};
 use crate::generated_bindgen::global_scope::js_GlobalScope as js;
@@ -24,6 +24,16 @@ pub struct GlobalScope {
 pub enum CryptoDeprecation {
     CryptoKeyInNodeCrypto,
     KeyObjectFromNonExtractableKey,
+}
+
+/// A function that an adapter of `bun:sql` hands to native code when it loads in a realm.
+#[derive(Clone, Copy)]
+pub enum SqlCallback {
+    PostgresResolveQuery,
+    PostgresRejectQuery,
+    PostgresArrayLiteral,
+    MySQLResolveQuery,
+    MySQLRejectQuery,
 }
 
 type Object<'a> = JsWrapper<'a, GlobalScope>;
@@ -144,6 +154,45 @@ impl GlobalScope {
             js::set_request_params_prototype(this, realm, prototype.as_seen().upcast());
             prototype.as_seen().upcast()
         })
+    }
+
+    // ── bun:sql ──
+
+    /// `None` until the adapter has loaded in the realm.
+    pub fn sql_callback<'a>(
+        heap: &JsHeap<'a>,
+        callback: SqlCallback,
+    ) -> Option<JsLocal<'a, JSObject>> {
+        let this = Self::existing(heap)?;
+        match callback {
+            SqlCallback::PostgresResolveQuery => js::postgres_resolve_query(this, heap),
+            SqlCallback::PostgresRejectQuery => js::postgres_reject_query(this, heap),
+            SqlCallback::PostgresArrayLiteral => js::postgres_array_literal(this, heap),
+            SqlCallback::MySQLResolveQuery => js::mysql_resolve_query(this, heap),
+            SqlCallback::MySQLRejectQuery => js::mysql_reject_query(this, heap),
+        }
+    }
+
+    pub fn set_sql_callback<'a>(
+        heap: &JsHeap<'a>,
+        callback: SqlCallback,
+        function: JsLocal<'a, Callable>,
+    ) {
+        let realm = heap.default_realm();
+        let (this, function) = (Self::of(realm), function.upcast());
+        match callback {
+            SqlCallback::PostgresResolveQuery => {
+                js::set_postgres_resolve_query(this, realm, function)
+            }
+            SqlCallback::PostgresRejectQuery => {
+                js::set_postgres_reject_query(this, realm, function)
+            }
+            SqlCallback::PostgresArrayLiteral => {
+                js::set_postgres_array_literal(this, realm, function)
+            }
+            SqlCallback::MySQLResolveQuery => js::set_mysql_resolve_query(this, realm, function),
+            SqlCallback::MySQLRejectQuery => js::set_mysql_reject_query(this, realm, function),
+        }
     }
 
     // ── node:worker_threads ──

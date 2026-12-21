@@ -53,7 +53,7 @@ pub mod fetch_headers;
 pub use fetch_headers::{Headers, HeadersIterator};
 #[path = "webcore/GlobalScope.rs"]
 pub(crate) mod global_scope;
-pub use global_scope::{CryptoDeprecation, GlobalScope};
+pub use global_scope::{CryptoDeprecation, GlobalScope, SqlCallback};
 #[path = "webcore/HTTPHeaderName.rs"]
 mod http_header_name;
 pub use http_header_name::HTTPHeaderName;

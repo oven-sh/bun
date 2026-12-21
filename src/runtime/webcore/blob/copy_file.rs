@@ -141,7 +141,7 @@ impl CopyFile {
         // Before the destination is truncated.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if self.max_length > 0 {
-            self.syscall_for(stat.st_mode as Mode)?;
+            self.syscall_for(&stat)?;
         }
         let is_source = |other: Stat| {
             bun_sys::S::ISREG(stat.st_mode as u32)
@@ -289,7 +289,7 @@ impl CopyFile {
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            let syscall = self.syscall_for(mode)?;
+            let syscall = self.syscall_for(stat)?;
             let start = self.start_of_slice(src, stat)?;
             let copied = self.copy_in_kernel(syscall, src, dest, max_length, start)?;
             // A descriptor that is not at its start, or a file that shrinks, has less.
@@ -364,10 +364,13 @@ impl CopyFile {
 
     /// Fails if a source with this mode can't be copied.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn syscall_for(&self, mode: Mode) -> Result<TryWith, Box<SystemError>> {
+    fn syscall_for(&self, stat: &Stat) -> Result<TryWith, Box<SystemError>> {
         use bun_sys::S::{ISCHR, ISFIFO, ISREG, ISSOCK};
+        let mode = stat.st_mode as Mode;
+        // Some kernels copy nothing of a file in /proc, whose size is always 0.
+        let has_size = self.offset == 0 || stat.st_size > 0;
         let dest_mode = self.destination_cached_mode;
-        if ISREG(mode) && (ISREG(dest_mode) || dest_mode == 0) && self.offset == 0 {
+        if ISREG(mode) && (ISREG(dest_mode) || dest_mode == 0) && has_size {
             // Bun.write(Bun.file("a"), Bun.file("b"))
             Ok(TryWith::CopyFileRange)
         } else if ISFIFO(mode) && ISFIFO(dest_mode) {
@@ -408,7 +411,10 @@ impl CopyFile {
         while supported {
             let (from, to) = (src.native(), dest.native());
             let written: isize = match syscall {
-                TryWith::CopyFileRange => linux::copy_file_range(from, to, None, remain, 0),
+                TryWith::CopyFileRange => match position.as_mut() {
+                    Some(position) => linux::copy_file_range_from(from, position, to, remain),
+                    None => linux::copy_file_range(from, to, None, remain, 0),
+                },
                 TryWith::Sendfile => linux::sendfile(to, from, position.as_mut(), remain),
                 TryWith::Splice => linux::splice(from, to, remain),
             };
@@ -427,7 +433,8 @@ impl CopyFile {
                 // make sets O_APPEND on stdout, which sendfile() refuses: https://kylelaker.com/2018/08/31/stdout-oappend.html
                 E::EINVAL if core::mem::take(&mut may_clear_append) && clear_append(dest) => {}
                 // eCryptfs, for one, or a descriptor that the syscall does not work with: copy_file_range() refuses O_APPEND.
-                E::EINVAL | E::EBADF if copied == 0 => supported = false,
+                // EOVERFLOW: a slice begins behind the largest file that the file system can have. A read gets nothing there.
+                E::EINVAL | E::EBADF | E::EOVERFLOW if copied == 0 => supported = false,
                 errno => return Err(bun_sys::Error::from_code(errno, syscall.tag())),
             }
         }

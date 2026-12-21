@@ -2,11 +2,12 @@
 
 use bun_ast::G::Decl;
 use bun_ast::b::B as BData;
-use bun_ast::symbol::{Kind, follow_symbols};
-use bun_ast::{Expr, ExprData, Loc, OpCode, Range, Ref, Stmt, StmtData};
+use bun_ast::symbol::{Kind, Use, follow_symbols};
+use bun_ast::{Expr, ExprData, Loc, OpCode, Part, Range, Ref, Stmt, StmtData};
 use bun_core::strings;
 
 use crate::p::P;
+use crate::parser::UsedAs;
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn declare_exports_and_module(&mut self) {
@@ -97,37 +98,40 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             harmless > linked
         };
         let is_hidden = !has_only_harmless(false);
-        let require_hidden_from =
-            if !is_hidden || !self.options.bundle || self.reassignments.assigns_module_require {
-                Loc::EMPTY
-            } else if has_only_harmless(true) {
-                Loc { start: i32::MAX }
-            } else {
-                let keeps_module = |stmt: &&Stmt| match stmt.data {
-                    StmtData::SLocal(local) => local.decls.iter().all(|it| match it.binding.data {
-                        BData::BIdentifier(id) if is_module(id.r#ref) => {
-                            (it.value).is_none_or(|value| self.evaluates_to_module(value, true))
-                        }
-                        BData::BIdentifier(_) => true,
-                        _ => false,
-                    }),
-                    StmtData::SExpr(_)
-                    | StmtData::SFunction(_)
-                    | StmtData::SClass(_)
-                    | StmtData::SComment(_)
-                    | StmtData::SDirective(_)
-                    | StmtData::SEmpty(_) => true,
+        let require_hidden_from = if !is_hidden || self.reassignments.assigns_module_require {
+            Loc::EMPTY
+        } else if has_only_harmless(true) {
+            Loc { start: i32::MAX }
+        } else {
+            let keeps_module = |stmt: &&Stmt| match stmt.data {
+                StmtData::SLocal(local) => local.decls.iter().all(|it| match it.binding.data {
+                    BData::BIdentifier(id) if is_module(id.r#ref) => {
+                        (it.value).is_none_or(|value| self.evaluates_to_module(value, true))
+                    }
+                    BData::BIdentifier(_) => true,
                     _ => false,
-                };
-                let end = stmts.iter().take_while(keeps_module).count();
-                stmts.get(end).map_or(Loc::EMPTY, |it| it.loc)
+                }),
+                StmtData::SExpr(_)
+                | StmtData::SFunction(_)
+                | StmtData::SClass(_)
+                | StmtData::SComment(_)
+                | StmtData::SDirective(_)
+                | StmtData::SEmpty(_) => true,
+                _ => false,
             };
+            let end = stmts.iter().take_while(keeps_module).count();
+            stmts.get(end).map_or(Loc::EMPTY, |it| it.loc)
+        };
         self.is_module_hidden = is_hidden;
         self.module_require_hidden_from = require_hidden_from;
     }
 
     /// Whether the `module.require` at this place is not that of the CommonJS wrapper, or may not be.
     pub(crate) fn is_module_require_hidden(&self, loc: Loc) -> bool {
+        // Where the file runs, `module` has a `require`, and the file can have set another one.
+        if !self.options.bundle {
+            return self.is_module_initialized;
+        }
         let end = self.module_require_hidden_from.start;
         // "module.require('x'); var module = {}"
         let runs_before = loc.start < end
@@ -223,6 +227,30 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// An ES module stores `exports.foo` on its namespace object unless a top-level statement declares the export, so
+    /// the parts that name it need that object.
+    pub(crate) fn use_exports_for_undeclared_names(&mut self, parts: &mut [Part]) {
+        // A named use does not count as one of the object.
+        self.reads_any_own_export = self.passes_exports_as_this
+            || self.symbols[self.exports_ref.inner_index() as usize].use_count_estimate > 0;
+        for export in self.commonjs_named_exports.values() {
+            if !export.needs_decl {
+                continue;
+            }
+            for part in parts.iter_mut() {
+                let Some(uses) = part.symbol_uses.get(&export.loc_ref.ref_) else {
+                    continue;
+                };
+                let count = uses.count_estimate();
+                (part.symbol_uses)
+                    .get_or_put_value(self.exports_ref, Use::default())
+                    .value_ptr
+                    .merge(Use::unscoped(count));
+                self.symbols[self.exports_ref.inner_index() as usize].use_count_estimate += count;
+            }
+        }
+    }
+
     /// "typeof exports" => "typeof undefined" in a bundled ES module, and the same for "module"
     pub(crate) fn fold_commonjs_check_in_esm(&mut self, operand: &mut Expr) {
         // CommonJS that is written in TypeScript has "export" too, if only for its types.
@@ -278,6 +306,32 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             });
         let len = name.len() as i32;
         (!is_declared).then_some((name, Range { loc: root.loc, len }))
+    }
+
+    /// "exports.foo = ...", "exports[foo] = ..." and "module.exports.foo = ..."
+    pub(crate) fn note_store_on_exports_in_esm(&mut self, assign_target: Expr) {
+        if self.options.bundle
+            && !self.stores_on_exports_in_esm
+            && !self.is_control_flow_dead
+            && self.why_es_module().is_some()
+        {
+            let object = match assign_target.data {
+                ExprData::EDot(dot) => dot.target,
+                ExprData::EIndex(index) => index.target,
+                _ => return,
+            };
+            self.stores_on_exports_in_esm = self.root_of_exports(object).is_some();
+        }
+    }
+
+    pub(crate) fn note_use_of_exports_object(&mut self, used_as: UsedAs) {
+        self.exports_escape |= !self.is_control_flow_dead
+            && !used_as.is_object()
+            && used_as != UsedAs::ObjectKeysArgument;
+    }
+
+    pub(crate) fn may_store_on_exports(&self) -> bool {
+        self.stores_on_exports_in_esm || self.exports_escape
     }
 
     /// "module.exports = ...", "exports.foo = ..." and "module.exports.foo = ..."

@@ -1331,6 +1331,12 @@ impl BlobExt for Blob {
         // More from the end than there is: that's the whole file, which can grow.
         if relative_start == 0 && !end.is_number() && known_size == MAX_SIZE {
             relative_end = i64::try_from(known_size).unwrap_or(i64::MAX);
+            // Its size is the one that `start` was counted from, also if somebody has asked about the file before.
+            if size.is_some()
+                && let Some(store::Data::File(file)) = self.store().map(|store| &store.data)
+            {
+                resolve_file_stat(file);
+            }
         }
 
         let mut blob_content_type = BlobContentType::default();
@@ -1586,14 +1592,10 @@ impl BlobExt for Blob {
         }
     }
 
-    /// For the stream of a body, which ends there: also a slice ends where the file does now. The store of a `Bun.file()` that the program
-    /// keeps only knows what the file had when the first stream was made.
+    /// For the stream of a body, which ends there: also a slice ends where the file does now.
     fn resolve_size_for_stream(&self) {
-        if self.size.get() == MAX_SIZE
-            && let Some(store::Data::File(file)) = self.store().map(|store| &store.data)
-            && file.seekable() == Some(true)
-        {
-            resolve_file_stat(file);
+        if self.size.get() == MAX_SIZE {
+            update_file_stat(self);
         }
         self.resolve_size();
         if self.is_file_slice.get()
@@ -4478,6 +4480,7 @@ fn ask_for_size(blob: &Blob) -> f64 {
         if blob.is_s3() {
             return f64::NAN;
         }
+        update_file_stat(blob);
         blob.resolve_size();
         if blob.size.get() == MAX_SIZE && blob.store.get().is_some() {
             return f64::INFINITY;
@@ -4693,6 +4696,15 @@ pub(crate) fn stat_file(file: &store::File) -> bun_sys::Result<bun_sys::Stat> {
 /// Some systems report the unread bytes of a pipe as its size.
 fn size_of_regular_file(stat: &bun_sys::Stat) -> Option<SizeType> {
     bun_sys::S::ISREG(stat.st_mode as _).then(|| stat.st_size.max(0) as SizeType)
+}
+
+/// The store of a `Bun.file()` that the program keeps only knows what the file had when somebody looked at it first.
+fn update_file_stat(blob: &Blob) {
+    if let Some(store::Data::File(file)) = blob.store().map(|store| &store.data)
+        && file.seekable() == Some(true)
+    {
+        resolve_file_stat(file);
+    }
 }
 
 /// resolve file stat like size, last_modified

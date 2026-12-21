@@ -131,9 +131,13 @@ bitflags::bitflags! {
         const USES_MODULE_REF = 1 << 1;
         // const USES_REQUIRE_REF = 1 << 2;
         const USES_EXPORT_KEYWORD = 1 << 2;
+        /// See `Ast::stores_on_own_namespace`.
+        const STORES_ON_OWN_NAMESPACE = 1 << 3;
         const FORCE_CJS_TO_ESM = 1 << 4;
         const HAS_LAZY_EXPORT = 1 << 5;
         const COMMONJS_MODULE_EXPORTS_ASSIGNED_DEOPTIMIZED = 1 << 6;
+        /// See `Ast::reads_any_own_export`.
+        const READS_ANY_OWN_EXPORT = 1 << 7;
         /// See `Ast::commonjs_lifted_to_esm`.
         const COMMONJS_LIFTED_TO_ESM = 1 << 9;
         // _padding: u6 fills the rest
@@ -198,6 +202,8 @@ impl<'arena> BundledAst<'arena> {
         flags.set(Flags::USES_MODULE_REF, ast.uses_module_ref);
         // flags.set(Flags::USES_REQUIRE_REF, ast.uses_require_ref);
         flags.set(Flags::USES_EXPORT_KEYWORD, ast.export_keyword.len > 0);
+        flags.set(Flags::STORES_ON_OWN_NAMESPACE, ast.stores_on_own_namespace);
+        flags.set(Flags::READS_ANY_OWN_EXPORT, ast.reads_any_own_export);
         flags.set(Flags::FORCE_CJS_TO_ESM, ast.force_cjs_to_esm);
         flags.set(Flags::COMMONJS_LIFTED_TO_ESM, ast.commonjs_lifted_to_esm);
         flags.set(Flags::HAS_LAZY_EXPORT, ast.has_lazy_export);

@@ -149,9 +149,11 @@ describe.skipIf(!isLinux).each(Object.keys(forced))("%s with COPYFILE_FICLONE_FO
     using dir = tempDir("copy-force-fails", {});
     const [source, target] = write(String(dir), before, block);
     const copy = async (to: string) => await forced[way](source, to);
-    await expect(copy(target)).rejects.toThrow();
+    // What Linux answers for a file system that can't clone. It has one number for ENOTSUP and EOPNOTSUPP.
+    const refused = expect.objectContaining({ code: "ENOTSUP", syscall: "copyfile" });
+    await expect(copy(target)).rejects.toThrow(refused);
     expect(readFileSync(target).equals(Buffer.alloc(before, "old"))).toBe(true);
-    await expect(copy(join(String(dir), "missing"))).rejects.toThrow();
+    await expect(copy(join(String(dir), "missing"))).rejects.toThrow(refused);
     expect(readdirSync(String(dir)).sort()).toEqual(["source", "target"]);
   });
 });

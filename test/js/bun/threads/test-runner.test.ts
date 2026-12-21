@@ -411,7 +411,8 @@ describe("a thread that uses node:test is in the file that the main thread is in
     });`;
   const files = { "a.test.js": testFile, "b.test.js": testFile };
 
-  test.concurrent("from source", async () => {
+  // Not concurrent: beside the compilations above, its tests can run into their timeout.
+  test("from source", async () => {
     using dir = tempDir("threads-test-runner", files);
     await using proc = Bun.spawn({
       cmd: [bunExe(), "test", "--useJSThreads"],

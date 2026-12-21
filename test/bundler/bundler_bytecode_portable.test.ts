@@ -441,7 +441,7 @@ describe("bytecode cache portability", () => {
   });
 
   // Last moved on every platform at once by the bundler, which prints a tagged template that is not ASCII as it is
-  // written: the `js` and the bytecode of the bundles that have features.js or records.js.
+  // written: the `js` and the bytecode of libraries.js and of the bundles that have features.js or records.js.
   function expectOutputs(outputs: Record<string, unknown>) {
     expect(
       outputs,
@@ -523,7 +523,7 @@ describe("bytecode cache portability", () => {
           "js": "6cb06bc0cb40b3b3d8e6502a14d86769798fbbc958578502b9b485edbc618636",
           "jsc": {
             "bytes": 20928024,
-            "sha256": "4e35f3bc63bb06fbd724b31dd8cb68fbb470970b86ec665a579474d4bfa28b9a",
+            "sha256": "75e619dbb372297e110935e2680b32cdbd7b5bbce2752b8fcd6f871697c1c665",
           },
         },
         "bun build --bytecode lodash/lodash.js": {

@@ -148,6 +148,75 @@ test.concurrent.skipIf(!hasTier).each([PARTS, OPEN])(
   600_000,
 );
 
+describe.concurrent.skipIf(!hasTier).each([PARTS, OPEN, `${PARTS} --check`])("code with weak keys, %s", flags => {
+  const LOAD = `import { createRequire } from "node:module";
+    const path = process.cwd() + "/plugin.cjs";
+    const plugin = createRequire(path)(path);
+    const turn = () => new Promise(resolve => setImmediate(resolve));`;
+
+  test("keeps what it ties to each kind of object", async () => {
+    using cwd = tempDir("bun-static-release", {
+      "plugin.cjs": `class Same { constructor(o) { return o; } }
+        class Field extends Same { #x = 1; static has = o => #x in o; }
+        class Method extends Same { #x() {} static has = o => #x in o; }
+        const finalized = new Set();
+        const registry = new FinalizationRegistry(held => finalized.add(held));
+        exports.ties = {
+          map: [o => new (class extends WeakMap {})([[o, 1]]), (o, map) => map.has(o)],
+          set: [o => new WeakSet([o]), (o, set) => set.has(o)],
+          part: [o => new WeakSet([o.buffer ?? o]), (o, set) => set.has(o.buffer ?? o)],
+          ref: [o => new WeakRef(o), (o, ref) => ref.deref() === o],
+          target: [(o, held = Symbol()) => (registry.register(o, held), held), (o, held) => !finalized.has(held)],
+          token: [o => registry.register(finalized, 1, o), o => registry.unregister(o)],
+          field: [o => void new Field(o), Field.has],
+          method: [o => void new Method(o), Method.has],
+        };
+        exports.read = o => o.n;
+        exports.tables = count => Array.from({ length: count }, () => new WeakMap());`,
+      "main.mjs": `${LOAD}
+        const kinds = () => [{}, [], () => {}, class {}, new Error(), new Map(), new Date(), new Uint8Array(1), Promise.resolve()];
+        const tied = Object.entries(plugin.ties).flatMap(([name, [tie, has]]) =>
+          kinds().map((o, n) => ({ name: name + n, o, has, holder: tie(o) })),
+        );
+        const tables = plugin.tables(+process.argv[2]);
+        for (let round = 0; round < 3; round++) {
+          await turn();
+          for (let n = 0; n < 1e4; n++) plugin.read({ n });
+          Bun.gc(true);
+        }
+        await turn();
+        console.log(tied.length, tables.length, tied.filter(({ o, has, holder }) => !has(o, holder)).map(x => x.name));`,
+    });
+    await build(cwd, "main.mjs", ...flags.split(" "), "--allow-code-from-disk");
+    for (const count of ["0", "20000"]) expect(await run(cwd, "./main", count)).toBe(`72 ${count} []\n`);
+  }, 600_000);
+
+  test.skipIf(isASAN || flags.includes("check"))(
+    "keeps neither the wrappers of other objects nor large keys",
+    async () => {
+      using cwd = tempDir("bun-static-release", {
+        "plugin.cjs": `const known = new WeakSet();
+          exports.read = o => o.n;
+          exports.add = o => void known.add(o);`,
+        "main.mjs": `${STATUS}
+          ${LOAD}
+          const kind = process.argv[2];
+          const kept = Array.from({ length: kind === "live" ? 3e5 : 0 }, (_, n) => ({ n }));
+          if (kind === "many") for (let n = 0; n < 5e4; n++) plugin.add({ n });
+          const before = megabytes("VmHWM");
+          for (const o of kept) plugin.read(o);
+          const pass = kind === "none" ? plugin.read : plugin.add;
+          for (let n = 0; kind !== "live" && n < 50; n++) pass({ bytes: new Uint8Array(2e7).fill(1) });
+          console.log(megabytes("VmHWM") - before, kept.length);`,
+      });
+      await build(cwd, "main.mjs", flags, "--allow-code-from-disk");
+      expect(parseInt(await run(cwd, "./main", "live"))).toBeLessThan(50);
+      for (const kind of ["none", "few", "many"]) expect(parseInt(await run(cwd, "./main", kind))).toBeLessThan(300);
+    },
+    600_000,
+  );
+});
+
 test.concurrent.skipIf(!hasTier).each([PARTS, OPEN, `${PARTS} --check`])(
   "a detached buffer's memory stays while it is in use, %s",
   async flags => {

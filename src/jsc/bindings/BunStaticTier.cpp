@@ -28,10 +28,12 @@
 #include <JavaScriptCore/JSArrayBuffer.h>
 #include <JavaScriptCore/JSBoundFunction.h>
 #include <JavaScriptCore/JSCInlines.h>
+#include <JavaScriptCore/JSFinalizationRegistry.h>
 #include <JavaScriptCore/JSFunctionWithFields.h>
 #include <JavaScriptCore/JSMapInlines.h>
 #include <JavaScriptCore/JSSetInlines.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
+#include <JavaScriptCore/JSWeakObjectRef.h>
 #include <JavaScriptCore/JSWeakSet.h>
 #include <JavaScriptCore/JSWebAssemblyInstance.h>
 #include <JavaScriptCore/InternalFieldTuple.h>
@@ -41,6 +43,7 @@
 #include <JavaScriptCore/NumberPrototype.h>
 #include <JavaScriptCore/Protect.h>
 #include <JavaScriptCore/StrongInlines.h>
+#include <JavaScriptCore/SubspaceInlines.h>
 #include <JavaScriptCore/TypedArrayController.h>
 #include <JavaScriptCore/VMEntryRecord.h>
 #include <JavaScriptCore/VMInlines.h>

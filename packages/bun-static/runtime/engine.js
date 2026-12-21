@@ -446,8 +446,11 @@ function bridge(roots, units, open) {
   /** In an open program, this also frees cycles through both heaps. Their static half goes at once, or with the next collection. */
   function collectBoth(atOnce, keepsKeys = false) {
     const [edges, linked] = [new WeakMap(), []];
+    if (open) binding.anchorTied();
     // A copy, since the original has a weight.
     const words = open && new Int32Array(request(Op.TRACE));
+    // Light wrappers that outlast young collections are in cycles, which take about twice their weight.
+    const hasLightCycles = open && !keepsWrappers() && weight() < 2048 * words[0];
     const visited =
       (open ? mirror(words, edges, linked, keepsKeys || keepsWrappers()) : 0) + collect(true, edges, !atOnce);
     // They may be weak keys, so they stay for the rest of the turn.
@@ -455,7 +458,7 @@ function bridge(roots, units, open) {
     const loose = open ? endTrace(words) : 0;
     for (const id of linked) if (wrapperAt(id)) binding.handlerOf(wrapperAt(id)).edges = undefined;
     request(Op.SWEEP, atOnce);
-    fullLimit = (lastingWeight = weight()) + ALLOWANCE + (visited + loose) / 2;
+    fullLimit = (lastingWeight = weight()) + ALLOWANCE + (visited + loose) / (hasLightCycles ? 4 : 2);
     // A megabyte that stays takes about a millisecond. The more there are, the longer the pause, and the less some garbage matters.
     // Loose objects are visited twice to find them, and twice to mark them.
     const megabytes = 1 + (visited + 4 * loose + lastingWeight) / 1e6;
@@ -468,18 +471,21 @@ function bridge(roots, units, open) {
   /** Returns the weight at which to do this again. */
   function relieve(hasHeapGrown) {
     const [pagesBefore, before] = [request(Op.SWEEP), weight()];
+    // A single new weak key may be why it has grown, and only `collectBoth` takes one that has survived a collection.
+    const mayHaveKeys = hasHeapGrown && binding.anchorTied();
+    const hasKeys = mayHaveKeys && before !== lastingWeight;
     // Looking takes a full collection of the static heap. The limit is 0 if the program has asked for one.
     const canWait = !hasHeapGrown && fullLimit > 0;
     if (keepsWrappers() && pauses <= 0 && canWait && before < 2048 * pagesBefore) return 4096 * pagesBefore;
-    const looks = keepsWrappers() && pauses-- <= 0;
+    const looks = keepsWrappers() && !hasKeys && pauses-- <= 0;
     if (looks) (request(Op.TRACE, true), collect(false));
-    else if (!keepsWrappers()) collect(hasHeapGrown);
+    else if (!keepsWrappers() && !mayHaveKeys) collect(hasHeapGrown);
     const pages = request(Op.SWEEP);
     if (looks && weight() > before - (before - lastingWeight) / 4) pauses = 16;
     // A few dozen new objects in the tables may be why the heap has grown.
     // A heavy one that has gone since the last time would hide thousands.
     const mayHideSome = hasHeapGrown && weight() < lastingWeight - ALLOWANCE / 128;
-    if (mayHideSome || weight() > (hasHeapGrown ? lastingWeight + ALLOWANCE / 128 : fullLimit)) {
+    if (hasKeys || mayHideSome || weight() > (hasHeapGrown ? lastingWeight + ALLOWANCE / 128 : fullLimit)) {
       collectBoth(true);
     } else if (hasHeapGrown && 8 * pages > 5 * pagesBefore && weight() < before - ALLOWANCE / 128) {
       // Otherwise the cycles that wrappers have held would count for the next limit.

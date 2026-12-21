@@ -18,6 +18,7 @@ enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Targe
 constexpr u64 WRAPPER_BYTES = 1024;
 // In case it is far more, the engine also collects when the static heap has doubled and grown by this.
 constexpr u64 SPARE_PAGES = (64 << 20) / PAGE;
+constexpr i64 ANCHOR_CREDIT = 1 << 15, MAX_WEAK_KEYS = 1 << 15;
 // In place of the node of an object that only the tables hold, and that no edge starts or ends at.
 constexpr i32 ISOLATED = 1;
 constexpr u32 UNMARKED = 256;
@@ -44,6 +45,9 @@ struct Bridge {
   // The keys of those that jobs have got in this pause. See "keptByJobs" in engine.js.
   WTF::HashSet<u64> kept_by_jobs;
   B runs_code { false }, keeps_wrappers { false };
+  // See anchor_tied. Each new wrapper adds to the credit.
+  B may_tie { false };
+  i64 anchor_credit { ANCHOR_CREDIT };
   // Decoding a message can lead to another, which starts behind it.
   WTF::Vector<Item> outgoing, incoming;
   u64 start { 0 }, taken { 0 }, jobs { 0 }, ticks { 0 }, flags { 0 };
@@ -215,6 +219,52 @@ static B is_sweep_due(void) {
 }
 static void end_round(void) { BRIDGE.round++, BRIDGE.recently_sent.shrink(0); }
 static void hold_all(void) { for (auto& entry : BRIDGE.wrappers.values()) hold_wrapper(entry); }
+// `deref` would keep the target for the rest of the turn. Only an explicit instantiation may name the private member.
+JSC::JSCell* target_of(JSC::JSWeakObjectRef*);
+template<auto member> struct WeakTarget { friend JSC::JSCell* target_of(JSC::JSWeakObjectRef* ref) { return (ref->*member).get(); } };
+template struct WeakTarget<&JSC::JSWeakObjectRef::m_value>;
+// Visits what the engine's objects hold weakly. Returns about how many there are. If that is over MAX_WEAK_KEYS, it has left some out.
+static i64 each_weak_key(auto visit) {
+  auto& heap = BRIDGE.realm->vm().heap;
+  JSC::DeferGCForAWhile deferred(BRIDGE.realm->vm());
+  JSC::HeapIterationScope scope(heap);
+  i64 left = MAX_WEAK_KEYS;
+  auto each = [&](JSC::IsoSubspace* space, auto read) {
+    if (space) space->forEachLiveCell([&](JSC::HeapCell* cell, JSC::HeapCell::Kind) { if ((left -= 4) >= 0) read(static_cast<JSC::JSCell*>(cell)); });
+  };
+  auto read_table = [&](auto* table, u32 stride) {
+    if (!table->size() || (left -= table->size()) < 0) return;
+    JSC::MarkedArgumentBuffer entries;
+    if (table->takeSnapshot(entries); entries.hasOverflowed()) die("out of memory");
+    for (u32 n = 0; n < entries.size(); n += stride) visit(entries.at(n).asCell());
+  };
+  constexpr auto IF_MADE = JSC::SubspaceAccess::Concurrently;
+  each(heap.weakObjectRefSpace<IF_MADE>(), [&](JSC::JSCell* cell) { if (auto* target = target_of(static_cast<JSC::JSWeakObjectRef*>(cell))) visit(target); });
+  each(heap.weakMapSpace<IF_MADE>(), [&](JSC::JSCell* cell) { read_table(static_cast<JSC::JSWeakMap*>(cell), 2); });
+  each(heap.weakSetSpace<IF_MADE>(), [&](JSC::JSCell* cell) { read_table(static_cast<JSC::JSWeakSet*>(cell), 1); });
+  each(heap.finalizationRegistrySpace<IF_MADE>(), [&](JSC::JSCell* cell) {
+    for (auto& entry : static_cast<JSC::JSFinalizationRegistry*>(cell)->liveRegistrations(Locker { cell->cellLock() }))
+      if (left--, visit(entry.target); entry.unregisterToken) visit(entry.unregisterToken);
+  });
+  return MAX_WEAK_KEYS - left;
+}
+// Code may tie something to a wrapper, as a weak key or as the private field of a subclass. Once there is such code, all wrappers are held between the bridge's own collections.
+// This comes before each of those, so that it only takes the others. If they cannot be told apart cheaply, all stay as long as their objects.
+RARE void anchor_tied(void) {
+  if (!BRIDGE.may_tie || BRIDGE.keeps_wrappers) return;
+  i64 before = BRIDGE.anchored.size();
+  // A private field changes the structure. A copy may own a key, such as its buffer.
+  for (auto& entry : BRIDGE.wrappers.values()) if (JSObject* o = entry.object.get(); o && (!handler_of(o) || o->structure()->didTransition())) anchor_wrapper(o);
+  i64 keys = each_weak_key([](JSC::JSCell* key) {
+    // It may be a likeness.
+    if (JSValue id = key->isObject() ? static_id(JSC::asObject(key)) : JSC::jsUndefined(); id.isNumber())
+      if (auto found = BRIDGE.wrappers.find(table_key(id.asNumber())); found != BRIDGE.wrappers.end() && found->value.object) anchor_wrapper(found->value.object.get());
+  });
+  // Only a full collection takes an anchored one. If that is over a quarter of them, "dyn_hold_owned" costs less.
+  // It also does if many keys are read for each few new wrappers, as when those are heavy.
+  BRIDGE.anchor_credit = std::min(BRIDGE.anchor_credit - 4 * (BRIDGE.anchored.size() - before) - keys / 32, ANCHOR_CREDIT);
+  BRIDGE.keeps_wrappers = keys > MAX_WEAK_KEYS || BRIDGE.anchor_credit < 0;
+}
 static JSObject* wrapper_at(i32 id) {
   auto found = BRIDGE.wrappers.find(table_key(id));
   return found == BRIDGE.wrappers.end() ? nullptr : hold_wrapper(found->value);
@@ -505,7 +555,7 @@ struct Message {
     if (!handler_of(o)) uncheckedDowncast<JSC::JSWeakMap>(PART(Copies))->set(realm->vm(), o, JSC::jsNumber(id));
     JSC::Weak<JSObject> weak(o);
     auto& entry = BRIDGE.wrappers.add(table_key(id), Bridge::Wrapper {}).iterator->value;
-    BRIDGE.weight += weight - entry.weight;
+    BRIDGE.weight += weight - entry.weight, BRIDGE.anchor_credit++;
     return hold_wrapper(entry = { WTF::move(weak), weight, 0 });
   }
 };
@@ -543,7 +593,7 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
     call_part(PART(Follow), {});
     RETURN_IF_EXCEPTION(scope, );
   }
-  B has_grown = state.used_pages > BRIDGE.page_limit || (BRIDGE.keeps_wrappers && BRIDGE.page_limit != UINT64_MAX && has_engine_grown());
+  B has_grown = state.used_pages > BRIDGE.page_limit || ((BRIDGE.keeps_wrappers || BRIDGE.may_tie) && BRIDGE.page_limit != UINT64_MAX && has_engine_grown());
   B has_survivors = have_survivors_grown() && BRIDGE.page_limit != UINT64_MAX;
   if (LIKELY(BRIDGE.weight <= BRIDGE.limit && !has_grown && !has_survivors) || flags & IS_QUESTION || BRIDGE.start) return;
   u64 next = 2 * std::exchange(BRIDGE.limit, UINT64_MAX);
@@ -743,7 +793,7 @@ static JSValue await_reply(void* (*start)()) {
   BRIDGE.depth++;
   switchStack(&engineStack, start == serve ? nullptr : programStack, start);
   if (!--BRIDGE.depth && realm->microtaskQueue().isEmpty()) {
-    if (!BRIDGE.keeps_wrappers) end_round();
+    if (!BRIDGE.keeps_wrappers && !BRIDGE.may_tie) end_round();
     BRIDGE.addressed_by_modules.shrink(0);
     // If the engine knew of those bytes, it would collect during the call that takes them, and keep all of its arguments for long.
     if (UNLIKELY(BRIDGE.shared_text_bytes > 4 << 20)) {
@@ -994,11 +1044,13 @@ BINDING(blankError) { return JSC::ErrorInstance::create(realm, String(), ARGUMEN
 BINDING(wasmMemory) { return real_wasm_memory(realm, ARGUMENT(0).asNumber()); }
 BINDING(expectRealms) { return JSC::AOT::setStaticStackLimit(realm->vm(), state.stack_limit), BRIDGE.has_realms = true, StaticTierGuard::install(realm->vm(), realm, PART(Traps), PART(Inherited)), JSC::jsUndefined(); }
 BINDING(countReparenting) { return JSC::jsNumber(++StaticTierGuard::reparentings); }
-// Code may tie something to a wrapper, as a weak key or as the private field of a subclass. From then on, each stays as long as its object.
+// See anchor_tied.
 OUTLINE void note_source(StringView text) {
-  if (BRIDGE.keeps_wrappers) return;
-  if (text.contains("WeakMap"_s) || text.contains("WeakSet"_s) || (text.contains(".#"_s) && text.contains("extends"_s))) BRIDGE.keeps_wrappers = true, hold_all();
+  if (BRIDGE.keeps_wrappers || BRIDGE.may_tie) return;
+  if (text.contains("WeakMap"_s) || text.contains("WeakSet"_s) || (text.contains(".#"_s) && text.contains("extends"_s))) BRIDGE.may_tie = true, hold_all();
 }
+// Returns whether wrappers outlast the engine's own collections.
+BINDING(anchorTied) { return anchor_tied(), JSC::jsBoolean(BRIDGE.keeps_wrappers || BRIDGE.may_tie); }
 BINDING(watchSources) { return noteSource = note_source, JSC::jsUndefined(); }
 BINDING(keepsWrappers) { return JSC::jsBoolean(BRIDGE.keeps_wrappers); }
 // Takes whether wrappers have to stay, or the text.
@@ -1065,6 +1117,7 @@ BINDING(dropTargets) { return drop_loose_targets(downcast<JSC::JSArrayBufferView
 // Takes whether it has to look at old objects too, the edges of `mirror` if any, and whether sweeping can wait. In the first case, it returns the size of the heap.
 BINDING(collect) {
   auto& vm = realm->vm();
+  if (!ARGUMENT(1).isObject()) anchor_tied();
   if (!BRIDGE.keeps_wrappers || ARGUMENT(1).isObject()) end_round();
   auto weakened = std::exchange(BRIDGE.weakened, {});
   for (auto& [id, is_isolated, address, object] : weakened) object = JSC::Weak(address = BRIDGE.hosts[id].get()), BRIDGE.hosts[id].clear();
@@ -1077,7 +1130,7 @@ BINDING(collect) {
   u64 left_out = 0;
   for (auto& [id, is_isolated, address, object] : weakened) object ? left_out += is_isolated, BRIDGE.hosts[id].set(vm, address) : forget_host(address, id);
   for (u64 key : loosened) if (auto found = BRIDGE.wrappers.find(key); found != BRIDGE.wrappers.end() && found->value.object) anchor_wrapper(found->value.object.get());
-  if (BRIDGE.keeps_wrappers) hold_all();
+  if (BRIDGE.keeps_wrappers || BRIDGE.may_tie) hold_all();
   find_collected();
   // Those take time to trace too, though they have no nodes.
   return JSC::jsNumber(ARGUMENT(0).isTrue() ? vm.heap.size() + 256 * left_out : 0);
@@ -1096,7 +1149,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   JSObject* binding = JSC::constructEmptyObject(realm);
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
-  X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(wasmMemory) X(watchSources) X(keepsWrappers)
+  X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
   X(originOf) X(callThen) X(blankBeside)
 #undef X

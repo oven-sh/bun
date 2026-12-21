@@ -1543,13 +1543,21 @@ impl<'l> Loader<'l> {
         Ok(config)
     }
 
-    /// False if the command line turned the plugin of `rule` off: with `--disable-unicorn-plugin`, or with
-    /// `--rule 'unicorn/*: off'` for a rule from bunfig.toml.
+    /// False if the command line says that `rule` should be off: with `-A` and its name, with
+    /// `--disable-unicorn-plugin`, or with `--rule 'unicorn/*: off'` for a rule from bunfig.toml.
     pub(crate) fn reports_unapplied(&self, rule: &UnappliedRule) -> bool {
+        let options = self.options;
+        // Without `[[lint.overrides]]`, `-A` is applied before bunfig.toml's rules, so the config still has the rule on.
+        let names_rule = |it: &&(Severity, Vec<u8>)| {
+            oxlint_filter_keys(&it.1).contains(&oxlint_rule_key(&rule.id))
+        };
+        let filter = options.filters.iter().rev().find(names_rule);
+        if filter.is_some_and(|it| it.0 == Severity::Off) {
+            return false;
+        }
         let Some(plugin) = rule.plugin else {
             return true;
         };
-        let options = self.options;
         let is_disabled =
             |it: &(&[u8], bool)| !it.1 && Plugin::from_oxlint_prefix(it.0) == Some(plugin);
         let is_for_plugin = |it: &&Wildcard| {

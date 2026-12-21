@@ -3159,6 +3159,13 @@ describe.concurrent("with an oxlint config, a rule from bunfig.toml or --rule th
     // The flag applies after `[[lint.overrides]]` too.
     expect(await run({ ...files, "bunfig.toml": inOverride }, ["--rule", `${id}: off`])).toEqual(silent);
     expect(await run({ ...files, "bunfig.toml": inOverride }, ["-A", id])).toEqual(silent);
+    expect(await run({ ...files, "bunfig.toml": inRules }, ["-A", id])).toEqual(silent);
+    // The last of `-A`, `-W` and `-D` counts.
+    expect(await run({ ...files, "bunfig.toml": inRules }, ["-A", id, "-D", id])).toEqual({
+      problems: [others],
+      stderr: failed(isOff("bunfig.toml:2:1")),
+      exitCode: 2,
+    });
     const later = `${inRules}[[lint.overrides]]\nfiles = ["*.spec.ts"]\nrules = { "${id}" = "off" }\n`;
     expect(await run({ ...files, "bunfig.toml": later })).toEqual(silent);
   });

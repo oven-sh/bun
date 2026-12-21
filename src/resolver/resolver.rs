@@ -2563,6 +2563,9 @@ impl<'a> Resolver<'a> {
 
     /// [`Self::bust_dir_cache`], unless the folder has the same entries as at the last call.
     pub fn bust_dir_cache_if_changed(&mut self, path: &[u8]) -> bool {
+        if strings::contains_char(path, 0) {
+            return false;
+        }
         let path = bun_paths::without_trailing_sep(path);
         self.note_folder_version(path) && self.bust_dir_cache(path)
     }
@@ -2678,6 +2681,7 @@ impl<'a> Resolver<'a> {
     ) -> bool {
         if specifier.starts_with(b"#")
             || strings::contains_char(specifier, 0)
+            || strings::contains_char(source_dir, 0)
             || !is_package_path(specifier)
             || !bun_paths::is_absolute(source_dir)
         {

@@ -5492,7 +5492,8 @@ impl VirtualMachine {
         // A `loop`
         // returning the resolver result; `retry_on_not_found` is consumed on
         // the first miss.
-        let mut retry_on_not_found = bun_paths::is_absolute(source_to_use);
+        let has_source_dir = bun_paths::is_absolute(source_to_use);
+        let mut retry_on_not_found = has_source_dir || bun_paths::is_absolute(normalized_specifier);
         // An executable often asks for packages that nobody installs: optional ones, in a `try`.
         // A name with `#` is looked up in package.json, whose folder stays the same when it is edited.
         let busts_only_changed_folders =
@@ -5560,7 +5561,10 @@ impl VirtualMachine {
                     let busted = if bun_paths::is_absolute(normalized_specifier) {
                         // `load_as_file` caches the listing under the specifier's own slashes, so bust that key too.
                         let as_spelled = bun_paths::dirname_or_root(normalized_specifier);
-                        let busted = bust_parent_from(source_to_use);
+                        let busted = bust_parent_from(match has_source_dir {
+                            true => source_to_use,
+                            false => top_level_dir,
+                        });
                         (self.transpiler)
                             .with_mut(|t| t.resolver.bust_dir_cache_if_changed(as_spelled))
                             || busted

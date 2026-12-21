@@ -521,6 +521,59 @@ describe.concurrent.each(["fetch()", "Bun.connect()"])("connection attempt delay
     expect(result).toEqual({ out: { waited: [true, false] }, stderr: "", exitCode: 0, signal: null });
   });
 
+  // On the first port 127.0.0.2 is silent, 127.0.0.3 refuses and 127.0.0.1 connects. On the second one each of them
+  // accepts, so the one that serves was dialed first.
+  test.skipIf(!canBlackhole).each([
+    [["127.0.0.2", "127.0.0.3", "127.0.0.1"], "127.0.0.1"],
+    [["127.0.0.3", "127.0.0.2", "127.0.0.1"], "127.0.0.1"],
+    [["127.0.0.2", "127.0.0.1", "127.0.0.3"], "127.0.0.1"],
+    [["127.0.0.3", "127.0.0.1", "127.0.0.2"], "127.0.0.3"],
+  ])("a silent, a refusing and a connecting address: of %j, %s leads on another port", async (addresses, lead) => {
+    const result = await run(
+      /* js */ `
+      ${dialHelper(client)}
+      const [first] = await listenWith("127.0.0.1", port => blackhole("127.0.0.2", port));
+      const [second] = await listenWith("127.0.0.1", port => [listen("127.0.0.2", port), listen("127.0.0.3", port)]);
+      const host = "he-three-" + first.port + ".test";
+      dnsCacheSeed(host, ${JSON.stringify(addresses)});
+      const served = [];
+      for (const { port } of [first, second]) served.push(await dial(host, port));
+      console.log(JSON.stringify({ served }));
+      process.exit(0);
+    `,
+      { delayMs: 1000 },
+    );
+    expect(result).toEqual({ out: { served: ["127.0.0.1", lead] }, stderr: "", exitCode: 0, signal: null });
+  });
+
+  test.skipIf(!canBlackhole || !hasIPv6Loopback)(
+    "an address that leads on every port still does after it has refused on one",
+    async () => {
+      const result = await run(
+        /* js */ `
+      ${dialHelper(client)}
+      const silent = port => blackhole("127.0.0.2", port);
+      const [only4] = await listenWith("127.0.0.1", silent);
+      const [only6] = await listenWith("::1", silent);
+      const [all] = await listenWith("127.0.0.1", port => [listen("127.0.0.2", port), listen("::1", port)]);
+      const host = "he-keeps-" + only4.port + ".test";
+      dnsCacheSeed(host, ["127.0.0.2", "127.0.0.1", "::1"]);
+      const served = [];
+      for (const { port } of [only4, only6, all]) served.push(await dial(host, port));
+      console.log(JSON.stringify({ served }));
+      process.exit(0);
+    `,
+        { delayMs: 1000 },
+      );
+      expect(result).toEqual({
+        out: { served: ["127.0.0.1", "::1", "127.0.0.1"] },
+        stderr: "",
+        exitCode: 0,
+        signal: null,
+      });
+    },
+  );
+
   // Linux-only: 127.0.0.0/8 is on lo, and an IPv6 socket can dial ::ffff:127.0.0.3.
   test.skipIf(!hasIPv6Loopback || !isLinux)("the families alternate after a remembered address", async () => {
     const result = await run(

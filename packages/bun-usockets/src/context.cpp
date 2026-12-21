@@ -751,7 +751,7 @@ static struct addrinfo *pick_lead(struct addrinfo *head, const struct sockaddr_s
     return family_match ? family_match : head;
 }
 
-/* A refusal says nothing about other ports, so the address that connected after one is recorded with its port. 0 is any port. */
+/* A refusal says nothing about other ports, so the address that connected after refusals alone is recorded with its port. 0 is any port. */
 static int is_recorded_for(const struct sockaddr_storage *last, uint16_t port) {
     uint16_t recorded = last->ss_family == AF_INET ? ((const struct sockaddr_in *) last)->sin_port : ((const struct sockaddr_in6 *) last)->sin6_port;
     return recorded == 0 || recorded == htons(port);
@@ -883,10 +883,17 @@ void us_internal_socket_after_open(struct us_socket_t *s, int error) {
                 struct addrinfo *ai = c->addrinfo_head;
                 for (int number = 1; number < s->address_number; number++) ai = ai->ai_next;
                 if (ai != c->lead) {
-                    /* Zeroed: only the family's prefix is filled, and Rust copies all of it. */
-                    struct sockaddr_storage won = {};
-                    init_addr_with_port(ai, c->last_candidate_error == LIBUS_ECONNREFUSED ? c->port : 0, &won);
-                    Bun__addrinfo_setLastAddress(c->addrinfo_req, &won);
+                    /* The newest attempt is at the head of the list, so one behind s started earlier and is still silent.
+                     * Only silence costs a wait, and the address that connected saves it on every port. */
+                    int port = !s->connect_next && c->last_candidate_error == LIBUS_ECONNREFUSED ? c->port : 0;
+                    struct sockaddr_storage last;
+                    /* An address that leads on every port stays. Where it refuses, the next one is dialed at once. */
+                    if (!port || !Bun__addrinfo_getLastAddress(c->addrinfo_req, &last) || !is_recorded_for(&last, 0)) {
+                        /* Zeroed: only the family's prefix is filled, and Rust copies all of it. */
+                        struct sockaddr_storage won = {};
+                        init_addr_with_port(ai, port, &won);
+                        Bun__addrinfo_setLastAddress(c->addrinfo_req, &won);
+                    }
                 }
             }
             Bun__addrinfo_freeRequest(c->addrinfo_req, 0);

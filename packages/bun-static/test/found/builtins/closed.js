@@ -196,3 +196,8 @@ check("toSpliced", () => {
     .map(text)
     .join();
 });
+check("the length of three numbers rounds each product", () =>
+  [0, -0, 0.1, -1.5, 1.5, 7 / 3, 1e200, 5e-324]
+    .flatMap((x, _, all) => all.map(y => [Math.hypot(x, y, one), Math.hypot(x * one, x, y)].join()))
+    .join(),
+);

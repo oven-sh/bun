@@ -64,7 +64,13 @@ RARE __attribute__((const)) i32 wrap_int32(f64 x) { return isfinite(x) ? (i64)fm
 X(cbrt) X(sin) X(cos) X(tan) X(asin) X(acos) X(atan) X(sinh) X(cosh) X(tanh) X(asinh) X(acosh) X(atanh) X(exp) X(expm1) X(log) X(log2) X(log10) X(log1p)
 #undef X
 static f64 math_atan2(f64 y, f64 x) { return atan2(y, x); }
-static f64 math_hypot3(f64 x, f64 y, f64 z) { return isinf(x) || isinf(y) || isinf(z) ? INFINITY : x != x || y != y || z != z ? NAN : std::hypot(x, y, z); }
+// As std::hypot rounds in JavaScriptCore. Here, its products would be fused with their sums on ARM64.
+static f64 math_hypot3(f64 x, f64 y, f64 z) {
+  if (isinf(x) || isinf(y) || isinf(z)) return INFINITY;
+  if (x != x || y != y || z != z) return NAN;
+  f64 most = std::max(std::max(fabs(x), fabs(y)), fabs(z));
+  return most ? (x /= most, y /= most, z /= most, most * sqrt(x * x + y * y + z * z)) : 0;
+}
 static f64 math_hypot(f64 x, f64 y) { return hypot(x, y); }
 [[noreturn]] RARE void dead_code(void) { die("reached code that was inferred to be dead"); }
 

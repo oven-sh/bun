@@ -39,7 +39,10 @@ store is not enough to get code into a build. The signing key is: it reaches pul
 What is published to users compiles the engine: releases, and canaries, which are CI's builds of `main`.
 
 To replace the signing key, list both public keys, change the secret, then remove the old one: the next run publishes
-again. To withdraw a key, remove it. Archives that machines have cached stop being used too.
+again. To withdraw a key, remove it. A checkout with that commit stops using its archives, cached ones too.
+
+Older checkouts and branches still trust a withdrawn key. So if one leaks, also replace the app's private key, delete the
+store's releases, and have developers delete `engine` in the build cache and their build directories.
 
 ## Setting up the store
 

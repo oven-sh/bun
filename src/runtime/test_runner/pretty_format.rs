@@ -3239,6 +3239,9 @@ pub(crate) fn write_name_of_matcher(global: &JSGlobalObject, value: JSValue, out
 
 #[optimize(size)]
 fn deep_merge_array(global: &JSGlobalObject, target: JSValue, source: JSValue, format: SnapshotFormat) -> JsResult<JSValue> {
+    if !bun_core::StackCheck::init().is_safe_to_recurse() {
+        return Err(global.throw_stack_overflow());
+    }
     let is_vitest = format == SnapshotFormat::Vitest;
     let merged = JSValue::create_empty_array(global, 0)?;
     // Vitest declares `target = []` and `source = []`, so undefined means empty.

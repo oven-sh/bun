@@ -4,7 +4,7 @@ use bun_collections::VecExt;
 use bstr::BStr;
 use bun_core::strings;
 
-use super::visit_define::end_substituted_optional_chain;
+use super::visit_define::{allow_missing_import_meta_env, end_substituted_optional_chain};
 use crate::defines::{DefineData, DefineExpr, DefineFlags};
 use crate::lexer as js_lexer;
 use crate::lower::defer_requires::function_called_in_place;
@@ -73,9 +73,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return;
         }
 
-        if used_as.is_assigned() && !self.is_valid_assignment_target(e) {
-            self.log()
-                .add_error(Some(self.source), e.loc, b"Invalid assignment target");
+        if used_as.is_assigned() {
+            if !self.is_valid_assignment_target(e) {
+                self.log()
+                    .add_error(Some(self.source), e.loc, b"Invalid assignment target");
+            }
+            self.note_store_on_exports_in_esm(*e);
         }
 
         // Explicit match over the tags that have a visitor defined below.
@@ -258,6 +261,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let mut e_ = Self::resolve_identifier(p, expr.loc, name, used_as);
         let mut out = ExprOut::default();
+        if p.exports_ref.eql(e_.ref_) {
+            p.note_use_of_exports_object(used_as);
+        }
 
         // Substitute user-specified defines for unbound symbols
         if p.symbols[e_.ref_.inner_index() as usize].kind == js_ast::symbol::Kind::Unbound
@@ -767,6 +773,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
         let link = &mut *e_;
         end_substituted_optional_chain(&mut link.optional_chain, &link.target, &mut out);
+        if p.define.allows_missing_import_meta_env {
+            allow_missing_import_meta_env(&mut link.optional_chain, &link.target, used_as);
+        }
         match e_.index.data {
             Data::EPrivateIdentifier(mut private) => {
                 let name = p.load_name_from_ref(private.ref_);
@@ -1011,7 +1020,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match e_.op {
             Op::UnTypeof => {
                 let id_before = matches!(e_.value.data, Data::EIdentifier(..));
+                let exports_escape = p.exports_escape;
                 p.visit_expr(&mut e_.value);
+                if matches!(e_.value.data, Data::EIdentifier(id) if id.ref_.eql(p.exports_ref)) {
+                    p.exports_escape = exports_escape;
+                }
                 p.fold_commonjs_check_in_esm(&mut e_.value);
                 let id_after = matches!(e_.value.data, Data::EIdentifier(..));
                 p.ignore_namespace_local_test_use(&e_.value);
@@ -1226,6 +1239,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
         let link = &mut *e_;
         end_substituted_optional_chain(&mut link.optional_chain, &link.target, &mut out);
+        if p.define.allows_missing_import_meta_env {
+            allow_missing_import_meta_env(&mut link.optional_chain, &link.target, used_as);
+        }
 
         // 'require.resolve' -> .e_require_resolve_call_target
         if matches!(e_.target.data, Data::ERequireCallTarget) && e_.name == b"resolve" {
@@ -1295,17 +1311,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn e_if(p: &mut Self, e: &mut Expr) {
         let mut e_ = e.data.e_if().expect("infallible: variant checked");
 
+        // See `Define::insert_in_specifiers`
+        let is_path = core::mem::take(&mut p.is_choice_of_path);
+        p.uses_specifier_defines &= !is_path;
         let prev_in_branch = p.in_branch_condition;
         p.in_branch_condition = true;
         p.visit_expr(&mut e_.test);
         p.in_branch_condition = prev_in_branch;
+        p.uses_specifier_defines |= is_path;
         p.ignore_namespace_local_test_use(&e_.test);
 
         e_.test = SideEffects::simplify_boolean(p, e_.test);
 
         let Some(side_effects) = SideEffects::to_boolean(p, &e_.test.data) else {
-            p.visit_expr(&mut e_.yes);
-            p.visit_expr(&mut e_.no);
+            p.visit_branch(&mut e_.yes, is_path);
+            p.visit_branch(&mut e_.no, is_path);
             if p.should_mangle() {
                 let mangled = simplify::mangle_if_expr(p, e.loc, e_.test, e_.yes, e_.no);
                 if !mangled.can_be_const_value() || p.may_uncover_constants() {
@@ -1318,9 +1338,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Mark the control flow as dead if the branch is never taken
         if side_effects.value {
             // "true ? live : dead"
-            p.visit_expr(&mut e_.yes);
+            p.visit_branch(&mut e_.yes, is_path);
             let was_dead = p.enter_dead_branch();
-            p.visit_expr(&mut e_.no);
+            p.visit_branch(&mut e_.no, is_path);
             (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
 
             if side_effects.could_have_side_effects {
@@ -1334,9 +1354,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         } else {
             // "false ? dead : live"
             let was_dead = p.enter_dead_branch();
-            p.visit_expr(&mut e_.yes);
+            p.visit_branch(&mut e_.yes, is_path);
             (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
-            p.visit_expr(&mut e_.no);
+            p.visit_branch(&mut e_.no, is_path);
 
             // "(a, false) ? b : c" => "a, c"
             if side_effects.could_have_side_effects {
@@ -1532,9 +1552,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn visit_specifier(&mut self, specifier: &mut Expr) {
         let restructure = core::mem::take(&mut self.options.features.minify_restructure);
         let was_in_specifier = core::mem::replace(&mut self.is_in_specifier, true);
-        self.visit_expr(specifier);
+        let used_specifier_defines = core::mem::replace(
+            &mut self.uses_specifier_defines,
+            self.define.has_specifier_defines,
+        );
+        self.visit_branch(specifier, self.uses_specifier_defines);
+        self.uses_specifier_defines = used_specifier_defines;
         self.is_in_specifier = was_in_specifier;
         self.options.features.minify_restructure = restructure;
+    }
+
+    #[inline]
+    fn visit_branch(&mut self, branch: &mut Expr, is_path: bool) {
+        self.is_choice_of_path = is_path && matches!(branch.data, Data::EIf(_));
+        self.visit_expr(branch);
     }
 
     fn e_call(p: &mut Self, e: &mut Expr, used_as: UsedAs) {
@@ -1565,6 +1596,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let target_was_identifier_before_visit = matches!(e_.target.data, Data::EIdentifier(..));
+        // "var module = module || {}" is for a file that also runs where `module.require` does not exist.
+        // It can check for that, so a path that is not found is left to run time.
+        let was_aliased_require =
+            p.options.bundle && p.is_module_initialized && !target_was_identifier_before_visit;
         let call = &mut *e_;
         let mut target_out = p.visit_callee(&mut call.target, &mut call.kind, UsedAs::CallTarget);
         end_substituted_optional_chain(&mut call.optional_chain, &call.target, &mut target_out);
@@ -1880,6 +1915,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         Data::EString(..) if used_as.is_initializer() => Consumer::Declaration,
                         _ => Consumer::Other,
                     },
+                    was_aliased_require,
                     loc: expr.loc,
                     ..Default::default()
                 };

@@ -334,7 +334,17 @@ impl Request {
         this.set_js_ref_weak();
 
         this.check_body_stream_ref(global_object);
+        this.keep_stores_of_signal(this.to_js(), global_object);
         this
+    }
+
+    /// A listener that script adds to `signal` later is called with them.
+    fn keep_stores_of_signal(&self, this_value: JSValue, global: &JSGlobalObject) {
+        if let Some(signal) = self.signal.get()
+            && let Some(object) = signal.object_with_stores(global)
+        {
+            js::signal_set_cached(this_value, global, object);
+        }
     }
 }
 
@@ -1080,7 +1090,9 @@ impl Request {
         let request = RefPtr::new(request);
         let this_value = structure.create(&cx.heap, request);
         this_value.set_js_ref_weak();
-        Self::wrapped_by(this_value).check_body_stream_ref(cx.global());
+        let this = Self::wrapped_by(this_value);
+        this.check_body_stream_ref(cx.global());
+        this.keep_stores_of_signal(this_value.to_js(), cx.global());
         Ok(this_value)
     }
 

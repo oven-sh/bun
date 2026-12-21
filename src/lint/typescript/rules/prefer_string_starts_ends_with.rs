@@ -4,10 +4,10 @@ use bun_lint::prelude::*;
 use bun_lint::regex::ast::{Assertion, Kind as RegexKind};
 use bun_lint::regex::{Mode, Options as RegexOptions, parse_pattern};
 use bun_lint::types::TypeFlags;
-use bun_lint::types::utils::get_type_name;
+use bun_lint::types::utils::{can_be_missing, get_type_name};
 use bun_lint::utils::eslint_utils::{StaticValue, get_property_name, get_static_value};
 use bun_lint::utils::text::string_from_code_points;
-use bun_lint::utils::ts_utils::is_static_member_access_of_value;
+use bun_lint::utils::ts_utils::{is_only_tested, is_static_member_access_of_value};
 
 /// Enforce using `String#startsWith` and `String#endsWith` over other equivalent methods of
 /// checking substrings.
@@ -436,6 +436,23 @@ impl<'a> Comparison<'a> {
     }
 }
 
+impl Comparison<'_> {
+    /// Whether `foo?.startsWith("a")`, which can be `undefined`, gives what the comparison with a string gave.
+    fn keeps_result(&self) -> bool {
+        !self.member.is_in_optional_chain() || is_negative(self.op) || is_only_tested(self.node)
+    }
+
+    /// Same for the comparison of `foo?.match(/^a/)` with `null`.
+    fn keeps_result_of_match(&self) -> bool {
+        !self.member.is_in_optional_chain()
+            || match self.op {
+                BinOp::EqEq => true,
+                BinOp::NotEq => is_only_tested(self.node),
+                _ => false,
+            }
+    }
+}
+
 impl PreferStringStartsEndsWith {
     /// `foo[0] === "a"`, `foo.charAt(0) === "a"`, `foo[foo.length - 1] === "a"`,
     /// `foo.charAt(foo.length - 1) === "a"`
@@ -453,7 +470,7 @@ impl PreferStringStartsEndsWith {
         } else {
             return;
         };
-        cx.report(it.node, side.message()).fix(|fixer| {
+        cx.report(it.node, side.message()).fix_where_safe(|| it.keeps_result(), |fixer| {
             // Anything else can change the behavior.
             let is_valid = is_character(it.right)
                 && (side == Side::Start || is_last_index_expression(index_node, it.object, true));
@@ -471,7 +488,7 @@ impl PreferStringStartsEndsWith {
             return;
         }
         cx.report(it.node, PREFER_STARTS_WITH)
-            .fix(|fixer| it.fix_with_argument(fixer, Side::Start));
+            .fix_where_safe(|| it.keeps_result(), |fixer| it.fix_with_argument(fixer, Side::Start));
     }
 
     /// `foo.lastIndexOf('bar') === foo.length - 3`, `foo.lastIndexOf(bar) === foo.length - bar.length`
@@ -489,7 +506,7 @@ impl PreferStringStartsEndsWith {
         {
             return;
         }
-        cx.report(it.node, PREFER_ENDS_WITH).fix(|fixer| {
+        cx.report(it.node, PREFER_ENDS_WITH).fix_where_safe(|| it.keeps_result(), |fixer| {
             let is_valid = is_length_expression(left, it.object, true) && is_length_expression(right, argument, true);
             is_valid.then(|| it.fix_with_argument(fixer, Side::End))
         });
@@ -515,7 +532,7 @@ impl PreferStringStartsEndsWith {
         };
         // typescript-eslint reports the call, tsgolint the comparison.
         let reported = if tool == Tool::Oxlint { it.node } else { it.left };
-        cx.report(reported, side.message()).fix(|fixer| {
+        cx.report(reported, side.message()).fix_where_safe(|| it.keeps_result_of_match(), |fixer| {
             let mut argument_range = argument.span();
             if tool == Tool::Oxlint {
                 // tsgolint also fixes what only looks like `null` and like a `RegExp`.
@@ -565,7 +582,7 @@ impl PreferStringStartsEndsWith {
         let Some(side) = side_of(false) else {
             return;
         };
-        cx.report(it.node, side.message()).fix(|fixer| {
+        cx.report(it.node, side.message()).fix_where_safe(|| it.keeps_result(), |fixer| {
             // `==` converts a right side that isn't a string.
             if matches!(it.op, BinOp::EqEq | BinOp::NotEq) && it.right.tag() != ExprTag::String {
                 return None;
@@ -688,7 +705,9 @@ impl PreferStringStartsEndsWith {
         let Some((side, text)) = parse_reg_exp(obj) else {
             return;
         };
-        cx.report(call_node, side.message()).claims(call_node).fix(|fixer| {
+        // `test(undefined)` searches the text `"undefined"`, and `undefined.startsWith()` throws.
+        let is_safe = || !can_be_missing(arg_node);
+        cx.report(call_node, side.message()).claims(call_node).fix_where_safe(is_safe, |fixer| {
             // tsgolint also fixes what only looks like a `RegExp`, and has `(...a).startsWith("a")` for `...a`.
             if is_oxlint
                 && (tsgolint_parse_reg_exp(obj, true).is_none() || matches!(arg_node.kind(), ExprKind::Spread(_)))

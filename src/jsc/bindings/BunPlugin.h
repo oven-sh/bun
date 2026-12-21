@@ -316,9 +316,14 @@ public:
 #endif
         }
 
+        // When a test file ends that has its own global object or module graph. Every Strong handle here would keep that alive.
         void clear()
         {
             clearKeepingBodyMocks();
+            // Bun.plugin.clearAll() keeps these: spies stay installed, and the preloads don't run again.
+            savedBuiltinExports.clear();
+            evictedPreloadModules.clear();
+            evictedPreloadCommonJSModules.clear();
 #if ENABLE(AOT)
             bodyMocks.clear();
             bodyMocksByFile.clear();

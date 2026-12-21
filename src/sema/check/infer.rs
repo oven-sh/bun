@@ -880,7 +880,7 @@ impl<'p, 's> Checker<'p, 's> {
         let push = 2 * n.source_stack.len() as u32;
         n.source_stack.push((source, push + 1));
         n.target_stack.push((target, push));
-        for known in &mut self.known_inferences.on_stacks {
+        for known in &mut **self.known_inferences.on_stacks.get_or_insert_default() {
             known.push(OnStack::UNKNOWN);
         }
         // The target first, as with the push numbers.
@@ -930,7 +930,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         n.target_stack.pop();
         n.source_stack.pop();
-        for known in &mut self.known_inferences.on_stacks {
+        for known in &mut **self.known_inferences.on_stacks.get_or_insert_default() {
             known.pop();
         }
         n.expanding = saved_expanding;
@@ -944,7 +944,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn note_expanding_sides(&mut self, n: &mut Inference, source: TypeId, target: TypeId) -> bool {
         let by_request = n.sig.filter(|_| n.is_of_call);
         let stacks: [&[_]; 2] = [&n.source_stack, &n.target_stack];
-        let mut on_stacks = std::mem::take(&mut self.known_inferences.on_stacks);
+        let mut on_stacks = self.known_inferences.on_stacks.take().unwrap_or_default();
         let mut is_source_newer = None;
         let known = self.identities_on_stack(stacks[0], &mut on_stacks[0]);
         if OnStack::may_last_recur(known) {
@@ -963,7 +963,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             n.expanding |= TARGET_EXPANDS;
         }
-        self.known_inferences.on_stacks = on_stacks;
+        self.known_inferences.on_stacks = Some(on_stacks);
         is_source_newer == Some(true)
     }
 

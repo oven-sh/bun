@@ -339,6 +339,12 @@ impl<'s> Task<'s> {
         }
     }
 
+    /// True if the task publishes nothing before its next commit.
+    #[inline]
+    pub(super) fn has_stopped_writing_immediately(&self) -> bool {
+        self.immediate_tables.get() == 0
+    }
+
     /// Call at the start and after a commit. By then the task's notes are known to be valid and its deferred entries
     /// are published.
     pub(super) fn resume_writing_immediately(&self) {

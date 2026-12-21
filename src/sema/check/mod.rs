@@ -560,6 +560,10 @@ pub struct Program<'s> {
     /// type. So the task that checks the file either finds that type and the mark, or makes the mark itself. It has no
     /// room for the symbols of a leaf that's parsed when it's checked: see `Checker::late_reference_kinds`.
     reference_kinds: ByNode<Sym, FourFlags, Frozen, &'s Session>,
+    /// The keys of `context_checked` and of `literal_prop_types` that some task has stored under, whether or not another task finds
+    /// the entry. A task adds one before it publishes anything that follows from it. See `Checker::repeat_unseen_check`.
+    functions_checked_by_any_task: ByNode<(FileId, FnId), (), Frozen, &'s Session>,
+    members_checked_by_any_task: ByNode<(FileId, PropId), (), Frozen, &'s Session>,
     /// `GetGlobalDiagnostics`: errors that don't belong to a file, like
     /// `Cannot find global type 'Array'.` Each entry is the code and the message arguments.
     global_errors: bun_threading::Guarded<std::collections::BTreeSet<(u32, Vec<Vec<u8>>)>>,
@@ -599,8 +603,12 @@ pub struct Program<'s> {
         buffered!(call_signatures, in CallSignatures),
         &'s Session,
     >,
-    construct_signatures:
-        ByIdInCell<TypeId, ArenaBox<'s, [SigId]>, buffered!(construct_signatures), &'s Session>,
+    construct_signatures: ByIdInCell<
+        TypeId,
+        ArenaBox<'s, [SigId]>,
+        buffered!(construct_signatures, in ConstructSignatures),
+        &'s Session,
+    >,
     /// Keyed by the first of several signatures. The value is the list they're in, followed by the
     /// same list in the order that `candidates_in_order` produces.
     candidate_orders:
@@ -731,14 +739,20 @@ pub struct Program<'s> {
     /// `get_literal_type_from_properties` without index flags. Instantiations under several
     /// mappers arrive at one object type.
     keys_of_properties: ById<TypeId, TypeId, buffered!(keys_of_properties), &'s Session>,
-    never_intersections: ById<TypeId, bool, buffered!(never_intersections), &'s Session>,
+    never_intersections:
+        ById<TypeId, bool, buffered!(never_intersections, in IsNeverIntersection), &'s Session>,
     /// `getRecursionIdentityTarget` of a mapped type.
-    mapped_targets: ById<TypeId, TypeId, buffered!(mapped_targets), &'s Session>,
+    mapped_targets: ById<TypeId, TypeId, buffered!(mapped_targets, in MappedTarget), &'s Session>,
     inferred_constraints:
         ById<TypeId, Option<TypeId>, buffered!(inferred_constraints), &'s Session>,
     /// `ConstrainedType.resolvedBaseConstraint`. `None` is `noConstraintType`, and the flag means
     /// `circularConstraintType`.
-    constraints: ById<TypeId, (Option<TypeId>, bool), buffered!(constraints), &'s Session>,
+    constraints: ById<
+        TypeId,
+        (Option<TypeId>, bool),
+        buffered!(constraints, in BaseConstraint),
+        &'s Session,
+    >,
     /// `global_ref` of a name, without type arguments.
     plain_global_refs: ById<Atom, TypeId, buffered!(plain_global_refs), &'s Session>,
     /// `CachedTypeKindEquivalentBaseType`
@@ -752,8 +766,12 @@ pub struct Program<'s> {
     disputed_synthetic_defaults:
         ById<TypeId, bool, buffered!(disputed_synthetic_defaults), &'s Session>,
     /// `constraint_of_type_param` of a type parameter, once it is final.
-    type_param_constraints:
-        ById<TypeId, Option<TypeId>, buffered!(type_param_constraints), &'s Session>,
+    type_param_constraints: ById<
+        TypeId,
+        Option<TypeId>,
+        buffered!(type_param_constraints, in TypeParamConstraint),
+        &'s Session,
+    >,
     enum_values: ByNodeIndirect<
         (FileId, EnumMemberId),
         decl::Evaluated,
@@ -1072,6 +1090,8 @@ impl<'s> Program<'s> {
             call_diagnostics: ByNodeIndirect::new_in(&exprs, session),
             decorator_diagnostics: ByNodeIndirect::new_in(&exprs, session),
             context_checked: ByNode::new_in(&fns, session),
+            functions_checked_by_any_task: ByNode::new_in(&fns, session),
+            members_checked_by_any_task: ByNode::new_in(&props, session),
             context_free_types: ByNode::new_in(&fns, session),
             diagnostics_of_re_resolved_calls: ByNodeIndirect::new_in(&exprs, session),
             relations: ByKey::new_in(session),
@@ -1615,6 +1635,9 @@ impl<'s> Program<'s> {
             conditional_roots: Default::default(),
             mapped_modifiers_sources: Default::default(),
             recent_mapped_layouts: Default::default(),
+            types_of_mapped_props: Default::default(),
+            types_of_mapped_props_kept: 0,
+            keys_with_mappers: Default::default(),
             recent_function_types: Default::default(),
             shared_declarations: Default::default(),
             shared_declaration_lists: Default::default(),
@@ -1774,6 +1797,8 @@ struct MeasurementCycle {
 
 /// A query that may be circular.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+// With a one-byte tag, a query is written in pieces that a read of the whole has to wait for.
+#[repr(u32)]
 enum Query {
     Expr(FileId, ExprId),
     /// Never entered. It owns the diagnostics that `getTypeOfExpression` reports for the expression
@@ -1825,8 +1850,8 @@ enum Query {
     /// overflow (`error_about_comparison_at_current_node`). The entry of a `MappedProp` gets one
     /// too (`circular_mapped_property`).
     ///
-    /// The hash is in bytes, because with a `u64` here two fields of the other variants are read as one, which stalls.
-    Comparison([u8; 8]),
+    /// The hash is in halves, because with one field of 8 bytes here two fields of the other variants are read as one, which stalls.
+    Comparison(u32, u32),
     /// Never on the stack. A cycle that begins with a measurement is entered through it.
     Variances(Sym),
 }
@@ -1862,7 +1887,7 @@ impl Hash for Query {
             Query::Enum(file, member) => (file, member).hash(state),
             Query::Cond(file, node, mapper) => (file, node, mapper).hash(state),
             Query::InitializerIsUndefined(file, param) => (file, param).hash(state),
-            Query::Comparison(names) => u64::from_le_bytes(names).hash(state),
+            Query::Comparison(high, low) => (u64::from(high) << 32 | u64::from(low)).hash(state),
             Query::Variances(sym) => sym.hash(state),
         }
     }
@@ -1979,9 +2004,13 @@ impl Query {
             Query::TypeArguments(_) => 22,
             Query::AliasTarget(_) => 23,
             Query::WriteType(..) => 24,
-            Query::Comparison(_) => 25,
+            Query::Comparison(..) => 25,
             Query::Variances(_) => 26,
         }
+    }
+
+    fn comparison(hash: u64) -> Query {
+        Query::Comparison((hash >> 32) as u32, hash as u32)
     }
 
     /// Returns the file whose syntax the key refers to, or `None` if the key is a type or a signature.
@@ -2023,7 +2052,7 @@ impl Query {
             | Query::TypeArguments(_)
             | Query::AliasTarget(_)
             | Query::WriteType(..)
-            | Query::Comparison(_) => None,
+            | Query::Comparison(..) => None,
         }
     }
 }
@@ -3033,6 +3062,12 @@ pub struct Checker<'p, 's> {
     mapped_modifiers_sources: FxHashMap<(FileId, TypeNodeId), Option<(TypeId, bool)>>,
     /// For an object type and the modifiers of a mapped type over its keys, such a mapped type. See `build_mapped_shape`.
     recent_mapped_layouts: instantiate::Recent,
+    /// For a mapped type and a union of its keys, the types of those properties. See `keep_types_of_mapped_props`.
+    types_of_mapped_props: FxHashMap<(TypeId, TypeId), std::rc::Rc<[Option<TypeId>]>>,
+    /// The length of all lists in `types_of_mapped_props` together.
+    types_of_mapped_props_kept: usize,
+    /// For a mapped type with an `as` clause, each key and the mapper that includes it. See `get_index_type_for_mapped_type`.
+    keys_with_mappers: FxHashMap<TypeId, Vec<(TypeId, MapperId)>>,
     /// The most recent results of `uninstantiated_function_type`, by their first declaration.
     recent_function_types: instantiate::Recent,
     /// The results of `shared_declarations_of` that have one symbol, and those that have several.
@@ -4161,13 +4196,13 @@ impl<'p, 's> Checker<'p, 's> {
         Atoms::new(&self.p.files.atoms, &self.task.own)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn intern(&self, data: TypeData<'s>) -> TypeId {
         self.types().intern(data)
     }
 
     /// `intern` for a type with lists, which are copied to the arena only if the type is new.
-    #[inline]
+    #[inline(always)]
     pub fn intern_key(&self, key: TypeKey<'_>) -> TypeId {
         self.types().intern_key(key)
     }
@@ -5790,7 +5825,7 @@ impl<'p, 's> Checker<'p, 's> {
                 | Query::MappedProp(ty, _) => mentioned.ty(ty),
                 Query::ReturnOfSignature(signature) => mentioned.sig(signature),
                 Query::Cond(_, _, mapper) => mentioned.mapper(mapper),
-                Query::AliasTarget(alias) if self.is_searched_for_exports(alias.file) => {
+                Query::AliasTarget(alias) if files.module(alias.file).is_searched_for_exports() => {
                     return false;
                 }
                 Query::AliasTarget(alias) => mentioned.file(alias.file),
@@ -6514,7 +6549,7 @@ impl<'p, 's> Checker<'p, 's> {
         // The id of `mapped` can be task-local, and each task is at a different node.
         let declaration = self.mapped_origin(mapped).map(|it| (it.0, it.1));
         let entry = crate::util::fx_hash(&(diagnostic.code, declaration, &diagnostic.args));
-        self.add_diagnostic_of(Some(Query::Comparison(entry.to_le_bytes())), diagnostic);
+        self.add_diagnostic_of(Some(Query::comparison(entry)), diagnostic);
     }
 
     fn height_of_nearest_resolution(&self, below: usize) -> usize {
@@ -7490,7 +7525,7 @@ impl<'p, 's> Checker<'p, 's> {
             // types is a cache hit and reports nothing.
             let mut hasher = crate::util::FxHasher::default();
             std::hash::Hash::hash(&diagnostic.args, &mut hasher);
-            let comparison = Query::Comparison(std::hash::Hasher::finish(&hasher).to_le_bytes());
+            let comparison = Query::comparison(std::hash::Hasher::finish(&hasher));
             self.add_diagnostic_of(Some(comparison), diagnostic);
         }
     }

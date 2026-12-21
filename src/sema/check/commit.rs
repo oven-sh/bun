@@ -41,6 +41,7 @@
 //!   task is discarded, and the driver rechecks its file once all earlier files are done.
 //!   - Earlier files that can't reach the cycle don't matter. If only importers of the current file can reach it, the task
 //!     is trusted once the earlier files of its own import cycle are done (`Checker::is_reachable_only_by_importers`).
+//!     Every file can reach what's evaluated to resolve the exports of a module (`Files::checked_to_resolve_exports`).
 //!   - A discarded task stops at its next statement. The driver rechecks its file as soon as a commit resolves that cycle
 //!     (`Program::is_cycle_resolved`), on any thread. The recheck can be discarded at the file's next unresolved cycle.
 //!   - Once a file is discarded, some workers switch from the heavy files to the first unchecked files of the program, so
@@ -78,6 +79,14 @@
 //!   commit of a task that resolved `module` or `exports` of a CommonJS file where the check of an earlier file may be
 //!   the first to: that check leaves an entry on `typeResolutions` there, and it doesn't get there if it finds a type
 //!   that follows from the symbol's (`Checker::leave_without_pop`).
+//!   - What a task ignores doesn't keep it from finding the other commits whole. An entry that loses to one of a later file's
+//!     task is kept for the tasks that ignore the winner (`View::in_place_of_hidden`). And no task ignores the check of a file
+//!     that ended before any error was found there, because others may have built on it (`View::is_check_without_errors`).
+//! - **An expression is checked before its parts are asked for.** The check of an expression assigns the types of the members of
+//!   its object literals and of the parameters of its functions, while the calls around them are in progress. Asked for on their
+//!   own, they can come out differently. A task can find the type of such an expression, under a record or under another file,
+//!   and none of the entries of its check: they aren't committed yet, or are withheld, newer than its snapshot, or ignored. So
+//!   it first resolves the declaration that the expression is in (`Checker::repeat_unseen_check`).
 //! - **A comparison during which a type was inferred from the body of a function expression or of a method or an
 //!   accessor of an object literal never leaves the task** (`relations_of_this_task`). It's stored under two types, so
 //!   a task would find it that doesn't see the inferred type, which is stored under a node: its snapshot of that file
@@ -137,6 +146,7 @@ use crate::table::{Prepared, Publish};
 use crate::util::memory::OwnCacheLine;
 use crate::util::{FxBuild, FxHashMap, SharedSort};
 use bun_threading::{Condvar, Guarded};
+use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::hash::{BuildHasher, Hash};
 use std::hint::cold_path;
@@ -223,6 +233,9 @@ struct Numbers {
     /// The files under which a visit that a cycle got discarded has hidden the commits of later files: the last commit at that
     /// time. See `View::hide_commits_of_later_files_under_pinned`.
     hidden_since: Guarded<FxHashMap<u32, u32>>,
+    /// The entries that have lost to one that their task may hide, by the address of the cell: the commit's number and the packed
+    /// value of each, ordered by number. See `View::in_place_of_hidden`.
+    behind_hidden: Guarded<FxHashMap<usize, SmallVec<[(u32, u32); 2]>>>,
 }
 
 /// A commit by a task that `Task::close_cycle` trusted.
@@ -313,6 +326,7 @@ impl Drop for Commits<'_> {
         *self.numbers.ranks.lock() = Vec::new();
         *self.numbers.began.lock() = Vec::new();
         *self.numbers.hidden_since.lock() = FxHashMap::default();
+        *self.numbers.behind_hidden.lock() = FxHashMap::default();
     }
 }
 
@@ -327,6 +341,7 @@ impl<'s> Commits<'s> {
                 ranks: Guarded::new(vec![0]),
                 began: Guarded::new(vec![0]),
                 hidden_since: Guarded::new(FxHashMap::default()),
+                behind_hidden: Guarded::default(),
             }),
             claims: Claims {
                 table: Guarded::default(),
@@ -393,6 +408,7 @@ impl<'s> Commits<'s> {
         *self.numbers.ranks.lock() = Vec::new();
         *self.numbers.began.lock() = Vec::new();
         *self.numbers.hidden_since.lock() = FxHashMap::default();
+        *self.numbers.behind_hidden.lock() = FxHashMap::default();
     }
 
     /// `ranks` is `Files::rank_of_file`, indexed by file. Without this call, no task hides anything. See `View::hides`.
@@ -419,6 +435,7 @@ impl<'s> Commits<'s> {
             ranks_of_files: self.ranks_of_files,
             first_with_error: self.first_with_error,
             rank: Cell::new(0),
+            recent_ranks: Box::new([const { Cell::new((0, 0)) }; 64]),
             began: Cell::new(0),
             file_snapshots: vec![Cell::new(0); files].into_boxed_slice(),
             touched: RefCell::default(),
@@ -531,6 +548,8 @@ pub(crate) struct View<'s> {
     first_with_error: &'s [AtomicU32],
     /// `ranks_of_files[pinned]`
     rank: Cell<u32>,
+    /// Some commit numbers, each with its entry in `Numbers::ranks`, whose lock all threads would take for each hidden entry.
+    recent_ranks: Box<[Cell<(u32, u32)>; 64]>,
     /// The last commit the task sees in `pinned`.
     began: Cell<u32>,
     /// Indexed by file: one more than the number of the last commit the task sees there, or 0 if the task hasn't looked
@@ -653,7 +672,17 @@ impl View<'_> {
     /// entry it found there must not vanish, nor the entries that were stored together with it.
     #[inline]
     pub(crate) fn hides(&self, file: FileId, snapshot: u32, commit: u32) -> bool {
-        self.may_hide_commits(file, snapshot) && self.hides_a_later_commit(file, commit)
+        self.may_hide_commits(file, snapshot)
+            && self.hides_a_later_commit(file, commit)
+            && !self.is_check_without_errors(file, commit)
+    }
+
+    /// True if `commit` follows the check of `file`, and no error had been found there by then. That check doesn't publish the
+    /// types of its expressions. A task that has found the rest may have, and they aren't valid without the rest.
+    #[cold]
+    fn is_check_without_errors(&self, file: FileId, commit: u32) -> bool {
+        commit < self.first_with_error[file.idx()].load(Ordering::Relaxed)
+            && self.rank_of(commit) == Some(self.ranks_of_files[file.idx()])
     }
 
     /// True if a commit up to `snapshot` found an error in `file`, or counts as one that did (`hide_since_last_commit`).
@@ -664,6 +693,29 @@ impl View<'_> {
         first != 0 && first <= snapshot
     }
 
+    /// True if a task that sees this task's commits may ignore what `commit` stored under `file`, now or later.
+    pub(crate) fn may_hide_later(&self, file: FileId, commit: u32) -> bool {
+        !self.is_pinned(file) && self.hides_a_later_commit(file, commit)
+    }
+
+    /// Call in commit `number`, whose entry `raw` has lost to one in `cell` for which `may_hide_later`.
+    #[cold]
+    pub(crate) fn store_behind_hidden(&self, cell: &AtomicU64, raw: u32, number: u32) {
+        let mut all = self.numbers.behind_hidden.lock();
+        let address = std::ptr::from_ref(cell).addr();
+        all.entry(address).or_default().push((number, raw));
+    }
+
+    /// Returns the entry that would be in `cell`, under `file`, without the commits that the task `hides`, or 0.
+    #[cold]
+    pub(crate) fn in_place_of_hidden(&self, file: FileId, snapshot: u32, cell: &AtomicU64) -> u32 {
+        let all = self.numbers.behind_hidden.lock();
+        let entries = all.get(&std::ptr::from_ref(cell).addr());
+        let is_seen = |commit: u32| commit <= snapshot && !self.hides(file, snapshot, commit);
+        let seen = entries.and_then(|entries| entries.iter().find(|it| is_seen(it.0)));
+        seen.map_or(0, |it| it.1)
+    }
+
     #[cold]
     fn hides_a_later_commit(&self, file: FileId, commit: u32) -> bool {
         let rank = self.rank.get();
@@ -672,13 +724,16 @@ impl View<'_> {
             .ranks_of_files
             .get(file.idx())
             .is_some_and(|&it| it >= rank);
-        reports_there
-            && self
-                .numbers
-                .ranks
-                .lock()
-                .get(commit as usize)
-                .is_some_and(|&it| it > rank)
+        reports_there && self.rank_of(commit) > Some(rank)
+    }
+
+    /// `Commits::rank_of`
+    fn rank_of(&self, commit: u32) -> Option<u32> {
+        let recent = &self.recent_ranks[commit as usize % self.recent_ranks.len()];
+        if recent.get().0 != commit {
+            recent.set((commit, *self.numbers.ranks.lock().get(commit as usize)?));
+        }
+        Some(recent.get().1)
     }
 
     /// Call where what the visit reports depends on what the checks of earlier files have stored under `file`, the file it
@@ -1692,7 +1747,7 @@ impl<'s> Checker<'_, 's> {
                 | Query::MappedProp(..)
                 | Query::Cond(..)
                 | Query::TypeArguments(_)
-                | Query::Comparison(_) => {}
+                | Query::Comparison(..) => {}
             }
             self.take_ran_out_of_stack();
         }
@@ -1793,6 +1848,7 @@ impl<'s> Checker<'_, 's> {
                 members: self.task.take_cycle_members(),
             }
         });
+        self.note_checked_in_log(&log);
         self.withhold_until_the_file_ends(&mut log, point);
         if self.hides_from_earlier_files {
             // A library file refers to no module.

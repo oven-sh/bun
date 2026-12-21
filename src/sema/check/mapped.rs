@@ -472,11 +472,18 @@ impl<'p, 's> Checker<'p, 's> {
             None
         };
         let mut key_types = Vec::with_capacity(keys.len() + 1);
-        for key in keys {
+        // FOR SPEED: `K extends keyof T` asks for the keys of `T` once for each `K`. Only the mappers are cached, because each
+        // instantiation of the `as` clause counts toward the limit.
+        let known = name_type.and_then(|_| self.keys_with_mappers.remove(&ty));
+        let mut with_mappers = known.unwrap_or_default();
+        for (at, key) in keys.into_iter().enumerate() {
             let name = match name_type {
                 Some((param, declared)) => {
-                    let with_key = self.mapper_with_pair(mapper, param, key);
-                    self.instantiate(declared, with_key)
+                    if with_mappers.get(at).is_none_or(|it| it.0 != key) {
+                        with_mappers.truncate(at);
+                        with_mappers.push((key, self.mapper_with_pair(mapper, param, key)));
+                    }
+                    self.instantiate(declared, with_mappers[at].1)
                 }
                 None => key,
             };
@@ -485,6 +492,9 @@ impl<'p, 's> Checker<'p, 's> {
             if name == TypeId::STRING {
                 key_types.push(TypeId::NUMBER);
             }
+        }
+        if !with_mappers.is_empty() {
+            self.keys_with_mappers.insert(ty, with_mappers);
         }
         let mut result = self.union(&key_types);
         if no_index_signatures {
@@ -1011,6 +1021,37 @@ impl<'p, 's> Checker<'p, 's> {
         self.indexed_access_worker(obj, index, AccessFlags::empty(), AccessNode::None, None)
     }
 
+    /// `types` has `of[key]` for each key in the union `index`. Keeps those that are the type of a property of the mapped type `of`,
+    /// once none of them can change.
+    ///
+    /// FOR SPEED: `{ [K in keyof T]: .. }[keyof T]` is often instantiated once for each property of `T`.
+    #[inline(never)]
+    fn keep_types_of_mapped_props(&mut self, of: TypeId, index: TypeId, types: &[TypeId]) {
+        let members = self.stored_members(of);
+        let Some(members) = members.filter(|it| it.mapper == MapperId::IDENTITY) else {
+            return;
+        };
+        let mut kept = Vec::new();
+        for (&key, ty) in self.parts(index).iter().zip(types) {
+            let name = self.property_name_of_type(key);
+            let prop = name.and_then(|name| members.resolved.prop(name));
+            if let Some(prop) = prop
+                && (self.known_mapped_prop_types).get(&(of, prop.mapper, prop.name)) != Some(ty)
+            {
+                return;
+            }
+            kept.push(prop.map(|_| *ty));
+        }
+        // `T[Exclude<keyof T, K>]` has another union for each `K`, and uses each once.
+        const MOST_KEPT: usize = 1 << 14;
+        self.types_of_mapped_props_kept += kept.len();
+        if self.types_of_mapped_props_kept > MOST_KEPT {
+            self.types_of_mapped_props.clear();
+            self.types_of_mapped_props_kept = kept.len();
+        }
+        self.types_of_mapped_props.insert((of, index), kept.into());
+    }
+
     /// `getIndexedAccessTypeOrUndefined`
     fn indexed_access_worker(
         &mut self,
@@ -1071,10 +1112,24 @@ impl<'p, 's> Checker<'p, 's> {
                     .collect();
                 return Some(self.union_with_alias(&types, alias));
             }
+            let is_of_mapped_props = access_node == AccessNode::None
+                && access_flags.is_empty()
+                // It's a mapped type, and a lookup in it derives nothing.
+                && self.mapped_constraints_in_progress.is_empty()
+                && !self.links.has_found_circular_mapped_constraint()
+                && self.cached_part(holder, links::Kind::Mapped, links::MappedPart::ApparentType as usize) == Some(holder);
+            let known = match is_of_mapped_props {
+                true => self.types_of_mapped_props.get(&(holder, index)).cloned(),
+                false => None,
+            };
             let cycles_before = self.cycles;
             let mut types: SmallVec<[TypeId; 8]> = SmallVec::with_capacity(keys.len());
             let mut was_missing_prop = false;
-            for &key in keys.iter() {
+            for (at, &key) in keys.iter().enumerate() {
+                if let Some(ty) = known.as_ref().and_then(|it| it[at]) {
+                    types.push(ty);
+                    continue;
+                }
                 match self.property_type_for_index(
                     (apparent, holder),
                     (key, index),
@@ -1094,6 +1149,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
             if was_missing_prop {
                 return None;
+            }
+            if is_of_mapped_props && known.is_none() {
+                self.keep_types_of_mapped_props(holder, index, &types);
             }
             if read_at.is_some() && self.cycles == cycles_before {
                 self.keep_types_of_properties_under_keys(holder, index, &keys[..]);

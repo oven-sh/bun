@@ -160,7 +160,7 @@ pub struct RootFileSpecs {
 
 impl RootFileSpecs {
     /// `on_match` gets each file that `include` matches as soon as its directory is listed. A few of them aren't in the result.
-    pub fn list(&self, host: &dyn Host, on_match: &mut dyn FnMut(&[u8])) -> Vec<Vec<u8>> {
+    pub fn list(&self, host: &dyn Host, on_match: &(dyn Fn(&[u8]) + Sync)) -> Vec<Vec<u8>> {
         let options = Options {
             allow_js: self.allow_js,
             resolve_json_module: self.resolve_json_module,
@@ -1969,13 +1969,7 @@ fn file_names_from_specs(
     include: &[Vec<u8>],
     exclude: &[Vec<u8>],
 ) -> Vec<Vec<u8>> {
-    file_names_from_specs_noting(
-        host,
-        base,
-        options,
-        (literal, include, exclude),
-        &mut |_| {},
-    )
+    file_names_from_specs_noting(host, base, options, (literal, include, exclude), &|_| {})
 }
 
 /// `getFileNamesFromConfigSpecs`. See `RootFileSpecs::list`.
@@ -1984,7 +1978,7 @@ fn file_names_from_specs_noting(
     base: &[u8],
     options: &Options,
     (literal, include, exclude): (&[Vec<u8>], &[Vec<u8>], &[Vec<u8>]),
-    on_match: &mut dyn FnMut(&[u8]),
+    on_match: &(dyn Fn(&[u8]) + Sync),
 ) -> Vec<Vec<u8>> {
     let case_sensitivity = host.case_sensitivity();
     let key = |file: &[u8]| to_path(file, case_sensitivity).into_owned();
@@ -2341,16 +2335,14 @@ impl GlobPattern {
 
     /// How many parts of `directory` the literal components at the start match, one each: `match_parts` can start behind them, for every name in the directory.
     fn match_start(&self, directory: &[&[u8]]) -> Option<usize> {
-        let mut matched = 0;
-        while let (Some(Component::Literal(literal)), Some(part)) =
-            (self.components.get(matched), directory.get(matched))
-        {
-            if !self.equal(literal, part) {
-                return None;
-            }
-            matched += 1;
-        }
-        Some(matched)
+        let pairs = self.components.iter().zip(directory);
+        let count = pairs
+            .clone()
+            .take_while(|it| matches!(it.0, Component::Literal(_)))
+            .count();
+        // Backwards, because the first are the project's directory.
+        let is_equal = |(component, part): (&Component, &&[u8])| matches!(component, Component::Literal(it) if self.equal(it, part));
+        pairs.take(count).rev().all(is_equal).then_some(count)
     }
 
     /// Matches the parts of `directory`, so that a name in it can be matched by itself.
@@ -2712,13 +2704,18 @@ fn match_files(
     excludes: &[Vec<u8>],
     includes: &[Vec<u8>],
     case_sensitivity: CaseSensitivity,
-    on_match: &mut dyn FnMut(&[u8]),
+    on_match: &(dyn Fn(&[u8]) + Sync),
 ) -> Vec<Vec<u8>> {
-    /// A directory's matching entries: the files, each with the include pattern it matches, and the subdirectories, each with
-    /// its real path.
+    struct Directory {
+        path: Vec<u8>,
+        real: Vec<u8>,
+        /// Set if it was listed ahead of the traversal.
+        listed: std::sync::OnceLock<Listed>,
+    }
+    /// A directory's matching entries: the files, each with the include pattern it matches, and the subdirectories.
     struct Listed {
         files: Vec<(usize, Vec<u8>)>,
-        directories: Vec<(Vec<u8>, Vec<u8>)>,
+        directories: Vec<Directory>,
     }
     struct Matchers<'a> {
         host: &'a dyn Host,
@@ -2749,39 +2746,98 @@ fn match_files(
                 directories: directories
                     .into_iter()
                     .filter(|name| directories_here.matches_directory(name))
-                    .map(|name| {
-                        let path = [&prefix[..], &name[..]].concat();
-                        let real = self.host.realpath(&path);
-                        (path, real)
-                    })
+                    .map(|name| self.directory([&prefix[..], &name[..]].concat()))
                     .collect(),
             }
+        }
+
+        fn directory(&self, path: Vec<u8>) -> Directory {
+            Directory {
+                real: self.host.realpath(&path),
+                path,
+                listed: Default::default(),
+            }
+        }
+
+        /// Lists `bases` and the directories below them, on all threads. Returns how many those are.
+        fn list_ahead(&self, bases: &[Directory], on_match: &(dyn Fn(&[u8]) + Sync)) -> usize {
+            /// Listing this many directories takes about as long as waking the threads.
+            const LISTED_ALONE: usize = 4;
+            struct State<'d> {
+                pending: Vec<&'d Directory>,
+                /// The real paths of the directories so far. A symlink can form a cycle.
+                found: FxHashSet<&'d [u8]>,
+                in_progress: usize,
+                /// Number of threads that wait for `has_changed`.
+                idle: usize,
+            }
+            let shared = bun_threading::Guarded::new(State {
+                pending: bases.iter().rev().collect(),
+                found: bases.iter().map(|it| &it.real[..]).collect(),
+                in_progress: 0,
+                idle: 0,
+            });
+            let has_changed = bun_threading::Condvar::new();
+            let list_pending = |mut most: usize| {
+                let mut state = shared.lock();
+                while most != 0 {
+                    let Some(directory) = state.pending.pop() else {
+                        if state.in_progress == 0 {
+                            return has_changed.notify_all();
+                        }
+                        state.idle += 1;
+                        has_changed.wait_guarded(&mut state);
+                        state.idle -= 1;
+                        continue;
+                    };
+                    most -= 1;
+                    state.in_progress += 1;
+                    let to_wake = state.idle.min(state.pending.len());
+                    drop(state);
+                    has_changed.notify_many(to_wake);
+                    let listed = directory.listed.get_or_init(|| self.list(&directory.path));
+                    listed.files.iter().for_each(|file| on_match(&file.1));
+                    state = shared.lock();
+                    state.in_progress -= 1;
+                    for below in listed.directories.iter().rev() {
+                        if state.found.insert(&below.real) {
+                            state.pending.push(below);
+                        }
+                    }
+                }
+            };
+            list_pending(LISTED_ALONE);
+            if !shared.lock().pending.is_empty() {
+                (self.host).parallel(self.host.threads(), &|_| list_pending(usize::MAX));
+            }
+            shared.lock().found.len()
         }
     }
     struct Visitor<'a> {
         matchers: Matchers<'a>,
         case_sensitivity: CaseSensitivity,
         visited: FxHashSet<Vec<u8>>,
-        /// Listings computed ahead of the traversal.
-        listed: crate::util::FxHashMap<Vec<u8>, Listed>,
         results: Vec<Vec<Vec<u8>>>,
     }
     impl Visitor<'_> {
-        fn visit(&mut self, path: &[u8], real: &[u8]) {
+        fn visit(&mut self, directory: Directory) {
             // A symlink can form a cycle.
-            let canonical = to_path(real, self.case_sensitivity).into_owned();
+            let canonical = match self.case_sensitivity {
+                CaseSensitivity::Sensitive => directory.real,
+                insensitive => to_path(&directory.real, insensitive).into_owned(),
+            };
             if !self.visited.insert(canonical) {
                 return;
             }
-            let listed = match self.listed.remove(path) {
+            let listed = match directory.listed.into_inner() {
                 Some(listed) => listed,
-                None => self.matchers.list(path),
+                None => self.matchers.list(&directory.path),
             };
             for (index, file) in listed.files {
                 self.results[index].push(file);
             }
-            for (directory, real) in listed.directories {
-                self.visit(&directory, &real);
+            for below in listed.directories {
+                self.visit(below);
             }
         }
     }
@@ -2804,66 +2860,13 @@ fn match_files(
         },
         case_sensitivity,
         visited: Default::default(),
-        listed: Default::default(),
         results: (0..buckets).map(|_| Vec::new()).collect(),
     };
-    let bases = base_paths(&path, includes, case_sensitivity);
-    // The traversal visits the directories sequentially, in the order that determines the file order. Before that, this
-    // loop lists each directory and matches its entries, many directories at a time.
-    let mut level: Vec<Vec<u8>> = bases.clone();
-    let mut requested: FxHashSet<Vec<u8>> = Default::default();
-    while !level.is_empty() {
-        // Once every thread has a directory, it goes on with those below, because all threads wait between two rounds.
-        let most_per_task = match host.threads() > 1 && level.len() >= host.threads() {
-            true => 16,
-            false => 1,
-        };
-        // The listings of each task, and the subdirectories that it has left, each with its real path.
-        type Found = (Vec<(Vec<u8>, Listed)>, Vec<(Vec<u8>, Vec<u8>)>);
-        let found: Vec<bun_threading::Guarded<Found>> =
-            level.iter().map(|_| Default::default()).collect();
-        let list = |i: usize| {
-            let (listings, left) = &mut *found[i].lock();
-            let mut path = level[i].clone();
-            loop {
-                let listed = visitor.matchers.list(&path);
-                left.extend_from_slice(&listed.directories);
-                listings.push((path, listed));
-                // What's behind a link has to pass `requested` first.
-                let next =
-                    left.pop_if(|(path, real)| listings.len() < most_per_task && path == real);
-                let Some((next, _)) = next else {
-                    break;
-                };
-                path = next;
-            }
-        };
-        match level.len() {
-            1 => list(0),
-            count => host.parallel(count, &list),
-        }
-        let mut next = Vec::new();
-        for mut found in found {
-            let (listings, left) = std::mem::take(found.get_mut());
-            for (at, (path, listed)) in listings.into_iter().enumerate() {
-                if at != 0 && !requested.insert(path.clone()) {
-                    continue;
-                }
-                for (_, file) in &listed.files {
-                    on_match(file);
-                }
-                visitor.listed.insert(path, listed);
-            }
-            for (directory, real) in left {
-                if requested.insert(real) {
-                    next.push(directory);
-                }
-            }
-        }
-        level = next;
-    }
-    for base in bases {
-        visitor.visit(&base, &host.realpath(&base));
-    }
+    let bases = base_paths(&path, includes, case_sensitivity).into_iter();
+    let bases: Vec<Directory> = bases.map(|it| visitor.matchers.directory(it)).collect();
+    // The traversal visits the directories sequentially, in the order that determines the file order.
+    let count = visitor.matchers.list_ahead(&bases, on_match);
+    visitor.visited.reserve(count);
+    bases.into_iter().for_each(|base| visitor.visit(base));
     visitor.results.into_iter().flatten().collect()
 }

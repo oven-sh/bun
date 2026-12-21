@@ -19,7 +19,7 @@ use crate::program::{FileId, Sym};
 use crate::session::Session;
 use crate::types::{CellInRecord, Follow, OwnStore, Visitor};
 use crate::util::memory::{AppendVecInRuns, Cells, FixedCells, ReplacedBlock, Zeroed};
-use crate::util::{Windowed, WindowedMap, spread_hash, spread_in_window};
+use crate::util::{MapValue, Windowed, WindowedMap, spread_hash, spread_in_window};
 use std::alloc::{Allocator, Global};
 use std::hash::Hash;
 use std::hint::cold_path;
@@ -487,7 +487,7 @@ impl<const SLOT: u32> Location for OfExpressions<SLOT> {
 
 /// `At`, for a table that has an entry for most types or signatures. The cell of an id is a field of its record, which
 /// whoever looks up the entry reads anyway. That's the shared cell of a published id, and the only cell of a task-local
-/// one. `CELL` is a `CellInRecord`, which no other table may have.
+/// one. `CELL` is a `CellInRecord`, which no other table may have. An id whose record lacks that cell has one in the table.
 pub(crate) struct InRecord<const SLOT: u32, const CELL: u8>;
 
 impl<const SLOT: u32, const CELL: u8> Location for InRecord<SLOT, CELL> {
@@ -526,12 +526,15 @@ fn stamped(raw: u32, commit: u32) -> u64 {
 
 #[inline]
 fn stamp_of(cell: u64) -> u32 {
-    ((cell & !FOUND) >> 32) as u32
+    ((cell & !(FOUND | HAS_ENTRIES_BEHIND)) >> 32) as u32
 }
 
 /// Set in a `stamped` cell once a task other than the one that stored the entry has found it. See
 /// `Program::count_entries_found`.
 const FOUND: u64 = 1 << 63;
+
+/// Set in a `stamped` cell by the commit that calls `View::store_behind_hidden` for it.
+const HAS_ENTRIES_BEHIND: u64 = 1 << 62;
 
 /// Returns the slot of a table with policy `P` whose `slot` field is `slot`.
 #[inline]
@@ -973,8 +976,14 @@ impl<A: Alloc> PublishedNodes<'_, A> {
         };
         let entry = cell.load(Ordering::Acquire);
         let commit = stamp_of(entry);
-        if entry == 0 || commit > snapshot || view.hides(FileId(file), snapshot, commit) {
+        if entry == 0 || commit > snapshot {
             return 0;
+        }
+        if view.hides(FileId(file), snapshot, commit) {
+            if entry & HAS_ENTRIES_BEHIND == 0 {
+                return 0;
+            }
+            return view.in_place_of_hidden(FileId(file), snapshot, cell);
         }
         if view.counts_found() && entry & FOUND == 0 {
             note_found_under(view, cell, commit);
@@ -1203,7 +1212,7 @@ impl<I: Id, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ById<I, V, Buffe
 
     #[inline]
     fn cell_in_record<'t>(own: &'t OwnStore, number: u32) -> Option<&'t AtomicU32> {
-        Some(own.cell_in_record(W::CELL_IN_RECORD?, number))
+        own.cell_in_record(W::CELL_IN_RECORD?, number)
     }
 
     /// Returns the shared cell of the published id `number` for writing.
@@ -1233,7 +1242,7 @@ impl<I: Id, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ById<I, V, Buffe
     #[inline]
     pub fn get(&self, task: &Task, key: &I) -> Option<V> {
         let raw = match key.local_number() {
-            Some(number) if W::CELL_IN_RECORD.is_none() => {
+            Some(number) if Self::cell_in_record(&task.own, key.number()).is_none() => {
                 task.buffer().own_id(self.own_slot(), number)
             }
             // `in_task` has nothing under an id with `LOCAL`.
@@ -1603,7 +1612,7 @@ impl<'s, I: Id + Follow, T: Follow + Send + 's, W: Location, A: Alloc>
 impl<'s, K, V, W: Location, A: Alloc> ByKey<K, V, Buffered<W>, A>
 where
     K: Windowed + Eq + Clone + MaybeLocal + Follow + Send + 's,
-    V: Copy + Follow + Send + 's,
+    V: MapValue + Follow + Send + 's,
 {
     /// Tries to store the entry in the shared part. Returns `Ok` with the key's shared entry if that worked or another
     /// task got there first. Returns `Err` if the caller has to store the entry in the task-local part, with true if a
@@ -1641,19 +1650,16 @@ where
         if is_first {
             return Ok(value);
         }
-        (self.published.get_acquire(spread, key).copied()).ok_or((true, vacancy))
+        self.published.get(spread, key).ok_or((true, vacancy))
     }
 
     /// `spread` is `key`'s hash.
     #[inline]
-    fn published(&self, task: &Task<'s>, spread: u64, key: &K) -> Option<V> {
+    fn published(&self, spread: u64, key: &K) -> Option<V> {
         if key.is_local() {
             return None;
         }
-        match task.commits() {
-            true => self.published.get_acquire(spread, key).copied(),
-            false => self.published.get_frozen(spread, key).copied(),
-        }
+        self.published.get(spread, key)
     }
 
     /// Stores immediately if possible, otherwise in the task-local part. An existing task-local entry is replaced if
@@ -1696,7 +1702,7 @@ where
     #[inline]
     pub fn get(&self, task: &Task<'s>, key: &K) -> Option<V> {
         let spread = spread_in_window(key);
-        if let Some(value) = self.published(task, spread, key) {
+        if let Some(value) = self.published(spread, key) {
             return Some(value);
         }
         (task.buffer().typed(&self.slot)?.get(spread, key)).copied()
@@ -1713,7 +1719,7 @@ where
         is_missed: impl FnOnce(V) -> bool,
     ) -> Option<V> {
         let spread = spread_in_window(key);
-        if let Some(value) = self.published(task, spread, key) {
+        if let Some(value) = self.published(spread, key) {
             return Some(value);
         }
         let own = *task.buffer().typed(&self.slot)?.get(spread, key)?;
@@ -1726,7 +1732,7 @@ where
     #[inline]
     pub fn insert(&self, task: &Task<'s>, key: K, value: V, stored: Stored) -> V {
         let spread = spread_in_window(&key);
-        if let Some(value) = self.published(task, spread, &key) {
+        if let Some(value) = self.published(spread, &key) {
             return value;
         }
         self.put(task, (spread, key, value), stored, false)
@@ -1736,7 +1742,7 @@ where
     /// replace later must store it with `Stored::held_back`.
     pub fn rewrite(&self, task: &Task<'s>, key: K, value: V, stored: Stored) {
         let spread = spread_in_window(&key);
-        if self.published(task, spread, &key).is_none() {
+        if self.published(spread, &key).is_none() {
             self.put(task, (spread, key, value), stored, true);
         }
     }
@@ -1745,7 +1751,7 @@ where
     #[inline]
     pub fn get_or_hash(&self, task: &Task<'s>, key: &K) -> Result<V, u64> {
         let spread = spread_in_window(key);
-        if let Some(value) = self.published(task, spread, key) {
+        if let Some(value) = self.published(spread, key) {
             return Ok(value);
         }
         let own = task.buffer().typed(&self.slot);
@@ -1780,7 +1786,7 @@ where
 /// An entry of a task's `Log` that `Publish::prepare_logged` has looked up, with all that `Publish::store_prepared` needs.
 #[derive(Copy, Clone)]
 pub(crate) struct Prepared {
-    /// In a table with one cell per key, the shared-part key. In a `ByKey`, the key's hash.
+    /// In a table with one cell per key, the shared-part key, and above it the file of a node. In a `ByKey`, the key's hash.
     key: u64,
     /// In a table with one cell per key, the packed value. In a `ByKey`, what `WindowedMap::push` returned.
     value: u32,
@@ -1817,15 +1823,15 @@ pub(crate) trait Publish<'s>: Sync {
 /// number: the node's index in the concatenation of all nodes, or the id's number.
 pub(crate) trait Dense: Sync {
     type Value: Packed<Cell = AtomicU32>;
-    /// Returns false if `key` has an entry. Otherwise touches what `store_in_commit` writes to. Any thread may call it
-    /// at any time.
-    fn prepare_cell(&self, key: u32, own: &OwnStore) -> bool;
+    /// Returns false if `key`, a `Prepared::key`, has an entry that makes the task's useless. Otherwise touches what
+    /// `store_in_commit` writes to. Any thread may call it at any time.
+    fn prepare_cell(&self, key: u64, task: &Task) -> bool;
     /// Returns a task's entry under `key`, which comes from its `Log`, or 0 if there is none.
     fn own(&self, buffer: &Buffer<'_>, key: u64) -> u32;
     /// Returns the shared-part key for `key`, which comes from a `Log`, or `None` if `key -> value` is bound.
     fn shared_key(&self, key: u64, value: &impl Follow, own: &OwnStore) -> Option<u32>;
     /// Called in commit `number`. Stores `raw` under `key` unless there's already an entry. Returns true if it stored.
-    fn store_in_commit(&self, key: u32, raw: u32, number: u32, own: &OwnStore) -> bool;
+    fn store_in_commit(&self, key: u64, raw: u32, number: u32, task: &Task) -> bool;
 }
 
 impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> Dense
@@ -1834,8 +1840,10 @@ impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> Dense
     type Value = V;
 
     #[inline]
-    fn prepare_cell(&self, key: u32, _: &OwnStore) -> bool {
-        self.cells.cell(key as usize).load(Ordering::Relaxed) == 0
+    fn prepare_cell(&self, key: u64, task: &Task) -> bool {
+        let entry = self.cells.cell(key as u32 as usize).load(Ordering::Relaxed);
+        let file = FileId((key >> 32) as u32);
+        entry == 0 || (task.view()).is_some_and(|view| view.may_hide_later(file, stamp_of(entry)))
     }
 
     #[inline]
@@ -1859,13 +1867,18 @@ impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> Dense
 
     /// Only commits write to the table, one at a time.
     #[inline]
-    fn store_in_commit(&self, key: u32, raw: u32, number: u32, _: &OwnStore) -> bool {
-        let cell = self.cells.cell(key as usize);
-        let is_first = cell.load(Ordering::Relaxed) == 0;
-        if is_first {
+    fn store_in_commit(&self, key: u64, raw: u32, number: u32, task: &Task) -> bool {
+        let cell = self.cells.cell(key as u32 as usize);
+        let entry = cell.load(Ordering::Relaxed);
+        if entry == 0 {
             cell.store(stamped(raw, number), Ordering::Release);
+        } else if let Some(view) = task.view()
+            && view.may_hide_later(FileId((key >> 32) as u32), stamp_of(entry))
+        {
+            view.store_behind_hidden(cell, raw, number);
+            cell.fetch_or(HAS_ENTRIES_BEHIND, Ordering::Release);
         }
-        is_first
+        entry == 0
     }
 }
 
@@ -1875,8 +1888,10 @@ impl<I: Id + Follow, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> Dense
     type Value = V;
 
     #[inline]
-    fn prepare_cell(&self, key: u32, own: &OwnStore) -> bool {
-        self.shared_cell(own, key).load(Ordering::Relaxed) == 0
+    fn prepare_cell(&self, key: u64, task: &Task) -> bool {
+        self.shared_cell(&task.own, key as u32)
+            .load(Ordering::Relaxed)
+            == 0
     }
 
     #[inline]
@@ -1893,8 +1908,8 @@ impl<I: Id + Follow, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> Dense
     /// Other tasks may write to the table immediately at the same time. An entry under a record is visible to every
     /// task as soon as it's stored.
     #[inline]
-    fn store_in_commit(&self, key: u32, raw: u32, _: u32, own: &OwnStore) -> bool {
-        let cell = self.shared_cell(own, key);
+    fn store_in_commit(&self, key: u64, raw: u32, _: u32, task: &Task) -> bool {
+        let cell = self.shared_cell(&task.own, key as u32);
         cell.load(Ordering::Relaxed) == 0 && cell.put_if_empty(raw) == raw
     }
 }
@@ -1913,13 +1928,12 @@ fn prepare_logged_cell<D: Dense<Value: Follow>>(
     }
     let computed = D::Value::unpack(raw);
     let shared_key = table.shared_key(key, &computed, &task.own)?;
-    table
-        .prepare_cell(shared_key, &task.own)
-        .then_some(Prepared {
-            key: u64::from(shared_key),
-            value: raw,
-            slot,
-        })
+    let key = key >> 32 << 32 | u64::from(shared_key);
+    table.prepare_cell(key, task).then_some(Prepared {
+        key,
+        value: raw,
+        slot,
+    })
 }
 
 /// `Publish::prepare_logged` for an indirect table. A value whose handle has `LOCAL` is bound (see `store_value`).
@@ -1939,7 +1953,7 @@ fn prepare_logged_handle<D: Dense<Value = Handle>>(
 /// `Publish::store_prepared` for a table with one cell per key.
 #[inline]
 fn store_prepared_cell(table: &impl Dense, task: &Task, prepared: Prepared, number: u32) -> bool {
-    table.store_in_commit(prepared.key as u32, prepared.value, number, &task.own)
+    table.store_in_commit(prepared.key, prepared.value, number, task)
 }
 
 /// A table whose values fit in a cell.
@@ -1992,7 +2006,7 @@ impl<'s, I: Id + Follow, T: Follow + Send + Sync + 's, W: Location, A: Alloc> Pu
 impl<'s, K, V, W: Location, A: Alloc> Publish<'s> for ByKey<K, V, Buffered<W>, A>
 where
     K: Windowed + Eq + Clone + Follow + Send + Sync + 's,
-    V: Copy + Follow + Send + Sync + 's,
+    V: MapValue + Follow + Send + Sync + 's,
 {
     /// `key` is the entry's index in the task's `Hashed`.
     fn prepare_logged(&self, task: &Task<'s>, slot: u32, key: u64) -> Option<Prepared> {
@@ -2001,7 +2015,7 @@ where
             return None;
         }
         let spread = spread_in_window(key);
-        if self.published.get_acquire(spread, key).is_some() {
+        if self.published.get(spread, key).is_some() {
             return None;
         }
         Some(Prepared {

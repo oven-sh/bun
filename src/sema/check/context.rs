@@ -3159,6 +3159,11 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(assigned) = self.context_checked(file, func) {
             return assigned;
         }
+        if self.repeat_unseen_check_of_fn(file, func)
+            && let Some(assigned) = self.context_checked(file, func)
+        {
+            return assigned;
+        }
         let pulled = self.contextual_signature(file, func);
         // `getResolvedSignature` of the enclosing call may have reached the function.
         self.context_checked(file, func).unwrap_or(pulled)

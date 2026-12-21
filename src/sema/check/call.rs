@@ -781,6 +781,7 @@ impl<'p, 's> Checker<'p, 's> {
             if (under, of) == (at, serial) {
                 (self.p.context_checked).insert(&self.task, function, assigned, Stored::new());
                 self.context_checked_here.insert(function);
+                self.note_function_checked(function.0, function.1);
                 if let Some(this) = assigned_this {
                     let hir = self.hir(function.0);
                     let name = (function.0, hir[hir[function.1].this_param].pat);

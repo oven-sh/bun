@@ -3156,7 +3156,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return self.type_of_this_parameter(file, func);
         }
-        if self.prepare_query_for_pat(file, pat)
+        if self.repeat_unseen_check_of_pat(file, pat) | self.prepare_query_for_pat(file, pat)
             && let Some((known, _)) = self.p.pat_types.get(&self.task, &(file, pat))
         {
             return known;
@@ -5490,7 +5490,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// Inlined. See `resolve_type_of_symbol_once`.
     #[inline(always)]
     fn resolve_return_type_of_fn_once(&mut self, file: FileId, func: FnId) -> TypeId {
-        if self.prepare_query_for_fn(file, func)
+        if self.repeat_unseen_check_of_fn(file, func) | self.prepare_query_for_fn(file, func)
             && let Some((known, _)) = self.p.fn_return_types.get(&self.task, &(file, func))
         {
             return known;

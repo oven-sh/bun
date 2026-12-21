@@ -151,7 +151,7 @@ impl MarkedSlots {
         };
     }
 
-    #[inline]
+    #[inline(always)]
     fn find_or_vacancy(
         &self,
         spread: u64,
@@ -229,7 +229,7 @@ pub struct Vacancy {
 
 impl Vacancy {
     /// No search was done.
-    const UNKNOWN: Vacancy = Vacancy {
+    pub(crate) const UNKNOWN: Vacancy = Vacancy {
         at: 0,
         table_len: 0,
     };
@@ -243,7 +243,7 @@ impl HashIndex {
     }
 
     /// Like `find`, but a miss returns the `Vacancy` to pass to `fill`.
-    #[inline]
+    #[inline(always)]
     pub fn find_or_vacancy(
         &self,
         spread: u64,

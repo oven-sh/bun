@@ -602,13 +602,16 @@ pub fn use_pool_for_lowering(name: &'static str) {
     make_pool(&LOWERING_POOL, name, LOWERING_STACK_SIZE);
 }
 
+const THREADS_AT_FIRST: usize = 10;
+static STARTS_THREADS_GRADUALLY: AtomicBool = AtomicBool::new(false);
+
 /// For a process that ends after one request, and whose number of threads nobody chose. Each thread that joins touches
 /// megabytes of its own, and a short run ends no sooner for it. So the pool gets the others while the first stay busy.
 /// `now`: the first are there when the configuration has been read.
 pub fn start_threads_gradually(now: bool) {
-    const AT_FIRST: usize = 10;
+    STARTS_THREADS_GRADUALLY.store(true, Ordering::Relaxed);
     let pool = region_pool();
-    let allowed = AT_FIRST.min(pool.max_threads());
+    let allowed = THREADS_AT_FIRST.min(pool.max_threads());
     if !now && allowed == pool.max_threads() {
         return;
     }
@@ -629,6 +632,14 @@ pub fn start_threads_gradually(now: bool) {
         });
     if starter.is_err() {
         pool.allow_threads(usize::MAX);
+    }
+}
+
+/// After `start_threads_gradually`: the check of a program with many root files isn't short, so it doesn't wait for its threads.
+fn allow_threads_for_roots(roots: usize) {
+    if STARTS_THREADS_GRADUALLY.load(Ordering::Relaxed) {
+        // Every thread costs the same, and the nth saves about 1/n² of the work's time.
+        region_pool().allow_threads(THREADS_AT_FIRST + (roots / 4).isqrt());
     }
 }
 
@@ -1398,7 +1409,11 @@ const BYTES_PARSED_TOGETHER: usize = 1 << 20;
 /// What a thread frees after a file lies between blocks that stay until the end of the check, so the pages stay
 /// resident, and no other thread can use them. On 157 MB of TypeScript that's 22 MB for each thread. Giving it back
 /// takes a system call for each gap, and each call interrupts every running thread to flush its TLB.
-fn give_back_free_memory(files_left: usize, files: usize) {
+fn give_back_free_memory(
+    files_left: usize,
+    files: usize,
+    is_time_to_give_back: fn(usize, usize, usize) -> bool,
+) {
     thread_local! {
         /// `files_left` after the thread's previous file.
         static LEFT_BEFORE: Cell<usize> = const { Cell::new(0) };
@@ -1416,6 +1431,12 @@ fn is_time_to_give_back(before: usize, files_left: usize, files: usize) -> bool 
     };
     // Otherwise `before` is from another check.
     before < files && stage(files_left) < stage(before)
+}
+
+/// After half of the files and after seven eighths. Its tasks free little, and the next one touches most of that again.
+fn is_time_to_give_back_in_plain_check(before: usize, files_left: usize, files: usize) -> bool {
+    let is_passed = |left: usize| (files_left..before).contains(&left);
+    before < files && (is_passed(files / 2) || is_passed(files / 8))
 }
 
 /// How many files a task checks. See `PlanOptions::task_size`.
@@ -5509,6 +5530,9 @@ fn check_named_files(
         && project.written.include.is_none()
         && project.written.files.is_none();
     let included = project.files.len();
+    if request.threads == 0 {
+        allow_threads_for_roots(included);
+    }
     let raw_options = std::mem::take(&mut project.raw_compiler_options);
     let is_true = |name: &[u8]| raw_options.contains(&(name.to_vec(), Json::Bool(true)));
     project.options.keeps_comments = request.after_file.is_some();
@@ -5710,6 +5734,7 @@ fn check_named_files(
         let path = |f: FileId| program.files.modules[f.idx()].path.text;
         to_check.retain(|&f| !is_owned_elsewhere(path(f)));
     }
+    let is_only_pass = pass.is_none();
     if let Some(pass) = &mut pass {
         is_reached = (pass.select)(program.files, &to_check);
         if is_reached.is_none() {
@@ -5778,7 +5803,10 @@ fn check_named_files(
             },
         }),
     });
-    root.release();
+    let ends_the_process = is_only_pass && dropped.before_the_process_ends.get().is_some();
+    if !ends_the_process || bun_core::feature_flags::HELP_CATCH_MEMORY_ISSUES {
+        root.release();
+    }
     report
 }
 
@@ -6913,7 +6941,12 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         program.files.note_commit(file);
                     }
                 }
-                give_back_free_memory(to_check.len().saturating_sub(done), to_check.len());
+                let is_plain_check = file_work.is_none() && request.after_file.is_none();
+                let is_time = match is_plain_check && !has_little_memory {
+                    true => is_time_to_give_back_in_plain_check,
+                    false => is_time_to_give_back,
+                };
+                give_back_free_memory(to_check.len().saturating_sub(done), to_check.len(), is_time);
                 if request.stops_like_tsc && checked.has_syntax_errors() && expected == wanted {
                     late_syntax_errors.lock().push(file);
                     has_stopped.store(true, Ordering::Relaxed);
@@ -7233,6 +7266,10 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             while run_a_task() {
                 ask_idle_threads_to_join();
             }
+            // Otherwise one thread frees them all when the last task has ended.
+            let thread = std::thread::current().id();
+            let own = spares.lock().extract_if(.., |it| it.0 == thread).next();
+            drop(own);
         };
         match host.helpers_now() {
             Some(_) if workers > 1 => {

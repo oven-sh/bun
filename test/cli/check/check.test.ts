@@ -4111,6 +4111,20 @@ export const a: number[] = [file, one, two];
     });
   });
 
+  test("`include` lists a directory once, under its first name, however many links lead to it", async () => {
+    const names = ["a", "b", "c", "d", "e", "f"];
+    using dir = project(Object.fromEntries(names.map(name => [`${name}/src/x.ts`, "export const x: 1 = 2;\n"])));
+    for (const name of names) symlinkSync(String(dir), join(String(dir), name, "root"), "junction");
+    symlinkSync(join(String(dir), "f"), join(String(dir), "a/src/link"), "junction");
+    const { stdout, exitCode } = await check(dir);
+    expect(stdout.split("\n")).toEqual(
+      ["a/src/link", "a", "b", "c", "d", "e"].map(
+        name => `${name}/src/x.ts(1,14): error TS2322: Type '2' is not assignable to type '1'.`,
+      ),
+    );
+    expect(exitCode).toBe(1);
+  });
+
   describe("project references", () => {
     test.each([
       ["only the referenced project has", false, true, ""],

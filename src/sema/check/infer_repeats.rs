@@ -48,7 +48,8 @@ pub(in super::super) struct KnownInferences {
     /// What the inferences in progress have found, the innermost last.
     pub(super) found: Vec<FoundCandidate>,
     /// FOR SPEED: one entry for each type on their source stacks, and on their target stacks, the innermost last.
-    pub(in super::super) on_stacks: [Vec<OnStack>; 2],
+    /// Boxed, because `note_expanding_sides` takes them right after a push, and to copy a length that was just stored stalls.
+    pub(in super::super) on_stacks: Option<Box<[Vec<OnStack>; 2]>>,
 }
 
 impl KnownInferences {

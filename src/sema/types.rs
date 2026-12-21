@@ -6,7 +6,7 @@
 use crate::atom::{Atom, Interner};
 use crate::bind::{Decl, SymbolId};
 use crate::hir::{ExprId, FnBody, FnId, FnKind, ParamId, StmtKind, TypeNodeId, TypeParamId};
-use crate::local::{HashIndex, LOCAL, MaybeLocal};
+use crate::local::{HashIndex, LOCAL, MaybeLocal, Vacancy};
 use crate::program::{FileId, ModuleTrees, Sym};
 use crate::session::{Arena, ArenaVec, Session};
 use crate::table::{ById, Frozen, RawWord};
@@ -26,6 +26,7 @@ use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::hint::cold_path;
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
@@ -236,8 +237,7 @@ impl<T: BlankItem, const N: usize, L> ShortList<T, N, L> {
         if items.len() > N {
             return ShortList::Spilled(L::block_in(items, arena));
         }
-        let mut inline = [T::BLANK; N];
-        inline[..items.len()].copy_from_slice(items);
+        let inline = std::array::from_fn(|at| items.get(at).copied().unwrap_or(T::BLANK));
         ShortList::Inline(items.len() as u8, inline)
     }
 }
@@ -2077,7 +2077,7 @@ pub enum TypeKey<'a> {
 
 impl Hash for TypeKey<'_> {
     /// Hashes what `#[derive(Hash)]` hashes for the `TypeData`: the discriminant, then the fields.
-    #[inline]
+    #[inline(always)]
     fn hash<H: Hasher>(&self, state: &mut H) {
         use std::mem::discriminant;
         const NO_CONSTITUENTS: Constituents<'static> =
@@ -2124,7 +2124,7 @@ impl Hash for TypeKey<'_> {
                 flags,
                 readonly,
             } => {
-                let empty = std::mem::ManuallyDrop::new(TypeData::Tuple {
+                let empty = ManuallyDrop::new(TypeData::Tuple {
                     elems: TypeArguments::default(),
                     flags: PackedList::empty(),
                     readonly,
@@ -2150,6 +2150,7 @@ fn are_same_items<T: PartialEq>(a: &[T], b: &[T]) -> bool {
 }
 
 impl TypeKey<'_> {
+    #[inline(always)]
     fn is(self, data: &TypeData) -> bool {
         match (self, data) {
             (TypeKey::Data(key), data) => key == data,
@@ -2185,6 +2186,7 @@ impl TypeKey<'_> {
         }
     }
 
+    #[inline(always)]
     fn to_data<'s>(self, arena: &'s Arena) -> TypeData<'s> {
         let list = |types: &[TypeId]| ShortList::copy_from_slice_in(types, arena);
         match self {
@@ -2212,6 +2214,7 @@ impl TypeKey<'_> {
     }
 
     /// Same result as `Follow::is_bound` on the `TypeData` for this key.
+    #[inline(always)]
     fn is_bound(self, own: &OwnStore) -> bool {
         match self {
             TypeKey::Data(data) => data.is_bound(own),
@@ -2222,8 +2225,27 @@ impl TypeKey<'_> {
         }
     }
 
+    /// Same result as `Follow::is_of_visited_file` on the `TypeData` for this key.
+    #[inline(always)]
+    fn is_of_visited_file(self, own: &OwnStore) -> bool {
+        match self {
+            TypeKey::Data(data) => data.is_of_visited_file(own),
+            TypeKey::Union(types) | TypeKey::Intersection(types) => types.is_of_visited_file(own),
+            TypeKey::Tuple { elems, flags, .. } => {
+                elems.is_of_visited_file(own) || flags.is_of_visited_file(own)
+            }
+            TypeKey::Ref { target, args } => {
+                target.is_of_visited_file(own) || args.is_of_visited_file(own)
+            }
+            TypeKey::Fns { decls, mapper } => {
+                decls.is_of_visited_file(own) || mapper.is_of_visited_file(own)
+            }
+        }
+    }
+
     /// Same result as `Follow::mentions_own` on the `TypeData` for this key. Tuple `flags` are
     /// skipped because an element's label is always a declared name, never a task-local atom.
+    #[inline(always)]
     fn mentions_own(self) -> bool {
         match self {
             TypeKey::Data(data) => data.mentions_own(),
@@ -2369,10 +2391,6 @@ impl FirstRequest {
 
 pub struct TypeRecord<'s> {
     created: OwnedTypeKey<'s>,
-    /// A union or an intersection without type variables whose alias type arguments could contain
-    /// some, or have `ObjectFlags::HAS_OTHER_INSTANTIATION`: `type Brand<T> = number & {}`.
-    /// `instantiateTypeWithAlias` instantiates it, and `couldContainTypeVariables` is false for it.
-    has_type_variables_in_alias_only: bool,
     /// See `Types::mark_from_type_node`.
     is_from_type_node: AtomicBool,
     /// See `Types::set_constrained_type_variable`: 0 until then, 1 for false, 2 for true.
@@ -2387,24 +2405,54 @@ pub struct TypeRecord<'s> {
 // One cache line.
 const _: () = assert!(size_of::<TypeRecord<'static>>() == 64);
 
-/// See `crate::table::InRecord`. The last is in a signature's record, and the others are in a type's.
-#[derive(Copy, Clone)]
+/// See `crate::table::InRecord`. `Params` is in a signature's record. The others are in a type's, and some share a cell.
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum CellInRecord {
     Members,
     Shape,
     CallSignatures,
     EquivalentBaseType,
     Params,
+    TypeParamConstraint,
+    IsNeverIntersection,
+    MappedTarget,
+    ConstructSignatures,
+    BaseConstraint,
 }
 
 impl CellInRecord {
-    pub(crate) const ALL: [CellInRecord; 5] = [
+    pub(crate) const ALL: [CellInRecord; 10] = [
         Self::Members,
         Self::Shape,
         Self::CallSignatures,
         Self::EquivalentBaseType,
         Self::Params,
+        Self::TypeParamConstraint,
+        Self::IsNeverIntersection,
+        Self::MappedTarget,
+        Self::ConstructSignatures,
+        Self::BaseConstraint,
     ];
+
+    /// The owner of the third cell of a type's record.
+    #[inline(always)]
+    fn third_of(data: &TypeData) -> Self {
+        match data {
+            TypeData::TypeParam(..) => Self::TypeParamConstraint,
+            TypeData::Intersection(_) => Self::IsNeverIntersection,
+            _ => Self::CallSignatures,
+        }
+    }
+
+    #[inline(always)]
+    fn fourth_of(data: &TypeData) -> Self {
+        match data {
+            TypeData::Ref { .. } | TypeData::Tuple { .. } => Self::EquivalentBaseType,
+            TypeData::Anon { .. } => Self::MappedTarget,
+            TypeData::Fns { .. } => Self::ConstructSignatures,
+            _ => Self::BaseConstraint,
+        }
+    }
 }
 
 enum MapperRecord<'s> {
@@ -2525,7 +2573,7 @@ mod fact {
     pub(super) const HAS_GENERIC_ARGUMENTS: u8 = 1 << 6;
 }
 
-/// A type's `TypeRecord::summary` and the place of its `Rank`. Four per cache line.
+/// A type's `TypeSummary` and the place of its `Rank`. Four per cache line.
 ///
 /// The facts and the rank are written after the type is created, by any thread. See `Types::set_rank`.
 struct Summary {
@@ -2610,28 +2658,39 @@ const IS_PLAIN_OBJECT: u32 = 1 << 30;
 /// The type itself is a mapped type.
 const IS_MAPPED_TYPE: u32 = 1 << 31;
 
-impl TypeRecord<'_> {
-    /// `object_flags` are those that `Types::new_record` returned with the record. `member_flags_of` must return a
-    /// constituent's `Summary::member_flags`.
-    #[inline]
-    fn summary(
-        &self,
+/// What follows from the key of a new type.
+#[derive(Copy, Clone)]
+struct Traits {
+    summary: TypeSummary,
+    /// `class_of_type`
+    pool: u8,
+    is_unresolved_name: bool,
+    /// See `Types::creation`.
+    has_creation: bool,
+}
+
+impl TypeSummary {
+    /// `member_flags_of` must return a constituent's `Summary::member_flags`.
+    #[inline(always)]
+    fn new(
+        data: &TypeData,
+        flags: u32,
         object_flags: ObjectFlags,
+        has_type_variables_in_alias_only: bool,
         member_flags_of: impl Fn(TypeId) -> u32,
     ) -> TypeSummary {
-        let flags = Types::flags_of(&self.created);
         TypeSummary {
             flags,
             object_flags,
-            class: self.instantiation_class(object_flags),
+            class: Self::instantiation_class(data, object_flags, has_type_variables_in_alias_only),
             is_module_object: matches!(
-                self.created.0,
+                data,
                 TypeData::Anon {
                     origin: Origin::Module(_) | Origin::Namespace { .. },
                     ..
                 }
             ),
-            member_flags: match &self.created.0 {
+            member_flags: match data {
                 TypeData::Union(members) | TypeData::Intersection(members) => {
                     let all = members
                         .iter()
@@ -2659,14 +2718,18 @@ impl TypeRecord<'_> {
         }
     }
 
-    #[inline]
-    fn instantiation_class(&self, object_flags: ObjectFlags) -> InstantiationClass {
+    #[inline(always)]
+    fn instantiation_class(
+        data: &TypeData,
+        object_flags: ObjectFlags,
+        has_type_variables_in_alias_only: bool,
+    ) -> InstantiationClass {
         let is_changed =
             ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES | ObjectFlags::HAS_OTHER_INSTANTIATION;
-        if !object_flags.intersects(is_changed) && !self.has_type_variables_in_alias_only {
+        if !object_flags.intersects(is_changed) && !has_type_variables_in_alias_only {
             return InstantiationClass::Unchanged;
         }
-        match self.created.0 {
+        match data {
             TypeData::Marker(Marker::Distributed(_)) => {
                 InstantiationClass::DistributedTypeParameter
             }
@@ -2678,7 +2741,7 @@ impl TypeRecord<'_> {
     }
 }
 
-/// A record of one of the four kinds that `intern_record` creates.
+/// A record of one of the four kinds that `add_record` stores.
 trait Record: Sized {
     /// True if both records have the same interning key.
     fn is_same(&self, other: &Self) -> bool;
@@ -2760,7 +2823,6 @@ impl Record for TypeRecord<'_> {
     fn hole() -> Self {
         TypeRecord {
             created: (TypeData::Intrinsic(Intrinsic::Unresolved), None),
-            has_type_variables_in_alias_only: false,
             is_from_type_node: AtomicBool::new(false),
             constrained_type_variable: AtomicU8::new(0),
             is_without_primitive_union: false,
@@ -2807,11 +2869,7 @@ impl<'s, V: Record> Interned<'s, V> {
     /// `spread` is the hash of the key being looked up.
     #[inline]
     fn find(&self, spread: u64, is_match: impl Fn(&V) -> bool) -> Option<u32> {
-        let is_match = |i| is_match(self.get(i));
-        match self.first_published_id {
-            u32::MAX => self.index.find_frozen(spread, is_match),
-            _ => self.index.find(spread, is_match),
-        }
+        self.index.find(spread, |i| is_match(self.get(i)))
     }
 
     /// After this call, tasks add records with `reserve` and `publish_record`, and nothing else may add to
@@ -2831,7 +2889,7 @@ impl<'s, V: Record> Interned<'s, V> {
     ///
     /// The index lookup and insert run under the shard's lock, so if two threads race on the same key, one adds its id
     /// and the other thread finds it. The losing thread's record stays in its slot, and nothing refers to it.
-    #[inline]
+    #[inline(always)]
     fn publish_record(&self, spread: u64, id: Placeholder<'s>, record: V) -> u32 {
         let (id, stored_record) = (id.index(), self.items.replace(id, record));
         (self.index).find_or_add(
@@ -3013,20 +3071,21 @@ impl<'s> PrivateBodies<'s> {
     }
 }
 
-struct IdSet {
-    words_of_runs: LocalVec<Cell<u32>>,
-    words: LocalVec<Cell<u64>>,
+struct IdSet(RefCell<RunsOfIds>);
+
+#[derive(Default)]
+struct RunsOfIds {
+    /// For each run of ids, one more than the index of its first word in `words`, or 0.
+    starts: Vec<u32>,
+    words: Vec<u64>,
 }
 
 impl IdSet {
     const IDS_PER_RUN: u32 = 1024;
-    const WORDS_PER_RUN: u32 = Self::IDS_PER_RUN / u64::BITS;
+    const WORDS_PER_RUN: usize = (Self::IDS_PER_RUN / u64::BITS) as usize;
 
     fn new() -> IdSet {
-        IdSet {
-            words_of_runs: LocalVec::new(),
-            words: LocalVec::new(),
-        }
+        IdSet(RefCell::default())
     }
 
     #[inline]
@@ -3036,43 +3095,36 @@ impl IdSet {
 
     #[inline]
     fn has(&self, id: u32) -> bool {
-        let run = id / Self::IDS_PER_RUN;
-        if run >= self.words_of_runs.len() {
-            return false;
-        }
-        match self.words_of_runs.get(run).get() {
-            0 => false,
-            after_first_word => {
-                let word = (self.words).get(after_first_word - 1 + Self::word_in_run(id));
-                word.get() >> (id % u64::BITS) & 1 != 0
-            }
+        let RunsOfIds { starts, words } = &*self.0.borrow();
+        match starts.get((id / Self::IDS_PER_RUN) as usize) {
+            None | Some(0) => false,
+            Some(start) => (words.get((start - 1 + Self::word_in_run(id)) as usize))
+                .is_some_and(|word| word >> (id % u64::BITS) & 1 != 0),
         }
     }
 
+    #[inline(never)]
     fn set(&self, id: u32) {
-        let run = id / Self::IDS_PER_RUN;
-        while self.words_of_runs.len() <= run {
-            self.words_of_runs.push(Cell::new(0));
+        let RunsOfIds { starts, words } = &mut *self.0.borrow_mut();
+        let start = crate::local::cell_mut(starts, id / Self::IDS_PER_RUN);
+        if *start == 0 {
+            cold_path();
+            *start = words.len() as u32 + 1;
+            words.resize(words.len() + Self::WORDS_PER_RUN, 0);
         }
-        let after_first_word = self.words_of_runs.get(run);
-        if after_first_word.get() == 0 {
-            after_first_word.set(self.words.len() + 1);
-            for _ in 0..Self::WORDS_PER_RUN {
-                self.words.push(Cell::new(0));
-            }
-        }
-        let word = (self.words).get(after_first_word.get() - 1 + Self::word_in_run(id));
-        word.set(word.get() | 1 << (id % u64::BITS));
+        words[(*start - 1 + Self::word_in_run(id)) as usize] |= 1 << (id % u64::BITS);
     }
 
     fn clear(&mut self) {
-        self.words_of_runs.clear();
-        self.words.clear();
+        let RunsOfIds { starts, words } = self.0.get_mut();
+        starts.clear();
+        words.clear();
     }
 
     #[cfg(test)]
     fn is_like_new(&self) -> bool {
-        self.words_of_runs.len() == 0 && self.words.len() == 0
+        let RunsOfIds { starts, words } = &*self.0.borrow();
+        starts.is_empty() && words.is_empty()
     }
 }
 
@@ -3115,7 +3167,8 @@ impl<'s, V> Own<'s, V> {
         }
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn is_bound(&self, index: u32) -> bool {
         self.bound.get(index / 64).get() >> (index % 64) & 1 != 0
     }
@@ -3149,6 +3202,16 @@ pub enum Sharing {
     Finds,
     /// The task publishes each record as it creates it, unless the record is bound.
     Publishes,
+}
+
+/// What a new record references.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Reach {
+    /// `Follow::is_bound`
+    Bound,
+    /// `Follow::is_of_visited_file`, in a task with `Sharing::Publishes`.
+    VisitedFile,
+    Other,
 }
 
 /// Where a new record goes.
@@ -3268,12 +3331,27 @@ impl<'s> OwnStore<'s> {
         self.sharing
     }
 
-    /// Returns `cell` of the record with the id `number`, published or not.
+    /// Returns `cell` of the record with the id `number`, published or not, or `None` if its variant has no such cell.
     #[inline(always)]
-    pub(crate) fn cell_in_record(&self, cell: CellInRecord, number: u32) -> &AtomicU32 {
+    pub(crate) fn cell_in_record(&self, cell: CellInRecord, number: u32) -> Option<&AtomicU32> {
+        let of_type = || self.types.records.get_layered(number);
         match cell {
-            CellInRecord::Params => &self.sigs.records.get_layered(number).params,
-            _ => &self.types.records.get_layered(number).cells[cell as usize],
+            CellInRecord::Params => Some(&self.sigs.records.get_layered(number).params),
+            CellInRecord::Members => Some(&of_type().cells[0]),
+            CellInRecord::Shape => Some(&of_type().cells[1]),
+            CellInRecord::CallSignatures
+            | CellInRecord::TypeParamConstraint
+            | CellInRecord::IsNeverIntersection => {
+                let record = of_type();
+                (CellInRecord::third_of(&record.created.0) == cell).then_some(&record.cells[2])
+            }
+            CellInRecord::EquivalentBaseType
+            | CellInRecord::MappedTarget
+            | CellInRecord::ConstructSignatures
+            | CellInRecord::BaseConstraint => {
+                let record = of_type();
+                (CellInRecord::fourth_of(&record.created.0) == cell).then_some(&record.cells[3])
+            }
         }
     }
 
@@ -3460,7 +3538,7 @@ type OwnAccessor<'s, V> = for<'a> fn(&'a OwnStore<'s>) -> &'a Own<'s, V>;
 /// record.
 /// - `is_match` returns true if a record matches `key`.
 /// - `make` builds the record for `key` and returns it with its destination (`Types::destination_of`). Its
-///   second argument is the id the record gets if it's task-local, its third what `is_bound` returned.
+///   second argument is what `is_bound` returned.
 /// - `is_bound` returns `Follow::is_bound` of the record for `key`.
 /// - `mentions_own` returns true if `key` is known to reference a task-local record. No published
 ///   record does.
@@ -3468,7 +3546,7 @@ type OwnAccessor<'s, V> = for<'a> fn(&'a OwnStore<'s>) -> &'a Own<'s, V>;
 /// A bound record is never published, and a task with `Sharing::Publishes` keeps only its bound
 /// records. So for that task the key determines which of the two indexes can contain the record,
 /// and only that index is searched.
-#[inline]
+#[inline(always)]
 fn intern_record<'s, V: Record, K>(
     (published, own): (&Interned<'s, V>, &OwnStore<'s>),
     records_of: OwnAccessor<'s, V>,
@@ -3476,43 +3554,74 @@ fn intern_record<'s, V: Record, K>(
     is_bound: impl FnOnce(&K) -> bool,
     mentions_own: impl FnOnce(&K) -> bool,
     is_match: impl Fn(&V, &K) -> bool,
-    make: impl FnOnce(K, u32, bool) -> (V, Destination<'s>),
+    make: impl FnOnce(K, bool) -> (V, Destination<'s>),
 ) -> u32 {
-    let mine = records_of(own);
-    let (key_is_bound, keeps_all) = (is_bound(&key), own.sharing != Sharing::Publishes);
-    let mut vacancy = None;
-    if key_is_bound || keeps_all {
-        let is_record = |id: u32| is_match(mine.records.get_layered(id), &key);
-        match mine.found.find_or_vacancy(spread, is_record) {
-            Ok(id) => return id,
-            Err(free) => vacancy = Some(free),
-        }
-    }
-    let find_published = || published.find(spread, |record| is_match(record, &key));
-    let known = if key_is_bound || keeps_all && mentions_own(&key) {
-        None
-    } else {
-        find_published()
-    };
-    if let Some(id) = known {
-        return id;
-    }
-    let index = mine.records.len();
-    match make(key, index | LOCAL, key_is_bound) {
-        (record, Destination::Own { is_bound }) => {
-            debug_assert_eq!(is_bound, key_is_bound);
-            mine.push(record, is_bound);
-            match vacancy {
-                Some(vacancy) => mine.found.fill(vacancy, spread, index | LOCAL),
-                None => mine.found.add(spread, index | LOCAL),
-            }
-            index | LOCAL
-        }
-        (record, Destination::Published(id)) => {
-            debug_assert!(!key_is_bound);
+    let (mine, is_bound) = (records_of(own), is_bound(&key));
+    let found = find_record(
+        (published, mine, own.sharing),
+        spread,
+        is_bound,
+        || mentions_own(&key),
+        |record| is_match(record, &key),
+    );
+    found.unwrap_or_else(|missing| add_record(published, mine, &missing, make(key, is_bound)))
+}
 
-            published.publish_record(spread, id, record)
+/// Where `find_record` ended without a record.
+struct Missing {
+    spread: u64,
+    /// In the index of the task-local records, if that was searched.
+    vacancy: Vacancy,
+}
+
+/// The first half of `intern_record`.
+#[inline(always)]
+fn find_record<'s, V: Record>(
+    (published, mine, sharing): (&Interned<'s, V>, &Own<'s, V>, Sharing),
+    spread: u64,
+    is_bound: bool,
+    mentions_own: impl FnOnce() -> bool,
+    is_match: impl Fn(&V) -> bool,
+) -> Result<u32, Missing> {
+    let mut vacancy = Vacancy::UNKNOWN;
+    if is_bound || sharing != Sharing::Publishes {
+        match mine.found.find_or_vacancy(
+            spread,
+            #[inline(always)]
+            |id| is_match(mine.records.get_layered(id)),
+        ) {
+            Ok(id) => return Ok(id),
+            Err(free) => vacancy = free,
         }
+        if is_bound || mentions_own() {
+            return Err(Missing { spread, vacancy });
+        }
+    }
+    (published.index)
+        .find(
+            spread,
+            #[inline(always)]
+            |id| is_match(mine.records.get_layered(id)),
+        )
+        .ok_or(Missing { spread, vacancy })
+}
+
+/// The second half of `intern_record`.
+#[inline(always)]
+fn add_record<'s, V: Record>(
+    published: &Interned<'s, V>,
+    mine: &Own<'s, V>,
+    &Missing { spread, vacancy }: &Missing,
+    new: (V, Destination<'s>),
+) -> u32 {
+    match new {
+        (record, Destination::Own { is_bound }) => {
+            let id = mine.records.len() | LOCAL;
+            mine.push(record, is_bound);
+            mine.found.fill(vacancy, spread, id);
+            id
+        }
+        (record, Destination::Published(id)) => published.publish_record(spread, id, record),
     }
 }
 
@@ -3536,19 +3645,18 @@ struct Survey {
 fn survey(pairs: &[(TypeId, TypeId)]) -> Survey {
     let mut hasher = FxHasher::default();
     hasher.write_usize(pairs.len());
-    let (mut youngest, mut all, mut is_in_order) = (0, 0, true);
+    let (mut youngest, mut is_in_order) = (0, true);
     let mut before = None;
     for pair in pairs {
-        hasher.write_u64(u64::from(pair.0.0) << 32 | u64::from(pair.1.0));
+        hasher.write_u64(u64::from(pair.1.0) << 32 | u64::from(pair.0.0));
         youngest = youngest.max(pair.0.0).max(pair.1.0);
-        all |= pair.0.0 | pair.1.0;
         is_in_order &= before.is_none_or(|before| before < pair.0.arrival_order());
         before = Some(pair.0.arrival_order());
     }
     Survey {
         spread: spread_of(Window::of_type(youngest), hasher.finish()),
         is_in_order,
-        mentions_own: all & LOCAL != 0,
+        mentions_own: youngest & LOCAL != 0,
     }
 }
 
@@ -3621,7 +3729,7 @@ impl Windowed for TypeData<'_> {
 
 impl TypeData<'_> {
     /// `hash` returns `fx_hash(self)`.
-    #[inline]
+    #[inline(always)]
     fn window_by(&self, hash: impl Fn() -> u64) -> Window {
         let list =
             |types: &[TypeId]| window_of_youngest(types).unwrap_or_else(|| Window::of_type(0));
@@ -3707,7 +3815,7 @@ fn spread_of_owned_key(created: &OwnedTypeKey) -> u64 {
 
 /// Returns the same window as the `OwnedTypeKey` with this key.
 impl Windowed for (TypeKey<'_>, Option<&ProvenanceKey<'_>>) {
-    #[inline]
+    #[inline(always)]
     fn window(&self) -> Window {
         let list =
             |types: &[TypeId]| window_of_youngest(types).unwrap_or_else(|| Window::of_type(0));
@@ -4096,13 +4204,11 @@ impl<'s> TypeStore<'s> {
             return TypeId(id);
         }
         let own = OwnStore::new_in(self.session.arena(), self);
-        let (record, object_flags) =
-            Types::new(self, &own).new_record(created, self.types.items.len());
-        let summary = record.summary(object_flags, |member| {
-            self.summaries.get(member.0).member_flags
-        });
+        let types = Types::new(self, &own);
+        let traits = types.traits_of(&created);
+        let record = types.new_record(created, self.types.items.len());
         let id = self.types.add(spread, record);
-        let place = self.summaries.push(Summary::new(summary));
+        let place = self.summaries.push(Summary::new(traits.summary));
         debug_assert_eq!(place, id, "each constant is summarized as it's published");
         TypeId(id)
     }
@@ -4141,7 +4247,7 @@ impl<'s> TypeStore<'s> {
 
     /// Returns the id for the next `kind` record that `own`'s task publishes. `class` is `class_of_type` for a type and
     /// 0 for any other kind.
-    #[inline]
+    #[inline(always)]
     fn next_id(&self, kind: Kind, class: usize, own: &OwnStore<'s>) -> Placeholder<'s> {
         let pool = kind as usize + class;
         let mut ids = own.ids[pool].borrow_mut();
@@ -4236,7 +4342,7 @@ const ID_POOLS: usize = KINDS.len() + 6;
 /// Returns the id pool class of a type. Most tables keyed by type only have entries for one sort of type: type
 /// parameters, unions, intersections or references. So each reserved id range only contains one sort of type, and a
 /// table only has cells for the sorts it stores.
-#[inline]
+#[inline(always)]
 fn class_of_type(data: &TypeData) -> usize {
     match data {
         TypeData::TypeParam(..) | TypeData::ThisParam(_) => 1,
@@ -4250,6 +4356,19 @@ fn class_of_type(data: &TypeData) -> usize {
         TypeData::Cond { .. } | TypeData::IndexedAccess { .. } | TypeData::Keyof(_) => 6,
         _ => 0,
     }
+}
+
+/// Defines `Types::intern` for one variant, which saves a dozen branches on it.
+macro_rules! intern_variant {
+    ($name:ident($($field:ident: $ty:ty),* $(,)?), $($data:tt)*) => {
+        #[inline(never)]
+        fn $name(self, $($field: $ty),*) -> TypeId {
+            self.intern_fields(#[inline(always)] || ManuallyDrop::new($($data)*), ($($field),*), |other| match *other {
+                $($data)* => Some(($($field),*)),
+                _ => None,
+            })
+        }
+    };
 }
 
 impl<'p, 's> Types<'p, 's> {
@@ -4453,48 +4572,54 @@ impl<'p, 's> Types<'p, 's> {
         self.add_facts(id, fact::HAS_GENERIC_ARGUMENTS_COMPUTED | value);
     }
 
-    /// Returns the destination of `record`, a `kind` record the task is about to create. `class` is the same as for
-    /// `TypeStore::next_id`. `is_bound` is `record.is_bound(self.own)`.
-    #[inline]
-    fn destination_of(
-        &self,
-        kind: Kind,
-        class: usize,
-        record: &impl Follow,
-        is_bound: bool,
-    ) -> Destination<'s> {
+    /// `is_bound` is `record.is_bound(self.own)`.
+    #[inline(always)]
+    fn reach_of(&self, record: &(impl Follow + ?Sized), is_bound: bool) -> Reach {
         debug_assert_eq!(is_bound, record.is_bound(self.own));
+        if is_bound {
+            Reach::Bound
+        } else if self.own.sharing == Sharing::Publishes && record.is_of_visited_file(self.own) {
+            Reach::VisitedFile
+        } else {
+            Reach::Other
+        }
+    }
+
+    /// Returns the destination of a `kind` record the task is about to create. `class` is the same as for
+    /// `TypeStore::next_id`.
+    #[inline(always)]
+    fn destination_of(&self, kind: Kind, class: usize, reach: Reach) -> Destination<'s> {
+        let is_bound = reach == Reach::Bound;
         if is_bound || self.own.sharing != Sharing::Publishes {
             return Destination::Own { is_bound };
         }
         let id = self.published.next_id(kind, class, self.own);
-        if record.is_of_visited_file(self.own) {
+        if reach == Reach::VisitedFile {
             self.own.of_visited_files[kind as usize].set(id.index());
         }
         Destination::Published(id)
     }
 
-    /// Calls `new_record` for a type that `intern_record` creates, and returns the record with its destination.
-    /// `own_id` is the type's id if it stays task-local. `is_bound` is the same as for `destination_of`. The summary is
-    /// stored here, before the record is published, because a task that finds the type may read its summary
-    /// immediately.
+    /// Returns the record of a new type with its destination. `own_id` is its id if it stays task-local.
+    /// Stores the summary first, because a task that finds the published type may read it immediately.
+    #[inline(always)]
     fn new_record_of_task(
         &self,
         created: OwnedTypeKey<'s>,
+        traits: &Traits,
         own_id: u32,
-        is_bound: bool,
+        reach: Reach,
     ) -> (TypeRecord<'s>, Destination<'s>) {
-        let class = class_of_type(&created.0);
-        let home = self.destination_of(Kind::Type, class, &created, is_bound);
-        let (record, object_flags) = self.new_record(created, home.id(own_id));
+        debug_assert!(reach == self.reach_of(&created, created.is_bound(self.own)));
+        let home = self.destination_of(Kind::Type, usize::from(traits.pool), reach);
+        let id = TypeId(home.id(own_id));
         #[cfg(feature = "baselines")]
         if let Some(order) = &self.own.creation_order {
             cold_path();
             let count = order.borrow().len();
-            order.borrow_mut().insert(record.id, count);
+            order.borrow_mut().insert(id, count);
         }
-        let summary = record.summary(object_flags, |member| self.member_flags_and_more(member));
-        let is_unresolved_name = matches!(record.created.0, TypeData::UnresolvedName { .. });
+        let (summary, is_unresolved_name) = (traits.summary, traits.is_unresolved_name);
         match &home {
             Destination::Own { .. } => {
                 let index = self.own.summaries.push(Summary::new(summary));
@@ -4506,7 +4631,7 @@ impl<'p, 's> Types<'p, 's> {
             Destination::Published(id) => {
                 // SAFETY: `reserve_ids` added the element with `id`, which only this task has. Nothing reads a type's
                 // summary before the type is published.
-                unsafe { (self.published.summaries).write(id.index(), Summary::new(summary)) };
+                unsafe { (self.published.summaries).overwrite(id.index(), Summary::new(summary)) };
                 if is_unresolved_name {
                     cold_path();
                     let has_unresolved_names = &self.published.has_unresolved_names;
@@ -4515,15 +4640,31 @@ impl<'p, 's> Types<'p, 's> {
             }
         }
         if let Some(serials) = self.published.serials {
-            self.assign_serial(serials, record.id, is_bound);
+            self.assign_serial(serials, id, reach == Reach::Bound);
         }
-        if object_flags.contains(ObjectFlags::HAS_FUNCTION_OR_LITERAL)
-            && record.created.0.is_reference_or_type_literal()
-            || self.own.notes_every_creation
-        {
-            self.note_creation(record.id);
+        if traits.has_creation || self.own.notes_every_creation {
+            self.note_creation(id);
         }
-        (record, home)
+        (self.new_record(created, id.0), home)
+    }
+
+    /// Creates the type that `find_record` didn't find. It doesn't look at the variant, so they all share it.
+    #[inline(never)]
+    fn add_type(
+        self,
+        missing: &Missing,
+        created: OwnedTypeKey<'s>,
+        traits: &Traits,
+        reach: Reach,
+    ) -> TypeId {
+        let own_id = self.own.types.records.len() | LOCAL;
+        let new = self.new_record_of_task(created, traits, own_id, reach);
+        TypeId(add_record(
+            &self.published.types,
+            &self.own.types,
+            missing,
+            new,
+        ))
     }
 
     #[inline(never)]
@@ -4597,8 +4738,9 @@ impl<'p, 's> Types<'p, 's> {
     }
 
     /// `Type.flags`
-    fn flags_of(created: &OwnedTypeKey) -> u32 {
-        match &created.0 {
+    #[inline(always)]
+    fn flags_of(data: &TypeData, provenance: Option<&Provenance>) -> u32 {
+        match data {
             TypeData::UnresolvedName { .. } => tf::ANY,
             TypeData::Intrinsic(intrinsic) => match intrinsic {
                 Intrinsic::Unresolved
@@ -4663,7 +4805,7 @@ impl<'p, 's> Types<'p, 's> {
             {
                 tf::UNION | tf::BOOLEAN
             }
-            TypeData::Union(_) if created.1.as_ref().is_some_and(|p| p.is_enum) => {
+            TypeData::Union(_) if provenance.is_some_and(|p| p.is_enum) => {
                 tf::UNION | tf::ENUM_LITERAL
             }
             TypeData::Union(_) => tf::UNION,
@@ -4672,6 +4814,12 @@ impl<'p, 's> Types<'p, 's> {
         }
     }
 
+    #[inline(never)]
+    fn object_flags_of_any(&self, data: &TypeData) -> ObjectFlags {
+        self.object_flags_of(data)
+    }
+
+    #[inline(always)]
     fn object_flags_of(&self, data: &TypeData) -> ObjectFlags {
         let all = |ids: &[TypeId]| {
             ids.iter()
@@ -4957,8 +5105,7 @@ impl<'p, 's> Types<'p, 's> {
     }
 
     #[inline(always)]
-    fn new_record(&self, created: OwnedTypeKey<'s>, id: u32) -> (TypeRecord<'s>, ObjectFlags) {
-        let data = &created.0;
+    fn traits_of_variant(&self, data: &TypeData, provenance: Option<&Provenance>) -> Traits {
         let may_be_reduced = match data {
             TypeData::Intersection(_) => true,
             TypeData::Union(members) => members
@@ -4992,7 +5139,7 @@ impl<'p, 's> Types<'p, 's> {
         ) {
             flags |= ObjectFlags::HAS_FUNCTION_OR_LITERAL;
         }
-        let has_type_variables_in_alias = (created.1.as_ref())
+        let has_type_variables_in_alias = provenance
             .and_then(|provenance| provenance.alias.as_ref())
             .is_some_and(|(_, type_arguments)| {
                 type_arguments.iter().any(|&t| {
@@ -5008,7 +5155,7 @@ impl<'p, 's> Types<'p, 's> {
             flags |= ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES;
         }
         let mut has_other_instantiation_in_alias = false;
-        if let Some(provenance) = created.1.as_deref() {
+        if let Some(provenance) = provenance {
             // `couldContainTypeVariables` holds for a type argument with the flag, as `instantiateTypeWithAlias` asks.
             if let Some((_, type_arguments)) = &provenance.alias {
                 has_other_instantiation_in_alias = type_arguments.iter().any(|&t| {
@@ -5064,6 +5211,36 @@ impl<'p, 's> Types<'p, 's> {
             ObjectFlags::HAS_ONLY_OWN_APPARENT_TYPES,
             has_only_own_apparent_types,
         );
+        // A union or an intersection without type variables whose alias type arguments could contain
+        // some, or have `ObjectFlags::HAS_OTHER_INSTANTIATION`: `type Brand<T> = number & {}`.
+        // `instantiateTypeWithAlias` instantiates it, and `couldContainTypeVariables` is false for it.
+        let has_type_variables_in_alias_only = (has_type_variables_in_alias
+            || has_other_instantiation_in_alias)
+            && is_union_or_intersection
+            && !flags.contains(ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES);
+        Traits {
+            summary: TypeSummary::new(
+                data,
+                Self::flags_of(data, provenance),
+                flags,
+                has_type_variables_in_alias_only,
+                |member| self.member_flags_and_more(member),
+            ),
+            pool: class_of_type(data) as u8,
+            is_unresolved_name: matches!(data, TypeData::UnresolvedName { .. }),
+            has_creation: flags.contains(ObjectFlags::HAS_FUNCTION_OR_LITERAL)
+                && data.is_reference_or_type_literal(),
+        }
+    }
+
+    /// `traits_of_variant` for a caller that doesn't know the variant.
+    #[inline(never)]
+    fn traits_of(&self, (data, provenance): &OwnedTypeKey) -> Traits {
+        self.traits_of_variant(data, provenance.as_deref())
+    }
+
+    #[inline(always)]
+    fn new_record(&self, created: OwnedTypeKey<'s>, id: u32) -> TypeRecord<'s> {
         let first_request = self.own.first_request.get();
         let constrained_type_variable =
             if first_request.has(FirstRequest::CONSTRAINED_TYPE_VARIABLE) {
@@ -5071,19 +5248,14 @@ impl<'p, 's> Types<'p, 's> {
             } else {
                 u8::from(first_request.has(FirstRequest::NO_CONSTRAINED_TYPE_VARIABLE))
             };
-        let record = TypeRecord {
-            has_type_variables_in_alias_only: (has_type_variables_in_alias
-                || has_other_instantiation_in_alias)
-                && is_union_or_intersection
-                && !flags.contains(ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES),
+        TypeRecord {
             is_from_type_node: AtomicBool::new(first_request.has(FirstRequest::FROM_TYPE_NODE)),
             constrained_type_variable: std::sync::atomic::AtomicU8::new(constrained_type_variable),
             is_without_primitive_union: first_request.has(FirstRequest::WITHOUT_PRIMITIVE_UNION),
             created,
             id: TypeId(id),
             cells: Default::default(),
-        };
-        (record, flags)
+        }
     }
 
     /// Runs `create` so that a type it creates has `flags` set from the start. `create` must request one type and
@@ -5305,7 +5477,7 @@ impl<'p, 's> Types<'p, 's> {
             return;
         }
         rest.has_no_instantiable_symbol = false;
-        let flags = self.object_flags_of(data);
+        let flags = self.object_flags_of_any(data);
         if let TypeData::Synth(shape) = data
             && let Some(rest) = &mut shape.rest
         {
@@ -5314,12 +5486,163 @@ impl<'p, 's> Types<'p, 's> {
         }
     }
 
-    pub fn intern(&self, mut data: TypeData<'s>) -> TypeId {
-        if let TypeData::StringLit { value, fresh } = data {
-            return self.string_literal(value, fresh);
+    /// Nearly every caller names the variant, so this becomes one call.
+    #[inline(always)]
+    pub fn intern(&self, data: TypeData<'s>) -> TypeId {
+        let data = ManuallyDrop::new(data);
+        match *data {
+            TypeData::StringLit { value, fresh } => self.string_literal(value, fresh),
+            TypeData::NumberLit { bits, fresh } => self.intern_number_literal(bits, fresh),
+            TypeData::TypeParam(file, param, mapper) => self.intern_type_param(file, param, mapper),
+            TypeData::Anon {
+                origin: Origin::TypeLiteral(file, node),
+                mapper,
+            } => self.intern_type_literal(file, node, mapper),
+            TypeData::Anon {
+                origin: Origin::Mapped(file, node),
+                mapper,
+            } => self.intern_mapped_type(file, node, mapper),
+            TypeData::IndexedAccess {
+                obj,
+                index,
+                undefined,
+            } => self.intern_indexed_access(obj, index, undefined),
+            TypeData::Cond {
+                file,
+                node,
+                mapper,
+                distributed_over,
+                for_constraint,
+                tail_of,
+            } => self.intern_conditional(
+                file,
+                node,
+                mapper,
+                distributed_over,
+                for_constraint,
+                tail_of,
+            ),
+            _ => self.intern_any(ManuallyDrop::into_inner(data)),
         }
+    }
+
+    #[inline(never)]
+    fn intern_any(self, mut data: TypeData<'s>) -> TypeId {
         self.drop_flag_without_effect(&mut data);
         self.intern_new((data, None))
+    }
+
+    intern_variant!(
+        intern_number_literal(bits: u64, fresh: bool),
+        TypeData::NumberLit { bits, fresh }
+    );
+    intern_variant!(
+        intern_type_param(file: FileId, param: TypeParamId, mapper: MapperId),
+        TypeData::TypeParam(file, param, mapper)
+    );
+    intern_variant!(
+        intern_type_literal(file: FileId, node: TypeNodeId, mapper: MapperId),
+        TypeData::Anon {
+            origin: Origin::TypeLiteral(file, node),
+            mapper
+        }
+    );
+    intern_variant!(
+        intern_mapped_type(file: FileId, node: TypeNodeId, mapper: MapperId),
+        TypeData::Anon {
+            origin: Origin::Mapped(file, node),
+            mapper
+        }
+    );
+    intern_variant!(
+        intern_indexed_access(obj: TypeId, index: TypeId, undefined: bool),
+        TypeData::IndexedAccess {
+            obj,
+            index,
+            undefined
+        }
+    );
+    intern_variant!(
+        intern_conditional(
+            file: FileId,
+            node: TypeNodeId,
+            mapper: MapperId,
+            distributed_over: MapperId,
+            for_constraint: MapperId,
+            tail_of: Option<TypeId>,
+        ),
+        TypeData::Cond {
+            file,
+            node,
+            mapper,
+            distributed_over,
+            for_constraint,
+            tail_of
+        }
+    );
+
+    /// `intern_new` for a variant that owns no memory. `fields` must be those of `data` in declaration order, to hash the same.
+    #[inline(always)]
+    fn intern_fields<F: Hash + Copy + Eq>(
+        &self,
+        data: impl Fn() -> ManuallyDrop<TypeData<'s>>,
+        fields: F,
+        fields_of: impl Fn(&TypeData) -> Option<F>,
+    ) -> TypeId {
+        let mut hasher = FxHasher::default();
+        std::mem::discriminant(&*data()).hash(&mut hasher);
+        if let TypeData::Anon { origin, .. } = &*data() {
+            std::mem::discriminant(origin).hash(&mut hasher);
+        }
+        fields.hash(&mut hasher);
+        let hash_of_data = hasher.finish();
+        None::<()>.hash(&mut hasher);
+        let spread = spread_of(data().window_by(|| hash_of_data), hasher.finish());
+        debug_assert_eq!(spread, spread_in_window(&(TypeKey::Data(&data()), None)));
+        let mut visitor = IsBound::new(self.own);
+        if self.own.may_bind {
+            data().visit(&mut visitor);
+        }
+        let found = self.find_type(
+            spread,
+            visitor.is_bound,
+            || data().mentions_own(),
+            #[inline(always)]
+            |record| fields_of(&record.created.0) == Some(fields) && record.created.1.is_none(),
+        );
+        match found {
+            Ok(id) => id,
+            Err(missing) => {
+                let traits = self.traits_of_variant(&data(), None);
+                let reach = self.reach_of(&*data(), visitor.is_bound);
+                self.add_type(
+                    &missing,
+                    (ManuallyDrop::into_inner(data()), None),
+                    &traits,
+                    reach,
+                )
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn find_type(
+        &self,
+        spread: u64,
+        is_bound: bool,
+        mentions_own: impl FnOnce() -> bool,
+        is_match: impl Fn(&TypeRecord<'s>) -> bool,
+    ) -> Result<TypeId, Missing> {
+        let records = (&self.published.types, &self.own.types, self.own.sharing);
+        find_record(records, spread, is_bound, mentions_own, is_match).map(TypeId)
+    }
+
+    /// `add_type` for a caller that doesn't know the variant.
+    #[inline(never)]
+    fn add_any_type(self, missing: &Missing, created: OwnedTypeKey<'s>, is_bound: bool) -> TypeId {
+        debug_assert_eq!(spread_in_window(&created), missing.spread);
+        let (traits, reach) = (self.traits_of(&created), self.reach_of(&created, is_bound));
+        self.add_type(missing, created, &traits, reach)
     }
 
     pub fn string_literal(&self, value: Atom, fresh: bool) -> TypeId {
@@ -5339,7 +5662,9 @@ impl<'p, 's> Types<'p, 's> {
         if value.0 >= LOCAL || self.own.sharing != Sharing::Publishes {
             return self.intern_new(created);
         }
-        let (record, Destination::Published(id)) = self.new_record_of_task(created, LOCAL, false)
+        let traits = self.traits_of(&created);
+        let (record, Destination::Published(id)) =
+            self.new_record_of_task(created, &traits, LOCAL, Reach::Other)
         else {
             unreachable!("a record that isn't bound is published");
         };
@@ -5361,14 +5686,82 @@ impl<'p, 's> Types<'p, 's> {
     }
 
     /// `intern` for a type with lists. Doesn't allocate if the type exists.
-    #[inline]
+    #[inline(always)]
     pub fn intern_key(&self, key: TypeKey<'_>) -> TypeId {
-        self.intern_borrowed(key, None)
+        match key {
+            TypeKey::Ref { target, args } => self.intern_reference(target, args),
+            TypeKey::Fns {
+                decls: &[only],
+                mapper,
+            } => self.intern_function(only, mapper),
+            TypeKey::Union(members) => self.intern_union(members),
+            TypeKey::Intersection(members) => self.intern_intersection(members),
+            _ => self.intern_borrowed(key, None),
+        }
+    }
+
+    #[inline(never)]
+    fn intern_reference(self, target: Sym, args: &[TypeId]) -> TypeId {
+        self.intern_lists(|| TypeKey::Ref { target, args })
+    }
+
+    #[inline(never)]
+    fn intern_function(self, declaration: (FileId, FnId), mapper: MapperId) -> TypeId {
+        let decls = [declaration];
+        self.intern_lists(|| TypeKey::Fns {
+            decls: &decls,
+            mapper,
+        })
+    }
+
+    #[inline(never)]
+    fn intern_union(self, members: &[TypeId]) -> TypeId {
+        self.intern_lists(|| TypeKey::Union(members))
+    }
+
+    #[inline(never)]
+    fn intern_intersection(self, members: &[TypeId]) -> TypeId {
+        self.intern_lists(|| TypeKey::Intersection(members))
+    }
+
+    /// `intern_borrowed` for the one variant that `key` returns. See `intern_variant!`.
+    #[inline(always)]
+    fn intern_lists<'k>(&self, key: impl Fn() -> TypeKey<'k>) -> TypeId {
+        let mut hasher = FxHasher::default();
+        key().hash(&mut hasher);
+        None::<()>.hash(&mut hasher);
+        let spread = spread_of((key(), None).window(), hasher.finish());
+        debug_assert_eq!(spread, spread_in_window(&(key(), None)));
+        let is_bound = self.own.may_bind && key().is_bound(self.own);
+        let found = self.find_type(
+            spread,
+            is_bound,
+            || key().mentions_own(),
+            #[inline(always)]
+            |record| key().is(&record.created.0) && record.created.1.is_none(),
+        );
+        match found {
+            Ok(id) => id,
+            Err(missing) => {
+                let created = (key().to_data(self.own.arena), None);
+                let traits = self.traits_of_variant(&created.0, None);
+                let reach = match is_bound {
+                    true => Reach::Bound,
+                    false if self.own.sharing != Sharing::Publishes => Reach::Other,
+                    false if key().is_of_visited_file(self.own) => Reach::VisitedFile,
+                    false => Reach::Other,
+                };
+                self.add_type(&missing, created, &traits, reach)
+            }
+        }
     }
 
     /// `intern_with` for a type with lists. Doesn't allocate if the type exists.
     pub fn intern_key_with(&self, key: TypeKey<'_>, provenance: &ProvenanceKey<'_>) -> TypeId {
-        self.intern_borrowed(key, (!provenance.is_default()).then_some(provenance))
+        match provenance.is_default() {
+            true => self.intern_key(key),
+            false => self.intern_borrowed(key, Some(provenance)),
+        }
     }
 
     fn intern_borrowed(&self, key: TypeKey<'_>, provenance: Option<&ProvenanceKey<'_>>) -> TypeId {
@@ -5384,19 +5777,14 @@ impl<'p, 's> Types<'p, 's> {
             return self.intern(data.clone_in(self.own.arena));
         }
         let spread = spread_in_window(&key);
-        TypeId(intern_record(
-            (&self.published.types, self.own),
-            |own| &own.types,
-            (spread, key),
-            |(data, provenance)| {
-                self.own.may_bind
-                    && (data.is_bound(self.own)
-                        || provenance.is_some_and(|it| it.is_bound(self.own)))
-            },
-            |(data, provenance)| {
-                data.mentions_own() || provenance.is_some_and(|it| it.mentions_own())
-            },
-            |record, (data, provenance)| {
+        let data = key.0;
+        let is_bound = self.own.may_bind
+            && (data.is_bound(self.own) || provenance.is_some_and(|it| it.is_bound(self.own)));
+        let found = self.find_type(
+            spread,
+            is_bound,
+            || data.mentions_own() || provenance.is_some_and(|it| it.mentions_own()),
+            |record| {
                 data.is(&record.created.0)
                     && match (provenance, &record.created.1) {
                         (None, None) => true,
@@ -5406,15 +5794,12 @@ impl<'p, 's> Types<'p, 's> {
                         _ => false,
                     }
             },
-            |(data, provenance), id, is_bound| {
-                let arena = self.own.arena;
-                let provenance =
-                    provenance.map(|it| ArenaBox::new_in(it.to_provenance(arena), arena));
-                let created: OwnedTypeKey<'s> = (data.to_data(arena), provenance);
-                debug_assert_eq!(spread_in_window(&created), spread);
-                self.new_record_of_task(created, id, is_bound)
-            },
-        ))
+        );
+        found.unwrap_or_else(|missing| {
+            let arena = self.own.arena;
+            let provenance = provenance.map(|it| ArenaBox::new_in(it.to_provenance(arena), arena));
+            self.add_any_type(&missing, (data.to_data(arena), provenance), is_bound)
+        })
     }
 
     #[inline]
@@ -5439,15 +5824,14 @@ impl<'p, 's> Types<'p, 's> {
     fn intern_new(&self, created: OwnedTypeKey<'s>) -> TypeId {
         let spread = spread_of_owned_key(&created);
         debug_assert_eq!(spread, spread_in_window(&created));
-        TypeId(intern_record(
-            (&self.published.types, self.own),
-            |own| &own.types,
-            (spread, created),
-            |created| created.is_bound(self.own),
-            |created| created.mentions_own(),
-            |record, created| record.created == *created,
-            |created, id, is_bound| self.new_record_of_task(created, id, is_bound),
-        ))
+        let is_bound = created.is_bound(self.own);
+        let found = self.find_type(
+            spread,
+            is_bound,
+            || created.mentions_own(),
+            |record| record.created == created,
+        );
+        found.unwrap_or_else(|missing| self.add_any_type(&missing, created, is_bound))
     }
 
     /// Returns a snapshot for `is_new_since`. Comparing two snapshots shows whether the task
@@ -5565,8 +5949,8 @@ impl<'p, 's> Types<'p, 's> {
             |data| data.is_bound(self.own),
             |data| data.mentions_own(),
             |record, data| record.data == *data,
-            |data, _, is_bound| {
-                let home = self.destination_of(Kind::Sig, 0, &data, is_bound);
+            |data, is_bound| {
+                let home = self.destination_of(Kind::Sig, 0, self.reach_of(&data, is_bound));
                 (SigRecord::new(data), home)
             },
         ))
@@ -5589,9 +5973,9 @@ impl<'p, 's> Types<'p, 's> {
             |list| list.is_bound(self.own),
             |_| false,
             |record, list| **record == **list,
-            |list, _, is_bound| {
+            |list, is_bound| {
                 let list = self.list(list);
-                let home = self.destination_of(Kind::Components, 0, &list, is_bound);
+                let home = self.destination_of(Kind::Components, 0, self.reach_of(&list, is_bound));
                 (list, home)
             },
         ))
@@ -5652,11 +6036,11 @@ impl<'p, 's> Types<'p, 's> {
             |pairs| found.mentions_own && pairs.is_bound(self.own),
             |_| found.mentions_own,
             |record, pairs| are_same_items(record.pairs(), pairs),
-            |pairs, _, is_bound| {
+            |pairs, is_bound| {
                 let flags =
                     (pairs.iter()).fold(ObjectFlags::empty(), |f, p| f | self.object_flags(p.1));
+                let home = self.destination_of(Kind::Mapper, 0, self.reach_of(pairs, is_bound));
                 let pairs = Mapping::copy_from_slice_in(pairs, self.own.arena);
-                let home = self.destination_of(Kind::Mapper, 0, &pairs, is_bound);
                 (MapperRecord::new(pairs, flags), home)
             },
         ))
@@ -5789,7 +6173,7 @@ pub trait Follow {
 
     /// True if it references a node or symbol of a file the task has visited, or a record published by this task that
     /// does.
-    #[inline]
+    #[inline(always)]
     fn is_of_visited_file(&self, own: &OwnStore) -> bool {
         let mut visitor = IsOfVisitedFile {
             own,
@@ -5806,19 +6190,15 @@ pub trait Follow {
         own.may_bind && self.finds_bound(own)
     }
 
+    #[inline]
     fn finds_bound(&self, own: &OwnStore) -> bool {
-        let mut visitor = IsBound {
-            own,
-            is_bound: false,
-            visited_file: None,
-            places_bind: true,
-        };
+        let mut visitor = IsBound::new(own);
         self.visit(&mut visitor);
         visitor.is_bound
     }
 
     /// True if it references a task-local record.
-    #[inline]
+    #[inline(always)]
     fn mentions_own(&self) -> bool {
         let mut visitor = MentionsOwn(false);
         self.visit(&mut visitor);
@@ -5854,8 +6234,9 @@ pub(crate) use follow_struct;
 /// `follow_enum!(Name { Name::A(x, y) => (x, y), Name::B { z } => (z), Name::C => () })`. List every variant, without
 /// `..`.
 macro_rules! follow_enum {
-    ($name:ident $(<$lifetime:lifetime>)? { $($pattern:pat => ($($field:ident),*)),* $(,)? }) => {
+    ($(#[$attribute:meta])? $name:ident $(<$lifetime:lifetime>)? { $($pattern:pat => ($($field:ident),*)),* $(,)? }) => {
         impl $crate::types::Follow for $name $(<$lifetime>)? {
+            $(#[$attribute])?
             fn visit<V: $crate::types::Visitor>(&self, visitor: &mut V) {
                 visitor.plain(&std::mem::discriminant(self));
                 match self {
@@ -5941,6 +6322,7 @@ impl<T: Follow> Follow for Box<T> {
 }
 
 impl<T: Follow> Follow for [T] {
+    #[inline]
     fn visit<V: Visitor>(&self, visitor: &mut V) {
         visitor.plain(&self.len());
         for it in self {
@@ -6100,7 +6482,7 @@ follow_enum!(UniqueSymbolDeclaration {
     UniqueSymbolDeclaration::Member(a, b) => (a, b),
     UniqueSymbolDeclaration::SymbolConstructor => (),
 });
-follow_enum!(TypeArguments<'_> {
+follow_enum!(#[inline(always)] TypeArguments<'_> {
     TypeArguments::Given(a) => (a),
     TypeArguments::Deferred(a) => (a),
 });
@@ -6116,7 +6498,7 @@ follow_enum!(Marker {
     Marker::TupleElement(a) => (a),
     Marker::TupleThis => (),
 });
-follow_enum!(TypeData<'_> {
+follow_enum!(#[inline(always)] TypeData<'_> {
     TypeData::Intrinsic(a) => (a),
     TypeData::UnresolvedName { name, args } => (name, args),
     TypeData::StringLit { value, fresh } => (value, fresh),
@@ -6655,25 +7037,45 @@ struct IsBound<'a, 's> {
     places_bind: bool,
 }
 
+impl<'a, 's> IsBound<'a, 's> {
+    #[inline]
+    fn new(own: &'a OwnStore<'s>) -> Self {
+        IsBound {
+            own,
+            is_bound: false,
+            visited_file: None,
+            places_bind: true,
+        }
+    }
+
+    /// A task with `Sharing::Publishes` keeps only its bound records.
+    #[inline(always)]
+    fn id<V>(&mut self, records: &Own<'s, V>, id: u32) {
+        let (is_local, publishes) = (id & LOCAL != 0, self.own.sharing == Sharing::Publishes);
+        debug_assert!(!(is_local && publishes) || records.is_bound(id & !LOCAL));
+        self.is_bound |= is_local && (publishes || records.is_bound(id & !LOCAL));
+    }
+}
+
 impl Visitor for IsBound<'_, '_> {
     /// An atom is only text, so it doesn't reference anything.
     #[inline]
     fn atom(&mut self, _: Atom) {}
     #[inline]
     fn components(&mut self, id: ComponentsId) {
-        self.is_bound |= id.is_local() && self.own.components.is_bound(id.0 & !LOCAL);
+        self.id(&self.own.components, id.0);
     }
     #[inline]
     fn mapper(&mut self, id: MapperId) {
-        self.is_bound |= id.is_local() && self.own.mappers.is_bound(id.0 & !LOCAL);
+        self.id(&self.own.mappers, id.0);
     }
     #[inline]
     fn sig(&mut self, id: SigId) {
-        self.is_bound |= id.is_local() && self.own.sigs.is_bound(id.0 & !LOCAL);
+        self.id(&self.own.sigs, id.0);
     }
     #[inline]
     fn ty(&mut self, id: TypeId) {
-        self.is_bound |= id.is_local() && self.own.types.is_bound(id.0 & !LOCAL);
+        self.id(&self.own.types, id.0);
     }
     #[inline]
     fn file(&mut self, file: FileId) {

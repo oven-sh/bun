@@ -581,20 +581,20 @@ fn threads_fill_and_read_a_windowed_map() {
                 let i = (i * 7 + thread as u32) % KEYS;
                 let key = key_of(i);
                 map.add_if_absent(spread_in_window(&key), &key, i);
-                assert_eq!(map.get_acquire(spread_in_window(&key), &key), Some(&i));
+                assert_eq!(map.get(spread_in_window(&key), &key), Some(i));
                 let other = key_of((i + 11) % KEYS);
-                if let Some(value) = map.get_acquire(spread_in_window(&other), &other) {
-                    assert_eq!(*value, (i + 11) % KEYS);
+                if let Some(value) = map.get(spread_in_window(&other), &other) {
+                    assert_eq!(value, (i + 11) % KEYS);
                 }
             }
         });
         assert_eq!(map.entries(), KEYS as usize);
         for i in 0..KEYS {
             let key = key_of(i);
-            assert_eq!(map.get_frozen(spread_in_window(&key), &key), Some(&i));
+            assert_eq!(map.get(spread_in_window(&key), &key), Some(i));
         }
         let absent = (TypeId(1), TypeId(1));
-        assert_eq!(map.get_frozen(spread_in_window(&absent), &absent), None);
+        assert_eq!(map.get(spread_in_window(&absent), &absent), None);
     }
 }
 

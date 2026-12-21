@@ -363,7 +363,7 @@ pub(crate) fn slot_value(spread: u64, index: u32) -> u64 {
 /// with the index of the entry that `is_match` accepts among those with hash `spread`. If there isn't
 /// one, returns `Err` with the free slot that ended the search, which is where that entry would be
 /// inserted.
-#[inline]
+#[inline(always)]
 pub(crate) fn search<P: Placement>(
     len: usize,
     spread: u64,
@@ -436,7 +436,7 @@ impl<P: Placement, A: Allocator + Clone, S: Series<AtomicU64, A>> Slots<P, A, S>
 
     /// Returns the index of the entry that `is_match` accepts among those in `shard` with hash `spread`. `order` must
     /// be `Acquire` if another thread may be inserting.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn find(
         &self,
         shard: usize,
@@ -573,7 +573,7 @@ pub struct Window(u32);
 type Windows<A> = Growing<AtomicU64, A>;
 
 impl Window {
-    const IDS: u32 = 6;
+    pub(crate) const IDS: u32 = 6;
     /// Number of windows that `of_hash` spreads keys over.
     const HASHED: u32 = 64;
 
@@ -622,13 +622,78 @@ impl Window {
 
 /// A key for a table backed by a `WindowedSlots`.
 pub trait Windowed: std::hash::Hash {
+    /// True if `in_slot` can return `Some`. The values of a `WindowedMap` with such keys must be `u8`.
+    const FITS_IN_SLOT: bool = false;
+
     fn window(&self) -> Window;
+
+    #[inline(always)]
+    fn in_slot(&self) -> Option<KeyInSlot> {
+        None
+    }
 }
+
+/// A key stored in the slot itself. It must be unique in its window, where either all keys have one or none has.
+#[derive(Copy, Clone)]
+pub struct KeyInSlot {
+    pub word: u32,
+    pub rest: u16,
+}
+
+impl KeyInSlot {
+    /// Every step can be undone, so in one window and with one `rest`, equal tags mean equal words.
+    #[inline]
+    fn spread(self, window: Window) -> u64 {
+        let salt =
+            (window.0 << 16 ^ window.0 >> 16 ^ u32::from(self.rest)).wrapping_mul(0x85EB_CA6B);
+        let mixed = (self.word ^ salt ^ salt >> 16).wrapping_mul(0x9E37_79B1);
+        u64::from(window.0) << 32 | u64::from(mixed ^ mixed >> 16)
+    }
+
+    /// What the slot has in place of an index.
+    #[inline]
+    fn with_value(self, value: u8) -> u32 {
+        u32::from(self.rest) << 8 | u32::from(value)
+    }
+
+    #[inline]
+    fn is_in(self, with_value: u32) -> bool {
+        with_value >> 8 == u32::from(self.rest)
+    }
+}
+
+/// Converts a `u8` that's only known as a `V`.
+pub struct Byte<V> {
+    of_value: fn(V) -> u8,
+    to_value: fn(u8) -> V,
+}
+
+/// A value of a `WindowedMap`.
+pub trait MapValue: Copy {
+    const BYTE: Option<Byte<Self>> = None;
+}
+
+impl MapValue for u8 {
+    const BYTE: Option<Byte<u8>> = Some(Byte {
+        of_value: std::convert::identity,
+        to_value: std::convert::identity,
+    });
+}
+
+impl MapValue for () {}
+impl MapValue for u32 {}
+impl MapValue for crate::types::TypeId {}
+impl MapValue for crate::types::MapperId {}
+impl<T: Copy> MapValue for Option<T> {}
+impl<T: Copy, U: Copy> MapValue for (T, U) {}
 
 /// Returns the hash that a `WindowedSlots` finds `value` by: the window in the upper half, the tag in the lower half.
 #[inline]
 pub(crate) fn spread_in_window<T: Windowed + ?Sized>(value: &T) -> u64 {
-    spread_of(value.window(), fx_hash(value))
+    match value.in_slot() {
+        Some(key) => key.spread(value.window()),
+        None => spread_of(value.window(), fx_hash(value)),
+    }
 }
 
 /// Returns `spread_in_window` for a key whose window is `window` and whose `fx_hash` is `hash`.
@@ -664,20 +729,9 @@ impl<A: Alloc> WindowedSlots<A> {
 }
 
 impl<A: Allocator + Clone> WindowedSlots<A> {
-    #[inline]
+    #[inline(always)]
     pub(crate) fn find(&self, spread: u64, is_match: impl FnMut(u32) -> bool) -> Option<u32> {
         (self.slot_table).find((spread >> 32) as usize, spread, Ordering::Acquire, is_match)
-    }
-
-    /// `find` for when no thread is inserting. It uses relaxed loads, so something must have ordered
-    /// the earlier inserts before this call.
-    #[inline]
-    pub(crate) fn find_frozen(
-        &self,
-        spread: u64,
-        is_match: impl FnMut(u32) -> bool,
-    ) -> Option<u32> {
-        (self.slot_table).find((spread >> 32) as usize, spread, Ordering::Relaxed, is_match)
     }
 
     /// Returns the entry that `is_match` accepts. If there isn't one, adds the entry that `make` creates and returns
@@ -822,28 +876,33 @@ impl<K, V, A: Alloc> WindowedMap<K, V, A> {
     }
 }
 
-impl<K: Eq, V, A: Allocator + Clone> WindowedMap<K, V, A> {
+impl<K: Windowed + Eq, V: MapValue, A: Allocator + Clone> WindowedMap<K, V, A> {
     #[cfg(test)]
     pub(crate) fn entries(&self) -> usize {
         self.entries.count()
     }
 
-    /// `get_acquire` for when no thread is inserting. See `WindowedSlots::find_frozen`.
-    #[inline]
-    pub(crate) fn get_frozen(&self, spread: u64, key: &K) -> Option<&V> {
-        let list = &*self.entries;
-        (self.slot_table)
-            .find_frozen(spread, |i| list.get(i).0 == *key)
-            .map(|i| &list.get(i).1)
+    #[inline(always)]
+    fn in_slot(key: &K) -> Option<(KeyInSlot, Byte<V>)> {
+        const {
+            assert!(
+                !K::FITS_IN_SLOT || V::BYTE.is_some(),
+                "a slot only has room for a `u8`"
+            )
+        };
+        key.in_slot().zip(V::BYTE)
     }
 
-    /// Returns the value of `key`. Stored values never move.
-    #[inline]
-    pub(crate) fn get_acquire(&self, spread: u64, key: &K) -> Option<&V> {
+    #[inline(always)]
+    pub(crate) fn get(&self, spread: u64, key: &K) -> Option<V> {
+        if let Some((key, byte)) = Self::in_slot(key) {
+            let found = self.slot_table.find(spread, |it| key.is_in(it))?;
+            return Some((byte.to_value)(found as u8));
+        }
         let list = &*self.entries;
         (self.slot_table)
             .find(spread, |i| list.get(i).0 == *key)
-            .map(|i| &list.get(i).1)
+            .map(|i| list.get(i).1)
     }
 
     /// Inserts `value` unless `key` already has a value. Returns true if `value` was inserted.
@@ -851,6 +910,9 @@ impl<K: Eq, V, A: Allocator + Clone> WindowedMap<K, V, A> {
     where
         K: Clone,
     {
+        if let Some((key, byte)) = Self::in_slot(key) {
+            return self.add_in_slot_if_absent(spread, key.with_value((byte.of_value)(value)));
+        }
         let list = &*self.entries;
         let mut is_added = false;
         self.slot_table.find_or_add(
@@ -864,18 +926,40 @@ impl<K: Eq, V, A: Allocator + Clone> WindowedMap<K, V, A> {
         is_added
     }
 
+    fn add_in_slot_if_absent(&self, spread: u64, with_value: u32) -> bool {
+        let mut is_added = false;
+        self.slot_table.find_or_add(
+            spread,
+            |other| other >> 8 == with_value >> 8,
+            || {
+                is_added = true;
+                with_value
+            },
+        );
+        is_added
+    }
+
+    /// Set in a result of `push` that isn't an index, but `KeyInSlot::with_value`.
+    const IN_SLOT: u32 = 1 << 31;
+
     /// The first half of `add_if_absent`, which takes no lock. Puts the pair where `add_pushed_if_absent` finds it, and
     /// returns its index. No lookup finds it yet. A pair that's never added stays allocated, and nothing refers to it.
     pub(crate) fn push(&self, key: &K, value: V) -> u32
     where
         K: Clone,
     {
-        self.entries.push((key.clone(), value))
+        match Self::in_slot(key) {
+            Some((key, byte)) => key.with_value((byte.of_value)(value)) | Self::IN_SLOT,
+            None => self.entries.push((key.clone(), value)),
+        }
     }
 
     /// Inserts the pair at `index`, which `push` returned, unless its key already has a value. Returns true
     /// if it was inserted.
     pub(crate) fn add_pushed_if_absent(&self, spread: u64, index: u32) -> bool {
+        if index & Self::IN_SLOT != 0 {
+            return self.add_in_slot_if_absent(spread, index & !Self::IN_SLOT);
+        }
         let list = &*self.entries;
         let key = &list.get(index).0;
         let mut is_added = false;

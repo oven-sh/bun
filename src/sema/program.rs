@@ -250,7 +250,8 @@ enum Exposure {
     Open,
     /// Only files that import this module can refer to its declarations. Neither the module nor any file whose
     /// declarations can refer to it, directly or through other files, is a script or declares a global, an ambient module, a
-    /// module augmentation or a UMD global. A file that only loads its code at run time does not count.
+    /// module augmentation or a UMD global, or is one of `Files::checked_to_resolve_exports`. A file that only loads its code at
+    /// run time does not count.
     Closed,
 }
 
@@ -789,6 +790,12 @@ impl Module<'_> {
     #[inline]
     pub(crate) fn is_closed(&self) -> bool {
         self.exposure == Exposure::Closed
+    }
+
+    /// True if `Checker::exporting_modules` resolves its exports.
+    pub(crate) fn is_searched_for_exports(&self) -> bool {
+        // A leaf file doesn't export aliases. The task that checks it frees its HIR (`Files::free_tree`).
+        !self.is_leaf() && self.facts.has_module_syntax
     }
 
     fn expose(&mut self) {
@@ -1440,6 +1447,12 @@ struct ModuleSummary<'s> {
     is_unread_unless_reached: bool,
     /// It declares globals or ambient modules, or augments them.
     declares_globals: bool,
+    /// It has an `export =`, or assigns to `exports`.
+    is_commonjs: bool,
+    /// It has an `export *`, or one of its exports is an alias.
+    exports_aliases: bool,
+    /// It has an `export default a.b` or an `export = a.b`.
+    exports_property: bool,
     /// How many of `targets` a declaration of it can refer to: all but the code that its import sites load. All of them in a
     /// file outside the types program, whose imports get their types from that code.
     targets_of_declarations: usize,
@@ -6948,7 +6961,7 @@ pub enum RootFileNames<'a> {
     Listed(&'a [Vec<u8>]),
     ListedAndFound(&'a [Vec<u8>], &'a dyn Fn() -> Option<Vec<Vec<u8>>>),
     /// Called once, beside the load of the code files of a compile build.
-    Unlisted(&'a dyn Fn(&mut dyn FnMut(&[u8])) -> Vec<Vec<u8>>),
+    Unlisted(&'a dyn Fn(&(dyn Fn(&[u8]) + Sync)) -> Vec<Vec<u8>>),
 }
 
 /// What an import of a module says of `canHaveSyntheticDefault`.
@@ -7099,12 +7112,12 @@ impl<'s> Files<'s> {
                 }
                 (None, RootFileNames::Unlisted(list)) => {
                     let prefetch = early_prefetch.get_or_init(Prefetch::expecting_seeds);
-                    let mut load_early = |path: &[u8]| {
+                    let load_early = |path: &[u8]| {
                         if !waits_for_its_name(path) {
                             prefetch.add_seed(resolver.keep(path), false);
                         }
                     };
-                    let roots: &'s [Vec<u8>] = session.keep(list(&mut load_early));
+                    let roots: &'s [Vec<u8>] = session.keep(list(&load_early));
                     (roots, Some(roots))
                 }
             };
@@ -8170,6 +8183,18 @@ impl<'s> Files<'s> {
                 && code_files.is_some()
                 && module.compiled.is_none()
                 && matches!(hir.kind, FileKind::Code(_));
+            let exports = match bound.file_symbol.idx() < bound.symbols.len() {
+                true => bound.table(bound.symbol(bound.file_symbol).exports),
+                false => &[],
+            };
+            let exported = exports.iter().map(|it| it.1);
+            let mut aliases = exported
+                .filter(|&it| bound.symbol_flags(it).contains(SymFlags::ALIAS))
+                .peekable();
+            let is_property = |&decl: &Decl| {
+                alias_like_expression(hir, decl)
+                    .is_some_and(|e| !matches!(hir[e].kind, ExprKind::Ident(_)))
+            };
             *summaries[at].lock() = Some(ModuleSummary {
                 file_name: module.file_name(),
                 package_json_directory: module.package_json_directory,
@@ -8197,6 +8222,10 @@ impl<'s> Files<'s> {
                     || !bound.umd_globals.is_empty()
                     || !bound.pattern_ambient_modules.is_empty()
                     || !bound.ambient_modules.is_empty(),
+                is_commonjs: module.facts.has_commonjs_indicator
+                    || exports.iter().any(|it| it.0 == known::export_equals),
+                exports_aliases: module.facts.has_export_stars || aliases.peek().is_some(),
+                exports_property: aliases.any(|it| bound.symbol(it).decls.iter().any(is_property)),
                 targets_of_declarations,
             });
             // `Files::settle_text`
@@ -8655,13 +8684,16 @@ impl<'s> Files<'s> {
         // A declaration that every file can see can refer to anything its file imports, so every file can reach those
         // files too.
         let (mut is_exposed, mut pending) = (vec![false; files.modules.len()], declaring.clone());
-        while let Some(file) = pending.pop() {
-            if !std::mem::replace(&mut is_exposed[file.idx()], true) {
-                files.modules[file.idx()].expose();
-                let summary = &summaries[file.idx()];
-                pending.extend(&summary.targets[..summary.targets_of_declarations]);
+        let mut expose = |files: &mut Files<'s>, pending: &mut Vec<FileId>| {
+            while let Some(file) = pending.pop() {
+                if !std::mem::replace(&mut is_exposed[file.idx()], true) {
+                    files.modules[file.idx()].expose();
+                    let summary = &summaries[file.idx()];
+                    pending.extend(&summary.targets[..summary.targets_of_declarations]);
+                }
             }
-        }
+        };
+        expose(&mut files, &mut pending);
         files.set_earlier_outputs_aside(host, &mut declaring);
         steps.end("errors of the program, order of declarations");
         host.parallel_while(side_jobs.len(), &|at| side_jobs[at](), &mut || {
@@ -8687,13 +8719,7 @@ impl<'s> Files<'s> {
                         && component_of(target) != component_of(file)
                 }));
             }
-            while let Some(file) = pending.pop() {
-                if !std::mem::replace(&mut is_exposed[file.idx()], true) {
-                    files.modules[file.idx()].expose();
-                    let summary = &summaries[file.idx()];
-                    pending.extend(&summary.targets[..summary.targets_of_declarations]);
-                }
-            }
+            expose(&mut files, &mut pending);
         }
         if let Some((package_jsons, linked_directories)) = package_tables.lock().take() {
             (files.package_jsons, files.linked_directories) = (package_jsons, linked_directories);
@@ -8733,6 +8759,11 @@ impl<'s> Files<'s> {
                 }
             }
         }
+        // Any file that prints a type can resolve the exports of every module (`Checker::exporting_modules`).
+        if !files.is_compile_build() {
+            pending = files.checked_to_resolve_exports(&summaries);
+            expose(&mut files, &mut pending);
+        }
         let known_names = (0..known::sym_iterator.0).map(Atom);
         files.global_types =
             arena.alloc_slice_fill_iter(known_names.map(|name| files.global_type(name)));
@@ -8747,6 +8778,67 @@ impl<'s> Files<'s> {
         #[cfg(feature = "baselines")]
         files.set_visit_order(arena);
         files
+    }
+
+    /// True if `value` is a function of a declaration file and nothing else. Looking up a property of its type evaluates nothing.
+    fn is_declared_function(&self, value: Sym) -> bool {
+        self.flags(value) == SymFlags::FUNCTION
+            && self.module(value.file).facts.kind == FileKind::Declaration
+    }
+
+    /// Returns the files of which `Checker::resolve_alias` may ask for a type when it resolves the exports of every module: those
+    /// with `export default a.b`, and those with an `export =` whose properties another module exports.
+    fn checked_to_resolve_exports(&self, summaries: &[ModuleSummary<'s>]) -> Vec<FileId> {
+        let mut found = Vec::new();
+        let mut follow = |exported: Sym| {
+            let mut next = Some(exported);
+            // Every alias in a cycle has a `circularity`, so the walk ends.
+            while let Some(alias) = next.filter(|&it| self.is_non_local_alias(it))
+                && let Some((file, decl)) = self.declaration_of_alias_symbol(alias)
+            {
+                let links = self.alias_links(alias);
+                next = links
+                    .immediate_target
+                    .filter(|&it| it != alias && links.circularity.is_none());
+                if next.is_none() && alias_like_expression(self.hir(file), decl).is_some() {
+                    found.push(file);
+                }
+                let Some(module) = self.module_of_alias_declaration(file, decl) else {
+                    continue;
+                };
+                if let Some(value) = self.export(module, known::export_equals)
+                    && (next.is_none()
+                        || self.combined_symbol(alias).is_some()
+                        || matches!(decl, Decl::ImportNamespace(_) | Decl::ExportStarAs(_))
+                        || !self.is_declared_function(self.module_value(module))
+                        || self.module_links(module).asks_for_types)
+                {
+                    found.push(value.file);
+                }
+            }
+        };
+        let is_commonjs = |(summary, module): (&ModuleSummary<'s>, &ModuleCell<'s>)| {
+            summary.is_commonjs && module.is_closed()
+        };
+        let is_commonjs: Vec<bool> = summaries
+            .iter()
+            .zip(self.modules.iter())
+            .map(is_commonjs)
+            .collect();
+        for &file in self.order {
+            let summary = &summaries[file.idx()];
+            let imports_commonjs = || summary.targets.iter().any(|it| is_commonjs[it.idx()]);
+            if (summary.exports_property || summary.exports_aliases && imports_commonjs())
+                && self.module(file).is_searched_for_exports()
+            {
+                let module = self.file_symbol(file);
+                let exports = self.exports_of_module(module).iter().map(|it| it.1);
+                exports
+                    .chain(self.export(module, known::export_equals))
+                    .for_each(&mut follow);
+            }
+        }
+        found
     }
 
     /// Applies `Options::visits`: `reverse` and `isolated` of TypeScript's tests check the files in another order than

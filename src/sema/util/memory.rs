@@ -198,6 +198,16 @@ impl<E, const FIRST: u32, A: Allocator + Clone, const BIASED: bool> Drop
     }
 }
 
+/// Fetches where the list that ends at `last` grows next. A store that misses the cache holds up the next atomic operation.
+#[inline(always)]
+pub(crate) fn prefetch_after<T>(last: *const T) {
+    let next = last.wrapping_add(1).wrapping_byte_add(63);
+    std::hint::prefetch_read(next.cast::<u8>(), std::hint::Locality::L1);
+    if size_of::<T>() > 64 {
+        std::hint::prefetch_read(next.cast::<u8>().wrapping_add(64), std::hint::Locality::L1);
+    }
+}
+
 // ───────────────────────────── counts ─────────────────────────────
 
 /// A number below `u32::MAX` that is its own lock. For a few instructions' work that two threads rarely do at once.
@@ -454,6 +464,7 @@ impl<T, L: Length, A: Allocator + Clone, const FIRST: u32, const BIASED: bool>
     pub fn push(&self, value: T) -> u32 {
         let index = self.len.add(1);
         let slot = (self.chunks).slot_or_install(index, Box::new_uninit_slice_in);
+        prefetch_after(slot.cast_const());
         // SAFETY: the slot is inside its chunk. `add` returns each index to only one call, and this
         // call hasn't returned it yet, so nothing else accesses the slot.
         unsafe { slot.write(MaybeUninit::new(value)) };
@@ -752,6 +763,7 @@ impl<T, L: Length, A: Allocator + Clone> Segmented<'_, T, L, A> {
         // SAFETY: `add` returns each index to only one call, and this call hasn't returned it yet,
         // so nothing else accesses the element.
         unsafe { self.write(index, value) };
+        prefetch_after(self.slot(index));
         if L::IS_CHECKED {
             self.limits[1].add(1);
         }
@@ -761,7 +773,7 @@ impl<T, L: Length, A: Allocator + Clone> Segmented<'_, T, L, A> {
     /// # Safety
     /// Nothing else accesses element `index` during the call, and no reference to it is live.
     #[inline]
-    pub(crate) unsafe fn write(&self, index: u32, value: T) {
+    unsafe fn write(&self, index: u32, value: T) {
         let segment = self.segment((index >> SEGMENT_BITS) as usize);
         if segment.is_none_or(|segment| segment.load(Ordering::Acquire).is_null()) {
             self.install(index);
@@ -771,8 +783,8 @@ impl<T, L: Length, A: Allocator + Clone> Segmented<'_, T, L, A> {
         unsafe { self.slot(index).write(MaybeUninit::new(value)) };
     }
 
-    /// Returns element `index`, which must have been returned by `push` or passed to `write`. A
-    /// shared vector checks that only in debug builds, like an `AppendVec`.
+    /// Returns element `index`, which must have been returned by `push` or passed to `write` or `overwrite`.
+    /// A shared vector checks that only in debug builds, like an `AppendVec`.
     #[inline]
     pub(crate) fn get(&self, index: u32) -> &T {
         if L::IS_CHECKED {
@@ -784,7 +796,7 @@ impl<T, L: Length, A: Allocator + Clone> Segmented<'_, T, L, A> {
         }
         // SAFETY: the element was initialized before its index reached this thread, so its segment
         // is allocated. Nothing writes to the element again without `&mut self`, except `replace`
-        // (see `Placeholder::index`) and `write` to a reserved index that no other thread has yet.
+        // (see `Placeholder::index`) and `overwrite` of a reserved index that no other thread has yet.
         unsafe { (*self.slot(index)).assume_init_ref() }
     }
 
@@ -939,7 +951,7 @@ impl<T, A: Allocator + Clone> Segmented<'_, T, AtomicU32, A> {
 
     /// Overwrites a placeholder with `value`, without dropping the placeholder element. Any thread
     /// may call this.
-    #[inline]
+    #[inline(always)]
     #[expect(
         clippy::needless_pass_by_value,
         reason = "consuming the placeholder rules out a second write to its element"
@@ -950,8 +962,19 @@ impl<T, A: Allocator + Clone> Segmented<'_, T, AtomicU32, A> {
         assert!(placeholder.owner_addr == std::ptr::from_ref(self).addr());
         // SAFETY: each index has exactly one `Placeholder`, and this call consumes it, so nothing
         // else writes to the element. Nothing reads the element yet (see `Placeholder::index`).
-        unsafe { self.write(placeholder.index, value) };
-        self.get(placeholder.index)
+        unsafe { self.overwrite(placeholder.index, value) }
+    }
+
+    /// `write` for an index that `add_placeholders` has reserved.
+    ///
+    /// # Safety
+    /// That call has returned. Nothing else accesses the element during this one, and no reference to it is live.
+    #[inline(always)]
+    pub(crate) unsafe fn overwrite(&self, index: u32, value: T) -> &T {
+        let slot = self.slot(index);
+        prefetch_after(slot);
+        // SAFETY: `add_placeholders` allocated the segment.
+        unsafe { (*slot).write(value) }
     }
 
     pub(crate) fn elements(&self) -> Elements<'_, T> {
@@ -1118,6 +1141,7 @@ impl<C: Zeroed, A: Allocator + Clone> Granules<C, A> {
         // A cell is read before it's written. See `touch_pages`.
         self.cell(number, 0).touch();
         self.cell(number, GRANULE_MASK).touch();
+        prefetch_after(std::ptr::from_ref(self.cell(number, 0)).cast::<[C; 1 << GRANULE_BITS]>());
         match entry.compare_exchange(0, number, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => number,
             Err(named) => named,

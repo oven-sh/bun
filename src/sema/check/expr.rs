@@ -5548,6 +5548,7 @@ impl<'p, 's> Checker<'p, 's> {
         if is_check_final && !is_interrupted {
             (self.p.context_checked).insert(&self.task, (file, func), assigned, Stored::new());
             self.context_checked_here.insert((file, func));
+            self.note_function_checked(file, func);
             if let Some(this) = assigned_this {
                 let name = (file, self.hir(file)[f.this_param].pat);
                 (self.p.pat_types).insert(&self.task, name, (this, false), Stored::new());
@@ -5635,6 +5636,13 @@ impl<'p, 's> Checker<'p, 's> {
                     || !self
                         .get_inference_context(file, e)
                         .is_some_and(|level| self.inference_contexts[level].context.is_some()))
+    }
+
+    /// True if the first check of `func` hasn't begun, as far as the task sees.
+    pub(super) fn lacks_context_check(&mut self, file: FileId, func: FnId) -> bool {
+        !self.context_checking.contains(file, func)
+            && (self.p.context_checked.get(&self.task, &(file, func))).is_none()
+            && self.context_checked_under_taint(file, func).is_none()
     }
 
     /// `links.resolvedType == nil` for parameter `index` of the context-sensitive function `func`,
@@ -6658,6 +6666,7 @@ impl<'p, 's> Checker<'p, 's> {
                     cold_path();
                     return ty;
                 }
+                self.note_member_checked(file, p);
                 (self.p.literal_prop_types).rewrite(&self.task, (file, p), ty, stored)
             }
             Err(_)

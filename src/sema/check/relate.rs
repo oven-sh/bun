@@ -138,11 +138,11 @@ const CONSTRUCT_SIGNATURE: u8 = 32;
 /// `getRelationKey`: the source, the target, and flags. The low four bits of the flags are the
 /// relation, and the bits above are the intersection state.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
-pub(super) struct Key(TypeId, TypeId, u8);
+pub(super) struct Key(TypeId, TypeId, u32);
 
 /// Flag of a `Key` for two generic type references. The two ids of such a key are the halves of a
 /// hash. `LOCAL` in the first half means the hash includes a task-local id.
-const GENERIC_KEY: u8 = 0x80;
+const GENERIC_KEY: u32 = 0x80;
 /// In place of the relation in a `Key`: the entry is the answer to a question of `aot::Queries` whether the first type is assignable to the second.
 const QUESTION_KEY: u8 = 3;
 
@@ -162,12 +162,29 @@ impl Key {
 }
 
 impl Windowed for Key {
+    const FITS_IN_SLOT: bool = true;
+
     #[inline]
     fn window(&self) -> Window {
         match self.2 & GENERIC_KEY {
             0 => Window::of_type(self.0.0.max(self.1.0)),
             _ => Window::of_hash(self),
         }
+    }
+
+    /// The window has the other bits of the higher id.
+    #[inline(always)]
+    fn in_slot(&self) -> Option<crate::util::KeyInSlot> {
+        const { assert!(Window::IDS <= 8) };
+        let Key(TypeId(source), TypeId(target), flags) = *self;
+        if flags & GENERIC_KEY != 0 {
+            cold_path();
+            return None;
+        }
+        Some(crate::util::KeyInSlot {
+            word: source.min(target),
+            rest: (source.max(target) << 8 | u32::from(source > target) << 7 | flags) as u16,
+        })
     }
 }
 
@@ -1588,7 +1605,7 @@ impl<'p, 's> Checker<'p, 's> {
         entries_for_query: Option<i32>,
         state: u8,
     ) -> bool {
-        let question = || Key(source, target, QUESTION_KEY | state << 4);
+        let question = || Key(source, target, u32::from(QUESTION_KEY | state << 4));
         if entries_for_query.is_some()
             && let Some(entry) = self.p.relations.get(&self.task, &question())
         {
@@ -5155,7 +5172,7 @@ impl<'p, 's> Checker<'p, 's> {
         state: u8,
         ignore_constraints: bool,
     ) -> (Key, bool) {
-        let flags = relation as u8 | state << 4;
+        let flags = u32::from(relation as u8 | state << 4);
         // tsgo orders the pair by id. The order decides how `generic_relation_key` numbers the type parameters.
         let is_swapped =
             relation == Relation::Identity && self.content_order(source, target).is_gt();
@@ -5164,9 +5181,7 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             (source, target)
         };
-        if !self.is_type_reference_with_generic_arguments(source)
-            || !self.is_type_reference_with_generic_arguments(target)
-        {
+        if !self.both_have_generic_arguments(source, target) {
             return (Key(source, target, flags), false);
         }
         self.generic_relation_key(source, target, flags, ignore_constraints)
@@ -5186,26 +5201,25 @@ impl<'p, 's> Checker<'p, 's> {
         // Nothing else has type arguments.
         let is_reference =
             |data: &TypeData| matches!(data, TypeData::Ref { .. } | TypeData::Tuple { .. });
-        if is_reference(sd) && is_reference(td) {
-            return self.relation_key_of_references(source, target, relation, state);
-        }
-        let flags = relation as u8 | state << 4;
-        if relation == Relation::Identity && self.content_order(source, target).is_gt() {
-            (Key(target, source, flags), false)
+        let flags = u32::from(relation as u8 | state << 4);
+        let is_swapped =
+            relation == Relation::Identity && self.content_order(source, target).is_gt();
+        let (source, target) = if is_swapped {
+            (target, source)
         } else {
-            (Key(source, target, flags), false)
+            (source, target)
+        };
+        if is_reference(sd) && is_reference(td) && self.both_have_generic_arguments(source, target)
+        {
+            return self.generic_relation_key(source, target, flags, false);
         }
+        (Key(source, target, flags), false)
     }
 
     #[inline(never)]
-    fn relation_key_of_references(
-        &mut self,
-        source: TypeId,
-        target: TypeId,
-        relation: Relation,
-        state: u8,
-    ) -> (Key, bool) {
-        self.relation_key(source, target, relation, state, false)
+    fn both_have_generic_arguments(&mut self, source: TypeId, target: TypeId) -> bool {
+        self.is_type_reference_with_generic_arguments(source)
+            && self.is_type_reference_with_generic_arguments(target)
     }
 
     /// `writeGenericTypeReferences`. `flags` are the key's flags.
@@ -5213,7 +5227,7 @@ impl<'p, 's> Checker<'p, 's> {
         &mut self,
         source: TypeId,
         target: TypeId,
-        flags: u8,
+        flags: u32,
         ignore_constraints: bool,
     ) -> (Key, bool) {
         let cycles_before = self.cycles;
@@ -5663,7 +5677,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `relation.set(key, entry)` for a key that has no entry.
     fn insert_relation(&mut self, key: Key, entry: u8, stored: Stored) {
-        self.relation_sizes[usize::from(key.2 & 0xf)] += 1;
+        self.relation_sizes[(key.2 & 0xf) as usize] += 1;
         if self.stores_relations_per_task {
             cold_path();
             self.insert_relation_of_this_task(key, entry);
@@ -10879,5 +10893,55 @@ fn is_valid_bigint_string(s: &[u8]) -> bool {
             !digits.is_empty() && digits.iter().all(|&b| char::from(b).is_digit(radix))
         }
         digits => digits.iter().all(u8::is_ascii_digit),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GENERIC_KEY, Key, TypeId};
+    use crate::util::{WindowedMap, spread_in_window};
+
+    #[test]
+    fn keys_that_differ_in_one_bit_have_their_own_entries() {
+        let bits = |count: u32| std::iter::once(0).chain((0..count).map(|bit| 1 << bit));
+        let ids = || bits(if cfg!(miri) { 2 } else { 20 }).map(|bit| TypeId(0x2_5A5A ^ bit));
+        let map = WindowedMap::<Key, u8>::new_in(std::alloc::Global);
+        let mut added = Vec::new();
+        for (source, target) in ids().flat_map(|a| ids().map(move |b| (a, b))) {
+            for flags in bits(GENERIC_KEY.ilog2() + 1) {
+                let (key, value) = (Key(source, target, flags), added.len() as u8);
+                let spread = spread_in_window(&key);
+                assert_eq!(map.get(spread, &key), None);
+                assert!(match value % 2 {
+                    0 => map.add_if_absent(spread, &key, value),
+                    _ => map.add_pushed_if_absent(spread, map.push(&key, value)),
+                });
+                assert!(!map.add_if_absent(spread, &key, !value));
+                added.push((key, value));
+            }
+        }
+        for (key, value) in added {
+            assert_eq!(map.get(spread_in_window(&key), &key), Some(value));
+        }
+    }
+
+    #[test]
+    fn keys_with_the_same_window_and_tag_have_their_own_entries() {
+        let (low, high, next) = (TypeId(7), TypeId(0x1000), TypeId(0x1001));
+        let keys = [
+            Key(low, high, 0),
+            Key(low, high, 1),
+            Key(high, low, 0),
+            Key(low, next, 0),
+        ];
+        let colliding = spread_in_window(&keys[0]);
+        let map = WindowedMap::<Key, u8>::new_in(std::alloc::Global);
+        for (value, key) in (0..).zip(&keys) {
+            assert_eq!(map.get(colliding, key), None);
+            assert!(map.add_if_absent(colliding, key, value));
+        }
+        for (value, key) in (0..).zip(&keys) {
+            assert_eq!(map.get(colliding, key), Some(value));
+        }
     }
 }

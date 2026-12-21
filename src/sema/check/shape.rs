@@ -324,6 +324,17 @@ pub(super) enum UseByBaseTypes {
     MembersRequested,
 }
 
+/// Set in a cell of `Program::members` if the mapper is `mapper_of_type`. No shape's index gets this high.
+const WITH_MAPPER_OF_TYPE: u32 = 1 << 29;
+
+#[inline]
+fn mapper_of_type(data: &TypeData) -> MapperId {
+    match *data {
+        TypeData::Anon { mapper, .. } | TypeData::Fns { mapper, .. } => mapper,
+        _ => MapperId::IDENTITY,
+    }
+}
+
 pub(super) const RECENT_MEMBERS: usize = 512;
 
 /// A type, and its entry in `Program::members`.
@@ -853,12 +864,16 @@ impl<'s> Builder<'s> {
         }
     }
     /// Adds a property whose name isn't present yet.
+    #[inline]
     fn add_new(&mut self, prop: Prop<'s>) {
         self.shape.props.push(prop);
-        let count = self.shape.props.len();
-        if count <= FEW {
-            return;
+        if self.shape.props.len() > FEW {
+            self.add_last_name();
         }
+    }
+    #[inline(never)]
+    fn add_last_name(&mut self) {
+        let count = self.shape.props.len();
         if count * 2 > self.names.slots.len() {
             cold_path();
             self.reserve_names(count * 2);
@@ -1694,8 +1709,11 @@ impl<'p, 's> Checker<'p, 's> {
     fn cached_members(&self, ty: TypeId) -> Option<CachedMembers> {
         Some(match self.p.members.entry(&self.task, &ty)? {
             Entry::InCell(shape) => CachedMembers {
-                shape: Handle(shape),
-                mapper: MapperId::IDENTITY,
+                shape: Handle(shape & !WITH_MAPPER_OF_TYPE),
+                mapper: match shape & WITH_MAPPER_OF_TYPE {
+                    0 => MapperId::IDENTITY,
+                    _ => mapper_of_type(self.data(ty)),
+                },
             },
             Entry::OutOfLine(&members) => members,
         })
@@ -1840,6 +1858,9 @@ impl<'p, 's> Checker<'p, 's> {
             && self.cached_members(ty).is_none()
         {
             if mapper == MapperId::IDENTITY {
+                (self.p.members).insert_in_cell(&self.task, ty, shape, stored);
+            } else if mapper == mapper_of_type(self.data(ty)) {
+                let shape = Handle(shape.0 | WITH_MAPPER_OF_TYPE);
                 (self.p.members).insert_in_cell(&self.task, ty, shape, stored);
             } else {
                 let entry = CachedMembers { shape, mapper };
@@ -3033,7 +3054,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getTypeOfSymbol(e.Symbol())` for a component of an index signature.
     pub(super) fn type_of_index_component(&mut self, component: IndexComponent) -> TypeId {
         match component {
-            IndexComponent::Property(file, p) => self.type_of_literal_prop(file, p),
+            IndexComponent::Property(file, p) => self.type_of_checked_literal_prop(file, p),
             IndexComponent::Member(file, m) => {
                 let ty = self.type_of_member_declaration(file, m);
                 // An optional member may be undefined.
@@ -5069,7 +5090,7 @@ impl<'p, 's> Checker<'p, 's> {
                         self.resolve_member_of_literal(file, p, transform);
                         continue;
                     }
-                    let member = self.type_of_literal_prop(file, p);
+                    let member = self.type_of_checked_literal_prop(file, p);
                     if !self.contains_object_or_array_literal(member) {
                         continue;
                     }
@@ -5157,7 +5178,7 @@ impl<'p, 's> Checker<'p, 's> {
         let prop = &hir[p];
         match prop.kind {
             PropKind::Init | PropKind::Shorthand if !self.has_invalid_name(file, p) => {
-                let member = self.type_of_literal_prop(file, p);
+                let member = self.type_of_checked_literal_prop(file, p);
                 self.resolve_spread_symbols_in(member, transform);
             }
             // `getTypeOfAccessors`, where the getter comes first.
@@ -5174,7 +5195,7 @@ impl<'p, 's> Checker<'p, 's> {
                 };
                 match getter {
                     Some((of, getter)) => self.return_type_of_fn(of, getter),
-                    None => self.type_of_literal_prop(file, p),
+                    None => self.type_of_checked_literal_prop(file, p),
                 };
             }
             _ => {}
@@ -7107,7 +7128,7 @@ impl<'p, 's> Checker<'p, 's> {
                     false => ty,
                 }
             }
-            PropSource::Literal(file, p) => self.type_of_literal_prop(*file, *p),
+            PropSource::Literal(file, p) => self.type_of_checked_literal_prop(*file, *p),
             PropSource::Symbol(sym) => {
                 let optionality = PropFlags::OPTIONAL | PropFlags::WITHOUT_OPTIONALITY;
                 adds_undefined = prop.flags & optionality == PropFlags::OPTIONAL;

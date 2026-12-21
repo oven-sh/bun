@@ -82,6 +82,7 @@ describe.concurrent.each([
     /-n "__fish_seen_subcommand_from test" (?:-s "(\w)" )?-l "([\w-]+)"/g,
     ["--watch", "--update-snapshots", "-u"],
   ],
+  ["bun.zsh", [], /_arguments -s \\\r?\n +'(--[\w-]+)\[.*\r?\n +'1: :->cmd'/g, ["--watch"]],
   [
     "bun.zsh",
     ["test"],

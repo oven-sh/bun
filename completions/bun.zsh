@@ -1165,6 +1165,7 @@ _bun() {
 
     # ---- Command:
     _arguments -s \
+        '--watch[Automatically restart bun'"'"'s JavaScript runtime on file change]' \
         '1: :->cmd' \
         '*: :->args' &&
         ret=0

@@ -25,12 +25,18 @@ WebKit without `BUN_ICU_ROOT`.
 
 A `static_assert` in `bun_icu_decompress.cpp` fails.
 
-1. Record `test/js/web/intl/intl-golden` with the new ICU4C, and set `version` in its `observe.ts`. To get such a Bun, link
+1. If the new ICU has a later version of Unicode, first update `Source/JavaScriptCore/ucd` in oven-sh/WebKit to that version
+   (`Tools/Scripts/update-ucd`, then `Tools/Scripts/check-yarr-canonicalize-ucs2.ts --write`). A regular expression takes its
+   properties and its case folding from tables made of those files, not from ICU. WebKit's lanes and a second `static_assert`
+   here fail while ICU is ahead of them. The tables may be ahead of ICU. On macOS and with `bun_system_icu` ICU is the system's
+   and nothing is checked. Two tables of Bun have their own version of Unicode, and nothing ties them to ICU:
+   `scripts/generate-stringwidth-tables.mjs` (`Bun.stringWidth`) and `RECENT_ID_START` in `src/bun_core/string/mod.rs`.
+2. Record `test/js/web/intl/intl-golden` with the new ICU4C, and set `version` in its `observe.ts`. To get such a Bun, link
    ICU's `code` libraries (`scripts/build/deps/webkit.ts`) and set `--cfg=bun_system_icu` (`scripts/build/rust.ts`).
-2. Port the changes of the files named in the `ICU4C:` comments, tables included, and copy `data/`.
-3. Set the version in the `static_assert`, `capi/uversion.rs`, `lib.rs`, the licence pages, and the names of the symbols
+3. Port the changes of the files named in the `ICU4C:` comments, tables included, and copy `data/`.
+4. Set the version in the `static_assert`, `capi/uversion.rs`, `lib.rs`, the licence pages, and the names of the symbols
    and items (`git grep -E '_79|icudt79' src/icu test/js/web/intl`).
-4. Check what the comments say about "the linked data" (`git grep -i 'linked' src/icu`).
+5. Check what the comments say about "the linked data" (`git grep -i 'linked' src/icu`).
 
 ## Data from files
 

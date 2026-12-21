@@ -757,6 +757,70 @@ it.skipIf(!isMacOS)("process.versions.icu and process.versions.unicode match the
   });
 });
 
+// String.prototype.toUpperCase(), normalize() and the characters of an identifier come from ICU. The properties and the
+// case folding of a RegExp come from tables that WebKit makes from its own copy of the Unicode Character Database. The
+// tables must not be of an earlier version of Unicode than ICU. macOS links the system ICU, which can be of a later one.
+it.skipIf(isMacOS)("RegExp knows the characters and the case pairs that ICU knows", () => {
+  const hex = string =>
+    Array.from(string, c => "U+" + c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")).join(" ");
+  const unassigned = /\p{Cn}/gu;
+  const beginsUnassigned = /^\p{Cn}/u;
+  const sameWithUnicode = /^(.)\1$/isu;
+  const sameWithoutUnicode = /^(.)\1$/is;
+  const isInAName = c => {
+    try {
+      new RegExp(`(?<a${c}>.)`, "u");
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const wrong = { unassigned: [], notAPairWithU: [], notAPairWithoutU: [], inAName: [] };
+  const codePoints = new Array(256);
+  for (let first = 0; first <= 0x10ffff; first += 256) {
+    // The surrogates, and planes 4 to 13, where no version of Unicode has a character.
+    if ((first >= 0xd800 && first <= 0xdfff) || (first >= 0x40000 && first <= 0xdffff)) continue;
+    for (let i = 0; i < 256; i++) codePoints[i] = first + i;
+    const chunk = String.fromCodePoint.apply(null, codePoints);
+    // ICU has a character in an identifier only if it is assigned. A new block of characters begins here.
+    const firstCharacter = String.fromCodePoint(first);
+    if (beginsUnassigned.test(chunk) && isInAName(firstCharacter)) wrong.inAName.push(hex(firstCharacter));
+    const mapsCase = chunk.toUpperCase() !== chunk || chunk.toLowerCase() !== chunk;
+    if (!mapsCase && chunk.normalize("NFKD") === chunk) continue;
+    for (const c of chunk.match(unassigned) ?? []) {
+      if (c.toUpperCase() !== c || c.toLowerCase() !== c || c.normalize("NFKD") !== c) wrong.unassigned.push(hex(c));
+    }
+    if (!mapsCase) continue;
+    for (const c of chunk) {
+      const upper = c.toUpperCase();
+      // A pair: one character each, and each is the other's case.
+      if (upper === c || upper.toLowerCase() !== c || Array.from(upper).length !== 1) continue;
+      if (!sameWithUnicode.test(c + upper)) wrong.notAPairWithU.push(hex(c + upper));
+      // Without the u flag a character is compared by its toUpperCase(), if that is one code unit.
+      if (upper.length === 1 && !sameWithoutUnicode.test(c + upper)) wrong.notAPairWithoutU.push(hex(c + upper));
+    }
+  }
+  expect(wrong).toEqual({ unassigned: [], notAPairWithU: [], notAPairWithoutU: [], inAName: [] });
+
+  // https://github.com/oven-sh/bun/issues/51416: U+A7DD and the Seal script are of Unicode 18.
+  if ("\u0277".toUpperCase() === "\uA7DD") {
+    const matches = (source, flags, subject) => {
+      try {
+        return new RegExp(source, flags).test(subject);
+      } catch (error) {
+        return String(error);
+      }
+    };
+    expect({
+      assigned: matches("\\p{Assigned}", "u", "\uA7DD"),
+      uppercaseLetter: matches("\\p{Lu}", "u", "\uA7DD"),
+      ignoreCase: matches("\\u0277", "iu", "\uA7DD"),
+      ignoreCaseWithoutU: matches("\\u0277", "i", "\uA7DD"),
+      script: matches("^\\p{Script=Seal}$", "u", "\u{3D000}"),
+    }).toEqual({ assigned: true, uppercaseLetter: true, ignoreCase: true, ignoreCaseWithoutU: true, script: true });
+  }
+});
+
 it("process.env.TZ", () => {
   var origTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 

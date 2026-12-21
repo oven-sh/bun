@@ -34,6 +34,13 @@
 
 #ifndef BUN_SYSTEM_ICU
 static_assert(U_ICU_VERSION_MAJOR_NUM == 79 && U_ICU_VERSION_MINOR_NUM == 1, "src/icu is for another version of ICU, see src/icu/README.md");
+
+// The properties and the case folding of a regular expression are tables that WebKit makes from its Source/JavaScriptCore/ucd,
+// not ICU's. WebKit's lanes fail to build when their ICU has a later version of Unicode than those. This is the same check
+// for a build from WebKit's sources (`bun run build:local`), on Windows with the ICU of WebKit's build-icu.ps1.
+#include <JavaScriptCore/YarrUnicodeDataVersion.h>
+#include <unicode/uchar.h>
+static_assert(JSC::Yarr::hasUnicodeDataOfVersionOrLater(U_UNICODE_VERSION), "ICU has a later version of Unicode than Source/JavaScriptCore/ucd of oven-sh/WebKit, see src/icu/README.md");
 #endif
 
 namespace Bun {

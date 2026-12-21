@@ -1380,6 +1380,10 @@ pub struct BundleOptions<'a> {
 
     pub ignore_module_resolution_errors: bool,
 
+    /// `bun test --changed` wants the files of the project that a test run can load: every re-export, but no file of an
+    /// installed package.
+    pub is_test_scan: bool,
+
     /// Package names whose barrel files should be optimized.
     /// When set, barrel files from these packages will only load submodules
     /// that are actually imported. Also, any file with sideEffects: false
@@ -1573,6 +1577,7 @@ impl<'a> BundleOptions<'a> {
             supports_multiple_outputs: self.supports_multiple_outputs,
             force_node_env: self.force_node_env,
             ignore_module_resolution_errors: self.ignore_module_resolution_errors,
+            is_test_scan: self.is_test_scan,
             optimize_imports: self.optimize_imports,
         }
     }
@@ -1877,6 +1882,7 @@ impl<'a> BundleOptions<'a> {
             supports_multiple_outputs: true,
             force_node_env: ForceNodeEnv::Unspecified,
             ignore_module_resolution_errors: false,
+            is_test_scan: false,
             optimize_imports: None,
         };
 

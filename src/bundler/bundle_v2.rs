@@ -5897,7 +5897,7 @@ pub mod bv2_impl {
         /// can apply to any package with sideEffects: false or listed in
         /// optimize_imports, so it is always enabled during bundling.
         fn is_barrel_optimization_enabled(&self) -> bool {
-            true
+            !self.transpiler.options.is_test_scan
         }
 
         // TODO: remove ResolveQueue
@@ -6626,7 +6626,7 @@ pub mod bv2_impl {
                                     import_record.kind,
                                     report,
                                 );
-                                if !ours || report {
+                                if (!ours || report) && !self.transpiler.options.is_test_scan {
                                     last_error = Some(err.into());
                                 }
                             }
@@ -6644,6 +6644,17 @@ pub mod bv2_impl {
                     import_record.source_index = Index::INVALID;
                     continue;
                 };
+
+                // A workspace package is linked into node_modules, and its real path is elsewhere.
+                if self.transpiler.options.is_test_scan
+                    && path.is_node_module()
+                    && is_package_path(import_record.original_path)
+                {
+                    import_record
+                        .flags
+                        .insert(bun_ast::ImportRecordFlags::IS_EXTERNAL);
+                    continue;
+                }
 
                 if resolve_result.flags.is_external() {
                     if resolve_result.flags.external_kind()
@@ -7469,7 +7480,9 @@ pub mod bv2_impl {
             let mut process_log = true;
 
             if matches!(parse_result.value, parse_task::ResultValue::Success(_)) {
-                barrel_imports::apply_barrel_optimization(this, &mut parse_result);
+                if this.is_barrel_optimization_enabled() {
+                    barrel_imports::apply_barrel_optimization(this, &mut parse_result);
+                }
                 Self::run_resolution_for_parse_task(&mut parse_result, this, &mut resolve_queue);
                 if matches!(parse_result.value, parse_task::ResultValue::Err(_)) {
                     process_log = false;

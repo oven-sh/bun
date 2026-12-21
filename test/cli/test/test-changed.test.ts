@@ -13,7 +13,7 @@ import {
   tmpdirSync,
   untilEveryThreadIs,
 } from "harness";
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { basename, join } from "node:path";
 
@@ -539,6 +539,91 @@ describe.concurrent("bun test --changed", () => {
     const testNames = ["alias.test.ts", "relative.test.ts", "unrelated.test.ts"];
     expect(ranFiles(stderr, testNames)).toEqual(["alias.test.ts", "relative.test.ts"]);
     expect(exitCode).toBe(0);
+  });
+
+  describe("a file of the project that is imported by a package name", () => {
+    const files = {
+      "package.json": JSON.stringify({
+        name: "shop",
+        type: "module",
+        workspaces: ["packages/*"],
+        imports: { "#config": "./src/config.ts", "#lib/*": "./src/lib/*.ts" },
+        exports: { "./prices": "./src/prices.ts" },
+      }),
+      "src/config.ts": `export const value = 1;\n`,
+      "src/lib/tax.ts": `export const value = 1;\n`,
+      "src/prices.ts": `export const value = 1;\n`,
+      "packages/cart/package.json": JSON.stringify({
+        name: "@shop/cart",
+        version: "1.0.0",
+        main: "./main.ts",
+        module: "./module.ts",
+        sideEffects: false,
+      }),
+      "packages/cart/main.ts": `export { value } from "./total";\nexport { other } from "./other";\n`,
+      "packages/cart/module.ts": `export const value = 1;\n`,
+      "packages/cart/total.ts": `export const value = 1;\n`,
+      "packages/cart/other.ts": `export const other = 1;\n`,
+      "packages/mail/package.json": JSON.stringify({
+        name: "mail",
+        version: "1.0.0",
+        exports: { bun: "./bun.ts", default: "./default.ts" },
+      }),
+      "packages/mail/bun.ts": `export { value } from "installed";\n`,
+      "packages/mail/default.ts": `export const value = 1;\n`,
+      "node_modules/installed/package.json": JSON.stringify({
+        name: "installed",
+        version: "1.0.0",
+        main: "./index.js",
+      }),
+      "node_modules/installed/index.js": `exports.value = 1;\n`,
+    };
+    const specifiers = {
+      "imports.test.ts": "#config",
+      "pattern.test.ts": "#lib/tax",
+      "self.test.ts": "shop/prices",
+      "workspace.test.ts": "@shop/cart",
+      "conditions.test.ts": "mail",
+    };
+    const tests = Object.fromEntries(
+      Object.entries(specifiers).map(([file, specifier]) => [
+        file,
+        `import { test, expect } from "bun:test";
+import { value } from ${JSON.stringify(specifier)};
+test("loads", () => expect(value).toBe(1));
+`,
+      ]),
+    );
+
+    test.each([
+      ["imports", "src/config.ts", ["imports.test.ts"]],
+      ["a pattern in imports", "src/lib/tax.ts", ["pattern.test.ts"]],
+      ["the package's own name", "src/prices.ts", ["self.test.ts"]],
+      ["a workspace package", "packages/cart/main.ts", ["workspace.test.ts"]],
+      ["a re-export of a workspace package", "packages/cart/total.ts", ["workspace.test.ts"]],
+      ["a re-export that the test does not use", "packages/cart/other.ts", ["workspace.test.ts"]],
+      ["a main field that a test run does not use", "packages/cart/module.ts", []],
+      ["the bun condition", "packages/mail/bun.ts", ["conditions.test.ts"]],
+      ["a condition that a test run does not use", "packages/mail/default.ts", []],
+      ["an installed package", "node_modules/installed/index.js", []],
+    ])("%s", async (_, changed, expected) => {
+      using dir = tempDir("test-changed-package-name", { ...files, ...tests });
+      const root = String(dir);
+      mkdirSync(join(root, "node_modules", "@shop"));
+      symlinkSync(join(root, "packages", "cart"), join(root, "node_modules", "@shop", "cart"), "junction");
+      symlinkSync(join(root, "packages", "mail"), join(root, "node_modules", "mail"), "junction");
+      initRepo(root);
+      appendFileSync(join(root, changed), "// touched\n");
+
+      for (const flags of [[], ["--preserve-symlinks"]]) {
+        const { stderr, exitCode } = await runTestChanged(root, flags);
+        expect({ flags, ran: ranFiles(stderr, Object.keys(specifiers)), exitCode }).toEqual({
+          flags,
+          ran: expected,
+          exitCode: 0,
+        });
+      }
+    });
   });
 
   test.skipIf(!isLinux)("a scan that cannot start ends the threads it started", async () => {

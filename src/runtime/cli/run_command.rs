@@ -1864,9 +1864,8 @@ impl RunCommand {
     pub(crate) fn create_fake_temporary_node_executable(
         path: &mut Vec<u8>,
         optional_bun_path: &mut &[u8],
-    ) -> crate::Result<()> {
+    ) -> bun_install::NodeAlias {
         bun_install::RunCommand::create_fake_temporary_node_executable(path, optional_bun_path)
-            .map_err(Into::into)
     }
 
     /// Prepends workspace
@@ -1899,7 +1898,7 @@ impl RunCommand {
             force_using_bun,
         )?;
         this_transpiler.env_mut().map.put(b"PATH", &new_path);
-        PATH_IS_CONFIGURED_FOR_RUN.store(true, Ordering::Relaxed);
+        PATH_IS_CONFIGURED_FOR_RUN.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -1918,7 +1917,7 @@ impl RunCommand {
     )]
     pub(crate) fn node_shim_before_boot(ctx: &mut ContextData) {
         // Run as `node`, the shim that ran this process is on `PATH` already.
-        if PATH_IS_CONFIGURED_FOR_RUN.load(Ordering::Relaxed)
+        if PATH_IS_CONFIGURED_FOR_RUN.load(Ordering::SeqCst)
             || cli::PRETEND_TO_BE_NODE.load(Ordering::Relaxed)
         {
             return;
@@ -1934,11 +1933,21 @@ impl RunCommand {
         let env = unsafe { &mut *env };
         env.load_process();
         let _ = env.load_from_cwd(&ctx.args.env_files, true);
-        // Without a shim `PATH` stays as it is.
-        if let Ok(new_path) = Self::path_for_run(env, b"", None, b"", true) {
+        let mut original_path: Vec<u8> = Vec::new();
+        let Ok(mut new_path) = Self::path_for_run(env, b"", Some(&mut original_path), b"", true)
+        else {
+            return;
+        };
+        // Without an alias `PATH` stays as it is, unset if it is unset.
+        if new_path != original_path {
+            // `Bun.spawn` and the shell search a default `PATH` only while there is none.
+            if cfg!(unix) && original_path.is_empty() {
+                let default_path = bun_spawn::ffi::BUN_DEFAULT_PATH_FOR_SPAWN.to_cstr();
+                new_path.extend_from_slice(default_path.to_bytes());
+            }
             env.map.put(b"PATH", &new_path);
-            PATH_IS_CONFIGURED_FOR_RUN.store(true, Ordering::Relaxed);
         }
+        PATH_IS_CONFIGURED_FOR_RUN.store(true, Ordering::SeqCst);
     }
 
     /// Builds a new PATH with `node_modules/.bin` for each ancestor of `cwd`
@@ -1989,44 +1998,22 @@ impl RunCommand {
         let mut new_path: Vec<u8> = Vec::with_capacity(new_path_len);
 
         if let Some(bun_node_exe) = bun_node_exe {
-            let has_alias_target = match Self::create_fake_temporary_node_executable(
+            let alias = Self::create_fake_temporary_node_executable(
                 &mut new_path,
                 &mut optional_bun_self_path,
-            ) {
-                Ok(()) => true,
-                Err(crate::Error::Alloc(bun_alloc::AllocError)) => bun_core::out_of_memory(),
-                Err(_) => {
-                    let alias_dir = bstr::BStr::new(if cfg!(windows) {
-                        paths::dirname(bun_node_exe).unwrap_or(bun_node_exe)
-                    } else {
-                        bun_node_exe
-                    });
-                    // `--bun` asks for bun as `node`, so nothing may run with another `node`.
-                    if force_using_bun {
-                        bun_core::err_generic!(
-                            "failed to create <b>node<r> alias in {}: the path of the bun executable is not known",
-                            alias_dir,
-                        );
-                        Global::exit(1);
-                    }
-                    bun_core::run_once! {{
-                        bun_core::warn!(
-                            "failed to create <b>node<r> alias in {}, scripts that run <b>node<r> will not find it",
-                            alias_dir,
-                        );
-                    }}
-                    false
-                }
-            };
+            );
 
             if force_using_bun {
-                // `NODE` names the executable. On POSIX `bun_node_exe` is the directory it is in.
-                #[cfg(not(windows))]
-                let node = Path::from_parts(&[bun_node_exe, b"node"]);
-                #[cfg(not(windows))]
-                let bun_node_exe = node.as_bytes();
-                let _ = env_loader.load_node_js_config(fs, bun_node_exe);
-            } else if has_alias_target {
+                // Without an alias on `PATH`, `NODE` would name a file that is not this bun's.
+                if alias == bun_install::NodeAlias::Appended {
+                    // `NODE` names the executable. On POSIX `bun_node_exe` is the directory it is in.
+                    #[cfg(not(windows))]
+                    let node = Path::from_parts(&[bun_node_exe, b"node"]);
+                    #[cfg(not(windows))]
+                    let bun_node_exe = node.as_bytes();
+                    let _ = env_loader.load_node_js_config(fs, bun_node_exe);
+                }
+            } else if alias != bun_install::NodeAlias::Unavailable {
                 env_loader.map.put(b"NODE", bun_node_exe);
                 env_loader.map.put(b"npm_node_execpath", bun_node_exe);
                 env_loader.map.put(b"npm_execpath", optional_bun_self_path);

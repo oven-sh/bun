@@ -1,5 +1,5 @@
 import { $ } from "bun";
-import { describe, expect, it } from "bun:test";
+import { beforeAll, describe, expect, it } from "bun:test";
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, statSync } from "fs";
 import {
   bunEnv as bunEnv_,
@@ -1907,6 +1907,46 @@ describe.concurrent("bun run", () => {
       });
     });
 
+    // A `bun run` that a script of the first one starts has its `NODE`. If it does not have its `PATH` too, it needs
+    // an alias of its own: that `NODE` is not a node that is installed.
+    it.skipIf(isWindows)(
+      "a bun run that has the NODE of a --bun run but not its PATH makes its own alias",
+      async () => {
+        using dir = setUp({
+          "package.json": JSON.stringify({ name: "inherits-node", scripts: { go: `node -p "process.versions.bun"` } }),
+          "no-node/.keep": "",
+        });
+        const first = await run(String(dir), ["--bun", "./env.js"]);
+        const { NODE, npm_node_execpath } = JSON.parse(first.stdout);
+        expect(
+          await run(String(dir), ["run", "--silent", "--shell=bun", "go"], {
+            NODE,
+            npm_node_execpath,
+            PATH: join(String(dir), "no-node"),
+          }),
+        ).toEqual(ranBun);
+      },
+    );
+
+    // `Bun.spawn` and the shell search a default PATH while there is none. The alias must not end that.
+    it.skipIf(isWindows)("without a PATH, commands are still found in the default one", async () => {
+      using dir = setUp({
+        "spawn.js": `
+          const run = cmd => Bun.spawnSync({ cmd }).stdout.toString().trim();
+          console.log(run(["sh", "-c", "echo sh ran"]), run(["node", "-p", "process.versions.bun"]));
+        `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "--bun", "./spawn.js"],
+        cwd: String(dir),
+        env: envWithout("PATH", "NODE", "NPM_NODE_EXECPATH"),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({ ...ranBun, stdout: "sh ran " + ranBun.stdout });
+    });
+
     // `bun run <name>` reads PATH after the `--env-file` files. So does a file that is opened directly.
     it.skipIf(isWindows)("puts the shim before a PATH from --env-file", async () => {
       using dir = setUp({ "path.env": "" });
@@ -1927,15 +1967,24 @@ describe.concurrent("bun run", () => {
   });
 
   // The node alias links to this bun. Without /proc the kernel gives no path for it, and `argv[0]` is no path when the
-  // shell found bun in PATH.
+  // shell found bun in PATH. Then there is no alias, as when its directory cannot be made.
   describe.skipIf(!isLinux || isMusl || !cc)("when bun cannot read the path of its executable", () => {
+    let env: Record<string, string | undefined>;
+    beforeAll(async () => {
+      env = Object.fromEntries(
+        Object.entries(await envWithoutExePath()).filter(
+          ([k]) => !["NODE", "NPM_NODE_EXECPATH"].includes(k.toUpperCase()),
+        ),
+      );
+    });
+
     async function runBun(args: string[]) {
       using dir = tempDir("bun-run-node-alias-no-exe-path", {
         "package.json": JSON.stringify({
           name: "alias-no-exe-path",
           scripts: { go: "echo PATH=$PATH NODE=$NODE npm_node_execpath=$npm_node_execpath" },
         }),
-        "file.js": `console.log("ran");`,
+        "file.js": `console.log("PATH=" + process.env.PATH, "NODE=" + (process.env.NODE ?? ""));`,
       });
       const pathBinDir = join(String(dir), "path-bin");
       await $`mkdir -p ${pathBinDir} && ln -sf ${bunExe()} ${pathBinDir}/bun`.quiet();
@@ -1944,31 +1993,35 @@ describe.concurrent("bun run", () => {
       await using proc = Bun.spawn({
         cmd: ["bun", ...args],
         cwd: String(dir),
-        env: { ...(await envWithoutExePath(String(dir))), PATH: pathBinDir },
+        env: { ...env, PATH: pathBinDir },
         stdout: "pipe",
         stderr: "pipe",
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      return { stdout, stderr, exitCode };
+      return { stdout: stdout.trim(), stderr, exitCode };
     }
-    const noAlias = /^error: failed to create node alias in \S+: the path of the bun executable is not known$/m;
+    const warning = /^warn: failed to create node alias in \S+, scripts that run node will not find it$/m;
 
-    it("--bun fails before the script runs", async () => {
-      const { stdout, stderr, exitCode } = await runBun(["--bun", "run", "--shell=bun", "go"]);
-      expect(stderr).toMatch(noAlias);
-      expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
-    });
+    // Nothing in the environment may name an alias that does not exist.
+    for (const args of [
+      ["run", "--shell=bun", "go"],
+      ["--bun", "run", "--shell=bun", "go"],
+    ]) {
+      it(`bun ${args.join(" ")} warns and runs the script`, async () => {
+        const { stdout, stderr, exitCode } = await runBun(args);
+        expect(stderr).toMatch(warning);
+        expect(stdout).toStartWith("PATH=");
+        expect(stdout).toEndWith(" NODE= npm_node_execpath=");
+        expect(stdout).not.toContain("bun-node");
+        expect(exitCode).toBe(0);
+      });
+    }
 
-    it("--bun fails before a file that is opened directly runs", async () => {
+    it("bun --bun ./file.js warns and runs the file", async () => {
       const { stdout, stderr, exitCode } = await runBun(["--bun", "./file.js"]);
-      expect(stderr).toMatch(noAlias);
-      expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
-    });
-
-    it("without --bun the script runs, and nothing in its environment names the alias", async () => {
-      const { stdout, stderr, exitCode } = await runBun(["run", "--shell=bun", "go"]);
-      expect(stderr).toMatch(/^warn: failed to create node alias in \S+, scripts that run node will not find it$/m);
+      expect(stderr).toMatch(warning);
       expect(stdout).toStartWith("PATH=");
+      expect(stdout).toEndWith(" NODE=");
       expect(stdout).not.toContain("bun-node");
       expect(exitCode).toBe(0);
     });

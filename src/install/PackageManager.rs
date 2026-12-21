@@ -1209,19 +1209,16 @@ fn configure_env_for_scripts_run(this: &mut PackageManager) {
         if let Some(node_path) = this.env_mut().get_node_path(paths_fs) {
             let _ = this.env_mut().load_node_js_config(paths_fs, &node_path);
         } else {
-            'brk: {
-                let current_path = this.env().get(b"PATH").unwrap_or(b"");
-                let mut path_var: Vec<u8> = Vec::with_capacity(current_path.len());
-                path_var.extend_from_slice(current_path);
-                let mut bun_path: &[u8] = b"";
-                if RunCommand::create_fake_temporary_node_executable(&mut path_var, &mut bun_path)
-                    .is_err()
-                {
-                    break 'brk;
-                }
+            let current_path = this.env().get(b"PATH").unwrap_or(b"");
+            let mut path_var: Vec<u8> = Vec::with_capacity(current_path.len());
+            path_var.extend_from_slice(current_path);
+            let mut bun_path: &[u8] = b"";
+            if RunCommand::create_fake_temporary_node_executable(&mut path_var, &mut bun_path)
+                == crate::NodeAlias::Appended
+            {
                 this.env_mut().map.put(b"PATH", &path_var);
-                let _ = this.env_mut().load_node_js_config(paths_fs, bun_path);
             }
+            let _ = this.env_mut().load_node_js_config(paths_fs, bun_path);
         }
     }
 

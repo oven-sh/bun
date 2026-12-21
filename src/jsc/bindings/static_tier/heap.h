@@ -615,9 +615,9 @@ OUTLINE B array_slide(P a, u64 count, u64 size) {
   return count <= EXTRA(a) >> 2;
 }
 PROCESS_VARIABLES
-// Some of the arrays that have given up their room, with the capacity that they had until they get it back.
+// Some of the arrays that have given up their room, with the length that was left, and the capacity that they had until they get it back.
 // The last is a sample, which stays for longer. Collections take out the dead.
-struct Trimmed { R array; u32 capacity; };
+struct Trimmed { R array; u32 length, capacity; };
 static std::array<Trimmed, 512 + 1> trimmed_arrays;
 static B has_trimmed_arrays;
 // Since the sample was taken, and until the next is. And so many short arrays keep their room.
@@ -630,6 +630,8 @@ INLINE Trimmed& trimmed_at(P a) { return trimmed_arrays[P_R(a) * 0x9e3779b1u >> 
 INLINE u64 regained_capacity(P a, u64 wanted) {
   Trimmed& known = trimmed_at(a);
   if (LIKELY(!has_trimmed_arrays || known.array != P_R(a)) || known.capacity > 16 * wanted || known.capacity < wanted) return wanted;
+  // A few more elements are no sign of that, and would not pay for the copy when it is cut again.
+  if (wanted < 4ul * known.length) return wanted;
   return trimming.pause = std::min(trimming.pause + 32, std::max(trimming.pause, 1u << 14)), std::exchange(known.capacity, 0);
 }
 OUTLINE void array_move(P a, u64 count, u32 size) {
@@ -670,7 +672,7 @@ OUTLINE void give_up_room(P a, u64 size, Trimmed& known) {
   // More are taking turns than the table holds.
   if (trimmed_arrays.back().array == P_R(a)) pause = 32 * std::exchange(count, 0);
   if (++count > period) trimmed_arrays.back().array = P_R(a), count = 0, period = period < 1 << 18 ? 2 * period + 1024 : 0;
-  known = { P_R(a), EXTRA(a) >> 2 }, has_trimmed_arrays = true;
+  known = { P_R(a), LEN(a), EXTRA(a) >> 2 }, has_trimmed_arrays = true;
   i64 most = i64_max(until_collection, allowance);
   if (R cell = start_of_cell(old); is_marked_cell(cell)) trimmed_bytes += size_of_cell(cell);
   P data = alloc_elements(a, capacity * size, false);

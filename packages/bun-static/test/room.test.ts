@@ -94,4 +94,16 @@ describe.skipIf(!hasTier)("room", () => {
     },
     300_000,
   );
+
+  test.concurrent.skipIf(isASAN || isDebug).each(["parts", "inference"])(
+    "one more element does not bring it all back, without %s",
+    async without => {
+      using cwd = tempDir("bun-static-room", {});
+      await run(cwd, [bunExe(), CLI, join(import.meta.dir, "room/topped.mjs"), "-o", "main", `--without=${without}`]);
+      const [last, growth] = (await run(cwd, ["./main", "20000"]))[0].split(" ").map(Number);
+      expect(last).toBe(19999);
+      expect(growth).toBeLessThan(60);
+    },
+    300_000,
+  );
 });

@@ -191,6 +191,29 @@ describe.concurrent.skipIf(!hasTier).each([PARTS, OPEN, `${PARTS} --check`])("co
     for (const count of ["0", "20000"]) expect(await run(cwd, "./main", count)).toBe(`72 ${count} []\n`);
   }, 600_000);
 
+  test("cancels a callback that is already due", async () => {
+    using cwd = tempDir("bun-static-release", {
+      "plugin.cjs": `const called = [], cache = new WeakMap();
+        const registry = new FinalizationRegistry(held => called.push(held));
+        exports.open = tokens => (tokens.forEach(token => registry.register({}, 1, token)), Bun.gc(true));
+        exports.close = token => registry.unregister(token);
+        exports.link = o => void (o.back = cache.get(o) ?? { o });
+        exports.calls = () => called.length;`,
+      "main.mjs": `${LOAD}
+        let cancelled = 0;
+        for (let round = 0; round < 3; round++) {
+          const tokens = Array.from({ length: 100 }, (_, n) => ({ n }));
+          plugin.open(tokens);
+          for (let n = 0; n < 1e4; n++) plugin.link({ n });
+          for (const token of tokens) cancelled += plugin.close(token);
+          await turn();
+        }
+        console.log(cancelled, plugin.calls());`,
+    });
+    await build(cwd, "main.mjs", ...flags.split(" "), "--allow-code-from-disk");
+    expect(await run(cwd, "./main")).toBe("300 0\n");
+  }, 600_000);
+
   test.skipIf(isASAN || flags.includes("check"))(
     "keeps neither the wrappers of other objects nor large keys",
     async () => {

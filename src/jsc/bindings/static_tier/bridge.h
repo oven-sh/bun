@@ -243,8 +243,12 @@ static i64 each_weak_key(auto visit) {
   each(heap.weakMapSpace<IF_MADE>(), [&](JSC::JSCell* cell) { read_table(static_cast<JSC::JSWeakMap*>(cell), 2); });
   each(heap.weakSetSpace<IF_MADE>(), [&](JSC::JSCell* cell) { read_table(static_cast<JSC::JSWeakSet*>(cell), 1); });
   each(heap.finalizationRegistrySpace<IF_MADE>(), [&](JSC::JSCell* cell) {
-    for (auto& entry : static_cast<JSC::JSFinalizationRegistry*>(cell)->liveRegistrations(Locker { cell->cellLock() }))
+    auto* registry = static_cast<JSC::JSFinalizationRegistry*>(cell);
+    for (auto& entry : registry->liveRegistrations(Locker { cell->cellLock() }))
       if (left--, visit(entry.target); entry.unregisterToken) visit(entry.unregisterToken);
+    // Until the callback runs, a token can still cancel it.
+    for (auto& entry : registry->deadRegistrations(Locker { cell->cellLock() }))
+      if (left--; entry.unregisterToken) visit(entry.unregisterToken);
   });
   return MAX_WEAK_KEYS - left;
 }

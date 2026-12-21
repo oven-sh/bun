@@ -83,12 +83,74 @@ describe("bundler", async () => {
       dce: true,
       run: { stdout: "1" },
     });
+    for (const [name, first, second, stdout] of [
+      ["BeforeSameName", "./data.json", "./version.mjs", "2 3"],
+      ["AfterSameName", "./version.mjs", "./data.json", "2 3"],
+      ["NextToCommonJS", "./data.json", "./other.cjs", "1 3"],
+      ["ThroughCommonJS", "./data.cjs", "./version.mjs", "2 undefined"],
+      ["ThroughCommonJSNextToCommonJS", "./data.cjs", "./version.cjs", "2 undefined"],
+      ["ThroughUnwrappedCommonJS", "react", "./version.mjs", "2 undefined"],
+    ]) {
+      itBundled(`loader/ExportStar${name}`, {
+        files: {
+          "/entry.js": /* js */ `
+            import { direct, version } from "./star.js";
+            import * as ns from "./star.js";
+            console.log(direct, version, { ...ns }.key);
+          `,
+          "/star.js": `export * from "${first}"; export * from "${second}"; export * from "./direct.json";`,
+          "/direct.json": `{ "direct": true }`,
+          "/data.json": `{ "version": 1, "key": 3 }`,
+          "/data.cjs": `module.exports = require("./data.json");`,
+          "/node_modules/react/index.js": `globalThis.loaded = true; module.exports = require("../../data.json");`,
+          "/version.mjs": `export const version = 2;`,
+          "/version.cjs": `module.exports = Object.freeze({ version: 2 });`,
+          "/other.cjs": `module.exports = Object.freeze({ other: 4 });`,
+        },
+        run: { stdout: `true ${stdout}` },
+      });
+    }
+    itBundled("loader/ExportStarThroughCommonJSParsedEarlier", {
+      files: {
+        "/entry.js": `import "./data.cjs"; import * as ns from "./star.js"; console.log(Object.keys(ns).join());`,
+        "/star.js": `export * from "./data.cjs"; export * from "./direct.json";`,
+        "/direct.json": `{ "direct": true }`,
+        "/data.cjs": `module.exports = require("./data.json");`,
+        "/data.json": `{ "key": 3 }`,
+      },
+      plugins(builder) {
+        builder.onLoad({ filter: /star\.js$/ }, async ({ path, defer }) => {
+          await defer();
+          return { contents: await Bun.file(path).text(), loader: "js" };
+        });
+      },
+      run: { stdout: "direct" },
+    });
+    itBundled("loader/ExportStarKeyNamedGlobalThis", {
+      files: {
+        "/entry.js": `import { $ } from "bun"; export * from "./data.json"; console.log(typeof $);`,
+        "/data.json": `{ "globalThis": false, "other": 1 }`,
+      },
+      target: "bun",
+      runtimeFiles: { "/test.js": `console.log(require("./out.js").globalThis);` },
+      run: { file: "/test.js", stdout: "function\nfalse" },
+    });
+    itBundled("loader/ExportStarInitializesWrappedFile", {
+      files: {
+        "/entry.js": `import { a } from "pkg"; console.log(a[0]); globalThis.load = () => import("./lazy.js");`,
+        "/lazy.js": `export { a } from "pkg/data.json";`,
+        "/node_modules/pkg/package.json": `{ "sideEffects": false }`,
+        "/node_modules/pkg/index.js": `export * from "./data.json";`,
+        "/node_modules/pkg/data.json": `{ "a": [1] }`,
+      },
+      run: { stdout: "1" },
+    });
     itBundled("loader/ExportStarLeavesOutAmbiguousKey", {
       files: {
         "/entry.js": `import * as ns from "./star.js"; console.log(Object.keys(ns).sort().join());`,
-        "/star.js": `export * from "./a.json"; export * from "./b.js"; export * from "./array.json";`,
+        "/star.js": `export * from "./a.json"; export * from "./b.json"; export * from "./array.json";`,
         "/a.json": `{ "a": 1, "both": 1 }`,
-        "/b.js": `export const b = 2, both = 2;`,
+        "/b.json": `{ "b": 2, "both": 2 }`,
         "/array.json": `[1]`,
       },
       run: { stdout: "a,b" },

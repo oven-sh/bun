@@ -499,6 +499,25 @@ pub(super) fn walks_of_bun_check(files: &[(&str, &str)]) -> (u64, Vec<u32>) {
     (walks.into_inner(), codes)
 }
 
+/// How many programs `bun check -p .` loads, with those of the projects that it references, and the codes of what it reports.
+pub(super) fn programs_of_bun_check(files: &[(&str, &str)]) -> (usize, Vec<u32>) {
+    let disk = project_disk(files, 1);
+    let config_path = inside(PROJECT, b"tsconfig.json");
+    let programs = AtomicUsize::new(0);
+    let count = |_: &Program| {
+        programs.fetch_add(1, Ordering::Relaxed);
+    };
+    let request = Request {
+        project: Some(&config_path),
+        loaded: Some(&count),
+        stops_like_tsc: true,
+        ..check_request()
+    };
+    let report = crate::check_request(&disk, &request);
+    let codes = report.diagnostics.iter().map(|it| it.code).collect();
+    (programs.into_inner(), codes)
+}
+
 /// The files that `Request::after_file` is called for, each with whether that was on a thread of the pool.
 pub(super) fn visits_of_bun_check(
     files: &[(&str, &str)],

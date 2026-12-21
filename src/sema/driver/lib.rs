@@ -4466,6 +4466,11 @@ fn check_with_references(
         })
         .collect();
     drop(configuration);
+    // Nothing is type checked then, so nothing reads what the projects that it references emit.
+    let root_stops = !reports_references
+        && root_index.is_some_and(|it| {
+            stops_at_its_options(request, &projects[it].project, &about_references[it])
+        });
     // A file that belongs to a referenced project is checked there, with that project's options.
     let roots: Vec<Vec<Vec<u8>>> = projects.iter().map(|p| p.project.files.clone()).collect();
     let root_paths: Vec<Vec<Vec<u8>>> = (roots.iter())
@@ -4520,11 +4525,12 @@ fn check_with_references(
     let mut is_excluded: Vec<bool> = (has_named.iter().enumerate())
         // A project that's only read is read from its sources, by the program that reads it.
         .map(|(index, has)| {
-            !has || reads_sources && !reports_references && Some(index) != root_index
+            let is_only_read = !reports_references && Some(index) != root_index;
+            !has || is_only_read && (reads_sources || root_stops)
         })
         .collect();
     let mut pending: Vec<usize> = (0..count)
-        .filter(|&index| has_named[index] && !reads_sources)
+        .filter(|&index| has_named[index] && !reads_sources && !root_stops)
         .collect();
     while let Some(index) = pending.pop() {
         let referenced = references[index].iter();
@@ -4972,6 +4978,34 @@ fn check_with_references(
         build_session.before_the_process_ends.set(Some(host));
     }
     report
+}
+
+/// True if `project` has an error about its options or references, so that no file of it is type checked, and nothing
+/// lists the files that it would have read. `about_references`: see `check_with_references`.
+fn stops_at_its_options(
+    request: &Request,
+    project: &config::Project,
+    about_references: &[ConfigError],
+) -> bool {
+    let options = &project.options;
+    // `emitDeclarationFile` reports in spite of it.
+    let emits = options.emits_declarations && !options.no_emit_on_error && !options.is_incremental;
+    let lists = [
+        &b"explainFiles"[..],
+        b"listFiles",
+        b"listFilesOnly",
+        b"traceResolution",
+    ];
+    let is_listing = |(name, value): &(Vec<u8>, Json)| {
+        lists.contains(&name.as_slice()) && *value == Json::Bool(true)
+    };
+    let mut errors = project.errors.iter().chain(about_references);
+    // `Report::files_not_checked` counts declaration files that would be checked.
+    request.stops_like_tsc
+        && options.skip_lib_check
+        && !emits
+        && !project.raw_compiler_options.iter().any(is_listing)
+        && errors.any(|it| it.kind == ConfigErrorKind::Options)
 }
 
 /// For what `tsc` has no command for: files that are passed as paths or found in a page, and that are checked in

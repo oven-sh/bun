@@ -401,12 +401,19 @@ export class Patterns {
     isProfiled = false,
   ) {
     let total = 0;
+    const chosen = new Map<Int32Array, Program>();
     for (const code of codes.toSorted((a, b) => +busy.has(b) - +busy.has(a) || a.length - b.length)) {
       const most = MAX_TOTAL_INSTRUCTIONS * (isProfiled && busy.has(code) ? PROFILED_FACTOR : 1);
       if (total > most) break;
       const program = new Program(code);
       if (busy.has(code) && total + program.positions.length > most) continue;
       if (program.positions.length > longest || (total += program.positions.length) > most) continue;
+      chosen.set(code, program);
+    }
+    // In the order of the source, since those of one module tend to run together.
+    for (const code of new Set(codes)) {
+      const program = chosen.get(code);
+      if (!program) continue;
       const name = `pattern${this.names.size}`;
       this.names.set(code, name);
       const ifWide = when(unlikely(isWide(s)), [call(`wide_${name}`, PARAMETERS, at), ret(at)]);

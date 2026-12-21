@@ -55,6 +55,12 @@ test("a profile keeps many runs apart, however many sets of them there are", () 
   expect([...groups.filter(group => places[group] >= BUILT)]).toEqual([UNUSED]);
 });
 
+test.skipIf(!hasTier)("matchers are in the order of their patterns", async () => {
+  const { compilePattern, lowerMatchers } = await import("../src/parts/matchers");
+  const codes = ["/(a|bc)+d", "/(a|bc)+(d|ef)+g", "/a+"].map(name => compilePattern(name).code!);
+  expect(lowerMatchers(codes, false, [], true, false).chosen).toEqual([0, 1, 2]);
+});
+
 describe.concurrent.skipIf(!hasTier || isASAN)("the pages that a run needs", () => {
   test("lack what only the build runs", async () => {
     const declare = (name: string) =>

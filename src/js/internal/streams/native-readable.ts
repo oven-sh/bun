@@ -210,14 +210,6 @@ function handleResult(stream: NativeReadable, result: any, chunk: Buffer | undef
 
 // EOF is pushed a tick after the last chunk. After a destroy() in between, Node emits 'close' without 'end'.
 function pushEof(stream: NativeReadable) {
-  const state = stream._readableState;
-  if (state.dataEmitted && state.flowing && stream.listenerCount("data") === 0) {
-    // In Node.js, `await once(stream, "data")` has gone on and listens again when EOF comes: it's a read of its own.
-    setImmediate(pushEofNow, stream);
-  } else pushEofNow(stream);
-}
-
-function pushEofNow(stream: NativeReadable) {
   if (!stream.destroyed) stream.push(null);
 }
 

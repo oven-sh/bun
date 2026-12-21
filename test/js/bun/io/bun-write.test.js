@@ -613,6 +613,10 @@ const IS_UV_FS_COPYFILE_DISABLED =
       const source = join(String(dir), "source");
       expect(await Bun.write(`${dir}/new/../source`, Bun.file(source))).toBe(14);
       expect(fs.readFileSync(source, "utf8")).toBe("important data");
+      expect(await Bun.write(`${dir}/new2/../source`, Bun.file(source).slice(3, 9))).toBe(6);
+      expect(fs.readFileSync(source, "utf8")).toBe("ortant");
+      expect(await Bun.write(`${dir}/new3/../source`, new Response(Bun.file(source).slice(0, 2)))).toBe(2);
+      expect(fs.readFileSync(source, "utf8")).toBe("or");
     });
 
     // The slice and where it's written overlap in the first two.

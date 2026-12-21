@@ -1108,7 +1108,7 @@ impl BlobExt for Blob {
 
         let file = &file.pathlike;
         let can_lose = reads_the_destination || origin.is_rewritten;
-        let options = streams::FileSinkOptions {
+        let sink_options = streams::FileSinkOptions {
             old_content: match is_path {
                 false => OldContent::Keep,
                 true if can_lose && has_content_to_lose(file) => OldContent::ReplaceLater(Hold {
@@ -1117,12 +1117,32 @@ impl BlobExt for Blob {
                 }),
                 true => OldContent::Replace,
             },
-            mkdirp: options.mkdirp_if_not_exists.unwrap_or(true),
             mode: options.mode.unwrap_or(WRITE_PERMISSIONS),
             ..Default::default()
         };
-        let file_sink = match start_file_sink(cx, file, options) {
+        let file_sink = match start_file_sink(cx, file, sink_options) {
             Ok(sink) => sink,
+            Err(err)
+                if err.get_errno() == bun_sys::E::ENOENT
+                    && options.mkdirp_if_not_exists.unwrap_or(true)
+                    && let PathOrFileDescriptor::Path(path) = file =>
+            {
+                if let Err(err) = mkdirp_parent(path.slice()) {
+                    #[cfg(windows)]
+                    let err = err.with_path(
+                        bun_paths::dirname(path.slice()).unwrap_or_else(|| path.slice()),
+                    );
+                    return Ok(
+                        JSPromise::rejected_promise(cx.global(), err.to_js(cx.global())).to_js(),
+                    );
+                }
+                // `new/../a.txt` leads to `a.txt` once `new` has been made, which may be what the stream reads.
+                let options = WriteFileOptions {
+                    mkdirp_if_not_exists: Some(false),
+                    ..*options
+                };
+                return self.pipe_readable_stream_to_blob(cx, readable_stream, &options);
+            }
             Err(err) => {
                 return Ok(
                     JSPromise::rejected_promise(cx.global(), err.to_js(cx.global())).to_js(),
@@ -2949,26 +2969,15 @@ fn start_file_sink(
     let flags = options.flags();
     let replaces_content = options.replaces_content();
     let streams::FileSinkOptions {
-        mode,
-        old_content,
-        mkdirp,
-        ..
+        mode, old_content, ..
     } = options;
     if let Some(err) = node::fs::refuse_open_for_write(path.slice(), flags) {
         return Err(err);
     }
     let mut buf = bun_paths::Path::new();
     let path_z = path.slice_z(&mut buf);
-    let open =
-        || bun_sys::File::open(path_z, flags, mode).map_err(|err| err.with_path(path.slice()));
-    let file = match open() {
-        Err(err) if err.get_errno() == bun_sys::E::ENOENT && mkdirp => {
-            let parent = bun_paths::dirname(path.slice()).unwrap_or_else(|| path.slice());
-            mkdirp_parent(path.slice()).map_err(|err| err.with_path(parent))?;
-            open()?
-        }
-        file => file?,
-    };
+    let file =
+        bun_sys::File::open(path_z, flags, mode).map_err(|err| err.with_path(path.slice()))?;
     node::fs::note_opened_for_write(path.slice(), replaces_content);
     let sink = webcore::FileSink::init(file.fd(), event_loop);
     if let OldContent::ReplaceLater(hold) = old_content {

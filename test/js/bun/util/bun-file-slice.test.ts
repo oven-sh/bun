@@ -1639,6 +1639,25 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
     );
   });
 
+  it.each(sizes)("a page of %d KB, through a directory that Bun.write() makes", async kilobytes => {
+    const through = (dir: string) => `${dir}/new/../page.html`;
+    await onto(
+      kilobytes,
+      (path, dir) => Bun.write(through(dir), Bun.file(path).stream()),
+      page => page,
+    );
+    await onto(
+      kilobytes,
+      (path, dir) => Bun.write(through(dir), new Response(Bun.file(path).slice(5, 900).stream())),
+      page => page.slice(5, 900),
+    );
+    await onto(
+      kilobytes,
+      (path, dir) => Bun.write(through(dir), longer().transform(new Response(Bun.file(path)))),
+      toLonger,
+    );
+  });
+
   it.each(isWindows ? ["hard link"] : ["hard link", "symlink"])("by a %s", async kind => {
     for (const kilobytes of sizes) {
       const link = (path: string, dir: string) => {
@@ -1700,6 +1719,10 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
           await Bun.sleep(5);
           return Bun.write(path, body!);
         },
+      ],
+      [
+        "a file, through a directory that Bun.write() makes",
+        () => Bun.write(`${dir}/new/../page.html`, responses["a file"]()),
       ],
       [
         "a stream that has failed",

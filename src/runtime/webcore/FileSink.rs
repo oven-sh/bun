@@ -151,8 +151,6 @@ pub struct Options {
     pub(crate) mode: bun_sys::Mode,
     /// `Bun.write(path, stream)` replaces it.
     pub(crate) old_content: OldContent,
-    /// `Bun.write(path, stream)`: create missing parent directories.
-    pub(crate) mkdirp: bool,
 }
 
 impl Default for Options {
@@ -161,7 +159,6 @@ impl Default for Options {
             input_path: PathOrFileDescriptor::Fd(Fd::INVALID),
             mode: 0o664,
             old_content: OldContent::Keep,
-            mkdirp: false,
         }
     }
 }
@@ -611,21 +608,7 @@ impl FileSink {
         {
             return sys::Result::Err(error);
         }
-        let mut result = open();
-        if options.mkdirp {
-            if let (sys::Result::Err(err), bun_io::PathOrFileDescriptor::Path(path)) =
-                (&result, &io_path)
-            {
-                if err.get_errno() == sys::E::ENOENT {
-                    result = match webcore::blob::mkdirp_parent(path) {
-                        Ok(()) => open(),
-                        Err(err) => Err(err),
-                    };
-                }
-            }
-        }
-
-        let opened = result?;
+        let opened = open()?;
 
         if let PathOrFileDescriptor::Path(path) = &options.input_path {
             crate::node::fs::note_opened_for_write(path.slice(), options.replaces_content());

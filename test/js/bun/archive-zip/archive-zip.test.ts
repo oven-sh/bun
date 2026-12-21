@@ -211,9 +211,9 @@ describe.concurrent("an archive whose numbers are cut to 32 bits, as by macOS", 
   });
 
   describe("with maxExtractedSize, a file is not read further than its header says", () => {
-    const beyond = (name: string) => ({
+    const beyond = (name: string, size = zeros.length) => ({
       code: "ERR_ARCHIVE_TOO_LARGE",
-      message: `entry "${name}" inflates beyond its declared size of ${zeros.length} bytes, and maxExtractedSize allows no more than that`,
+      message: `entry "${name}" inflates beyond its declared size of ${size} bytes, and maxExtractedSize allows no more than that`,
     });
 
     // The file is 4 GiB longer than the 16 MiB that its header has room for. No file can get longer than 64 MiB here.
@@ -253,6 +253,23 @@ describe.concurrent("an archive whose numbers are cut to 32 bits, as by macOS", 
         expect(await failure(archive.extract(String(dir)))).toEqual(beyond("a"));
       }
       expect(listing(String(dir))).toEqual(["first"]);
+    });
+
+    // 5 MiB where the header says 2 MiB. To the reader, an encrypted file that is not right can have another password.
+    test("with the same error for a file that is encrypted", async () => {
+      const stored = deflateRawSync(Buffer.alloc(5 * MiB, "a"), { level: 0 });
+      const bytes = build([zipCrypto("secret", { name: "a", method: 8, size: 2 * MiB, compressed: stored })]);
+      using dir = tempDir("zip-wrapped", { "replaced/a": "as it was" });
+      const archive = new Bun.Archive(bytes, { password: "secret", maxExtractedSize: 2 * MiB + wrap });
+      expect(await failure(archive.files())).toEqual(beyond("a", 2 * MiB));
+      for (const to of ["new", "replaced"]) {
+        expect(await failure(archive.extract(join(String(dir), to)))).toEqual(beyond("a", 2 * MiB));
+      }
+      expect(listing(String(dir))).toEqual(["new", "replaced", "replaced/a"]);
+      expect(readFileSync(join(String(dir), "replaced", "a"), "utf8")).toBe("as it was");
+
+      const other = new Bun.Archive(bytes, { password: "other", maxExtractedSize: 2 * MiB + wrap });
+      expect(await failure(other.files())).toMatchObject({ code: "ERR_ZIP_INVALID_PASSWORD" });
     });
 
     test("and without it, the file is not what its header says either", async () => {

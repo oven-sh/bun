@@ -589,6 +589,36 @@ impl Queue {
         self.batches.len().saturating_sub(1)
     }
 
+    /// The reader takes an encrypted file that goes on behind its size for one with another password. Another look tells them apart: with another password, it comes to an end long before.
+    #[cold]
+    #[optimize(size)]
+    fn past_header(&self, file: &Chosen, error: Failure) -> Failure {
+        let is_either = |error: &Failure| match error {
+            Failure::Zip(error) => matches!(error.problem, Problem::DamagedOrWrongPassword),
+            _ => false,
+        };
+        if !file.with.is_held_to_header || !is_either(&error) {
+            return error;
+        }
+        let (mut reader, input) = (self.reader(), self.input.view());
+        let (mut piece, mut produced) = (Vec::new(), 0);
+        if reader.start(file.contents, Checksum::Verify).is_err() {
+            return error;
+        }
+        loop {
+            piece.clear();
+            let read = reader.read(&input, &mut piece, PIECE_LEN);
+            produced += piece.len() as u64;
+            match read {
+                Ok(Progress::More) => {}
+                Err(_) if produced > file.contents.size => {
+                    return Problem::InflatesBeyond(file.contents.size).into();
+                }
+                Ok(Progress::Done) | Err(_) => return error,
+            }
+        }
+    }
+
     /// `read` gets a place in `files`.
     #[optimize(size)]
     fn work_off(&self, shift: &Shift<'_>, read: &mut dyn FnMut(usize) -> Result<()>) {
@@ -602,6 +632,7 @@ impl Queue {
                     continue;
                 }
                 if let Err(error) = read(at) {
+                    let error = self.past_header(&self.files[at], error);
                     let mut failure = self.failure.lock();
                     if index < self.first_failure.fetch_min(index, Ordering::Relaxed) {
                         *failure = Some(error);

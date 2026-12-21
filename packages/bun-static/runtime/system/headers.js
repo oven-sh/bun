@@ -14,7 +14,7 @@ function nameOf(given) {
   if (name || !/^[\w!#$%&'*+.^`|~-]+$/.test(given)) return name;
   const key = given.toLowerCase();
   const at = KNOWN_KEYS.indexOf(` ${key} `) + 1;
-  name = { key, spelling: at ? KNOWN.substr(at, key.length) : given, isKnown: at > 0 };
+  name = { key, spelling: at ? KNOWN.substr(at, key.length) : given, isKnown: at > 0, inRequests: IN_REQUESTS[key] };
   if (recentNames.size > 255) recentNames.clear();
   if (given.length < 128) recentNames.set(given, name);
   return name;
@@ -92,6 +92,7 @@ class Fields {
     this.#store(name, text, appends);
   }
   add(given, value, appends) {
+    if ($sys.isFieldValue(value)) return this.put(validName(`${given}`), value, appends);
     const [spelling, text] = [`${given}`, trimmed(`${value}`)];
     const name = validName(spelling);
     if (/[\0\n\r\u0100-\uffff]/.test(text))
@@ -148,6 +149,19 @@ class Fields {
     for (let n = 0; n < list.length; n += 2) if (!list[n].isKnown) out.push(list[n], list[n + 1]);
     return out;
   }
+  /** The same in one text. The function gives that of a name and a value. */
+  textForResponse(textOf) {
+    if (this.#arrival) this.#takeLines();
+    const list = this.#list;
+    let [text, others] = ["", ""];
+    if (this.#cookies) for (const cookie of this.#cookies) text += textOf(COOKIES, cookie);
+    for (let n = 0; n < list.length; n += 2) {
+      const { spelling, isKnown } = list[n];
+      if (isKnown) text += textOf(spelling, list[n + 1]);
+      else others += textOf(spelling, list[n + 1]);
+    }
+    return text + others;
+  }
   /** Puts them in the order of these keys. */
   arrange(keys) {
     if (this.#arrival) this.#takeLines();
@@ -158,15 +172,15 @@ class Fields {
   }
   #sortedBy(textOf) {
     if (this.#arrival) this.#takeLines();
-    const [out, pairs, list] = [[], [], this.#list];
-    for (let n = 0; n < list.length; n += 2) pairs.push([textOf(list[n]), list[n + 1]]);
-    for (const pair of pairs.sort(byFirst)) out.push(pair[0], pair[1]);
+    const list = this.#list.slice();
+    for (let n = 0; n < list.length; n += 2) list[n] = textOf(list[n]);
+    const out = list.length > 40 ? sortedAsPairs(list) : sortFew(list);
     if (this.#cookies) for (const cookie of this.#cookies) out.push(COOKIES, cookie);
     return out;
   }
   /** Spellings and values in turn, as a client sends them. */
   forRequest() {
-    return this.#sortedBy(name => IN_REQUESTS[name.key] ?? name.spelling);
+    return this.#sortedBy(name => name.inRequests ?? name.spelling);
   }
   /** Only to be read. */
   listing() {
@@ -180,7 +194,21 @@ class Fields {
     return Object.fromEntries([...known, ...others]);
   }
 }
-const byFirst = (a, b) => (a[0] < b[0] ? -1 : 1);
+function sortedAsPairs(list) {
+  const pairs = [];
+  for (let n = 0; n < list.length; n += 2) pairs.push([list[n], list[n + 1]]);
+  return pairs.sort((a, b) => (a[0] < b[0] ? -1 : 1)).flat();
+}
+function sortFew(list) {
+  for (let n = 2; n < list.length; n += 2) {
+    const [text, value] = [list[n], list[n + 1]];
+    let at = n;
+    for (; at && (text.charCodeAt(0) - list[at - 2].charCodeAt(0) || (text < list[at - 2] ? -1 : 1)) < 0; at -= 2)
+      ((list[at] = list[at - 2]), (list[at + 1] = list[at - 1]));
+    ((list[at] = text), (list[at + 1] = value));
+  }
+  return list;
+}
 
 /** A copy of those of a Headers that the engine has. */
 const fieldsOfEngine = headers => require("./enginebodies").fieldsOfEngine(headers);
@@ -192,7 +220,7 @@ function fieldsFrom(init) {
   if (other) return other;
   if ($isEngineInstance(init, "Headers") && iterate === readInEngine("Headers", "entries", init))
     return fieldsOfEngine(init);
-  const [out, list] = [new Fields(), flatPairs(init, iterate, toText)];
+  const [out, list] = [new Fields(), (iterate == null && $sys.textsOfRecord(init)) || flatPairs(init, iterate, toText)];
   for (let n = 0; n < list.length; n += 2) {
     if (list[n] === undefined) throw new TypeError("Header sub-sequence must contain exactly two items");
     out.add(list[n], list[n + 1], true);
@@ -212,8 +240,8 @@ function initOf(fields) {
   return lines.length ? $prelude.engine("pairsInLines", lines.join("\0")) : lines;
 }
 
-const Cursor = iteratorClass("Headers", o => fieldsIn(o)?.listing());
-const { next } = Cursor.prototype;
+const ITERATION = { name: "Headers", listOf: o => fieldsIn(o)?.listing(), shown: undefined };
+const Cursor = iteratorClass(ITERATION);
 const leave = (o, key, ...args) => callInEngine("Headers", key, o, args);
 /** For the members that need the count of their arguments, which is only asked for when one is undefined. */
 const leaveFirst = (o, key, count, ...args) => callInEngine("Headers", key, o, args.slice(0, count));
@@ -264,7 +292,7 @@ class Headers {
     return fieldsIn(this) ? new Cursor(this, "values") : leave(this, "values");
   }
   forEach(f, self = undefined) {
-    fieldsIn(this) ? forEachEntry(new Cursor(this, "entries"), next, this, f, self) : leave(this, "forEach", f, self);
+    fieldsIn(this) ? forEachEntry(ITERATION, this, f, self) : leave(this, "forEach", f, self);
   }
   toJSON() {
     return fieldsIn(this)?.toJSON() ?? leave(this, "toJSON");

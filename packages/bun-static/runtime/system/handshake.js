@@ -196,7 +196,7 @@ class Handshake {
     this.#key = /^[A-Za-z\d+/]{21}[AQgw]==$/.test(key) ? key : crypto.randomBytes(16).toString("base64");
     [this.#plan, this.#owner, this.#isWithProxy] = [plan, owner, !!proxy];
     const peer = proxy ? { host: proxy.url.hostname, port: proxy.port, tls: proxy.tls } : { host, port, path, tls };
-    this.connection = require("./sockets").connect(peer, this);
+    this.connection = require("./sockets").connect({ ...peer, sendsProbes: false }, this);
     this.timer = $prelude.setTimeout(() => owner.fail("Timeout"), HANDSHAKE_TIME);
   }
   open() {

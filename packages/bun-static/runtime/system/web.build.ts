@@ -3,7 +3,8 @@ import { join } from "node:path";
 import { constants } from "node:zlib";
 import type { Area } from "../../src/system";
 
-export const compiles = ["node:stream/consumers", "node:stream/web", "node:timers/promises"];
+export const unshared = ["thirdparty:node-fetch", "thirdparty:isomorphic-fetch", "node:undici"];
+export const compiles = ["node:stream/consumers", "node:stream/web", "node:timers/promises", ...unshared];
 
 export const patches: Area["patches"] = {
   // The class is the prelude's.
@@ -18,6 +19,14 @@ export const patches: Area["patches"] = {
   "node/worker_threads": [
     [/^[^]*(?=function injectFakeEmitter)/, "const SafeMap = Map;\n"],
     [/(?<=\n\})\n[^]*/, "\nmodule.exports = { injectFakeEmitter };\n"],
+  ],
+  // That module brings in all of crypto. A program without it has no Agent but the engine's or its own.
+  "thirdparty:node-fetch": [
+    [`require("internal/tls")`, `$optional("internal/tls")`],
+    [
+      "const tls = tlsFromAgent(",
+      `if (!$optional("internal/tls")) return $prelude.engine("module", "node-fetch")(url, init); $&`,
+    ],
   ],
   "internal/fixed_queue": [[/\$newArrayWithSize/g, "new Array"]],
   "node:timers/promises": [[/globalThis\.(\w+)/g, `require("./signals").timers.$1`]],

@@ -1,8 +1,8 @@
 // What reads a whole stream, as BunStreamConsumers.cpp. "how" is "text", "json", "bytes", "arrayBuffer", "blob" or "array".
 // Spelled: readableStreamTo|stream/consumers
 
-const { codedError, anyBytesIn, joinBytes, joinOwned, compactOwned, joinText } = require("./interfaces");
-const { OPEN, ERRORED, DONE, upon, quietly, refusal, Source, Lock } = require("./readable");
+const { codedError, anyBytesIn, joinBytes, joinOwned, textOfOwned, compactOwned, joinText } = require("./interfaces");
+const { OPEN, ERRORED, DONE, upon, react, Deferred, quietly, refusal, Source, Lock } = require("./readable");
 
 const isFulfilled = promise => $prelude.stateOfPromise(promise)[0] === 1;
 /** The result is settled at once if the promise is fulfilled. */
@@ -16,28 +16,28 @@ function converted(promise, convert) {
 }
 
 function chunksOf(source, areOwned) {
-  const [chunks, { promise, resolve, reject }] = [[], Promise.withResolvers()];
+  const [chunks, result] = [[], new Deferred()];
   let lock;
-  const fail = error => (reject(error), lock?.release());
+  const fail = error => (result.reject(error), lock?.release());
   function fill(step) {
     try {
       if (!step) ((lock = new Lock(source)), (source.isDisturbed = true));
       else if (!step.done) chunks.push(step.value);
       while (source.queue.items.length) source.takeChunks(chunks);
       if (areOwned) compactOwned(chunks);
-      if (source.state === ERRORED) return step ? fail(source.error) : reject(source.error);
-      if (source.state !== OPEN) return (resolve(chunks), lock.release());
+      if (source.state === ERRORED) return step ? fail(source.error) : result.reject(source.error);
+      if (source.state !== OPEN) return (result.resolve(chunks), lock.release());
       if (chunks.length > 8 && $prelude.isHeapNearlyFull()) {
         chunks.length = 0;
         const error = new RangeError("Out of memory");
         throw (quietly(source.cancel(error)), error);
       }
-      upon(lock.read(), fill, fail);
+      react(lock.read(), fill, fail);
     } catch (error) {
       fail(error);
     }
   }
-  return (fill(), promise);
+  return (fill(), result.promise);
 }
 /** Undefined unless the feed can give it all at once. */
 function readFeed(source, how) {
@@ -77,7 +77,7 @@ function consume(source, how) {
   if (how === "array") return chunksOf(source);
   if (source.feed?.ownsChunks)
     return converted(chunksOf(source, true), chunks => {
-      if (how === "text") return joinText(chunks.length > 8 ? [joinOwned(chunks.splice(0))] : chunks);
+      if (how === "text") return textOfOwned(chunks);
       return how === "bytes" ? joinOwned(chunks) : joinOwned(chunks).buffer;
     });
   return converted(chunksOf(source), how === "text" ? joinText : how === "bytes" ? joinArray : joinBuffer);

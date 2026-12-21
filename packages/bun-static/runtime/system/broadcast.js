@@ -12,7 +12,7 @@ const groups = new Map();
 class BroadcastChannel extends EventTarget {
   #name;
   #context = $sys.context();
-  #handlers = { __proto__: null };
+  #handlers = new Map();
   #isClosed = false;
   #isHeld = false;
   #hasMoved = false;

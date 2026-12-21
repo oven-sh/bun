@@ -2,13 +2,13 @@
 // Spelled: \bWebSocket\b
 
 // prettier-ignore
-const { asInterface, constructInEngine, codedTypeError, anyBytesIn, piecesOf, copyOf, decodeText, ByteBuffer } = require("./interfaces");
+const { asInterface, constructInEngine, codedTypeError, anyBytesIn, piecesOf, copyOf, decodeText, ByteBuffer, joinOwned } = require("./interfaces");
 const { CloseEvent, ErrorEvent, messageEvent, defineHandler, setInEngine } = require("./events");
 const { optionsFrom, planOf, Handshake } = require("./handshake");
 
 const [CONNECTING, OPEN, CLOSING, CLOSED] = [0, 1, 2, 3];
 const [MORE, TEXT, BINARY, CLOSE, PING, PONG] = [0, 1, 2, 8, 9, 10];
-const COMPRESSED = 64;
+const [COMPRESSED, FRAGMENT] = [64, -1];
 const [MAX_CONTROL, MAX_MESSAGE, MAX_PONGS] = [125, 128 * 2 ** 20, 16 * 2 ** 20];
 const [CLOSING_TIME, MAX_QUOTED] = [30e3, 1024];
 const NOTHING = Buffer.alloc(0);
@@ -17,6 +17,9 @@ const isCloseCode = n => (n >= 1000 && n <= 1003) || (n >= 1007 && n <= 1014) ||
 
 const [DEFLATE_RAW, INFLATE_RAW, SYNC_FLUSH, MIN_COMPRESSED] = [5, 6, 2, 860];
 const END_OF_FLUSH = Buffer.from([0, 0, 255, 255]);
+/** For those who have subscribed since a socket was made. */
+const publish = (name, message) =>
+  $optional("node:diagnostics_channel")?.channel(`undici:websocket:${name}`).publish(message);
 let sharedRoom;
 /** RFC 7692. */
 class Compression {
@@ -105,9 +108,9 @@ const sizeOf = payload => (typeof payload === "string" ? Buffer.byteLength(paylo
 /** Of a text or bytes. Without those, only its head. */
 function frameOf(opcode, payload, length) {
   const start = length <= MAX_CONTROL ? 6 : length < 65536 ? 8 : 14;
-  const [frame, mask] = [Buffer.alloc(payload ? start + length : start), newMask()];
+  const [frame, mask] = [Buffer.allocUnsafe(payload ? start + length : start), newMask()];
   [frame[0], frame[1]] = [128 | opcode, 128 | (start === 6 ? length : start === 8 ? 126 : 127)];
-  if (start > 6) start === 8 ? frame.writeUInt16BE(length, 2) : frame.writeUInt32BE(length, 6);
+  if (start > 6) start === 8 ? frame.writeUInt16BE(length, 2) : frame.fill(0, 2, 6).writeUInt32BE(length, 6);
   frame.set(mask, start - 4);
   if (length && payload)
     typeof payload === "string" ? utf8Write.call(frame, payload, start) : frame.set(payload, start);
@@ -117,7 +120,7 @@ const closePayload = (code, reason) =>
   code === 1005 ? NOTHING : Buffer.concat([Buffer.from([code >> 8, code]), Buffer.from(reason)]);
 /** A text, or bytes that are only to be read. */
 function payloadOf(data, method) {
-  if (typeof data === "string") return data;
+  if (typeof data === "string" || ($sys.areUsualBytes(data) && data.length)) return data;
   const buffer = ArrayBuffer.isView(data) ? data.buffer : data;
   if (buffer instanceof ArrayBuffer ? buffer.resizable : buffer instanceof SharedArrayBuffer) {
     const expected = buffer === data ? "ArrayBuffer" : "ArrayBufferView";
@@ -153,15 +156,16 @@ class WebSocket extends EventTarget {
   #timer;
   #protocol = "";
   #binaryType = "nodebuffer";
-  #handlers = { __proto__: null };
+  #handlers = new Map();
   #neverSent = 0;
   #isPaused = false;
   #hasRead = false;
   #hasSentClose = false;
   /** The code and the reason in the closing frame of the server. */
   #farewell;
-  /** The input, how much more of it the next frame needs, and whether a turn for that is coming. */
+  /** The input, how much of its first piece has been read, how much more the next frame needs, and whether a turn for that is coming. */
   #input = [];
+  #offset = 0;
   #missing = 0;
   #isReading = false;
   /** What to do when the input has been used up. */
@@ -225,6 +229,7 @@ class WebSocket extends EventTarget {
       this.#state = CLOSED;
       if (error) this.#fire(new ErrorEvent("error", { __proto__: null, message: error.message, error }));
       this.#fire(new CloseEvent("close", { __proto__: null, wasClean, code, reason }));
+      if ($prelude.engineLeads()) publish("close", { websocket: this, code, reason });
     });
   }
   #fail(text, code, closeCode, detail) {
@@ -261,8 +266,8 @@ class WebSocket extends EventTarget {
     this.#hasRead = true;
     this.#isReading = true;
     try {
-      while (this.#connection && !(this.#missing = this.#readFrame() ?? 0))
-        if (this.#input.length || this.#atEnd) $prelude.runJobs();
+      while (this.#connection && (this.#missing = this.#readFrame() ?? 0) <= 0)
+        if (this.#missing !== FRAGMENT && (this.#input.length || this.#atEnd)) $prelude.runJobs();
     } finally {
       this.#isReading = false;
     }
@@ -270,37 +275,48 @@ class WebSocket extends EventTarget {
     if (this.#atEnd) this.#atEnd();
     else if (this.#state !== OPEN || !this.#isPaused) this.#connection?.resume();
   }
-  /** Returns how many bytes it lacks, if any. */
+  /** Returns how many bytes it lacks, if any, or FRAGMENT if the message goes on. */
   #readFrame() {
     if (!this.#input.length) return 1;
-    const [bytes] = this.#input.length === 1 ? this.#input : (this.#input = [Buffer.concat(this.#input)]);
-    if (bytes.length < 2) return 1;
-    const [first, second] = [bytes[0], bytes[1]];
+    if (this.#input.length > 1) {
+      if (this.#offset) this.#input[0] = this.#input[0].subarray(this.#offset);
+      [this.#input, this.#offset] = [[joinOwned(this.#input)], 0];
+    }
+    const [bytes, at] = [this.#input[0], this.#offset];
+    if (bytes.length < at + 2) return 1;
+    const [first, second] = [bytes[at], bytes[at + 1]];
     const violation = violationIn(first, second, !!this.#message, !!this.#compression);
     if (violation) return this.#fail(`Protocol error - ${violation[0]}`, `WS_ERR_${violation[1]}`, 1002, violation[2]);
-    const [opcode, start] = [first & 15, second < 126 ? 2 : second === 126 ? 4 : 10];
+    const [opcode, start] = [first & 15, at + (second < 126 ? 2 : second === 126 ? 4 : 10)];
     if (bytes.length < start) return 1;
     const length =
-      start === 2
+      second < 126
         ? second
-        : start === 4
-          ? 256 * bytes[2] + bytes[3]
-          : bytes.subarray(2, start).reduce((sum, byte) => 256 * sum + byte, 0);
+        : second === 126
+          ? 256 * bytes[at + 2] + bytes[at + 3]
+          : bytes.subarray(at + 2, start).reduce((sum, byte) => 256 * sum + byte, 0);
     if (length >= 2 ** 53)
       return this.#fail("Payload length over 2^53 - 1", "WS_ERR_UNSUPPORTED_DATA_PAYLOAD_LENGTH", 1009);
-    if (opcode < CLOSE && length + (this.#message?.size ?? 0) > MAX_MESSAGE)
+    if (opcode < CLOSE && length + (this.#message?.buffer.size ?? 0) > MAX_MESSAGE)
       return this.#fail("Message too big", "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH", 1009);
-    if (bytes.length < start + length) return start + length - bytes.length;
-    const payload = bytes.subarray(start, start + length);
-    this.#input = start + length < bytes.length ? [bytes.subarray(start + length)] : [];
-    if (opcode >= CLOSE || (opcode && first & 128)) return void this.#deliver(first & 127, payload);
-    const message = (this.#message ??= { opcode: first & 127, size: 0, room: NOTHING });
-    if ((message.size += length) > message.room.length)
-      message.room = Buffer.concat([message.room, payload], Math.min(2 * message.size, MAX_MESSAGE));
-    message.room.set(payload, message.size - length);
-    if (first < 128) return;
+    const end = start + length;
+    if (bytes.length < end) return end - bytes.length;
+    this.#offset = end < bytes.length ? end : (this.#input.pop(), 0);
+    if (first === (128 | TEXT) && this.#state === OPEN) {
+      const text = decodeText(bytes, start, end);
+      // Otherwise it may be invalid.
+      if (!text.includes("\ufffd")) {
+        if (!this.#offset) $sys.freeBytes(bytes);
+        return void this.#announce("message", messageEvent("message", text, this.#origin));
+      }
+    }
+    if (opcode >= CLOSE || (opcode && first & 128)) return void this.#deliver(first & 127, bytes.subarray(start, end));
+    const message = (this.#message ??= { opcode: first & 127, buffer: new ByteBuffer() });
+    message.buffer.addRange(bytes, start, end);
+    if (first < 128) return FRAGMENT;
     this.#message = undefined;
-    this.#deliver(message.opcode, message.room.subarray(0, message.size));
+    const payload = message.buffer.take();
+    (this.#deliver(message.opcode, payload), $sys.freeBytes(payload));
   }
   #deliver(opcode, payload) {
     if (opcode & COMPRESSED) {
@@ -310,20 +326,23 @@ class WebSocket extends EventTarget {
         ? this.#deliver(opcode - COMPRESSED, plain)
         : this.#fail("Invalid compressed data", "Z_DATA_ERROR", 1007);
     }
-    const code = opcode === CLOSE && payload.length ? payload.readUInt16BE(0) : undefined;
+    const code = opcode === CLOSE && payload.length ? 256 * payload[0] + payload[1] : undefined;
     if (code !== undefined && !isCloseCode(code))
       return this.#fail("Protocol error - invalid close code", "WS_ERR_INVALID_CLOSE_CODE", 1002, code);
     const text = opcode === TEXT ? payload : opcode === CLOSE && payload.subarray(2);
     if (text && !$sys.bytesAreText(text, false))
       return this.#fail("Server sent invalid UTF8", "WS_ERR_INVALID_UTF8", 1007);
     if (opcode === CLOSE) {
-      [this.#farewell, this.#input] = [[code ?? 1005, text.toString()], []];
+      [this.#farewell, this.#input] = [[code ?? 1005, decodeText(text)], []];
       (this.#sendClose(code ?? 1005, text), this.#atEnd || this.#connection.end());
     }
     if (this.#state !== OPEN) return;
     if (opcode === PING) this.#answer(payload);
     const name = opcode === PING ? "ping" : opcode === PONG ? "pong" : "message";
-    if (opcode > CLOSE && !this.#isHeard(name)) return;
+    if (opcode < CLOSE || this.#isHeard(name)) this.#dispatch(name, payload, text);
+    if (opcode > CLOSE && $prelude.engineLeads()) publish(name, { payload: Buffer.from(payload), websocket: this });
+  }
+  #dispatch(name, payload, text) {
     const type = this.#binaryType;
     const data = text
       ? decodeText(text)
@@ -333,7 +352,7 @@ class WebSocket extends EventTarget {
           ? copyOf(payload).buffer
           : Buffer.from(payload);
     const event = messageEvent(name, data, this.#origin);
-    opcode < CLOSE ? this.#announce(name, event) : this.#fire(event);
+    name === "message" ? this.#announce(name, event) : this.#fire(event);
   }
   #answer(payload) {
     const unsent = this.#unsent;
@@ -462,4 +481,4 @@ class WebSocket extends EventTarget {
   }
 }
 $provide("WebSocket", WebSocket);
-module.exports = { Compression };
+module.exports = { WebSocket, Compression };

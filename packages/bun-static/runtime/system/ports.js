@@ -3,7 +3,7 @@
 
 const { IN_ENGINE, OURS, asInterface, callInEngine, constructInEngine, withOwnProperties } = require("./interfaces");
 const { messageEvent, defineHandler } = require("./events");
-const { clone, transferList, refusal } = require("./cloning");
+const { clone, plainClone, transferList, refusal } = require("./cloning");
 
 const [MESSAGES_PER_TURN, MIN_MESSAGES_BEFORE_CLOSE] = [1024, 1000];
 const inEngine = (port, key, ...args) => callInEngine("MessagePort", key, port, args);
@@ -19,7 +19,7 @@ class End {
 }
 class State {
   context = $sys.context();
-  handlers = { __proto__: null };
+  handlers = new Map();
   /** Undefined once it has been transferred. */
   end;
   isStarted = false;
@@ -105,10 +105,12 @@ class State {
     if (!this.#hasToldOfClose && !this.hasMoved) ((this.#hasToldOfClose = true), this.#fire(new Event("close")));
   }
   #removeListeners() {
-    if (!this.hasMoved) ((this.handlers = { __proto__: null }), $prelude.removeListeners(this.port));
+    if (!this.hasMoved) ((this.handlers = new Map()), $prelude.removeListeners(this.port));
   }
   /** Returns whether that could be done here. */
   post(message, options) {
+    const plain = options === undefined && plainClone(message);
+    if (plain) return this.#send(plain[0]);
     const isPlain = $isObject(options) && !(Symbol.iterator in options);
     const list = transferList(isPlain ? options.transfer : (options ?? undefined));
     const states = list?.map(stateOf).filter(Boolean);
@@ -129,9 +131,12 @@ class State {
       [state.isDetached, state.end] = [true];
       (state.ref(false), state.#removeListeners());
     });
+    return this.#send(copy[0], ports);
+  }
+  #send(data, ports) {
     const to = this.end?.other;
     if (this.isDetached || to.isClosed) discard({ ports });
-    else (to.messages.push({ data: copy[0], ports }), to.owner.drainSoon());
+    else (to.messages.push({ data, ports }), to.owner.drainSoon());
     return true;
   }
   close() {

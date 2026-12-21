@@ -213,14 +213,17 @@ function clone(x, list, successors, check) {
     if (error !== UNKNOWN) throw error;
   }
 }
+/** The copy is in an array. Undefined if to make one might run code, or fail. */
+const plainClone = x => (x == null ? [x] : uncloneable ? undefined : $prelude.plainClone(x));
 function cloneWithOptions(x, options) {
-  if (options == null) return clone(x);
+  // Without options, the prelude has tried that.
+  if (options == null) return (options === null && plainClone(x)) || clone(x);
   if (!$isObject(options)) return;
   const { transfer } = options;
   if ($isObject(transfer) && !Array.isArray(transfer) && typeof transfer[Symbol.iterator] === "function")
     return [structuredClone(x, { transfer: [...transfer] })];
   const list = transferList(transfer);
-  if (list && list.every(types.isArrayBuffer)) return clone(x, list);
+  if (list && list.every(types.isArrayBuffer)) return (!list.length && plainClone(x)) || clone(x, list);
 }
 
-module.exports = { clone, cloneWithOptions, transferList, refusal };
+module.exports = { clone, plainClone, cloneWithOptions, transferList, refusal };

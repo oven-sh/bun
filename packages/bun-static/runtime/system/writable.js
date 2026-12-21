@@ -4,7 +4,11 @@
 const {
   nothing,
   constructInEngine,
+  callInEngine,
+  readInEngine,
   asInterface,
+  asBareInterface,
+  addInterfaceTest,
   invalidState,
   isDictionary,
   inspectsAs,
@@ -17,6 +21,8 @@ const {
   ERRORED,
   DONE,
   upon,
+  react,
+  Deferred,
   promiseOf,
   algorithm,
   areCallbacks,
@@ -48,7 +54,7 @@ class Sink {
     this.isFull = limit <= 0;
   }
   start(result) {
-    upon(
+    react(
       promiseOf(result),
       () => ((this.hasStarted = true), this.#advance()),
       error => ((this.hasStarted = true), this.#rejected(error)),
@@ -73,22 +79,24 @@ class Sink {
     if (!this.hasStarted || this.current) return;
     if (this.state === ERRORING) return this.#finishErroring();
     if (!this.queue.items.length) return;
-    const [chunk] = this.queue.items;
-    const request = (this.current = chunk === END ? (this.queue.take(), this.closing) : this.writes.shift());
-    const done = chunk === END ? this.onClose() : this.onWrite(chunk);
-    const succeed = () => {
-      (request.resolve(), (this.current = undefined));
-      if (chunk !== END) return (this.queue.take(), this.#weigh(), this.#advance());
-      (this.aborting?.resolve(), this.#forget());
-      [this.state, this.error, this.closing, this.aborting] = [CLOSED];
-      (this.pen?.closed.settle(), this.ending.settle());
-    };
-    upon(done, succeed, error => {
-      (request.reject(error), (this.current = undefined));
-      if (chunk === END) (this.aborting?.reject(error), (this.closing = this.aborting = undefined));
-      this.#rejected(error);
-    });
+    const chunk = this.queue.items[0];
+    this.current = chunk === END ? (this.queue.take(), this.closing) : this.writes.shift();
+    react(chunk === END ? this.onClose() : this.onWrite(chunk), this.#succeed, this.#failCurrent);
   }
+  #succeed = () => {
+    const request = this.current;
+    (request.resolve(), (this.current = undefined));
+    if (request !== this.closing) return (this.queue.take(), this.#weigh(), this.#advance());
+    (this.aborting?.resolve(), this.#forget());
+    [this.state, this.error, this.closing, this.aborting] = [CLOSED];
+    (this.pen?.closed.settle(), this.ending.settle());
+  };
+  #failCurrent = error => {
+    const request = this.current;
+    (request.reject(error), (this.current = undefined));
+    if (request === this.closing) (this.aborting?.reject(error), (this.closing = this.aborting = undefined));
+    this.#rejected(error);
+  };
   #rejected(error) {
     this.state === OPEN ? this.fail(error) : this.#finishErroring();
   }
@@ -125,11 +133,12 @@ class Sink {
   close() {
     if (this.closing) return refusal("Cannot close a WritableStream that is already closing");
     if (this.hasEnded()) return refusal("Cannot close a WritableStream that is closed or errored");
-    const { promise } = (this.closing = Promise.withResolvers());
+    const { promise } = (this.closing = new Deferred());
     if (this.isFull && this.state === OPEN) this.pen?.ready.settle();
     return (this.queue.add(END, 0), this.#advance(), promise);
   }
-  write(chunk) {
+  /** The request has "resolve" and "reject". Returns its promise. */
+  write(chunk, request = new Deferred()) {
     const { pen, size } = this;
     let weight = 1;
     try {
@@ -138,20 +147,22 @@ class Sink {
       this.fail(error);
     }
     if (pen !== this.pen)
-      return Promise.reject(
+      request.reject(
         new TypeError("This WritableStreamDefaultWriter was released while the queuing strategy's size() was running"),
       );
-    if (this.state !== ERRORED && (this.closing || this.state === CLOSED))
-      return Promise.reject(new TypeError("Cannot write to a WritableStream that is closing or closed"));
-    if (this.state !== OPEN) return Promise.reject(this.error);
-    const request = Promise.withResolvers();
+    else if (this.state !== ERRORED && (this.closing || this.state === CLOSED))
+      request.reject(new TypeError("Cannot write to a WritableStream that is closing or closed"));
+    else this.state === OPEN ? this.#add(chunk, weight, request) : request.reject(this.error);
+    return request.promise;
+  }
+  #add(chunk, weight, request) {
     this.writes.push(request);
     try {
       this.queue.add(chunk, weight);
     } catch (error) {
-      return (this.fail(error), request.promise);
+      return this.fail(error);
     }
-    return (this.#weigh(), this.#advance(), request.promise);
+    (this.#weigh(), this.#advance());
   }
 }
 /** The state of a writer. */
@@ -192,7 +203,9 @@ function pipe(source, destination, options, throwsAtOnce) {
   const isAborted = signal?.aborted;
   const [lock, pen, result] = [new Lock(source), new Pen(sink), Promise.withResolvers()];
   source.isDisturbed = true;
-  let [isEnding, isReading, written] = [false, false, DONE];
+  let [isEnding, isReading, unwritten, written] = [false, false, 0, undefined];
+  const count = () => --unwritten || written?.resolve();
+  const writing = { resolve: count, reject: count, promise: undefined };
   function finish(...errors) {
     (pen.release(), lock.release(), signal?.removeEventListener("abort", abort));
     errors.length ? result.reject(errors[0]) : result.resolve();
@@ -201,7 +214,8 @@ function pipe(source, destination, options, throwsAtOnce) {
     if (isEnding) return;
     isEnding = true;
     const act = () => (action ? upon(action(), () => finish(...errors), finish) : finish(...errors));
-    const wait = (last = written) => upon(last, () => void (last === written ? act() : wait()));
+    const wait = () =>
+      react(unwritten ? upon(upon((written = new Deferred()).promise)) : DONE, () => (unwritten ? wait() : act()));
     sink.state === OPEN && !sink.closing ? wait() : act();
   }
   function abort() {
@@ -228,30 +242,29 @@ function pipe(source, destination, options, throwsAtOnce) {
   else if (source.state === CLOSED) sourceClosed();
   else if (sink.closing || sink.state === CLOSED)
     sinkFailed(new TypeError("The destination WritableStream closed before all of the data could be piped to it"));
-  (upon(lock.closed.promise, sourceClosed, sourceFailed), upon(pen.closed.promise, undefined, sinkFailed));
+  (react(lock.closed.promise, sourceClosed, sourceFailed), react(pen.closed.promise, undefined, sinkFailed));
   const hasRoom = () => !isEnding && sink.state === OPEN && sink.limit > sink.queue.total;
   function write(chunk) {
-    if (!pen.sink) return;
-    const promise = upon(sink.write(chunk), undefined, nothing);
+    if (!pen.sink) return count();
+    sink.write(chunk, writing);
     while (hasRoom() && !isReading && source.queue.items.length) {
       const next = source.takeChunk();
-      if (pen.sink) written = upon(sink.write(next), undefined, nothing);
+      if (pen.sink) (unwritten++, sink.write(next, writing));
     }
-    return promise;
   }
   const request = {
     resolve({ value, done }) {
       isReading = false;
       if (done) return linked(sourceClosed);
-      written = upon(DONE, () => write(value));
-      if (!isEnding) upon(pen.ready.promise, step, nothing);
+      (unwritten++, react(DONE, () => write(value)));
+      if (!isEnding) react(pen.ready.promise, step, nothing);
     },
     reject: error => linked(() => pen.sink && source.state === ERRORED && sourceFailed(error)),
   };
   function step() {
     if (isEnding || isReading || sink.state !== OPEN) return;
     if (hasRoom()) ((isReading = true), source.read(request));
-    else if (pen.ready.isPending) upon(pen.ready.promise, step, nothing);
+    else if (pen.ready.isPending) react(pen.ready.promise, step, nothing);
   }
   return (step(), result.promise);
 }
@@ -333,6 +346,8 @@ class WritableStreamDefaultController {
   }
 }
 const UNBOUND = "Writer is not bound to a WritableStream";
+const WRITER = "WritableStreamDefaultWriter";
+let penOf;
 class WritableStreamDefaultWriter {
   #pen;
   #stream;
@@ -342,30 +357,35 @@ class WritableStreamDefaultWriter {
     [this.#pen, this.#stream] = [new Pen(sink), stream];
   }
   get closed() {
-    return this.#pen.closed.promise;
+    return penOf(this)?.closed.promise ?? readInEngine(WRITER, "closed", this);
   }
   get desiredSize() {
+    if (!penOf(this)) return readInEngine(WRITER, "desiredSize", this);
     const { sink } = this.#pen;
     if (!sink) throw invalidState(UNBOUND);
     return sink.state === OPEN ? sink.limit - sink.queue.total : sink.state === CLOSED ? 0 : null;
   }
   get ready() {
-    return this.#pen.ready.promise;
+    return penOf(this)?.ready.promise ?? readInEngine(WRITER, "ready", this);
   }
   abort(reason = undefined) {
+    if (!penOf(this)) return callInEngine(WRITER, "abort", this, [reason]);
     return this.#pen.sink?.abort(reason) ?? refusal(UNBOUND);
   }
   close() {
+    if (!penOf(this)) return callInEngine(WRITER, "close", this, []);
     return this.#pen.sink?.close() ?? refusal(UNBOUND);
   }
   releaseLock() {
-    this.#stream = this.#pen.release();
+    penOf(this) ? (this.#stream = this.#pen.release()) : callInEngine(WRITER, "releaseLock", this, []);
   }
   write(chunk = undefined) {
+    if (!penOf(this)) return callInEngine(WRITER, "write", this, [chunk]);
     return this.#pen.sink?.write(chunk) ?? refusal(UNBOUND);
   }
   static {
-    asInterface(this, o => $isObject(o) && #pen in o);
+    addInterfaceTest((penOf = o => ($isObject(o) && #pen in o ? o.#pen : undefined)));
+    asBareInterface(this);
     inspectsAs(
       this,
       o =>
@@ -382,28 +402,30 @@ class WritableStreamDefaultWriter {
 
 class Transformer {
   /** While the readable side has enough. */
-  blocked = Promise.withResolvers();
+  blocked = new Deferred();
+  pulled;
   stream;
   constructor(given, { cancel, flush, start, transform }, inward = { limit: 1 }, outward = { limit: 0 }) {
-    const [started, controller] = [Promise.withResolvers(), new TransformStreamDefaultController(this)];
+    const [started, controller] = [new Deferred(), new TransformStreamDefaultController(this)];
     const onChunk = algorithm(transform ?? (chunk => this.enqueue(chunk)), given);
     const [onFlush, onCancel] = [algorithm(flush, given), algorithm(cancel, given)];
+    const failBoth = error => {
+      throw (this.fail(error), error);
+    };
     const perform = chunk => {
       if (sink.state === ERRORING) throw sink.error;
-      return upon(finished ? Promise.try(() => this.enqueue(chunk)) : onChunk(chunk, controller), undefined, error => {
-        throw (this.fail(error), error);
-      });
+      return upon(finished ? Promise.try(() => this.enqueue(chunk)) : onChunk(chunk, controller), undefined, failBoth);
     };
     let finished;
     const finish = (run, other, succeed, fail) => {
       if (finished) return finished.promise;
-      const { promise, resolve, reject } = (finished = Promise.withResolvers());
-      upon(
+      finished = new Deferred();
+      react(
         this.hasStopped ? Promise.resolve() : run(),
-        () => (other.state === ERRORED ? reject(other.error) : (succeed(), resolve())),
-        error => (fail(error), reject(error)),
+        () => (other.state === ERRORED ? finished.reject(other.error) : (succeed(), finished.resolve())),
+        error => (fail(error), finished.reject(error)),
       );
-      return promise;
+      return finished.promise;
     };
     const [failSource, failSink] = [error => source.fail(error), error => this.stop(error)];
     const sink = (this.sink = new Sink(
@@ -425,7 +447,7 @@ class Transformer {
       inward,
     ).start(started.promise));
     const source = (this.source = new Source(
-      () => (this.#unblock(), (this.pulled = Promise.withResolvers()), this.proceed(), this.pulled.promise),
+      () => (this.#unblock(), (this.pulled = new Deferred()), this.proceed(), this.pulled.promise),
       reason => (
         this.abandon(),
         finish(
@@ -463,7 +485,7 @@ class Transformer {
     } catch (error) {
       throw (this.stop(error), this.source.error);
     }
-    if (!this.blocked && !this.source.wantsMore()) (this.pulled?.resolve(), (this.blocked = Promise.withResolvers()));
+    if (!this.blocked && !this.source.wantsMore()) (this.pulled?.resolve(), (this.blocked = new Deferred()));
   }
 }
 /** Takes a function that gives the Transformer of an object, and the other members that it shows. */

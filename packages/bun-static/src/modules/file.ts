@@ -42,12 +42,13 @@ export const define = {
   "process.env.BUN_ENV": "process.env.BUN_ENV",
   "import.meta.env": "process.env",
 };
+const transpilers = new Map<string, Bun.Transpiler>();
 export function transpile(path: string, source: string, options: Bun.TranspilerOptions) {
   const isTyped = options.loader!.startsWith("ts");
   const { experimentalDecorators, emitDecoratorMetadata, useDefineForClassFields } = isTyped
     ? compilerOptionsFor(path)
     : {};
-  const transpiler = new Bun.Transpiler({
+  const all = {
     ...options,
     tsconfig: { compilerOptions: { experimentalDecorators, emitDecoratorMetadata, useDefineForClassFields } },
     trimUnusedImports: options.trimUnusedImports ?? isTyped,

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { asksForThread } from "../src/computed";
 
@@ -375,4 +375,39 @@ test.each([
   [false, 'import threads from "worker_threads"; row.isMainThread;'],
 ])("whether an entry may be its own worker is %p: %s", (expected, source) =>
   expect(asksForThread(source)).toBe(expected),
+);
+
+test.skipIf(!hasTier)(
+  "AOT lists the same inputs when it does not compile them",
+  async () => {
+    using dir = tempDir("static-inputs", {
+      "main.js": `
+        import { used } from "lib";
+        import text from "./note.txt";
+        new Worker(new URL("./worker.js", import.meta.url));
+        console.log(used(), text, await import("./plugins/" + process.argv[2] + ".js"));`,
+      "note.txt": "a note",
+      "secret.json": "{}",
+      "worker.js": "postMessage(1);",
+      "plugins/a.js": "module.exports = 1;",
+      "node_modules/lib/package.json": `{ "type": "module", "sideEffects": false }`,
+      "node_modules/lib/index.js": `export * from "./used.js"; export * from "./unused.js";`,
+      "node_modules/lib/used.js": `
+        import { readFileSync } from "node:fs";
+        export const used = () => readFileSync(new URL("./table.bin", import.meta.url));`,
+      "node_modules/lib/unused.js": "export const unused = () => 1;",
+      "node_modules/lib/table.bin": "data",
+    });
+    async function inputs(...aotTesting: string[]) {
+      const compile = { aot: true, aotTesting, outfile: join(dir, "program") };
+      const config = { entrypoints: [join(dir, "main.js")], compile, metafile: true } as Bun.BuildConfig;
+      return Object.entries((await Bun.build(config)).metafile!.inputs);
+    }
+    const listed = await inputs("InputsOnly");
+    expect(await Bun.file(join(dir, "program")).exists()).toBe(false);
+    const names = listed.map(([path]) => basename(path));
+    expect(names).toEqual(expect.arrayContaining(["a.js", "note.txt", "table.bin", "used.js", "worker.js"]));
+    expect(listed).toEqual(await inputs());
+  },
+  120_000,
 );

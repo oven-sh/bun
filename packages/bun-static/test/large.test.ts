@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { statementsOf } from "../src/parse";
 import { cutsOf } from "../src/skim";
+import { makeSloppy, mayNeedSloppy, resolveAlone } from "../src/sloppy";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 
@@ -243,4 +244,19 @@ test.each([
 ])("the cuts of %s", source => {
   const declarations = statementsOf(source).filter(s => s.type.endsWith("Declaration"));
   expect(cutsOf(source)).toEqual(Array.from(declarations, s => s.start));
+});
+
+test.each([
+  "a = 1; { var a; } p++; for (let b; ; ) b = 1; function f(c) { [c, f] = p.arguments; }",
+  "a = 1",
+  "{ let a; } a++",
+  "function f(b = (a = 1)) { var a; }",
+  "function f() { var a; } for ({ a } of p);",
+  "class A { static { var a; } } a = 1",
+  "if (p) { function f() {} }",
+  "function f() { f.arguments; }",
+  "with (p);",
+])("whether sloppy code has to be resolved: %s", body => {
+  const [[{ expression: file }], undeclared] = [statementsOf(`(function (p) { ${body} })`), new Map()];
+  expect(mayNeedSloppy(file)).toBe(makeSloppy(resolveAlone(file), undeclared).length + undeclared.size > 0);
 });

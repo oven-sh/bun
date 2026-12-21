@@ -56,7 +56,7 @@ import { ProgramText } from "./text";
 import { forgetClasses, MAX_BYTES, MAX_LENGTH } from "./types";
 import { EmbeddedModules } from "./wasm";
 import { runsWebAssembly } from "./webassembly/find";
-import { conform, finerNodes } from "./wording";
+import { conform, finerNodes, refusals } from "./wording";
 
 const READS_BYTES =
   /\b(readFile(Sync)?\d*\((?![^\n;()]*(\([^\n()]*\))?[^\n;()]*"utf-?8")|readSync|createReadStream)|\.(bytes|arrayBuffer)\(\)|\bprocess\.stdin\b/;
@@ -294,6 +294,12 @@ function unboundAround(at: Node) {
   return [...names];
 }
 const templates: Node[] = [];
+/** Lets go of what an earlier attempt has left, and returns whether there was one. */
+export function forgetSnapshots() {
+  const hasAny = allFunctions.some(Boolean);
+  (keepFunctionsOf(), forgetClasses(), finerNodes.clear(), refusals.clear(), (templates.length = 0));
+  return hasAny;
+}
 /** By this private name, code inside a class finds out which evaluation it belongs to. */
 const markOf = (n: Node) => `#__build_${n.ctor.id}`;
 /** These lead to the functions that `__build_class` has put aside. */
@@ -640,8 +646,7 @@ export class Snapshot {
     { signatures = "", runsNothing, ...options }: SnapshotOptions,
   ) {
     const { open } = Object.assign(this, options);
-    // What an earlier attempt has left.
-    (keepFunctionsOf(), forgetClasses(), finerNodes.clear());
+    forgetSnapshots();
     this.isSigned = !!signatures;
     const read = (...files: string[]) => files.map(f => readFileSync(ownFile("../runtime", f), "utf8")).join("\n");
     const hasWebAssembly = runsWebAssembly(this.text);
@@ -937,6 +942,8 @@ export class Snapshot {
     const privateFields: Function[] = (this.#privateFields = []);
     const evaluations = (this.#evaluations = new Map<Fn, Evaluation[]>());
     this.#strings.clear();
+    // These would keep each earlier realm alive, and its program.
+    (this.stubs.clear(), this.standIns.clear(), this.#frozenData.clear());
     this.natives = new Map();
     this.hosts = new Set();
     const paths = (this.paths = new Map());

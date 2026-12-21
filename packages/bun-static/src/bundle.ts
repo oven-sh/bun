@@ -3,7 +3,17 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { COMPUTES, contentsByAOT, contentsOf, READS, revealComputed, startsThread, type Contents } from "./computed";
+import {
+  COMPUTES,
+  contentsByAOT,
+  contentsOf,
+  hasUnknownName,
+  READS,
+  revealComputed,
+  startsThread,
+  type Contents,
+} from "./computed";
+import { MACROS } from "./home";
 import { isProvided, replaceInCode } from "./library";
 import {
   COMMON_JS_ENTRY,
@@ -222,13 +232,19 @@ export class Lessons {
   present = new Set<string>();
   /** Of the program's own files. */
   words?: Set<string>;
+  /** The files that hide no imports and have no `eval`. Another attempt need not read them. */
+  plain = new Set<string>();
   constructor(
     public entries: string[],
     public assets: string[],
   ) {}
 }
+/** By the text of the manifest, which thousands of files may share. */
+const withDevelopment = new Map<string, boolean>();
 const hasDevelopment = (path: string) =>
-  /"development":\s*["{]/.test(/"(ex|im)ports":.*/s.exec(nearest("package.json", path))?.[0] ?? "");
+  withDevelopment.getOrInsertComputed(nearest("package.json", path), manifest =>
+    /"development":\s*["{]/.test(/"(ex|im)ports":.*/s.exec(manifest)?.[0] ?? ""),
+  );
 function resolveAsBun({ path: name, importer, kind }: Bun.OnResolveArgs) {
   try {
     const path = kind.startsWith("require")
@@ -386,6 +402,8 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
   const setup = (build: Bun.PluginBuilder) =>
     void build.onLoad({ filter }, async ({ path }) => {
       if (lessons.failing.has(path)) return { contents: lessons.failing.get(path)!, loader: "js" };
+      const isChanged = lessons.respelled.has(path) || lessons.returning.has(path) || lessons.wrapped.has(path);
+      if (lessons.plain.has(path) && !isChanged) return;
       const text = await Bun.file(path).text();
       const hidesHelper = lessons.helpers.values().some(name => text.includes(name)) && /\beval\s*\(/.test(text);
       const original =
@@ -399,7 +417,10 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
         original !== text || (isBare && path === entry)
           ? ({ contents: original, loader: loaderOf(path) } as const)
           : undefined;
-      if (!HIDES_IMPORTS.test(original)) return unchanged;
+      if (!HIDES_IMPORTS.test(original)) {
+        if (!unchanged && !text.includes("eval")) lessons.plain.add(path);
+        return unchanged;
+      }
       try {
         // With Bun as its target, the transpiler would escape the raw strings of a tag.
         const options = { loader: "ts", define: { ...define, "process.browser": "false" } } as const;
@@ -461,7 +482,8 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
     const helpers = helpersOf(source);
     for (const [, name] of helpers.matchAll(/^(?:var|function) (__[A-Za-z_]+)\d+\b/gm)) lessons.helpers.add(name);
     let isLacking: boolean | undefined;
-    const unwrapped = new Set(source.match(/(?<=^\/\/ ).+(?=\n(?!var require_))/gm));
+    const unwrapped = new Set(source.matchAll(/\/\/ (?<=^...)(.+)(?=\n(?!var require_))/gm).map(match => match[1]));
+    const hasWith = hasInCode(source, WITH);
     for (const [name, { format }] of inputs) {
       const path = resolve(name);
       lessons.hasDevelopment ||= hasDevelopment(path);
@@ -713,6 +735,7 @@ async function link(
       return (assets.push(outputs[1]), join(EMBEDDED, outputs[1].path));
     },
     contents: async () => lessons.contents ?? (await contentsByAOT(lessons.entries)) ?? bundled,
+    hasUnknownName: () => hasUnknownName(lessons.entries),
     resolved: (path, wanted, isRequired) =>
       bundled
         .get(path)

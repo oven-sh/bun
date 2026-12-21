@@ -18,7 +18,7 @@ import type { Bundled, compile, CompileOptions } from "./compile";
 import { HOME, ownFile } from "./home";
 import { textOfLoader } from "./parts/regexp";
 import { cutsOf } from "./skim";
-import { progress, runBun, ToolFailure } from "./tools";
+import { progress, runBun, startCleaner, ToolFailure } from "./tools";
 
 /** The threads go through gigabytes, and would spend a tenth of their time on page faults. */
 const TUNING = { MIMALLOC_ALLOW_THP: "1", MIMALLOC_PURGE_DELAY: "1000", BUN_JSC_largeHeapSize: "400000000" };
@@ -100,11 +100,7 @@ async function handOver(entry: string, options: CompileOptions, bundled: Bundled
     if (options.assets?.some(path => join(realpathSync(tmpdir()), "/").startsWith(join(realpathSync(path), "/"))))
       throw new Error("the temporary directory is an asset");
     const directory = mkdtempSync(resolve(tmpdir(), "bun-static-"));
-    // Its input only ends if the command is killed.
-    await using _cleaner = Bun.spawn(["/bin/sh", "-c", 'read line; rm -rf "$0"', directory], {
-      stdio: ["pipe", "ignore", "ignore"],
-      detached: true,
-    });
+    await using _cleaner = startCleaner(directory);
     report = await bootstrap(directory, entry, options, bundled);
     if (/ENOSPC|EDQUOT|No space|has crashed/.test(report.error)) throw new Error(report.error);
   } catch (error) {

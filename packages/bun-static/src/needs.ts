@@ -48,8 +48,11 @@ function useOfMember(holder: string, key: string, text: ProgramText) {
   return String.raw`${read}|${word}[^{}]{0,400}\} = [^;\n]{0,40}(?:${names})(?![\w$])`;
 }
 
+/** The prelude for a source, which a second question about that need not make again. */
+export type Made = { snapshot?: Snapshot };
+
 /** Whether it seems to use something that only the library has. If this is wrong, the engine does that. */
-export function needsSystemLibrary(source: string, { modules, members }: SystemLibrary) {
+export function needsSystemLibrary(source: string, { modules, members }: SystemLibrary, made: Made = {}) {
   const [text, words, isCode] = [new ProgramText(source), new Set(source.match(/[\w$]+/g)), testForCode(source)];
   const has = (pattern: string | RegExp) =>
     source.matchAll(new RegExp(pattern, "g")).some(({ index }) => isCode(index));
@@ -72,7 +75,7 @@ export function needsSystemLibrary(source: string, { modules, members }: SystemL
   if (!used.length) return false;
 
   const parts = { words, text, hasSystem: false, isShort: true };
-  const snapshot = new Snapshot("", { mixed: true, open: true, runsNothing: true, parts });
+  const snapshot = (made.snapshot ??= new Snapshot("", { mixed: true, open: true, runsNothing: true, parts }));
   function isLeftToEngine(path: string) {
     let o = snapshot.realm;
     for (const step of path.split(".")) {
@@ -87,7 +90,11 @@ export function needsSystemLibrary(source: string, { modules, members }: SystemL
 }
 
 /** Whether it seems to need the library for more than child processes and signals. */
-export function mayNeedItOften(source: string, library: SystemLibrary) {
+export function mayNeedItOften(source: string, library: SystemLibrary, made: Made) {
   const others = (paths: string[]) => paths.filter(path => !OCCASIONAL.test(path));
-  return needsSystemLibrary(source, { ...library, modules: others(library.modules), members: others(library.members) });
+  return needsSystemLibrary(
+    source,
+    { ...library, modules: others(library.modules), members: others(library.members) },
+    made,
+  );
 }

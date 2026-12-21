@@ -343,7 +343,7 @@ extern "C" fn release_bytes_of_program(owner: &mut ProgramOwner) {
 }
 
 pub struct EngineResult {
-    _result: OwnedBunAOTResult,
+    _result: Option<OwnedBunAOTResult>,
     sections: [BunAOTBytes; ResultSection::COUNT],
 }
 
@@ -352,8 +352,16 @@ impl EngineResult {
         let sections =
             ResultSection::ALL.map(|section| Bun__AOT__resultSection(&result, section.to_wire()));
         EngineResult {
-            _result: result,
+            _result: Some(result),
             sections,
+        }
+    }
+
+    /// Of a build in which the engine has not run.
+    pub(crate) fn empty() -> EngineResult {
+        EngineResult {
+            _result: None,
+            sections: [BunAOTBytes::from_slice(&[]); ResultSection::COUNT],
         }
     }
 

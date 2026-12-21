@@ -294,6 +294,12 @@ export class Origins {
     if (this.#aligned?.edited !== edited) this.#aligned = { edited, ...align(edited, this.text, skipped) };
     return this.#aligned;
   }
+  /** Does the slow part of `asWritten` and `finder` in advance. */
+  prepare(edited: string, skipped = 0) {
+    if (!this.#columns[0].length) return;
+    this.#align(edited, skipped);
+    this.#numbers ??= this.#addedNumbers();
+  }
   /** For the text of functions and of errors: an edited version of the text, with UNWRITTEN for those numbers. */
   asWritten(edited: string, skipped = 0) {
     const { starts, ends, shifts } = this.#align(edited, skipped);

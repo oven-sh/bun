@@ -892,5 +892,6 @@ export async function linkModules(host: Host) {
   const { COMPUTES, HOOKS, computesImports } = featuresOf(graph);
   if (COMPUTES || computesImports) await graph.readGuesses();
   if (HOOKS) graph.replaceHostModule();
+  if (COMPUTES || computesImports) await graph.askForUnknownName();
   return new ModuleLinker(graph).link();
 }

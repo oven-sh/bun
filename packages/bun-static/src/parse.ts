@@ -3,30 +3,24 @@ import { lastUpTo } from "./origins";
 import type { Node } from "./scope";
 
 /** Acorn misreads the slashes of `a?.in / 2`, and of `yield /a/` in a method or an async function. */
-export const Checked = Parser.extend(
-  Base =>
-    class extends (Base as any) {
-      readToken_slash() {
-        const { input, lastTokStart: at, type, value } = this;
-        if (type.keyword || type.label === "name") {
-          if (input[at - 1] === "." && input[at - 2] !== ".") this.exprAllowed = false;
-          else if (value === "yield" ? this.inGenerator : value === "await" && this.inAsync) this.exprAllowed = true;
-        }
-        return super.readToken_slash();
-      }
-    } as any,
-);
+export class Checked extends (Parser as any) {
+  readToken_slash() {
+    const { input, lastTokStart: at, type, value } = this;
+    if (type.keyword || type.label === "name") {
+      if (input[at - 1] === "." && input[at - 2] !== ".") this.exprAllowed = false;
+      else if (value === "yield" ? this.inGenerator : value === "await" && this.inAsync) this.exprAllowed = true;
+    }
+    return super.readToken_slash();
+  }
+}
 /** Bun has checked the declarations, and acorn takes quadratic time to. */
-const Unchecked = Checked.extend(
-  Base =>
-    class extends Base {
-      // A bundle is a module with sloppy functions in it.
-      strict = false;
-      declareName() {}
-      checkUnreserved() {}
-      checkLocalExport() {}
-    } as any,
-);
+class Unchecked extends (Checked as any) {
+  // A bundle is a module with sloppy functions in it.
+  strict = false;
+  declareName() {}
+  checkUnreserved() {}
+  checkLocalExport() {}
+}
 
 /** The top-level statements in a range, one at a time, with their positions in the whole. */
 export function* statementsOf(source: string, from = 0, to = source.length): Generator<Node> {

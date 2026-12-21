@@ -11,7 +11,7 @@ import { boundNames, children, type Node } from "./scope";
 import { applyEdits, prune, resolveAlone, type Edit } from "./sloppy";
 
 export const COMPUTES =
-  /\b__(dir|file)name\b|\b(require|import)\((?!\s*["'][^"']*["']\s*[,)]|\))|\brequire\.(resolve|call)\b|([(,=:>]|return) ?require\s*[,;)}]|\beval\(["']require["']\)|\bmeta\.(url|dir|resolve\()|\bmodule\.(id|filename|path)\b|\bnew [\w.]*Worker\(|\(module,(?<=[rR]equire\w*\)?\(module,)|\(module, ?["']/;
+  /\b__(dir|file)name\b|\b(require|import)\((?!\s*["'][^"']*["']\s*[,)]|\))|\brequire\.(resolve|call)\b|require(?<=(?:[(,=:>]|return) ?require)\s*[,;)}]|\beval\(["']require["']\)|\bmeta\.(url|dir|resolve\()|\bmodule\.(id|filename|path)\b|\bnew [\w.]*Worker\(|\(module,(?<=[rR]equire\w*\)?\(module,)|\(module, ?["']/;
 /** Unlike a relative path, one that starts so does not depend on the working directory. */
 const BESIDE = "./.";
 const HIDDEN_IMPORT = /^(new )?Function\(\s*.(\w+).,\s*.return import\(\2\);?.,?\s*\)$/;
@@ -106,8 +106,6 @@ export const startsThread = ({ type, callee }: Node, path: string, source: strin
 
 /** The files that `bun compile` puts into the executable, and what each may load. */
 export type Contents = Map<string, { name: string; file: string; kind: string; type?: string }[]> & {
-  /** AOT cannot tell what some name is, so it keeps all of each file. */
-  hasUnknownName?: boolean;
   /** Those that are only there to be read. */
   data?: Set<string>;
 };
@@ -118,32 +116,37 @@ export const contentsOf = ({ inputs }: Bun.BuildMetafile): Contents =>
       imports.map(i => ({ name: i.original ?? i.path, file: resolve(i.path), kind: i.kind, type: i.with?.type })),
     ]),
   );
-/** Undefined if AOT refuses the program. */
-export async function contentsByAOT(entrypoints: string[]): Promise<Contents | undefined> {
+async function buildWithAOT(entrypoints: string[], aotTesting: string[] = []) {
   const directory = mkdtempSync(join(tmpdir(), "bun-static-"));
   const withoutChecks = async ({ path, loader }: Bun.OnLoadArgs) => ({
     contents: (await Bun.file(path).text()).replace(/^(#!.*\n)?/, "$&// @ts-nocheck\n"),
     loader,
   });
   try {
-    const { success, metafile, logs } = await Bun.build({
+    return await Bun.build({
       entrypoints,
-      compile: { aot: true, outfile: join(directory, "program") },
+      compile: { aot: true, aotTesting, outfile: join(directory, "program") },
       plugins: [
         { name: "types", setup: build => void build.onLoad({ filter: /(?<!\.d)\.[cm]?tsx?$/ }, withoutChecks) },
       ],
       metafile: true,
       throw: false,
     } as Bun.BuildConfig);
-    const hasUnknownName = logs.some(({ message }) => message.startsWith("TS100064"));
-    if (!success) return;
-    const data = new Set(
-      Object.entries(metafile!.inputs).flatMap(([name, { format }]) => (format ? [] : resolve(name))),
-    );
-    return Object.assign(contentsOf(metafile!), { hasUnknownName, data });
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+}
+/** Undefined if AOT cannot load the program. */
+export async function contentsByAOT(entrypoints: string[]): Promise<Contents | undefined> {
+  const { success, metafile } = await buildWithAOT(entrypoints, ["InputsOnly"]);
+  if (!success) return;
+  const data = new Set(Object.entries(metafile!.inputs).flatMap(([name, { format }]) => (format ? [] : resolve(name))));
+  return Object.assign(contentsOf(metafile!), { data });
+}
+/** Whether AOT cannot tell what some name is, so that it keeps all of each file. To know that, it has to compile the program. */
+export async function hasUnknownName(entrypoints: string[]) {
+  const { success, logs } = await buildWithAOT(entrypoints);
+  return success && logs.some(({ message }) => message.startsWith("TS100064"));
 }
 
 export interface Guesses {

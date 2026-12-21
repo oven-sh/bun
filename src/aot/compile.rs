@@ -6,6 +6,7 @@ mod bind_stage;
 mod guessed_workers;
 #[cfg(test)]
 mod imported_constant_tests;
+mod inputs;
 #[cfg(test)]
 mod known_member_tests;
 mod link_stage;
@@ -430,6 +431,9 @@ pub fn compile(
     };
     let caches = ThreadCaches::default();
     let mut build = Build::new(options, provider, &caches, engine_options.limit_values());
+    if options.aot.lists_inputs_only {
+        return build.list_inputs(log);
+    }
     build.hands_code_over_beside_program = options.aot.ir_output_path.is_none();
     let output = match build.run_front_end() {
         Ok(output) => output,

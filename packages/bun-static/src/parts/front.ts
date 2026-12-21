@@ -90,6 +90,8 @@ export class Front {
   stores!: Promise<ResolvedStores>;
   /** From the first of two rounds. The second has those functions again. */
   withdrawals!: Promise<Withdrawal[]>;
+  /** What this thread can do while it waits for the lowering. */
+  meanwhile?: () => void;
   #predictor?: Helper;
   #needs!: Needs;
   #values = new Set<string>();
@@ -266,6 +268,7 @@ export class Front {
     const exported = lowering.map(async part => (await part).exported);
     const solving = solve(exported, this);
     for (const promise of [solving, ...exported]) promise.catch(() => {});
+    this.meanwhile?.();
     const lowered = await Promise.all(lowering);
     progress("lowered the parts");
     if (options.observe)

@@ -81,7 +81,7 @@ export class QuoteTable {
   }
 }
 
-const refusals = new Map<unknown, WeakMap<Function, string | undefined>>();
+export const refusals = new Map<unknown, WeakMap<Function, string | undefined>>();
 /** The real built-in is asked how it refuses such a receiver. */
 export function refusalOf(native: Function, kind: "nullish" | "object" | Function) {
   return refusals.getOrInsert(kind, new WeakMap()).getOrInsertComputed(native, () => {

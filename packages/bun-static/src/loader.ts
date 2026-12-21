@@ -11,12 +11,14 @@ import {
   applyEdits,
   declarationsOf,
   makeSloppy,
+  mayNeedSloppy,
   prune,
   resolveAlone,
   saysUseStrict,
   seesGlobals,
   type Edit,
 } from "./sloppy";
+import { ToolFailure } from "./tools";
 
 /** Where a file is at run time. */
 export const virtualPath = (path: string, entry: string) =>
@@ -127,7 +129,9 @@ export function emulateLoader({ source, origins, metafile }: Bundle, entry: stri
   const isBundled = !!metafile;
   const edits: Edit[] = [];
   const [undeclared, topLevel] = [new Map<string, boolean>(), new Set<string>()];
-  function isSloppy(path: string) {
+  const sloppyFiles = new Map<string, boolean>();
+  const isSloppy = (path: string) => sloppyFiles.getOrInsertComputed(path, readsAsSloppy);
+  function readsAsSloppy(path: string) {
     if (path !== entry && !/\.[cm]?[jt]sx?$/.test(path)) return false;
     const text = readFileSync(path, "utf8");
     // For the bundler, a direct `eval` makes a file without exports CommonJS.
@@ -245,12 +249,19 @@ export function emulateLoader({ source, origins, metafile }: Bundle, entry: stri
     const [inside, sloppy] = [wrapper.body.start + 1, isSloppy(file) && !isModule];
     if (mayChange && (sloppy || name === main))
       prune(wrapper.body, n => mayChange(n) || (name === main && n.type === "ArrowFunctionExpression"));
-    if (sloppy || name === main) resolveAlone(wrapper);
+    const mayNeed = sloppy && mayNeedSloppy(wrapper);
+    const resolves = mayNeed || (sloppy && !!process.env.BUN_STATIC_VERIFY);
+    if (resolves || name === main) resolveAlone(wrapper);
     if (name === main)
       exportsValue = wrapper.body.body.some((n: Node) => /^module\d*\.exports = /.test(source.substr(n.start, 24)));
     if (sloppy) edits.push([inside, inside, `"use sloppy";`]);
     if (name === main) edits.push([inside, inside, COMMON_JS_ENTRY]);
-    if (sloppy) for (const edit of makeSloppy(wrapper, undeclared)) edits.push(edit);
+    if (mayNeed) for (const edit of makeSloppy(wrapper, undeclared)) edits.push(edit);
+    else if (resolves) {
+      const missed = new Map<string, boolean>();
+      if (makeSloppy(wrapper, missed).length || missed.size)
+        throw new ToolFailure(`mayNeedSloppy is wrong about ${file}`);
+    }
     if ((name === main && (isUnwrapped = unwrap(s, wrapper))) || !hasRelatives) return;
     const [exports = "__unused0", module = "__unused1"] = wrapper.params.map(text);
     edits.push([wrapper.start, inside - 1, `function(${exports}, ${module}, __thisModule) `]);

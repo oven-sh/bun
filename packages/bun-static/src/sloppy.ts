@@ -202,6 +202,58 @@ const isFallback = (name: string, n?: Node): boolean =>
   !!n &&
   ((n.parent?.handler === n && contains(n.parent.block, id => id.name === name && id.isUse && !id.written)) ||
     isFallback(name, n.parent));
+/** False if `makeSloppy` would surely find nothing in that function. This takes a fraction of the time of resolving it. */
+export function mayNeedSloppy(file: Node) {
+  /** Those that no scope has been seen to declare yet. */
+  const assigned: string[] = [];
+  const functionNames = new Set<string>();
+  let isOdd = false;
+  function declare(names: Set<string>, from: number) {
+    for (const name of assigned.splice(from)) if (!names.has(name)) assigned.push(name);
+  }
+  function visit(n: Node, variables: Set<string>, isBody = false, isInBody = false) {
+    const { type } = n;
+    if (type === "Identifier" || type === "Literal") return;
+    const before = assigned.length;
+    const hasBody = isFunction(n);
+    if (hasBody || type === "StaticBlock") variables = new Set();
+    if (hasBody && n.id) functionNames.add(n.id.name);
+    switch (type) {
+      case "AssignmentExpression":
+      case "UpdateExpression":
+      case "ForInStatement":
+      case "ForOfStatement":
+        for (const { name } of boundNames(n.left ?? n.argument)) assigned.push(name);
+        break;
+      case "VariableDeclaration":
+        if (n.kind === "var") for (const name of declaredBy(n)) variables.add(name);
+        break;
+      case "FunctionDeclaration":
+        isOdd ||= !isInBody;
+        break;
+      case "MemberExpression":
+        isOdd ||= n.property.name === "arguments" && functionNames.has(n.object.name);
+        break;
+      case "WithStatement":
+        isOdd = true;
+    }
+    const all = children(n);
+    for (const child of all) {
+      const from = assigned.length;
+      visit(child, variables, hasBody && child === n.body, isBody);
+      if (hasBody && child === n.body) declare(variables, from);
+    }
+    if (assigned.length === before) return;
+    if (hasBody) declare(new Set(n.params.flatMap(boundNames).map((id: Node) => id.name)), before);
+    else if (/^(Block|For\w*)Statement$/.test(type)) declare(new Set(all.flatMap(declaredBy)), before);
+  }
+  visit(file, new Set());
+  return isOdd || assigned.length > 0;
+}
+const declaredBy = (s: Node): string[] =>
+  s.type.endsWith("Declaration")
+    ? (s.declarations ?? [s]).flatMap((d: Node) => boundNames(d.id).map(id => id.name))
+    : [];
 /** The names that sloppy code assigns without declaring them, and whether each may exist from the start. */
 export type Undeclared = Map<string, boolean>;
 export function makeSloppy(file: Node, undeclared: Undeclared = new Map()): Edit[] {

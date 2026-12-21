@@ -20,6 +20,8 @@ export interface Host {
   embed(path: string): Promise<string>;
   /** What computed names may mean. */
   contents(): Promise<Contents>;
+  /** Whether one may mean anything. This is slow. */
+  hasUnknownName(): Promise<boolean>;
   /** Where the bundler has found a name that is no relative path. */
   resolved(path: string, name: string, isRequired: boolean): string | undefined;
   /** Whether the bundler had no need of the file, or of that declaration in it. */
@@ -143,7 +145,6 @@ export class Graph {
   /** Adds what only computed names lead to. */
   async readGuesses() {
     const contents = await this.host.contents();
-    this.#hasUnknownName = !!contents.hasUnknownName;
     for (const file of this.#files.values())
       for (const { name, kind, type, file: path } of (file.isOwn && file.origins && contents.get(file.path)) || []) {
         if (kind === "require-resolve" && contents.has(path)) this.resolved.push({ from: file, name, path });
@@ -213,6 +214,11 @@ export class Graph {
     ]);
     const paths = new Set(whole.map(file => file.path));
     return new Set(stated.filter(file => file.format === "data" && !paths.has(file.path)));
+  }
+  /** For a program with computed names, once it has all of its files. */
+  async askForUnknownName() {
+    const matters = this.findPartial().size > 0;
+    this.#hasUnknownName = matters && (await this.host.hasUnknownName());
   }
   #cyclic = new Map<File, boolean>();
   /** Whether it may be asked for while it is being loaded. */

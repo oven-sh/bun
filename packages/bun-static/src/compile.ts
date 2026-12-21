@@ -5,7 +5,6 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   openSync,
   readFileSync,
   readSync,
@@ -40,7 +39,7 @@ import { Inference } from "./infer";
 import { withCompiledModules } from "./library";
 import { homeOf, virtualPath } from "./loader";
 import { define } from "./modules/file";
-import { mayNeedItOften, needsSystemLibrary } from "./needs";
+import { mayNeedItOften, needsSystemLibrary, type Made } from "./needs";
 import { OpenEmitter } from "./open/emit";
 import { captureScopesForEval } from "./open/eval";
 import { numberBuiltins } from "./open/image";
@@ -67,6 +66,7 @@ import {
   imageOf,
   progress,
   runBun,
+  startCleaner,
   ToolFailure,
   TooWide,
   writeSymbols,
@@ -201,6 +201,7 @@ async function tryInParts(bundle: Bundle, program: string, options: CompileOptio
   const takeEngine = (engine: string): void => options.takeEngine!(bundle, engine, front.profile?.engineOrder);
   using front = new Front(source, EMBEDDED + options.script, options, takeEngine, system);
   if (options.keep) await Bun.write(join(options.keep, "program.js"), source);
+  front.meanwhile = () => bundle.origins.prepare(source, system?.source.length);
   const linker = new Linker(front);
   let find: ReturnType<Bundle["origins"]["finder"]> | undefined;
   function shown(at: number) {
@@ -257,6 +258,17 @@ function planOpen(
     return planOpen(flat, signatures, options, true, (error as NeedsRunTime).changed);
   }
 }
+/** Otherwise the memory of what has been tried in vain would add to that of what comes next. */
+async function releaseAttempts() {
+  if (!forgetSnapshots()) return;
+  // The collector would find what is left on the stack, so this overwrites that.
+  Math.max(...Array(1 << 14).fill(0));
+  await new Promise(setImmediate);
+  // That does not reach the frames of the loop that runs promise jobs, so it collects outside of that loop.
+  await new Promise(resolve => setImmediate(() => resolve(Bun.gc(true))));
+}
+/** From the catalog of build.ts, if there is one. */
+const wholeLibrary = ({ without }: CompileOptions) => systemLibrary(undefined, { without });
 /** Why a program that could be closed is better off with the system library, provided that this has what it uses. */
 function reasonForSystem(source: string, plan: Plan) {
   if (plan.errors.length || USES_NO_HEAP.test(source)) return;
@@ -266,10 +278,11 @@ function reasonForSystem(source: string, plan: Plan) {
   return `a host API that would start the engine\n  in ${locate(plan, plan.inference.snapshot.source, use)}`;
 }
 /** The plan of a program that is better off open, although it may then start the engine. */
-function planIfComputing(source: string, signatures: string, options: CompileOptions) {
+function planIfComputing(source: string, signatures: string, options: CompileOptions, made: Made) {
   if (source.length > MAX_COMPUTING_SOURCE || options.noFunctionSource) return;
   const flat = captureScopesForEval(withCompiledModules(source));
-  const mayNeedLibraryOften = mayNeedItOften(source, systemLibrary());
+  const mayNeedLibraryOften = mayNeedItOften(source, wholeLibrary(options), made);
+  delete made.snapshot;
   try {
     const plan = planOpen(flat, signatures, options, options.without?.includes("snapshot"));
     if (mostlyComputes(plan, mayNeedLibraryOften)) return plan;
@@ -369,6 +382,7 @@ export async function compileProgram(entry: string, signatures: string, options:
         .join("\n");
     }
   options.beforeOpening?.(reason);
+  await releaseAttempts();
   const bundle = await flatten(entry, true, { ...options, script }, made);
   options.origins = bundle.origins;
   if (options.noFunctionSource) hidePaths(bundle, entry, script);
@@ -380,8 +394,11 @@ export async function compileProgram(entry: string, signatures: string, options:
   const allowsParts = wantsParts || !(movesCode || options.without?.includes("parts") || (wantsOpen && isSmall));
   const allowsSystem = allowsParts && !refusesSystem(options);
   const wantsSystem = allowsSystem && (wantsParts || forSystem || !isSmall || options.execArgv?.length);
-  const usesSystem = allowsSystem && !wantsSystem && needsSystemLibrary(bundle.source, systemLibrary());
-  const computing = usesSystem ? planIfComputing(bundle.source, signatures, options) : undefined;
+  const asked: Made = {};
+  const usesSystem = allowsSystem && !wantsSystem && needsSystemLibrary(bundle.source, wholeLibrary(options), asked);
+  const computing = usesSystem ? planIfComputing(bundle.source, signatures, options, asked) : undefined;
+  delete asked.snapshot;
+  if (usesSystem && !computing) await releaseAttempts();
   const hasSystem = wantsSystem || (usesSystem && !computing);
   const flat = captureScopesForEval(
     hasSystem ? withNamespaces(bundle.source) : hasModules ? withCompiledModules(bundle.source) : bundle.source,
@@ -410,6 +427,7 @@ export async function compileProgram(entry: string, signatures: string, options:
     if (!(error instanceof TooWide) || movesCode || options.without?.includes("parts")) throw error;
     reason = error.message;
   }
+  await releaseAttempts();
   const source = usesSystem ? captureScopesForEval(withNamespaces(bundle.source)) : flat;
   const system = usesSystem ? systemLibrary(source, options) : undefined;
   return { ...(await compileInParts(bundle, source, options, system)), reason };
@@ -754,6 +772,18 @@ async function buildEngine(
   return startsItself;
 }
 
+/** The engine's program has its path in it, so a random name would make each executable different. */
+function makeDirectoryFor(outfile: string) {
+  for (let n = 0; ; n++) {
+    const directory = `${outfile}.tmp${n}`;
+    try {
+      return (mkdirSync(directory, 0o700), directory);
+    } catch (error: any) {
+      if (error.code !== "EEXIST") throw error;
+    }
+  }
+}
+
 export const compile = (entry: string, options: CompileOptions) =>
   makeExecutable(entry, options, options.noBundle ? compileBundle : compileProgram);
 export async function makeExecutable(entry: string, given: CompileOptions, makeImage: typeof compileProgram) {
@@ -775,7 +805,8 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
   // The previous output may be running, and has its file mapped.
   mkdirSync(dirname(outfile), { recursive: true });
   if (given.keep) mkdirSync(given.keep, { recursive: true });
-  const directory = mkdtempSync(`${outfile}.`);
+  const directory = makeDirectoryFor(outfile);
+  const cleaner = startCleaner(directory);
   const file = join(directory, basename(outfile));
   /** The latest build. An early guess at the program may have been wrong. */
   let engine: { origins: Origins; program: string; order?: string; done: Promise<boolean> } | undefined;
@@ -830,6 +861,8 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
     return { ...result, workers, forked: forked?.filter(path => !workers.includes(path)) ?? [] };
   } finally {
     await Promise.allSettled([engine?.done]);
+    // Another build may take the name as soon as it is free.
+    await cleaner[Symbol.asyncDispose]();
     rmSync(directory, { recursive: true, force: true });
   }
 }

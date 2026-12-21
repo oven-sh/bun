@@ -1,7 +1,7 @@
 // What test/fuzzers/modules has found. Each program has to print what it prints in Bun.
 
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { hasInCode } from "../src/skim";
@@ -270,3 +270,96 @@ describe.skipIf(!hasTier)("found in modules and scopes", () => {
     "main.mjs": `const { replace } = Symbol; console.log("a".replace({ [replace]: () => process.argv.length }, ""));`,
   });
 });
+
+describe.skipIf(!hasTier)("code that spells nothing unusual still matters:", () => {
+  agrees("a function sees what an eval around it declares", {
+    "main.cjs": `var x = "outer";
+      function f() { eval("var x = 'inner'"); return [1].map(function () { return x; }); }
+      function g() { eval("function helper() { return 42 }"); function run() { return helper(); } return run(); }
+      console.log(f(), g());`,
+  });
+  agrees("objects that look like the attributes of a macro", {
+    "main.mjs": `import "./a.mjs"; import "./b.mjs"; console.log({ type: "macro" }, { "type": "macro", });`,
+    "a.mjs": `console.log("a1"); await 0; console.log("a2");`,
+    "b.mjs": `console.log("b");`,
+  });
+  agrees("objects, functions and patterns inside of a with", {
+    "main.js": `console.log(JSON.stringify(require("lib")));`,
+    "node_modules/lib/index.js": `exports.E = ReferenceError.name; var x = "outer";
+      with ({ x: "inner" }) exports.a = { v: x };
+      with ({ title: "T" }) exports.b = [1, 2].map(function (i) { return title + i; });
+      with ({ x: "with" }) exports.c = [{ x: "param" }].map(({ x }) => x);`,
+  });
+  for (const code of [
+    "[...a,] = c;",
+    "class A { m() { delete x } } return A;",
+    "class A { m() { with (x) {} } } return A;",
+  ])
+    agrees(`a syntax error that the bundler lets through: ${code}`, {
+      "main.js": `if (process.argv[2]) console.log(await import("lib")); console.log("ok");`,
+      "node_modules/lib/index.js": `export function f() { ${code} }`,
+    });
+  test.concurrent(
+    "a path that is made in an object",
+    async () => {
+      using directory = tempDir("static-found", {
+        "main.js": `console.log(require("lib").load());`,
+        "node_modules/lib/package.json": '{ "name": "lib" }',
+        "node_modules/lib/data/a.txt": "AAA",
+        "node_modules/lib/index.js": `const fs = require("fs"), path = require("path");
+          const root = path.join(__dirname, "data");
+          module.exports = { file: path.join(root, "a.txt") };
+          module.exports.load = function () { return fs.readFileSync(this.file, "utf8"); };`,
+      });
+      const cwd = String(directory);
+      const built = await spawn(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.js", "-o", "program");
+      expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+      rmSync(join(cwd, "node_modules"), { recursive: true });
+      const result = await spawn(cwd, ...(isASAN ? ["setarch", "-R"] : []), "./program");
+      expect(result).toEqual({ stdout: "AAA\n", stderr: "", exitCode: 0 });
+    },
+    300_000,
+  );
+});
+
+test.concurrent.skipIf(!hasTier)(
+  "a program with a worker gives the same executable twice",
+  async () => {
+    using directory = tempDir("static-found", {
+      "main.js": 'new Worker(new URL("./worker.js", import.meta.url));',
+      "worker.js": "console.log(1);",
+    });
+    async function build() {
+      const built = await spawn(
+        String(directory),
+        bunExe(),
+        join(import.meta.dir, "../cli.ts"),
+        "main.js",
+        "-o",
+        "program",
+      );
+      expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+      return Bun.hash(readFileSync(join(directory, "program")));
+    }
+    expect(await build()).toBe(await build());
+  },
+  300_000,
+);
+
+test.concurrent.skipIf(!hasTier)(
+  "a build that is interrupted leaves nothing",
+  async () => {
+    using directory = tempDir("static-found", { "main.js": "Array.prototype.x = process.argv.length;" });
+    await using proc = Bun.spawn([bunExe(), join(import.meta.dir, "../cli.ts"), "main.js", "-o", "program"], {
+      cwd: String(directory),
+      env: { ...bunEnv, BUN_STATIC_STATS: "1" },
+      stderr: "pipe",
+    });
+    let printed = "";
+    for await (const bytes of proc.stderr) if ((printed += Buffer.from(bytes)).includes(": ran ")) proc.kill("SIGINT");
+    await proc.exited;
+    while (readdirSync(directory).includes("program.tmp0")) await Bun.sleep(10);
+    expect([proc.signalCode, readdirSync(directory)]).toEqual(["SIGINT", ["main.js"]]);
+  },
+  120_000,
+);

@@ -12,6 +12,13 @@ export function progress(what: string) {
     );
 }
 
+/** Removes the directory when its input ends, which it only does if this process is killed. */
+export const startCleaner = (directory: string) =>
+  Bun.spawn(["/bin/sh", "-c", 'read line; rm -rf "$0"', directory], {
+    stdio: ["pipe", "ignore", "ignore"],
+    detached: true,
+  });
+
 /** No fault of the program, and so no reason to compile it another way. */
 export class ToolFailure extends Error {}
 /** An object with a fixed layout does not fit a cell. */

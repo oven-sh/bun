@@ -117,7 +117,7 @@ The linker is meant to cost inference nothing:
 - **The loader knows modules by number**, and only sees their values under a computed name. Module objects, the cache, hooks and exotic namespaces are there if the source asks for them.
   So are the paths of the build. Data of which statements only import members has no other members, unless AOT says that a computed name may find it.
 
-**AOT decides which files a computed name brings into the executable**: the build runs `bun compile` for its list of inputs (`contentsByAOT`). A path that the program merely spells is not enough, since it may be that of a secret.
+**AOT decides which files a computed name brings into the executable**: the build runs `bun compile` as far as its list of inputs (`contentsByAOT`, `--aot-testing=InputsOnly`). A path that the program merely spells is not enough, since it may be that of a secret.
 For a pattern in a package, for a bundle above 2 MB, and for a program that AOT refuses, the rule is the one that AOT documents: code that fits the constant parts of the name, and JSON if the name ends in `.json`.
 
 ### An example

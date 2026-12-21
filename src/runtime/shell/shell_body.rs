@@ -342,7 +342,9 @@ pub(crate) fn handle_template_value(
                                 .throw());
                         }
 
-                        if blob.is_file_slice.get() && simdutf::validate::utf8(path) {
+                        let is_slice =
+                            blob.is_file_slice.get() || blob.is_slice_of_found_file.get();
+                        if is_slice && simdutf::validate::utf8(path) {
                             let idx = out_jsobjs.size();
                             out_jsobjs.append(template_value);
                             let prefix = bstr::BStr::new(LEX_JS_INPUT_PREFIX);

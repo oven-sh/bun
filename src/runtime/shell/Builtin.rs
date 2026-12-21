@@ -21,7 +21,7 @@ use crate::shell::io::{InKind, OutKind};
 use crate::shell::io_reader::IOReader;
 use crate::shell::io_writer::{self, IOWriter};
 use crate::shell::states::cmd::{Cmd, CmdState, Exec, JsRedirect};
-use crate::shell::stdin_pipe::{Opened, StdinPipe};
+use crate::shell::stdin_pipe::{Opened, StdinPipe, blob_in_cwd};
 use crate::shell::yield_::Yield;
 
 pub(crate) type Arg = Vec<u8>;
@@ -476,9 +476,21 @@ impl Builtin {
         let set_stdout = |it| interp.with_mut(|interp| Self::of_mut(interp, cmd).stdout = it);
         let set_stderr = |it| interp.with_mut(|interp| Self::of_mut(interp, cmd).stderr = it);
         // A blob whose bytes have to be read first is an input like the body of a Response.
-        let mut unread = (jsval.as_class_ref::<crate::webcore::Blob>())
-            .filter(|blob| redirect.stdin() && (blob.is_on_disk() || blob.is_s3()))
-            .map(|blob| crate::webcore::body::Value::Blob(blob.dupe()));
+        let mut unread = None;
+        if redirect.stdin()
+            && let Some(blob) = jsval.as_class_ref::<crate::webcore::Blob>()
+            && (blob.is_on_disk() || blob.is_s3())
+        {
+            let cwd = interp.with_mut(|interp| Self::shell(interp, cmd).cwd().to_vec());
+            match blob_in_cwd(&blob, &cwd) {
+                Ok(blob) => unread = Some(crate::webcore::body::Value::Blob(blob)),
+                Err(message) => {
+                    return Ok(Some(interp.with_mut(|interp| {
+                        Self::cmd_write_failing_error(interp, cmd, format_args!("{message}"))
+                    })));
+                }
+            }
+        }
 
         if jsval.js_type().is_array_buffer_like() {
             // Each slot gets its own pin + GC root.

@@ -221,6 +221,9 @@ pub struct Blob {
     pub is_file_slice: Cell<bool>,
     /// Whether it's a slice only because it was a stream of the file, which ended at the size that somebody had asked for.
     pub ends_like_stream: Cell<bool>,
+    /// Whether a slice of a relative path starts or ends where the file that this process found ends. In another folder the path can be of
+    /// a file with another end. After a structured clone nobody knows, so it's assumed.
+    pub is_slice_of_found_file: Cell<bool>,
     pub last_modified: Cell<f64>,
     /// Only used by `<input type="file">` / `File` (issue #10178).
     /// Dead or thread-shareable if another thread clones or drops the `Blob`.
@@ -235,6 +238,7 @@ impl Default for Blob {
             offset: Cell::new(0),
             is_file_slice: Cell::new(false),
             ends_like_stream: Cell::new(false),
+            is_slice_of_found_file: Cell::new(false),
             asked_size: Cell::new(MAX_SIZE),
             store: JsCell::new(None),
             content_type: JsCell::new(BlobContentType::default()),
@@ -378,6 +382,7 @@ impl Blob {
             offset: Cell::new(self.offset.get()),
             is_file_slice: Cell::new(self.is_file_slice.get()),
             ends_like_stream: Cell::new(self.ends_like_stream.get()),
+            is_slice_of_found_file: Cell::new(self.is_slice_of_found_file.get()),
             asked_size: Cell::new(self.asked_size.get()),
             store: JsCell::new(self.store.get().clone()),
             content_type: JsCell::new(self.content_type.get().clone()),

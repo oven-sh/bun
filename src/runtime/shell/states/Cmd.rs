@@ -15,7 +15,7 @@ use crate::shell::io::{IO, OutKind as IoOutKind};
 use crate::shell::states::assigns::{AssignCtx, Assigns};
 use crate::shell::states::base::Base;
 use crate::shell::states::expansion::Expansion;
-use crate::shell::stdin_pipe::{Opened, StdinPipe};
+use crate::shell::stdin_pipe::{Opened, StdinPipe, blob_in_cwd};
 use crate::shell::subproc::{ShellIO, ShellSubprocess, SpawnArgs, Spawned, StdioKind};
 use crate::shell::util::{OutKind, Stdio};
 use crate::shell::yield_::Yield;
@@ -718,9 +718,20 @@ impl<'a> Cmd<'a> {
                 redirect_out(STDERR_NO, &mut spawn_args.redirect_stderr)?;
             }
         } else if let Some(blob_ref) = jsval.as_class_ref::<crate::webcore::Blob>() {
-            let blob = blob_ref.dupe();
+            let mut blob = blob_ref.dupe();
             if flags.stdin()
-                && (crate::webcore::blob::is_slice_of_its_own(&blob) || blob.is_parts())
+                && (crate::webcore::blob::is_slice_of_its_own(&blob)
+                    || blob.is_slice_of_found_file.get())
+            {
+                blob = match blob_in_cwd(&blob, &spawn_args.cwd) {
+                    Ok(blob) => blob,
+                    Err(message) => return Ok(Opened::Unreadable(message)),
+                };
+            }
+            if flags.stdin()
+                && (crate::webcore::blob::is_slice_of_its_own(&blob)
+                    || blob.is_slice_of_found_file.get()
+                    || blob.is_parts())
             {
                 let mut body = crate::webcore::body::Value::Blob(blob);
                 return StdinPipe::open(interp, global, &mut body, true);
@@ -748,7 +759,7 @@ impl<'a> Cmd<'a> {
             req.get_body_value().to_blob_if_possible();
             if flags.stdin() {
                 let body = req.get_body_value();
-                let is_file_slice = matches!(&*body, crate::webcore::body::Value::Blob(blob) if crate::webcore::blob::is_slice_of_its_own(blob));
+                let is_file_slice = matches!(&*body, crate::webcore::body::Value::Blob(blob) if crate::webcore::blob::is_slice_of_its_own(blob) || blob.is_slice_of_found_file.get());
                 match StdinPipe::open(interp, global, body, is_file_slice)? {
                     Opened::AtHand => {}
                     opened => return Ok(opened),

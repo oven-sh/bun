@@ -245,11 +245,10 @@ pub(crate) trait BlobExt {
     fn writer(&self, cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue>;
     fn get_slice_from(
         &self,
-        global_this: &JSGlobalObject,
         relative_start: i64,
         relative_end: i64,
         content_type: BlobContentType,
-    ) -> JSValue;
+    ) -> Blob;
     fn slice(
         &self,
         cx: &mut JsScope<'_>,
@@ -1255,11 +1254,10 @@ impl BlobExt for Blob {
     }
     fn get_slice_from(
         &self,
-        global_this: &JSGlobalObject,
         relative_start: i64,
         relative_end: i64,
         content_type: BlobContentType,
-    ) -> JSValue {
+    ) -> Blob {
         let offset = self
             .offset
             .get()
@@ -1290,7 +1288,7 @@ impl BlobExt for Blob {
         blob.content_type_was_set
             .set(self.content_type_was_set.get() || content_type_was_allocated);
 
-        blob.into_js(global_this)
+        blob
     }
 
     /// https://w3c.github.io/FileAPI/#slice-method-algo
@@ -1304,11 +1302,14 @@ impl BlobExt for Blob {
         let global_this = cx.global();
 
         // A file that was empty when its size was asked for may have bytes by now, and those in /proc always say 0.
-        if self.size.get() == 0 && (self.is_file_slice.get() || !is_file_to_read(self)) {
+        if self.size.get() == 0
+            && !self.is_slice_of_found_file.get()
+            && (self.is_file_slice.get() || !is_file_to_read(self))
+        {
             return Ok(Blob::default().into_js(global_this));
         }
         let known_size = match self.size.get() {
-            0 => MAX_SIZE,
+            0 if !self.is_file_slice.get() => MAX_SIZE,
             size => size,
         };
 
@@ -1320,7 +1321,8 @@ impl BlobExt for Blob {
         };
 
         let is_negative = |index: JSValue| index.is_number() && index.to_int64() < 0;
-        let size = match is_negative(start) || is_negative(end) {
+        let counts_from_end = is_negative(start) || is_negative(end);
+        let size = match counts_from_end {
             true => size_on_disk(self),
             false => None,
         };
@@ -1365,20 +1367,24 @@ impl BlobExt for Blob {
             }
         }
 
-        let blob =
-            self.get_slice_from(global_this, relative_start, relative_end, blob_content_type);
-        if (relative_start > 0 || end.is_number())
-            && let Some(slice) = blob.as_class_ref::<Blob>()
-            && slice.needs_to_read_file()
-        {
-            // Without a start and an end that matters it is the whole file.
-            (slice.is_file_slice).set(slice.offset.get() > 0 || slice.size.get() != MAX_SIZE);
-        } else if let Some(slice) = blob.as_class_ref::<Blob>() {
-            // It ends where this one does.
-            (slice.ends_like_stream).set(self.ends_like_stream.get());
-            slice.asked_size.set(self.asked_size.get());
+        let blob = self.get_slice_from(relative_start, relative_end, blob_content_type);
+        let is_file = blob.needs_to_read_file();
+        if is_file {
+            let ends_at_known_size =
+                !self.is_file_slice.get() && known_size != MAX_SIZE && relative_end == size_i64;
+            if (counts_from_end || ends_at_known_size) && relative_path(self).is_some() {
+                blob.is_slice_of_found_file.set(true);
+            }
         }
-        Ok(blob)
+        if is_file && (relative_start > 0 || end.is_number()) {
+            // Without a start and an end that matters it is the whole file.
+            (blob.is_file_slice).set(blob.offset.get() > 0 || blob.size.get() != MAX_SIZE);
+        } else {
+            // It ends where this one does.
+            (blob.ends_like_stream).set(self.ends_like_stream.get());
+            blob.asked_size.set(self.asked_size.get());
+        }
+        Ok(blob.into_js(global_this))
     }
 
     fn get_mime_type_or_content_type(&self) -> Option<MimeType> {
@@ -2102,6 +2108,9 @@ impl BlobExt for Blob {
                                     offset: Cell::new(blob.offset.get()),
                                     is_file_slice: Cell::new(blob.is_file_slice.get()),
                                     ends_like_stream: Cell::new(blob.ends_like_stream.get()),
+                                    is_slice_of_found_file: Cell::new(
+                                        blob.is_slice_of_found_file.get(),
+                                    ),
                                     asked_size: Cell::new(blob.asked_size.get()),
                                     store: JsCell::new(blob.take_store()), // ← the move
                                     content_type: JsCell::new(blob.content_type.get().clone()),
@@ -2871,6 +2880,7 @@ pub(crate) fn on_structured_clone_deserialize(
     }
     blob.is_file_slice
         .set(blob.needs_to_read_file() && (offset > 0 || blob.size.get() < MAX_SIZE));
+    blob.is_slice_of_found_file.set(blob.is_file_slice.get());
     if let Some(store) = blob.store.get() {
         let store_size = store.size();
         if store_size != MAX_SIZE {
@@ -3247,7 +3257,9 @@ pub(crate) fn write_file_with_source_destination(
             source_blob.dupe().into_js(cx.global()),
         ));
     } else if destination_type == store::DataTag::Bytes && source_type != store::DataTag::Bytes {
-        let blob_value = source_blob.get_slice_from(cx.global(), 0, 0, BlobContentType::default());
+        let blob_value = source_blob
+            .get_slice_from(0, 0, BlobContentType::default())
+            .into_js(cx.global());
         return Ok(JSPromise::resolved_promise_value(cx.global(), blob_value));
     } else if destination_type == store::DataTag::S3 {
         let s3 = destination_store.data.as_s3();
@@ -4594,6 +4606,40 @@ pub(crate) enum PartForChild {
     /// A pipe, whose next byte is the first of the slice.
     Pipe(bun_sys::File),
     Stream,
+}
+
+/// The path of the file that `blob` is, or is a slice of, if it's a relative one.
+fn relative_path(blob: &Blob) -> Option<&PathLike<'_>> {
+    let store::Data::File(file) = &blob.store()?.data else {
+        return None;
+    };
+    match &file.pathlike {
+        PathOrFileDescriptor::Path(path) if !bun_paths::is_absolute(path.slice()) => Some(path),
+        _ => None,
+    }
+}
+
+/// Whether `a` and `b` are of two files that exist, or only that of `b` does.
+pub(crate) fn is_of_another_file(a: &Blob, b: &Blob) -> bool {
+    let (Some(store::Data::File(a)), Some(store::Data::File(b))) =
+        (a.store().map(|it| &it.data), b.store().map(|it| &it.data))
+    else {
+        return false;
+    };
+    stat_file(b).is_ok_and(|b| !is_same_regular_file(&b, stat_file(a)))
+}
+
+/// `blob` with the relative path of its file taken from `cwd`. `None` if it has no such path.
+pub(crate) fn file_in_cwd(blob: &Blob, cwd: &[u8]) -> Option<Blob> {
+    let path = relative_path(blob)?;
+    let path = PathLike::Joined(Box::new(bun_jsc::node_path::JoinedPath {
+        joined: [cwd, b"/", path.slice()].concat(),
+        written: path.as_written().to_vec(),
+    }));
+    let store = Store::init_file(PathOrFileDescriptor::Path(path), None).ok()?;
+    let blob = blob.dupe();
+    blob.store.set(Some(store));
+    Some(blob)
 }
 
 /// `None` unless `blob` is a slice of a file, or has files in it. Only a synchronous call reads it here.

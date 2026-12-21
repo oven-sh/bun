@@ -11,7 +11,7 @@ use crate::webcore::blob::store::Data;
 use crate::webcore::file_reader::Lazy;
 use crate::webcore::file_sink::FileSink;
 use crate::webcore::node_types::PathOrFileDescriptor;
-use crate::webcore::{ReadableStream, body};
+use crate::webcore::{Blob, ReadableStream, body};
 
 pub(crate) struct StdinPipe {
     sink: RefPtr<FileSink>,
@@ -27,6 +27,23 @@ pub(crate) enum Opened {
     AtHand,
     /// The message that `< path` gives for its file.
     Unreadable(String),
+}
+
+/// `blob` after `<`, of the file that its relative path names in `cwd`. `Err` is the message if it isn't a part of that one.
+pub(crate) fn blob_in_cwd(blob: &Blob, cwd: &[u8]) -> Result<Blob, String> {
+    let Some(in_cwd) = crate::webcore::blob::file_in_cwd(blob, cwd) else {
+        return Ok(blob.dupe());
+    };
+    if blob.is_slice_of_found_file.get()
+        && !bun_sys::getcwd_alloc().is_ok_and(|program| program.as_bytes() == cwd)
+        && crate::webcore::blob::is_of_another_file(blob, &in_cwd)
+    {
+        return Err(format!(
+            "bun: {}: this slice is of the file in the program's working directory, which is not the shell's. Use an absolute path",
+            BStr::new(blob.store_path().unwrap_or_default())
+        ));
+    }
+    Ok(in_cwd)
 }
 
 impl StdinPipe {
@@ -61,7 +78,7 @@ impl StdinPipe {
         Ok(Opened::Unreadable(format!(
             "bun: {}: {}",
             BStr::new(message.byte_slice()),
-            BStr::new(path.slice())
+            BStr::new(path.as_written())
         )))
     }
 

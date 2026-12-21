@@ -69,12 +69,8 @@ use crate::webcore::blob::BlobExt as _;
 pub(crate) struct RuntimeState {
     /// setTimeout/setInterval heap.
     pub(crate) timer: timer::All,
-    /// `RareData.{mysql,postgresql}_context` — concrete SQL state. The
-    /// `bun_jsc::rare_data::RareData` slots for these are opaque ZSTs (cycle
-    /// break); `bun_sql_jsc` reads them via [`sql_rare`].
-    pub(crate) sql_rare: bun_sql_jsc::jsc::RareData,
     /// `RareData.ssl_ctx_cache` — concrete digest-keyed weak `SSL_CTX*` cache.
-    /// Same cycle-break story as `sql_rare`.
+    /// Here because `bun_jsc::rare_data::RareData` cannot name the type (cycle break).
     pub(crate) ssl_ctx_cache: SSLContextCache,
     /// Per-VM resolver.
     /// Lazy-init by [`crate::dns_jsc::global_resolver`]; released when this box
@@ -187,11 +183,6 @@ pub(crate) fn ssl_ctx_cache() -> &'static crate::api::SSLContextCache::SSLContex
     &runtime_state().ssl_ctx_cache
 }
 
-/// [`RuntimeState::sql_rare`] of `vm`.
-pub(crate) fn sql_rare(vm: &VirtualMachine) -> &bun_sql_jsc::jsc::RareData {
-    &runtime_state_of(vm).sql_rare
-}
-
 /// [`RuntimeState::request_pools`] of `vm`.
 pub(crate) fn request_pools(vm: &VirtualMachine) -> &crate::server::RequestPools {
     &runtime_state_of(vm).request_pools
@@ -288,7 +279,6 @@ fn init_runtime_state(
 
     let state = bun_core::heap::into_raw(Box::new(RuntimeState {
         timer: timer::All::init(),
-        sql_rare: Default::default(),
         ssl_ctx_cache: Default::default(),
         dns_resolver: core::cell::OnceCell::new(),
         stop_dns: core::cell::Cell::new(None),
@@ -1360,9 +1350,6 @@ fn cancel_timers(vm: &VirtualMachine, only: Option<&bun_jsc::ScriptExecutionCont
         // `cancel_all_timeout_objects` so the scheduler's `EventLoopTimer` is still
         // linked when `set_timer(0)` removes it.
         StatWatcherScheduler::shutdown_for_exit(vm);
-        // The realm is going (the VM's end, or the end of a test file under `--isolate`), and its
-        // connections are closed.
-        sql_rare(vm).forget_callbacks();
     }
     if let Some(context) = only {
         // A graph's context keeps the set of its own live timers.

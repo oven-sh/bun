@@ -169,6 +169,9 @@ pub enum Tool {
     Oxlint,
 }
 
+/// The oxlint release that [`Tool::Oxlint`] follows.
+pub const OXLINT_VERSION: &str = "1.87.0";
+
 /// Which tool's conventions apply: what's ignored by default, what a pattern means.
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub enum ConfigFlavor {

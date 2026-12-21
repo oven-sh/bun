@@ -937,7 +937,7 @@ _bun_lint_completion() {
         '--pass-on-no-patterns[Exit with 0 when there are no arguments, instead of linting .]' \
         '--exit-on-fatal-error[Exit with 2 if a file cannot be parsed]' \
         '--concurrency[The same as --threads]:concurrency' \
-        '--env-info[Print the versions of Bun, ESLint and TypeScript]' \
+        '--env-info[Print the versions of Bun, ESLint, oxlint and TypeScript]' \
         '--no-eslintrc[ESLint 8\: do not look for .eslintrc files]' \
         '--env[ESLint 8\: turn on these environments]:env' \
         '--rulesdir[ESLint 8\: load rules from these directories]:rulesdir:_files' \

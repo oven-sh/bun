@@ -115,7 +115,7 @@ The linker is meant to cost inference nothing:
 - **All ES modules share one scope**, and an import is the variable that it leads to. What the bundler has shaken out stays out, unless something turns out to use it.
 - **A module whose turn is known is flat.** Its statements are the program's, so the snapshot can stop between them. So is an entry that is CommonJS.
 - **Any other has its body in a function**, and its functions and simple classes outside, where the build makes them. A use that may be too early tests how far the body has come.
-- **Where an imported CommonJS file requires a module, the loader takes the steps of JavaScriptCore's** (`NESTS`), with a queue for each `require`. Other programs load level by level.
+- **Where an imported CommonJS file requires a module, the loader takes the steps of JavaScriptCore's** (`NESTS`), with a queue for each `require`. Other programs load level by level. Except below a `require`, CommonJS files still run in the order of their imports.
 - **The loader knows modules by number**, and only sees their values under a computed name. Module objects, the cache, hooks and exotic namespaces are there if the source asks for them.
   So are the paths of the build. Data of which statements only import members has no other members, unless AOT says that a computed name may find it.
 

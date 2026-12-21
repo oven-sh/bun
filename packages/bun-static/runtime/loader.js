@@ -20,6 +20,7 @@ function __addModule(path, imports, awaits, make, link, run) {
     isEmpty: false,
     hasRun: false,
     error: undefined,
+    walk: 0,
     index: 0,
     ancestor: 0,
     root: __modules.length,
@@ -34,11 +35,24 @@ function __addModule(path, imports, awaits, make, link, run) {
 var __esm = body => body;
 
 // Loading goes by breadth, and runs the CommonJS files before any ES module.
+// Except for a `require`, each of them waits for those that are imported ahead of it, as in src/jsc/import_order.rs.
 
 function __startLoad(n, isSync) {
-  const load = { queue: [], at: 0, done: 0, seen: [], failed: -1, isSync };
+  const load = { queue: [], at: 0, done: 0, seen: [], turns: undefined, failed: -1, isSync };
   __request(load, n);
+  if (!isSync && __modules[n].status < LOADED) (__addTurns(n, (load.turns = []), ++__walks), __takeTurns(load));
   return load;
+}
+var __walks = 0;
+function __addTurns(n, turns, walk) {
+  const m = __modules[n];
+  if (m.status >= LOADED || m.walk === walk) return;
+  m.walk = walk;
+  if (m.make) turns.push(n);
+  for (const k of m.imports) __addTurns(k, turns, walk);
+}
+function __takeTurns({ turns, seen, queue }) {
+  while (turns.length && (__modules[turns[0]].status >= LOADED || seen.includes(turns[0]))) queue.push(turns.shift());
 }
 function __request(load, n) {
   if (load.seen.includes(n)) return;
@@ -47,7 +61,7 @@ function __request(load, n) {
   const m = __modules[n];
   if (m.status === NEW) ((m.status = FETCHING), (m.isPrepared = load.isSync), (m.isGone = false));
   else if (m.status === FETCHING && load.isSync) (__make(m), __made(m));
-  if (m.status < LOADED) load.queue.push(n);
+  if (m.status < LOADED && (load.isSync || !m.make)) load.queue.push(n);
   // Another load has come this far.
   if (m.status === FETCHED) for (const k of m.imports) __request(load, k);
 }
@@ -70,6 +84,7 @@ function __nextLevel(load) {
     if (__modules[n].hasFailed && load.failed < 0) load.failed = n;
     for (const k of __modules[n].imports) __request(load, k);
   }
+  if (load.turns) __takeTurns(load);
 }
 /** Up to the next file that runs. The build can stop between two of these. */
 function __loadNext(load) {
@@ -117,13 +132,19 @@ var __isSync = false;
 var __newStep = () => ({ isDone: false, failed: -1, reactions: [] });
 /** Other threads read the files of an asynchronous load, which arrive one at a time. */
 var __fetches = [];
+var __turns = [];
+function __nextFetch() {
+  while (__turns.length && __modules[__turns[0]].steps.fetch.isDone) __turns.shift();
+  const at = __fetches.findIndex(n => !__modules[n].make || n === __turns[0]);
+  return __modules[__fetches.splice(Math.max(at, 0), 1)[0]].steps.fetch;
+}
 var __queuedTasks = 0;
 function __enqueue(task) {
   const counts = +!__isSync;
   const run = () => {
     task();
     __queuedTasks -= counts;
-    while (counts && !__queuedTasks && __fetches.length) __finish(__fetches.shift(), -1);
+    while (counts && !__queuedTasks && __fetches.length) __finish(__nextFetch(), -1);
   };
   __queuedTasks += counts;
   __tasks ? __tasks.push(run) : Promise.resolve().then(run);
@@ -168,7 +189,7 @@ function __loadImported(n, onLoad) {
   const m = __modules[n];
   const [{ fetch, record }, result] = [m.steps, __newStep()];
   const follow = step => __after(step, () => (step.failed < 0 && onLoad(), __finish(result, step.failed)));
-  if (m.status === NEW) (__startFetch(n), __isSync ? __enqueue(() => __finish(fetch, -1)) : __fetches.push(fetch));
+  if (m.status === NEW) (__startFetch(n), __isSync ? __enqueue(() => __finish(fetch, -1)) : __fetches.push(n));
   else if (__isSync && !record.isDone) fetch.isDone ? __makeRecord(n)() : __finish(fetch, -1);
   const { load } = m.steps;
   if (load) return record.isDone && record.failed < 0 ? (onLoad(), load) : (follow(load), result);
@@ -210,7 +231,8 @@ function __loadRoot(n, action, isEntry = false) {
     }
     __finish(outcome.step, -1);
   };
-  if (__isSync && m.status === FETCHING) __finish(m.steps.fetch, -1);
+  if (!__isSync) __addTurns(n, __turns, ++__walks);
+  else if (m.status === FETCHING) __finish(m.steps.fetch, -1);
   __enqueue(() => {
     if (m.status === NEW) (__startFetch(n), __finish(m.steps.fetch, -1));
     const step = __loadImported(n, () => void __loadRequested(n));

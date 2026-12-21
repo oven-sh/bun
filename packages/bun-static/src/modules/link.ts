@@ -834,7 +834,7 @@ class ModuleLinker {
       );
     }
     out.add(tables + "\n");
-    const made = [...reach([entry], file => file.dependencies)].flatMap(file => makes.get(file) ?? []);
+    const made = eager.flatMap(file => makes.get(file) ?? []);
     const hasTicks = this.#files.some(file => file.isOwn && file.format === "cjs" && /\bnextTick\b/.test(file.text));
     const pause = this.graph.startsWithJobs
       ? "await 0; await new Promise(resolve => process.nextTick(resolve));\n"

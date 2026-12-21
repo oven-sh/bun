@@ -17,6 +17,15 @@ const build = (cwd: string, entry: string, ...flags: string[]) =>
   run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", "program", "--check", ...flags);
 
 const ATTEMPT = `const attempt = f => { try { return f(); } catch (error) { return error.name + ": " + error.message; } };`;
+const AT_SEVERAL_DEPTHS = {
+  "app.mjs": `import "./setup.mjs"; import client from "client"; import "./last.cjs"; console.log(client.mode);`,
+  "setup.mjs": `import "./deeper.mjs"; import "./second.cjs"; console.log("setup");`,
+  "deeper.mjs": `import "settings"; console.log("deeper");`,
+  "second.cjs": `exports.n = 2; console.log("second");`,
+  "last.cjs": `exports.n = 3; console.log("last");`,
+  "node_modules/settings/index.js": `exports.mode = process.env.CLIENT_MODE = "set";`,
+  "node_modules/client/index.js": `module.exports = { mode: process.env.CLIENT_MODE };`,
+};
 /** The first file is the entry. A program whose name starts with "closed" also has to keep its layouts. */
 const PROGRAMS: Record<string, Record<string, string>> = {
   "closed: a cycle, names that collide, and a module on demand": {
@@ -41,6 +50,23 @@ const PROGRAMS: Record<string, Record<string, string>> = {
       export class Square extends Leaf { area() { return this.side * this.side; } }
       for (var count = 0; count < 3; count++);
       export const [made] = [count];`,
+  },
+  "CommonJS files run in the order of their imports": AT_SEVERAL_DEPTHS,
+  "CommonJS files run in the order of their imports, beside a module on demand": {
+    "main.mjs": `import "./app.mjs"; await import("./setup.mjs");`,
+    ...AT_SEVERAL_DEPTHS,
+  },
+  "CommonJS files run in the order of their imports, below an import()": {
+    "main.mjs": `await import("./app.mjs");`,
+    ...AT_SEVERAL_DEPTHS,
+  },
+  "CommonJS files run in the order of their imports, but by level below a require": {
+    ...AT_SEVERAL_DEPTHS,
+    "last.cjs": `require("./view.mjs");`,
+    "view.mjs": `import "./part.mjs"; import "./near.cjs";`,
+    "part.mjs": `import "./far.cjs";`,
+    "near.cjs": `exports.n = 4; console.log("near");`,
+    "far.cjs": `exports.n = 5; console.log("far");`,
   },
   "closed: a load inside of another finishes that one": {
     "main.cjs": `console.log(require("./app.mjs").default);`,

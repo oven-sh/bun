@@ -73,8 +73,9 @@ pub(super) mod wanted {
     /// Which signatures `type.getCallSignatures()` and `type.getConstructSignatures()` are, and what each returns.
     pub(crate) const RETURNS: u32 = 2;
     pub(crate) const ALL: u32 = STRUCTURE | RETURNS;
-    /// Not of the table: the types of all kinds of node, for the one file. The table says which signatures a type has
-    /// only for the types that the rows lead to, so a rule can miss them until every node has its row.
+    /// Not of the table: the types of all kinds of node. The table says which signatures a type has only for the types
+    /// that the rows lead to, so a rule can miss them until every node has its row. To find those types takes less than
+    /// to run the rules once more on each file in which a rule misses them.
     pub(crate) const ALL_KINDS: u32 = 4;
 }
 
@@ -100,16 +101,27 @@ struct Symbols<'a> {
 }
 
 impl<'a> Symbols<'a> {
-    /// The number of `symbol`, whose name `names` gets if it's new.
-    fn number_of(&mut self, symbol: TsSymbol<'a>, names: &mut Vec<u8>) -> u32 {
+    fn number_of(&mut self, symbol: TsSymbol<'a>) -> u32 {
         let next = self.in_order.len() as u32 + 1;
         let in_order = &mut self.in_order;
         *self.numbers.entry(symbol).or_insert_with(|| {
-            names.extend_from_slice(symbol.name());
-            names.push(0);
             in_order.push(symbol);
             next
         })
+    }
+
+    /// A JSON array of `symbol.name` of each, in the order of their numbers. A name can have any character in it.
+    fn names(&self) -> Vec<u8> {
+        let mut names = vec![b'['];
+        for symbol in &self.in_order {
+            json_stringify(symbol.name(), &mut names);
+            names.push(b',');
+        }
+        if !self.in_order.is_empty() {
+            names.pop();
+        }
+        names.push(b']');
+        names
     }
 }
 
@@ -117,14 +129,14 @@ impl<'a> Symbols<'a> {
 /// `type.getConstructSignatures()`, the [number](Symbols) of `type.symbol`, or 0 without one, and the type's
 /// [index](Indexed) plus 1, which no other type of the program has: all of a file's types are in one table. An index
 /// is below 2^31, so the sum doesn't wrap.
-fn facts<'a>(ty: Type<'a>, symbols: &mut Symbols<'a>, names: &mut Vec<u8>) -> [u32; 6] {
+fn facts<'a>(ty: Type<'a>, symbols: &mut Symbols<'a>) -> [u32; 6] {
     let [flags, flags_before_6] = in_both_numberings(ty.flags());
     [
         flags,
         flags_before_6,
         ty.get_call_signatures().len() as u32,
         ty.get_construct_signatures().len() as u32,
-        (ty.symbol()).map_or(0, |it| symbols.number_of(it, names)),
+        (ty.symbol()).map_or(0, |it| symbols.number_of(it)),
         ty.index() + 1,
     ]
 }
@@ -275,9 +287,8 @@ impl<'a> Table<'a> {
         ty: Type<'a>,
         has_signatures: bool,
         symbols: &mut Symbols<'a>,
-        names: &mut Vec<u8>,
     ) -> [u32; 13] {
-        let [flags, flags_before_6, calls, constructs, symbol, id] = facts(ty, symbols, names);
+        let [flags, flags_before_6, calls, constructs, symbol, id] = facts(ty, symbols);
         let alias = ty.alias_symbol();
         let intrinsic =
             ty.intrinsic_name()
@@ -319,7 +330,7 @@ impl<'a> Table<'a> {
             calls,
             constructs,
             symbol,
-            alias.map_or(0, |it| symbols.number_of(it, names)),
+            alias.map_or(0, |it| symbols.number_of(it)),
             traits,
             intrinsic,
             self.value_of(ty),
@@ -335,7 +346,7 @@ impl Types {
     /// of them: the start and the end of its `range`, its [`NodeType`](crate::estree::NodeType), and the number of its
     /// type, counted from 1. They're sorted. Then come the [`facts`] of each of these types, in the order of their
     /// numbers. With `kinds`, which is sorted too, only for nodes of these kinds. The name of the symbol with the number
-    /// `n` is the `n`th of [`Types::names`].
+    /// `n` is the `n`th of [`Types::names`], which is a JSON array.
     ///
     /// With anything `wanted`, also [adds the table](Types::add_table) for these types.
     pub(super) fn add_nodes<'a>(
@@ -383,11 +394,12 @@ impl Types {
         self.words.extend(rows.iter().flatten());
         let mut symbols = Symbols::default();
         for &ty in &types {
-            (self.words).extend(facts(ty, &mut symbols, &mut self.names));
+            self.words.extend(facts(ty, &mut symbols));
         }
         if wanted != 0 {
-            self.add_table(types, symbols, wanted);
+            self.add_table(types, &mut symbols, wanted);
         }
+        self.names = symbols.names();
     }
 
     /// Writes [`Types::table`] for the types of the nodes, `roots`: these types, and [those that they are unions or
@@ -400,7 +412,7 @@ impl Types {
     /// one word for each signature: the index plus 1 of what it returns. Then the lists.
     ///
     /// [`Types::values`] becomes a JSON array of the strings that the records number.
-    fn add_table<'a>(&mut self, roots: Vec<Type<'a>>, mut symbols: Symbols<'a>, wanted: u32) {
+    fn add_table<'a>(&mut self, roots: Vec<Type<'a>>, symbols: &mut Symbols<'a>, wanted: u32) {
         let mut table = Table {
             types: Vec::new(),
             known: IdSet::new(),
@@ -429,17 +441,16 @@ impl Types {
         let mut records: Vec<[u32; 13]> = Vec::with_capacity(table.types.len());
         for at in 0..table.types.len() {
             let ty = table.types[at];
-            records.push(table.record(ty, at < with_signatures, &mut symbols, &mut self.names));
+            records.push(table.record(ty, at < with_signatures, symbols));
         }
         records.shared_sort_unstable();
-        let symbols = symbols.in_order;
         self.table.extend([
             records.len() as u32,
-            symbols.len() as u32,
+            symbols.in_order.len() as u32,
             table.signatures.len() as u32,
         ]);
         self.table.extend(records.iter().flatten());
-        self.table.extend(symbols.into_iter().map(escaping));
+        (self.table).extend(symbols.in_order.iter().map(|it| escaping(*it)));
         let returned = |it: &Signature<'a>| it.get_return_type().index() + 1;
         self.table.extend(table.signatures.iter().map(returned));
         self.table.extend(&table.lists);

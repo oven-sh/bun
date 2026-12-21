@@ -144,7 +144,7 @@ struct State {
     files_with_refusals: FxHashSet<Box<[u8]>>,
     /// The kinds of node that rules have wanted the type of. It's sorted.
     kinds_with_types: Vec<NodeKind>,
-    /// What rules have wanted of [`types::wanted`].
+    /// What rules have wanted of [`types::wanted`], which every file has from then on.
     wanted_of_types: u32,
 }
 
@@ -155,7 +155,7 @@ impl State {
                 self.kinds_with_types.insert(at, *kind);
             }
         }
-        self.wanted_of_types |= wants.of_types & types::wanted::ALL;
+        self.wanted_of_types |= wants.of_types;
     }
 }
 
@@ -554,7 +554,7 @@ impl<'e> Host<'e> {
     /// none of them has asked.
     ///
     /// How much there is: 0 if `file` has no types, 1 for the kinds of node that rules have wanted the type of so far, 2
-    /// for `all_kinds`.
+    /// for `all_kinds`, or once a rule has wanted [`types::wanted::ALL_KINDS`].
     ///
     /// Without types, the rules still get `parserServices` that look as if there were types. That shows, without a type
     /// check, whether a rule reads something that isn't known.
@@ -587,9 +587,12 @@ impl<'e> Host<'e> {
         if extent != 0 {
             let (kinds, wanted) = {
                 let state = self.state.lock();
-                let kinds = (extent == 1).then(|| state.kinds_with_types.clone());
-                (kinds, state.wanted_of_types)
+                let has_all_kinds =
+                    extent == 2 || state.wanted_of_types & types::wanted::ALL_KINDS != 0;
+                let kinds = (!has_all_kinds).then(|| state.kinds_with_types.clone());
+                (kinds, state.wanted_of_types & types::wanted::ALL)
             };
+            types.words[1] = if kinds.is_some() { 1 } else { 2 };
             types.words[2] = wanted;
             types.add_nodes(file, kinds.as_deref(), wanted);
         }
@@ -882,7 +885,7 @@ impl<'e> Host<'e> {
             self.state.lock().want(&new);
             wanted_kinds += usize::from(!new.kinds.is_empty());
             // With all kinds there are no new ones.
-            if wanted_kinds == 2 || new.of_types & types::wanted::ALL_KINDS != 0 {
+            if wanted_kinds == 2 {
                 all_kinds = AllKinds::Yes;
             }
         }

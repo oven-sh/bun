@@ -596,7 +596,7 @@ class FileTypes {
     if (number === 0) return undefined;
     let known = this.symbols.get(number);
     if (known === undefined) {
-      const name = (this.names ??= native.askText(TYPE_NAMES).split("\0"))[number - 1];
+      const name = (this.names ??= JSON.parse(native.askText(TYPE_NAMES)))[number - 1];
       this.symbols.set(number, (known = new Proxy(new SymbolLike(this, number, name), SYMBOL)));
     }
     return known;

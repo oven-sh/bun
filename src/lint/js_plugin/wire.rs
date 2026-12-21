@@ -79,7 +79,7 @@ pub(super) mod ask {
     pub(crate) const PRINTED: u32 = 19;
     /// See `Host::types_for`. Empty unless the file's flags say that it has types.
     pub(crate) const TYPES: u32 = 20;
-    /// The names of the symbols that the answers to [`TYPES`] and [`TYPE_TABLE`] number, each followed by a NUL.
+    /// JSON: the names of the symbols that the answers to [`TYPES`] and [`TYPE_TABLE`] number.
     pub(crate) const TYPE_NAMES: u32 = 21;
     /// A notification, not a request. Takes the type of a node and that of its parent, in decimal with a space between:
     /// a rule wants the type of such a node, and the answer to [`TYPES`] doesn't include those.

@@ -201,12 +201,15 @@ it(Math.random() > 0 ? label : load);
           "Promise.resolve(1)": "Promise",
           "undefined": undefined,
           "class {}": "__class",
+          // The names that follow a name with a NUL in it are still their own.
+          'Zero["a\\u0000b"]': "a\0b",
           "Math": "Math",
         };
         const declarations = `declare function it(title: unknown): void;
 class Store {}
 interface Shape { a: 1 }
 enum Color { Red }
+enum Zero { "a\\u0000b", c }
 function load() {}
 declare const shape: Shape;
 declare const either: Shape | Store;
@@ -978,6 +981,40 @@ function typed<T>(generic: T) { it(generic); }
           exitCode: 2,
         };
         expect(runs).toEqual([expected, expected, expected, expected]);
+      },
+      timeout,
+    );
+
+    // A type that only a signature returns has its signatures in the table if a node has that type, which the rows of all kinds of
+    // node show. Once a rule has missed them, every file has these rows, so the next files aren't linted again for them.
+    test.concurrent(
+      "only the first file is linted once more for the signatures of a type that a signature returns",
+      async () => {
+        const base = typed(walks, `"demo/runs": "error"`);
+        const plugin = base["plugin.mjs"].replace(
+          "rules: {",
+          `rules: {
+            runs: {
+              create(context) {
+                runs.set(context.filename, (runs.get(context.filename) ?? 0) + 1);
+                return { Program: node => context.report({ node, message: String(runs.get(context.filename)) }) };
+              },
+            },`,
+        );
+        const text = `declare function it(title: unknown): void;\ndeclare const curried: () => () => () => string;\nit(curried);\nexport {};\n`;
+        const files = { ...base, "plugin.mjs": plugin, "a.ts": text, "b.ts": text, "c.ts": text };
+        const { raw, stderr, exitCode } = await lint(files, ["--threads", "1", "-f", "json", "a.ts", "b.ts", "c.ts"]);
+        // The first message of a file is how many times `create` was called for it. A file whose rules only read what the rows
+        // have is linted twice: see the next test.
+        expect(
+          JSON.parse(raw).map((it: { messages: { message: string }[] }) => it.messages.map(it => it.message)),
+        ).toEqual([
+          ["7", " 3 string "],
+          ["2", " 3 string "],
+          ["2", " 3 string "],
+        ]);
+        expect(stderr).not.toContain(" did not run ");
+        expect(exitCode).toBe(1);
       },
       timeout,
     );

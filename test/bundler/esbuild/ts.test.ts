@@ -2803,4 +2803,33 @@ describe("bundler", () => {
       `,
     },
   });
+  itBundled("ts/TypeFromTwoBarrelsOfFileThatPassesExportsOn", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import { T, value } from "./index";
+        export { T };
+        console.log(value);
+      `,
+      "/index.ts": `export * from "./barrel1"; export * from "./barrel2";`,
+      "/barrel1.ts": `export { T, value } from "./types";`,
+      "/barrel2.ts": `export { T, value } from "./types";`,
+      "/types.ts": /* ts */ `
+        export interface T { value: number }
+        export const value = 1;
+        Object.assign(exports, { extra: 2 });
+      `,
+    },
+    run: { stdout: "1" },
+  });
+  itBundled("ts/ImportFromFileThatStoresItsExportBehindTypeofExports", {
+    files: {
+      "/entry.ts": `import { b } from "./m"; console.log(b);`,
+      "/m.ts": /* ts */ `
+        export function a() {}
+        export const b = 2;
+        if (typeof exports !== "undefined") exports.a = a;
+      `,
+    },
+    run: { stdout: "2" },
+  });
 });

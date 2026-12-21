@@ -1,5 +1,5 @@
-//! `exports.name = value` in a file with `export` statements. `bun build` takes `exports` for the namespace of such a
-//! file, so the name becomes one of its exports.
+//! `exports.name = value` in a file with `export` statements. With `--aot`, `exports` is the namespace of such a file, so
+//! the name becomes one of its exports. `bun build` without `--aot` does not do this.
 
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{Binding, Bound, CommonJsVariable, Parent};
@@ -12,6 +12,7 @@ use bun_sema::resolve::TreeChange;
 use bun_sema::session::Arena;
 
 use crate::load::react_compiler::module_items::finish_file;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// No name in the text of a file begins with it.
 const VARIABLE_PREFIX: &[u8] = b"%exports:";
@@ -29,6 +30,8 @@ struct Uses {
     /// `typeof exports`, `typeof module` and `typeof module.exports`, with what each gives in other builds. What the
     /// first two guard exports nothing.
     checks: Vec<(ExprId, Atom)>,
+    /// Where else the text has `exports` or `module`, sorted.
+    used_at: Vec<u32>,
 }
 
 fn find_uses(hir: &File<'_>, bound: &Bound<'_>, decisions: &Decisions<'_>) -> Uses {
@@ -60,6 +63,7 @@ fn find_uses(hir: &File<'_>, bound: &Bound<'_>, decisions: &Decisions<'_>) -> Us
         let of_object = object
             .filter(|&it| it != ident)
             .map(|it| (it, known::object));
+        let check_count = uses.checks.len();
         for (operand, answer) in [Some((ident, known::undefined)), of_object]
             .into_iter()
             .flatten()
@@ -76,7 +80,11 @@ fn find_uses(hir: &File<'_>, bound: &Bound<'_>, decisions: &Decisions<'_>) -> Us
                 uses.checks.push((check, answer));
             }
         }
+        if uses.checks.len() == check_count {
+            uses.used_at.push(hir[ident].pos);
+        }
     }
+    uses.used_at.sort_unstable();
     uses
 }
 
@@ -87,20 +95,64 @@ fn find_stored_names(hir: &File<'_>, bound: &Bound<'_>, members: &[Member]) -> V
         matches!(bound.parent_of_expr(access), Parent::Expr(parent)
             if matches!(hir[parent].kind, ExprKind::Unary { op: UnOp::Delete, .. }))
     };
+    let deleted = members.iter().filter(|member| is_deleted(member.access));
+    let mut left_out: FxHashSet<Atom> = deleted.map(|member| member.name).collect();
+    left_out.insert(known::__proto__);
     let mut names: Vec<Atom> = Vec::new();
     for member in members {
-        if member.name != known::__proto__
-            && !names.contains(&member.name)
-            && bound.get_assignment_target(hir, member.access).is_some()
+        if bound.get_assignment_target(hir, member.access).is_some()
             && bound.lookup(exports, member.name).is_none()
+            && left_out.insert(member.name)
         {
             names.push(member.name);
         }
     }
-    names.retain(|&name| {
-        !(members.iter()).any(|member| member.name == name && is_deleted(member.access))
-    });
     names
+}
+
+/// `check` decides about code that uses `exports` or `module` itself, as in `if (check) exports.name = value`. Another
+/// check, as in `const isCommonJs = () => check`, may guard any store of the file.
+fn guards_uses(hir: &File<'_>, bound: &Bound<'_>, check: ExprId, used_at: &[u32]) -> bool {
+    let mut tested = check;
+    let guarded = loop {
+        match bound.parent_of_expr(tested) {
+            Parent::Expr(parent) => match hir[parent].kind {
+                ExprKind::Unary { .. } | ExprKind::Binary { .. } => tested = parent,
+                ExprKind::Cond { test, .. } if test == tested => {
+                    break hir[tested].end..hir[parent].end;
+                }
+                _ => return false,
+            },
+            Parent::Stmt(statement) => {
+                let start = match hir[statement].kind {
+                    StmtKind::If { .. } => hir[tested].end,
+                    StmtKind::Expr(_) => hir[check].end,
+                    _ => return false,
+                };
+                break start..hir[statement].loc.end;
+            }
+            _ => return false,
+        }
+    };
+    let first = used_at.partition_point(|&at| at < guarded.start);
+    used_at.get(first).is_some_and(|at| guarded.contains(at))
+}
+
+/// The store is a statement of the file, so nothing guards it.
+fn always_runs(hir: &File<'_>, bound: &Bound<'_>, access: ExprId) -> bool {
+    let mut stored = access;
+    loop {
+        match bound.parent_of_expr(stored) {
+            Parent::Expr(parent) if matches!(hir[parent].kind, ExprKind::Assign { .. }) => {
+                stored = parent;
+            }
+            Parent::Stmt(statement) => {
+                return matches!(hir[statement].kind, StmtKind::Expr(_))
+                    && matches!(bound.parent_of_stmt(statement), Parent::File);
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// `variable = class {}` gives the class a name, and `exports.name = class {}` does not.
@@ -180,12 +232,28 @@ pub(crate) fn export_stored_names<'s>(
     {
         return TreeChange::Unchanged;
     }
-    let Uses { members, checks } = find_uses(hir, bound, decisions);
-    let names = find_stored_names(hir, bound, &members);
+    let Uses {
+        members,
+        checks,
+        used_at,
+    } = find_uses(hir, bound, decisions);
+    let mut names = find_stored_names(hir, bound, &members);
     if names.is_empty() {
         return TreeChange::Unchanged;
     }
-    if !checks.is_empty() {
+    let may_guard_any_store = |&(check, answer): &(ExprId, Atom)| {
+        answer == known::undefined && !guards_uses(hir, bound, check, &used_at)
+    };
+    if checks.iter().any(may_guard_any_store) {
+        // An export made of a store that never runs would hide the one that an `export *` brings.
+        let stores = members.iter();
+        let stores = stores.filter(|member| always_runs(hir, bound, member.access));
+        let stored: FxHashSet<Atom> = stores.map(|member| member.name).collect();
+        names.retain(|name| stored.contains(name));
+        if names.is_empty() {
+            return TreeChange::Unchanged;
+        }
+    } else if !checks.is_empty() {
         for (check, answer) in checks {
             hir[check].kind = ExprKind::String(answer);
         }
@@ -198,9 +266,10 @@ pub(crate) fn export_stored_names<'s>(
             (name, atoms.intern(&variable))
         })
         .collect();
+    let variable_of: FxHashMap<Atom, Atom> = variables.iter().copied().collect();
     let mut file = FileBuilder::from_file(hir);
     for member in members {
-        let Some(&(_, variable)) = variables.iter().find(|it| it.0 == member.name) else {
+        let Some(&variable) = variable_of.get(&member.name) else {
             continue;
         };
         file[member.access].kind = ExprKind::Ident(variable);
@@ -273,6 +342,54 @@ mod tests {
             ),
             (
                 "if (a) exports.b = new Function('x', 'return x')(1);",
+                "%exports:b as b",
+            ),
+            (
+                "if (typeof exports === 'object' && a) exports.b = 1; exports.c = 1;",
+                "%exports:c as c",
+            ),
+            (
+                "typeof exports === 'object' && (exports.b = 1); exports.c = 1;",
+                "%exports:c as c",
+            ),
+            (
+                "typeof module === 'undefined' ? 0 : (exports.b = 1); exports.c = 1;",
+                "%exports:c as c",
+            ),
+            (
+                "const is = () => typeof exports === 'object'; if (is()) exports.b = 1;",
+                "",
+            ),
+            (
+                "function is() { return typeof module !== 'undefined' && !!module.exports; } if (is()) exports.b = 1;",
+                "",
+            ),
+            (
+                "let type = typeof exports; if (type === 'object') exports.b = 1;",
+                "",
+            ),
+            (
+                "function is() { if (typeof exports === 'object') return true; } if (is()) exports.b = 1;",
+                "",
+            ),
+            (
+                "const is = () => typeof exports === 'object' ? true : false; if (is()) exports.b = 1;",
+                "",
+            ),
+            (
+                "let is = false; if (typeof exports === 'object') is = true; if (is) exports.b = 1;",
+                "",
+            ),
+            (
+                "let is = false; typeof exports === 'object' && (is = true); if (is) exports.b = 1;",
+                "",
+            ),
+            (
+                "const is = () => typeof exports === 'object'; if (is()) exports.b = 1; exports.c = exports.d = 1;",
+                "%exports:c as c, %exports:d as d",
+            ),
+            (
+                "const size = () => typeof module.exports; exports.b = 1;",
                 "%exports:b as b",
             ),
             ("{ const exports = {}; exports.b = 1; }", ""),

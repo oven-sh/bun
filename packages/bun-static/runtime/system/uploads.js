@@ -24,7 +24,20 @@ function openAgain(target) {
   if (fd < 0) throw Object.assign(require("./errors").systemError(fd, "fcntl"), { fd: target });
   return fd;
 }
-const closerOf = fd => () => $sys.closeDescriptor(fd);
+/** How many files are open for requests, and how many descriptors the process may have. */
+let [openFiles, limit] = [0, 0];
+const closerOf = fd => () => (openFiles--, $sys.closeDescriptor(fd));
+function hasTooManyFiles() {
+  if (openFiles <= 8) return false;
+  try {
+    limit ||= +/open files +\d+ +(\d+)/.exec(require("./files").binding.readFileSync("/proc/self/limits"))[1];
+  } catch {}
+  return 8 * openFiles > (limit || 1024);
+}
+function identityOf(fd) {
+  const { dev, ino, birthtimeMs } = require("./files").binding.fstatSync(fd);
+  return [dev, ino, birthtimeMs].join();
+}
 
 /** What is to be sent. It has one of "content", "source" and "file". */
 class Load {
@@ -38,6 +51,8 @@ class Load {
   size;
   /** Closes the file if a response that comes early is dropped. */
   #guard;
+  /** The "target" and "identity" of a file that is not kept open while it waits. */
+  origin;
   /** Empty after an upgrade. */
   framing = "chunked";
   /** Takes the fields that say how a stream is framed. */
@@ -66,7 +81,16 @@ class Load {
   cancel(reason) {
     if (this.source) this.takeSource().cancel(reason).catch(nothing);
   }
-  /** It is not going to be sent again. */
+  #open(target) {
+    const own = withTypeErrors(() => openAgain(target));
+    (openFiles++, (this.#guard = $prelude.whenUnused(closerOf(own))));
+    this.file.range.store = new (require("./bunfile").Store)(own);
+    return own;
+  }
+  reopen() {
+    if (this.origin && !this.#guard && identityOf(this.#open(this.origin.target)) !== this.origin.identity)
+      throw codedTypeError("ESTALE", "The file was replaced before it was uploaded");
+  }
   close() {
     if (this.#guard) this.#guard = this.#guard.release = void this.#guard.release();
   }
@@ -91,12 +115,12 @@ class Load {
     else if (compresses || !(size > most))
       this.#takeContent(withTypeErrors(() => range.readNow(), typeof fd === "number" && { fd }));
     else {
-      // By the time that it is sent, the path or the number may be that of another file.
-      const own = withTypeErrors(() => openAgain(fd));
-      this.#guard = $prelude.whenUnused(closerOf(own));
-      range.store = new (require("./bunfile").Store)(own);
-      range.narrow(0, (this.size = range.sizeOnDisk() ?? size), true);
       this.file = part;
+      // By the time that it is sent, the path or the number may be that of another file.
+      const own = this.#open(fd);
+      range.narrow(0, (this.size = range.sizeOnDisk() ?? size), true);
+      // Only for plain HTTP does Bun take a descriptor for each request.
+      if (!isPlain && hasTooManyFiles()) ((this.origin = { target: fd, identity: identityOf(own) }), this.close());
     }
   }
   constructor(body, compresses, isPlain) {
@@ -145,6 +169,7 @@ class Sink {
     [this.#load, this.#socket, this.#onEnd, this.#onError] = [load, socket, onEnd, onError];
   }
   begin() {
+    this.#load.reopen();
     const range = this.#socket.channel.isReady && this.#load.framing && this.#load.file?.range;
     if (!range) return this.#drain(this.#load.takeSource());
     this.#file = range.store.target;
@@ -152,6 +177,8 @@ class Sink {
   }
   #drain(source) {
     this.#flow = require("./readable").drain(source, this);
+    // The stream has a descriptor of its own by now.
+    if (this.#load.origin) this.#load.close();
     if (this.#reason) this.#flow.abort(this.#reason[0]);
   }
   /** The kernel copies it, a piece in each turn. */

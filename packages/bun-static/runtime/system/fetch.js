@@ -224,6 +224,7 @@ function planOf(call, bound) {
     .get("upgrade")
     ?.split(",")
     .some(name => !/^[ \t]*(h2c?[ \t]*)?$/i.test(name));
+  const isPlain = body.kind && url.protocol === "http:" && !proxies.isOwn && proxies.plain?.protocol !== "https:";
   return {
     url,
     method,
@@ -232,7 +233,7 @@ function planOf(call, bound) {
     fields,
     upgrades,
     load: body.kind
-      ? require("./uploads").loadOf(body, upgrades ? "" : method, !!compression.encoding, url.protocol === "http:")
+      ? require("./uploads").loadOf(body, upgrades ? "" : method, !!compression.encoding, isPlain)
       : undefined,
     proxies,
     compression,

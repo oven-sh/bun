@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { bunEnv, bunExe, isASAN, tempDir, tls } from "../../../test/harness";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 const PROGRAMS = join(import.meta.dir, "system");
@@ -36,6 +36,48 @@ describe.concurrent.skipIf(!hasTier)("the system library", () => {
         expect({ at, ...(await run([output], variables)) }).toEqual({ at, ...expected });
       }
     }
+  });
+});
+
+test.concurrent.skipIf(!hasTier)("more files can wait to be uploaded than there are descriptors", async () => {
+  using directory = tempDir("bun-static-system", {
+    "main.js": `import fs from "node:fs";
+      const post = (url, proxy) => fetch(url, { method: "POST", body: Bun.file("a"), proxy, tls: { rejectUnauthorized: false } });
+      const outcome = sent => sent.then(response => response.text(), error => error.code);
+      const isFile = fd => fs.statSync("/proc/self/fd/" + fd, { throwIfNoEntry: false })?.size === 11e5;
+      const [secure, plain] = process.argv.slice(2);
+      for (const [url, proxy] of [[secure], [plain, plain]]) {
+        for (const name of "ab") fs.writeFileSync(name, Buffer.alloc(11e5, name));
+        const many = length => Promise.all(Array.from({ length }, (_, n) => outcome(post(url + (n % 50 ? "" : "moved"), proxy))));
+        console.log(...new Set(await many(720)));
+        const replaced = many(100);
+        fs.renameSync("b", "a");
+        console.log((await replaced).every(text => text === "1100000 97" || text === "ESTALE"), (await replaced)[0]);
+        const endless = await post(url + "endless", proxy);
+        const count = () => fs.readdirSync("/proc/self/fd").filter(isFile).length;
+        for (let n = 0; n < 500 && count(); n++) await Bun.sleep(10);
+        console.log(count());
+        await endless.body.cancel();
+      }`,
+  });
+  async function fetch(request: Request) {
+    let [size, last] = [0, 0];
+    for await (const bytes of request.body!) [size, last] = [size + bytes.length, bytes.at(-1) ?? last];
+    if (request.url.endsWith("moved")) return Response.redirect("/", 307);
+    if (request.url.endsWith("endless")) return new Response(new ReadableStream({ start: it => it.enqueue("a") }));
+    return new Response(`${size} ${last}`);
+  }
+  const options = { hostname: "127.0.0.1", port: 0, idleTimeout: 0, fetch };
+  using secure = Bun.serve({ ...options, tls });
+  using plain = Bun.serve(options);
+  const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+  const built = await run([bunExe(), cli, `${output}.js`, "-o", output, "--without", "inference"]);
+  expect(built).toMatchObject({ exitCode: 0 });
+  const command = ["sh", "-c", 'ulimit -n 700; exec "$0" "$1" "$2"', output, secure.url.href, plain.url.href];
+  expect(await run(command, { BUN_STATIC_STATS: "requests" })).toEqual({
+    stdout: "1100000 97\ntrue 1100000 97\n0\n".repeat(2),
+    stderr: "",
+    exitCode: 0,
   });
 });
 

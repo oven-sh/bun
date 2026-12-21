@@ -509,7 +509,7 @@ class Exchange {
   }
   startUpload() {
     const { load, link } = this;
-    const end = hasRoom => ((this.upload = undefined), hasRoom && this.drain());
+    const end = hasRoom => ((this.upload = undefined), this.source && load.close(), hasRoom && this.drain());
     (this.upload = load.sinkTo(link.socket, end, error => this.fail(error))).begin();
   }
   drain() {
@@ -657,6 +657,7 @@ class Exchange {
     this.coding = codings.length === 1 && CODINGS[codings[0]];
     if (this.room && this.isSent) leaveRoom(this.room);
     this.content = this.room = undefined;
+    if (!this.upload) this.load?.close();
     const feed = new Download(this);
     this.source = new Source(
       () => (this.deliver(true), SETTLED),

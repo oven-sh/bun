@@ -42,8 +42,10 @@ async function main() {
   const [first, second] = [directory + "/first", directory + "/second"];
   const opened = () =>
     fs.readdirSync("/proc/self/fd").filter(fd => {
-      const link = `/proc/self/fd/${fd}`;
-      return fs.existsSync(link) && fs.readlinkSync(link).startsWith(first);
+      // Another thread may have closed it.
+      try {
+        return fs.readlinkSync(`/proc/self/fd/${fd}`).startsWith(first);
+      } catch {}
     });
   for (const size of [4e4, 2e6]) {
     fs.writeFileSync(second, Buffer.alloc(size, "b"));
@@ -63,7 +65,7 @@ async function main() {
     fs.rmSync(first);
     await sent;
   }
-  for (let n = 0; n < 20 && opened().length; n++) await Bun.sleep(10);
+  for (let n = 0; n < 500 && opened().length; n++) await Bun.sleep(10);
   console.log("open", opened());
 
   // Nothing keeps these responses, while the file is still being sent.

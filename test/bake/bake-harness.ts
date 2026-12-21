@@ -17,8 +17,8 @@ import fs, { readFileSync, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 // @ts-ignore
-import { expect } from "bun:test";
-import { bunEnv, bunExe, isASAN, isCI, isWindows, mergeWindowEnvs, tempDirWithFiles } from "harness";
+import { afterAll, expect } from "bun:test";
+import { bunEnv, bunExe, isASAN, isCI, isWindows, mergeWindowEnvs, tempDirWithFiles, testsAtOnce } from "harness";
 import { dedent } from "../bundler/expectBundled.ts";
 import { exitCodeMapStrings } from "./exit-code-map.mjs";
 
@@ -205,6 +205,8 @@ export class Dev extends EventEmitter {
   baseUrl: string;
   panicked = false;
   connectedClients: Set<Client> = new Set();
+  /** Every client that this server was asked for, connected or not. */
+  startedClients = new Set<Client>();
   options: { files: Record<string, string> };
   nodeEnv: "development" | "production";
   batchingChanges: { write?: () => void } | null = null;
@@ -550,6 +552,7 @@ export class Dev extends EventEmitter {
         expectErrors: !!options.errors,
         allowUnlimitedReloads: options.allowUnlimitedReloads,
       });
+      this.startedClients.add(client);
       const onPanic = () => client.output.emit("panic");
       this.output.on("panic", onPanic);
       if (this.nodeEnv === "development") {
@@ -815,6 +818,11 @@ const node = process.env.BUN_DEV_SERVER_CLIENT_EXECUTABLE ?? Bun.which("node");
 expect(node, "test will fail if this is not node").not.toBe(process.execPath);
 
 const danglingProcesses = new Set<Subprocess>();
+function killDanglingProcesses() {
+  for (const proc of danglingProcesses) {
+    proc.kill("SIGKILL");
+  }
+}
 
 function clientExitedWhile(activity: string, code: number | string): Error {
   const reason = exitCodeMapStrings[code];
@@ -892,6 +900,10 @@ export class Client extends EventEmitter {
     this.hmr = options.hmr;
     this.output = new OutputLineStream("web", proc.stdout, proc.stderr);
     proc.exited.then(exitCode => (this.output.exitCode = exitCode));
+  }
+
+  kill() {
+    this.#proc.kill("SIGKILL");
   }
 
   hardReload(options: { errors?: ErrorSpec[] } = {}) {
@@ -1922,6 +1934,8 @@ export function indexHtmlScript(htmlFiles: string[]) {
 
 const skipTargets = [process.platform, isCI ? "ci" : null].filter(Boolean);
 
+const suiteName = (caller: string) => path.basename(caller, ".test" + path.extname(caller));
+
 function testImpl<T extends DevServerTest>(
   description: string,
   options: T,
@@ -1932,7 +1946,7 @@ function testImpl<T extends DevServerTest>(
 
   const jest = (Bun as any).jest(caller);
 
-  const basename = path.basename(caller, ".test" + path.extname(caller));
+  const basename = suiteName(caller);
   const count = (counts[basename] = (counts[basename] ?? 0) + 1);
 
   const name = `${
@@ -1946,6 +1960,12 @@ function testImpl<T extends DevServerTest>(
   }:${basename}-${count}: ${description}`;
 
   const isStressTest = stressTestSelect === "ALL" || (stressTestSelect && name.includes(stressTestSelect));
+  // An install fills a cache that the next case reads.
+  const runsBesideOthers =
+    concurrentFiles.has(basename) && !isStressTest && options.framework !== "react" && !options.fixture;
+  const timeout = isStressTest
+    ? 11 * 60 * 1000
+    : (options.timeoutMultiplier ?? 1) * (isWindows ? 45_000 : 30_000) * WAIT_MULTIPLIER;
 
   async function run() {
     const root = path.join(tempDir, basename + count);
@@ -2068,11 +2088,11 @@ function testImpl<T extends DevServerTest>(
       `,
     );
 
+    let startedClients: Set<Client> | undefined;
     using _ = {
       [Symbol.dispose]: () => {
-        for (const proc of danglingProcesses) {
-          proc.kill("SIGKILL");
-        }
+        if (!concurrentFiles.has(basename)) return killDanglingProcesses();
+        for (const client of startedClients ?? []) client.kill();
       },
     };
 
@@ -2096,6 +2116,8 @@ function testImpl<T extends DevServerTest>(
         },
       ]),
       stdio: ["pipe", "pipe", "pipe"],
+      // `bun test` ends what a test that is out of time has started only if the test ran alone.
+      ...(runsBesideOthers && { timeout, killSignal: "SIGKILL" }),
       onExit: (subprocess, exitCode, signalCode, error) => {
         danglingProcesses.delete(subprocess);
       },
@@ -2109,6 +2131,7 @@ function testImpl<T extends DevServerTest>(
     devProcess.exited.then(exitCode => (stream.exitCode = exitCode));
     const port = parseInt((await stream.waitForLine(/localhost:(\d+)/))[1], 10);
     const dev = new Dev(root, port, devProcess, stream, NODE_ENV, options);
+    startedClients = dev.startedClients;
     if (dev.nodeEnv === "development") {
       await dev.connectSocket();
     }
@@ -2151,15 +2174,7 @@ function testImpl<T extends DevServerTest>(
       return options;
     }
 
-    (options.only ? jest.test.only : jest.test)(
-      name,
-      run,
-      isStressTest
-        ? 11 * 60 * 1000
-        : interactive
-          ? interactive_timeout
-          : (options.timeoutMultiplier ?? 1) * (isWindows ? 45_000 : 30_000) * WAIT_MULTIPLIER,
-    );
+    (options.only ? jest.test.only : runsBesideOthers ? jest.test.concurrent : jest.test)(name, run, timeout);
     return options;
   } catch {
     // not in bun test. allow interactive use
@@ -2249,11 +2264,22 @@ class TrailingLog {
   }
 }
 
-process.on("exit", () => {
-  for (const proc of danglingProcesses) {
-    proc.kill("SIGKILL");
+process.on("exit", killDanglingProcesses);
+
+const concurrentFiles = new Set<string>();
+
+/** A case has its own folder, server and clients, and mostly waits for them. Call it at the top of a file. */
+export function casesAtOnce(count: number) {
+  if (isWindows) return;
+  try {
+    testsAtOnce(count);
+    afterAll(killDanglingProcesses);
+  } catch (error) {
+    if (String(error).includes("outside of the test runner")) return;
+    throw error;
   }
-});
+  concurrentFiles.add(suiteName(stackTraceFileName(snapshotCallerLocation())));
+}
 
 export function devTest<T extends DevServerTest>(description: string, options: T): T {
   // Capture the caller name as part of the test tempdir

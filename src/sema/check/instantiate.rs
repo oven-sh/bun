@@ -145,6 +145,15 @@ impl Recent {
         }
     }
 
+    #[cold]
+    fn forget(&mut self, a: u32, b: u32) {
+        let slot = self.slot(a, b);
+        match self.slots.get_mut(slot) {
+            Some(entry) if entry[..2] == [a, b] => *entry = [0; 4],
+            _ => {}
+        }
+    }
+
     #[inline]
     pub(super) fn put(&mut self, a: u32, b: u32, answer: u32) {
         self.put_tagged(a, b, answer, 0);
@@ -1668,6 +1677,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.active_mappers.push(mapper);
         }
         let cycles_before = self.cycles;
+        let restarts_before = self.variance_restarts_ended;
         let scope = self.begin_scope();
 
         self.instantiations_computed += 1;
@@ -1729,6 +1739,9 @@ impl<'p, 's> Checker<'p, 's> {
                 result
             }
             _ => {
+                if self.variance_restarts_ended != restarts_before {
+                    self.replace_what_a_restart_stored(ty, mapper, result);
+                }
                 let is_tainted = self.limits != limits_before;
                 // `getObjectTypeInstantiation`, `getConditionalTypeInstantiation` and
                 // `getTypeAliasInstantiation` store a result that contains the limit's error type
@@ -1755,6 +1768,25 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 result
             }
+        }
+    }
+
+    /// While a type's variances are measured again from the start of their cycle, they read as empty further in, and the
+    /// alias instantiation that began it may be asked for there. What it got there has been stored. The outer one
+    /// assigns last.
+    #[cold]
+    #[inline(never)]
+    fn replace_what_a_restart_stored(&mut self, ty: TypeId, mapper: MapperId, result: TypeId) {
+        self.recent_instantiations.forget(ty.0, mapper.0);
+        let key = (ty, mapper);
+        if !matches!(self.data(ty), TypeData::Cond { .. })
+            || self.p.instantiations.get(&self.task, &key).is_none()
+        {
+            return;
+        }
+        let scope = self.begin_scope();
+        if let Ok(stored) = self.end_scope_as(scope, false) {
+            (self.p.instantiations).rewrite(&self.task, key, result, stored.held_back());
         }
     }
 

@@ -1362,6 +1362,8 @@ impl<'s> Program<'s> {
             variances_in_progress: Vec::new(),
             variances_marked_empty: Vec::new(),
             suspended_variances: Vec::new(),
+            open_variances_of_restart: Vec::new(),
+            variance_restarts_ended: 0,
             unfinished_measurements: Vec::new(),
             last_measurement_cycle: MeasurementCycle::default(),
             has_uncommitted_measurement_cycle: false,
@@ -3412,6 +3414,9 @@ pub struct Checker<'p, 's> {
     variances_marked_empty: Vec<Sym>,
     /// Measurements suspended by a restart. Their marker types still count as marker types.
     suspended_variances: Vec<Sym>,
+    /// What the restarts in progress have measured with a symbol that read as empty.
+    open_variances_of_restart: Vec<(Sym, &'s [u8])>,
+    variance_restarts_ended: u64,
     unfinished_measurements: Vec<UnfinishedMeasurement>,
     last_measurement_cycle: MeasurementCycle,
     has_uncommitted_measurement_cycle: bool,

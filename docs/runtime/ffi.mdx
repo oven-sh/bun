@@ -452,7 +452,7 @@ The `read` function behaves similarly to `DataView`, but it's usually faster bec
 
 #### From JavaScript
 
-The number that `ptr()` returns doesn't keep the `TypedArray` alive. Bun keeps it alive until the function that called `ptr()` returns, or until an `async` function or a generator is suspended by `await` or `yield`. In a loop, or where the function calls itself in its `return`, that holds only for the latest `TypedArray`.
+The number that `ptr()` returns doesn't keep the `TypedArray` alive. Bun keeps it alive until the function that called `ptr()` returns, or until an `async` function or a generator is suspended by `await` or `yield`. In a loop, that holds only for the latest `TypedArray`. Don't rely on it in a function that ends with `return call(...)`, which can count as returned when the call starts: pass the `TypedArray` itself there, or keep a reference to it.
 
 Keep a reference to the `TypedArray` if native code uses the pointer for longer, or if a loop collects several pointers. This includes a callback that returns the pointer, as in `buffers.map(buffer => ptr(buffer))`: the callback has returned by the time you use the pointers, so use `buffers` again after the native call.
 
@@ -465,6 +465,8 @@ class Texture {
   ptr = ptr(this.pixels);
 }
 ```
+
+If you use the array's `.buffer` or `subarray()` while native code has the pointer, create the `TypedArray` from an `ArrayBuffer`, as in `new Uint8Array(new ArrayBuffer(32))`. The pointer is then valid for as long as the `TypedArray` is alive, unless you transfer the `ArrayBuffer` or make it smaller with `resize()`. Otherwise, call `ptr()` after the last use of `.buffer` or `subarray()`.
 
 When a pointer is only needed for one call, pass the `TypedArray` itself as the `ptr` argument.
 

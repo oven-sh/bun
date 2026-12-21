@@ -367,6 +367,13 @@ const notRecorded: Record<string, Edit> = {
       dependencies: { vendored: "file:./vendor/vendored", "no-deps": "^1.0.0", "a-dep": "1.0.1" },
     }),
   },
+  // bun.lock only records the patchedDependencies entries that apply to a package in the tree.
+  "a patchedDependencies entry for a version that is not in the tree": {
+    root: json => ({
+      ...json,
+      patchedDependencies: { ...json.patchedDependencies, "no-deps@2.0.0": "patches/no-deps@1.1.0.patch" },
+    }),
+  },
 };
 
 // Edits a plain install does write to bun.lock. They are not dependency rows.
@@ -408,29 +415,32 @@ const otherSections: Record<string, Edit> = {
   "trustedDependencies is removed": { from: singlePackage, root: json => without(json, "trustedDependencies") },
 };
 
-// bun.lock only records the patchedDependencies entries that apply to a package in the tree.
-test.concurrent("a patchedDependencies entry for a version that is not in the tree needs an allowance", async () => {
-  const { packageDir, lock } = await installed();
-  await apply(packageDir, {
-    root: json => ({
-      ...json,
-      patchedDependencies: { ...json.patchedDependencies, "no-deps@2.0.0": "patches/no-deps@1.1.0.patch" },
-    }),
-  });
+test.concurrent(
+  "with allowUnusedPatches = false, a patchedDependencies entry for a version that is not in the tree needs an allowance",
+  async () => {
+    const { packageDir, lock } = await installed();
+    await registry.writeBunfig(packageDir, { linker: "hoisted", saveTextLockfile: true, allowUnusedPatches: false });
+    await apply(packageDir, {
+      root: json => ({
+        ...json,
+        patchedDependencies: { ...json.patchedDependencies, "no-deps@2.0.0": "patches/no-deps@1.1.0.patch" },
+      }),
+    });
 
-  const rejected = await bun(packageDir, "install", "--frozen-lockfile");
-  expect(rejected.stderr).toContain('error: patch "no-deps@2.0.0" was not used');
-  expect(await lockText(packageDir)).toBe(lock);
-  expect(rejected.exitCode).toBe(1);
-
-  for (const args of [["install", "--frozen-lockfile"], ["install"]]) {
-    const allowed = await bun(packageDir, ...args, "--allow-unused-patches");
-    expect(allowed.stderr).toContain('warn: patch "no-deps@2.0.0" was not used');
-    expect(allowed.stderr).not.toContain("Saved lockfile");
+    const rejected = await bun(packageDir, "install", "--frozen-lockfile");
+    expect(rejected.stderr).toContain('error: patch "no-deps@2.0.0" was not used');
     expect(await lockText(packageDir)).toBe(lock);
-    expect(allowed.exitCode).toBe(0);
-  }
-});
+    expect(rejected.exitCode).toBe(1);
+
+    for (const args of [["install", "--frozen-lockfile"], ["install"]]) {
+      const allowed = await bun(packageDir, ...args, "--allow-unused-patches");
+      expect(allowed.stderr).toContain('warn: patch "no-deps@2.0.0" was not used');
+      expect(allowed.stderr).not.toContain("Saved lockfile");
+      expect(await lockText(packageDir)).toBe(lock);
+      expect(allowed.exitCode).toBe(0);
+    }
+  },
+);
 
 describe.concurrent("--frozen-lockfile still passes after an edit of", () => {
   test.each(Object.entries(notRecorded))("%s", async (_name, edit) => {

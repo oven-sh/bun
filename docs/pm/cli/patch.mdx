@@ -84,15 +84,18 @@ You can also delete the entry from `"patchedDependencies"` and the patch file yo
 
 #### Unused patches
 
-`bun install` fails when an entry in `"patchedDependencies"` matches no package in the lockfile, such as a patch for a version you have since updated past or for a dependency you removed. The error names the entry and the version installed now. Delete the entry, or patch the installed version with `bun patch <pkg>`.
+An entry in `"patchedDependencies"` that matches no package in the lockfile is not applied, such as a patch for a version you have since updated past or for a dependency you removed. `bun install` prints a warning that names the entry and the version installed now. Delete the entry, or patch the installed version with `bun patch <pkg>`.
 
-A pruned workspace checkout can keep patches for packages it does not install. To print a warning instead of failing, pass `--allow-unused-patches` or set [`install.allowUnusedPatches`](/runtime/bunfig#install-allowunusedpatches):
+To make it an error instead, so that CI catches it, set [`install.allowUnusedPatches`](/runtime/bunfig#install-allowunusedpatches) to `false`:
 
-```bash terminal icon="terminal"
-bun install --allow-unused-patches
+```toml title="bunfig.toml" icon="settings"
+[install]
+allowUnusedPatches = false
 ```
 
-A missing patch file, or a patch that does not apply, still fails the install.
+`--allow-unused-patches` turns the error back into a warning for one command, as in a pruned workspace checkout that keeps patches for packages it does not install.
+
+A missing patch file, or a patch that does not apply, fails the install either way.
 
 #### A missing patch file
 

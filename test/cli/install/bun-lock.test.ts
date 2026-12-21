@@ -630,10 +630,7 @@ index 0000000..e69de29
 `;
     }
 
-    const { packageDir } = await registry.createTestDir({
-      bunfigOpts: { linker: "hoisted", allowUnusedPatches: true },
-      files,
-    });
+    const { packageDir } = await registry.createTestDir({ bunfigOpts: { linker: "hoisted" }, files });
 
     await runBunInstall(env, packageDir, { allowWarnings: true });
     expect(trustedAndPatchedSections(await file(join(packageDir, "bun.lock")).text())).toBe(expected);

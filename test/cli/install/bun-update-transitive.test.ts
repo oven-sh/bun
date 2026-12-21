@@ -20,7 +20,7 @@ afterAll(() => {
 
 type Json = Record<string, any>;
 type Linker = "hoisted" | "isolated";
-type Layout = { text?: boolean; linker?: Linker };
+type Layout = { text?: boolean; linker?: Linker; allowUnusedPatches?: boolean };
 
 const pkgJson = (dependencies: Json, extra: Json = {}) => ({ name: "foo", dependencies, ...extra });
 const stringify = (json: Json) => JSON.stringify(json, null, 2) + "\n";
@@ -51,9 +51,15 @@ async function install(dir: string, ...args: string[]) {
 
 const frozen = (dir: string, layout: Layout = {}) => install(dir, "--frozen-lockfile", ...linkerArgs(layout));
 
+const bunfigOpts = (layout: Layout) => ({
+  saveTextLockfile: layout.text ?? true,
+  linker: layout.linker ?? "hoisted",
+  allowUnusedPatches: layout.allowUnusedPatches,
+});
+
 async function setup(files: Record<string, Json | string>, layout: Layout = {}) {
   const { packageDir } = await registry.createTestDir({
-    bunfigOpts: { saveTextLockfile: layout.text ?? true, linker: layout.linker ?? "hoisted" },
+    bunfigOpts: bunfigOpts(layout),
     files: Object.fromEntries(
       Object.entries(files).map(([path, json]) => [path, typeof json === "string" ? json : stringify(json)]),
     ),
@@ -1105,6 +1111,9 @@ index 0000000000000000000000000000000000000000..3b18e512dba79e4c8300dd08aeb37f8e
 
 const PATCHED = { patchedDependencies: { "no-deps@1.0.0": "patches/no-deps@1.0.0.patch" } };
 
+// `install.allowUnusedPatches = false`: an unused patch fails the command.
+const strict: Layout = { allowUnusedPatches: false };
+
 // The `stale()` recipe with the transitive no-deps@1.0.0 patched; the kept row sits in the summary block and names the version the patch is holding back.
 test.concurrent.each<[string, string[], string]>([
   ["bare", [], noChanges(2, 3)],
@@ -1159,78 +1168,121 @@ test.concurrent.each<[string, string[], string]>([
   expect(exitCode).toBe(0);
 });
 
-// Moving beyond a patched version requires an explicit unused-patch allowance.
-test.concurrent("`bun update <name> --latest` requires an allowance to leave a patch unused", async () => {
+test.concurrent("`bun update <name> --latest` warns when it leaves a patch unused", async () => {
   const dir = await setup({
     "package.json": pkgJson({ "no-deps": "1.0.0" }, PATCHED),
     "patches/no-deps@1.0.0.patch": NO_DEPS_PATCH,
   });
   await reinstall(dir, pkgJson({ "no-deps": "^1.0.0" }, PATCHED));
-  expect(await lockedVersions(dir, "no-deps")).toStrictEqual(["1.0.0"]);
-  const packageJsonBefore = await packageJsonText(dir);
-  const lockBefore = await lockText(dir);
-  const rejected = await run(dir, "update", "no-deps", "--latest");
-  expect(rejected.stderr).toContain('error: patch "no-deps@1.0.0" was not used (no-deps is now 2.0.0)');
-  expect(rejected.exitCode).toBe(1);
-  expect(await packageJsonText(dir)).toBe(packageJsonBefore);
-  expect(await lockText(dir)).toBe(lockBefore);
-  expect(await installedVersion(dir, "no-deps")).toBe("1.0.0");
-  const { stdout, stderr, exitCode } = await run(dir, "update", "no-deps", "--latest", "--allow-unused-patches");
+  const { stdout, stderr, exitCode } = await run(dir, "update", "no-deps", "--latest");
   expectSummary(stdout, movedRow("no-deps", "1.0.0", "2.0.0"), "", installed(1));
-  expect(stderr).toContain('warn: patch "no-deps@1.0.0" was not used (no-deps is now 2.0.0)\n');
+  expect(warningLines(stderr)).toEqual(['warn: patch "no-deps@1.0.0" was not used (no-deps is now 2.0.0)']);
   expect(stderr).not.toContain("error:");
   expect(await packageJsonOf(dir)).toStrictEqual(pkgJson({ "no-deps": "^2.0.0" }, PATCHED));
-  expect(await lockedVersions(dir, "no-deps")).toStrictEqual(["2.0.0"]);
   expect(await installedVersion(dir, "no-deps")).toBe("2.0.0");
-  expect(await file(join(dir, "node_modules", "no-deps", "patched.txt")).exists()).toBeFalse();
   expect(exitCode).toBe(0);
 });
 
+test.concurrent(
+  "with allowUnusedPatches = false, `bun update <name> --latest` needs an allowance to leave a patch unused",
+  async () => {
+    const dir = await setup(
+      {
+        "package.json": pkgJson({ "no-deps": "1.0.0" }, PATCHED),
+        "patches/no-deps@1.0.0.patch": NO_DEPS_PATCH,
+      },
+      strict,
+    );
+    await reinstall(dir, pkgJson({ "no-deps": "^1.0.0" }, PATCHED));
+    expect(await lockedVersions(dir, "no-deps")).toStrictEqual(["1.0.0"]);
+    const packageJsonBefore = await packageJsonText(dir);
+    const lockBefore = await lockText(dir);
+    const rejected = await run(dir, "update", "no-deps", "--latest");
+    expect(rejected.stderr).toContain('error: patch "no-deps@1.0.0" was not used (no-deps is now 2.0.0)');
+    expect(rejected.exitCode).toBe(1);
+    expect(await packageJsonText(dir)).toBe(packageJsonBefore);
+    expect(await lockText(dir)).toBe(lockBefore);
+    expect(await installedVersion(dir, "no-deps")).toBe("1.0.0");
+    const { stdout, stderr, exitCode } = await run(dir, "update", "no-deps", "--latest", "--allow-unused-patches");
+    expectSummary(stdout, movedRow("no-deps", "1.0.0", "2.0.0"), "", installed(1));
+    expect(stderr).toContain('warn: patch "no-deps@1.0.0" was not used (no-deps is now 2.0.0)\n');
+    expect(stderr).not.toContain("error:");
+    expect(await packageJsonOf(dir)).toStrictEqual(pkgJson({ "no-deps": "^2.0.0" }, PATCHED));
+    expect(await lockedVersions(dir, "no-deps")).toStrictEqual(["2.0.0"]);
+    expect(await installedVersion(dir, "no-deps")).toBe("2.0.0");
+    expect(await file(join(dir, "node_modules", "no-deps", "patched.txt")).exists()).toBeFalse();
+    expect(exitCode).toBe(0);
+  },
+);
+
+const installModes = [
+  { flags: [] },
+  { flags: ["--frozen-lockfile"] },
+  { flags: ["--dry-run"] },
+  { flags: ["--silent"] },
+  { flags: ["--frozen-lockfile", "--silent"] },
+  { flags: ["--production"] },
+  { flags: ["--lockfile-only"] },
+];
+
 describe.concurrent.each<Linker>(["hoisted", "isolated"])("unused patch validation with %s linking", linker => {
-  test.each([
-    { flags: [] },
-    { flags: ["--frozen-lockfile"] },
-    { flags: ["--dry-run"] },
-    { flags: ["--silent"] },
-    { flags: ["--frozen-lockfile", "--silent"] },
-    { flags: ["--production"] },
-    { flags: ["--lockfile-only"] },
-  ])("requires an explicit allowance with flags $flags", async ({ flags }) => {
+  test.each(installModes)("warns by default with flags $flags", async ({ flags }) => {
     const layout = { linker };
     const dir = await setup(
       { "package.json": pkgJson({ "no-deps": "1.1.0" }), "patches/no-deps@1.0.0.patch": NO_DEPS_PATCH },
       layout,
     );
     await write(join(dir, "package.json"), stringify(pkgJson({ "no-deps": "1.1.0" }, PATCHED)));
-    expect((await lock(dir)).patchedDependencies).toBeUndefined();
-    const packageJsonBefore = await packageJsonText(dir);
-    const lockBefore = await lockText(dir);
-    const installedSource = await file(join(dir, "node_modules", "no-deps", "index.js")).text();
     for (const cold of [false, true]) {
       if (cold) await rm(join(dir, "node_modules"), { recursive: true });
       const { stderr, exitCode } = await run(dir, "install", ...linkerArgs(layout), ...flags);
-      if (flags.includes("--silent")) {
-        expect(stderr).toBe("");
-      } else {
-        expect(stderr).toContain('error: patch "no-deps@1.0.0" was not used (no-deps is now 1.1.0)');
-        expect(stderr).toContain("--allow-unused-patches");
-      }
-      expect(exitCode).toBe(1);
-      expect(await packageJsonText(dir)).toBe(packageJsonBefore);
-      expect(await lockText(dir)).toBe(lockBefore);
-      expect(await file(join(dir, "patches", "no-deps@1.0.0.patch")).text()).toBe(NO_DEPS_PATCH);
-      if (cold) {
-        expect(await exists(join(dir, "node_modules"))).toBeFalse();
-      } else {
-        expect(await file(join(dir, "node_modules", "no-deps", "index.js")).text()).toBe(installedSource);
-      }
+      expect(warningLines(stderr)).toEqual(
+        flags.includes("--silent") ? [] : ['warn: patch "no-deps@1.0.0" was not used (no-deps is now 1.1.0)'],
+      );
+      expect(stderr).not.toContain("error:");
+      expect(exitCode).toBe(0);
     }
-    const allowed = await run(dir, "install", ...linkerArgs(layout), ...flags, "--allow-unused-patches");
-    expect(warningLines(allowed.stderr)).toEqual(
-      flags.includes("--silent") ? [] : ['warn: patch "no-deps@1.0.0" was not used (no-deps is now 1.1.0)'],
-    );
-    expect(allowed.exitCode).toBe(0);
   });
+
+  test.each(installModes)(
+    "with allowUnusedPatches = false, requires an allowance with flags $flags",
+    async ({ flags }) => {
+      const layout = { linker, allowUnusedPatches: false };
+      const dir = await setup(
+        { "package.json": pkgJson({ "no-deps": "1.1.0" }), "patches/no-deps@1.0.0.patch": NO_DEPS_PATCH },
+        layout,
+      );
+      await write(join(dir, "package.json"), stringify(pkgJson({ "no-deps": "1.1.0" }, PATCHED)));
+      expect((await lock(dir)).patchedDependencies).toBeUndefined();
+      const packageJsonBefore = await packageJsonText(dir);
+      const lockBefore = await lockText(dir);
+      const installedSource = await file(join(dir, "node_modules", "no-deps", "index.js")).text();
+      for (const cold of [false, true]) {
+        if (cold) await rm(join(dir, "node_modules"), { recursive: true });
+        const { stderr, exitCode } = await run(dir, "install", ...linkerArgs(layout), ...flags);
+        if (flags.includes("--silent")) {
+          expect(stderr).toBe("");
+        } else {
+          expect(stderr).toContain('error: patch "no-deps@1.0.0" was not used (no-deps is now 1.1.0)');
+          expect(stderr).toContain("--allow-unused-patches");
+        }
+        expect(exitCode).toBe(1);
+        expect(await packageJsonText(dir)).toBe(packageJsonBefore);
+        expect(await lockText(dir)).toBe(lockBefore);
+        expect(await file(join(dir, "patches", "no-deps@1.0.0.patch")).text()).toBe(NO_DEPS_PATCH);
+        if (cold) {
+          expect(await exists(join(dir, "node_modules"))).toBeFalse();
+        } else {
+          expect(await file(join(dir, "node_modules", "no-deps", "index.js")).text()).toBe(installedSource);
+        }
+      }
+      const allowed = await run(dir, "install", ...linkerArgs(layout), ...flags, "--allow-unused-patches");
+      expect(warningLines(allowed.stderr)).toEqual(
+        flags.includes("--silent") ? [] : ['warn: patch "no-deps@1.0.0" was not used (no-deps is now 1.1.0)'],
+      );
+      expect(allowed.exitCode).toBe(0);
+    },
+  );
 
   test("accepts a patch matching one of multiple installed versions", async () => {
     const dir = await setup(
@@ -1262,33 +1314,33 @@ test.concurrent("a patch for an omitted dev dependency still matches the lockfil
   expect(await exists(join(dir, "node_modules", "no-deps"))).toBeFalse();
 });
 
-test.concurrent("bunfig allows patches for packages that are not installed", async () => {
+test.concurrent("bunfig allowUnusedPatches = false fails on patches for packages that are not installed", async () => {
   const dir = await setup({ "package.json": pkgJson({}), "patches/no-deps@1.0.0.patch": NO_DEPS_PATCH });
   await write(join(dir, "package.json"), stringify(pkgJson({}, PATCHED)));
-  const strict = await run(dir, "install");
-  expect(strict.stderr).toContain('error: patch "no-deps@1.0.0" was not used (no-deps is not installed)');
-  expect(strict.exitCode).toBe(1);
-  await write(join(dir, "bunfig.toml"), "[install]\nallowUnusedPatches = true\n");
-  expect(warningLines(await install(dir))).toEqual([
-    'warn: patch "no-deps@1.0.0" was not used (no-deps is not installed)',
-  ]);
-  expect(warningLines(await frozen(dir))).toEqual([
-    'warn: patch "no-deps@1.0.0" was not used (no-deps is not installed)',
-  ]);
-  await write(join(dir, "bunfig.toml"), "[install]\nallowUnusedPatches = false\n");
-  const strictAgain = await run(dir, "install", "--silent");
-  expect(strictAgain.stderr).toBe("");
-  expect(strictAgain.exitCode).toBe(1);
-  expect((await run(dir, "install", "--allow-unused-patches")).exitCode).toBe(0);
+  const warned = ['warn: patch "no-deps@1.0.0" was not used (no-deps is not installed)'];
+  expect(warningLines(await install(dir))).toEqual(warned);
+  expect(warningLines(await frozen(dir))).toEqual(warned);
+
+  await registry.writeBunfig(dir, bunfigOpts(strict));
+  const rejected = await run(dir, "install");
+  expect(rejected.stderr).toContain('error: patch "no-deps@1.0.0" was not used (no-deps is not installed)');
+  expect(rejected.exitCode).toBe(1);
+  const silent = await run(dir, "install", "--silent");
+  expect(silent.stderr).toBe("");
+  expect(silent.exitCode).toBe(1);
+  expect(warningLines(await install(dir, "--allow-unused-patches"))).toEqual(warned);
+
+  await registry.writeBunfig(dir, bunfigOpts({ allowUnusedPatches: true }));
+  expect(warningLines(await install(dir))).toEqual(warned);
 });
 
-test.concurrent("a non-boolean allowance does not enable unused patches", async () => {
+test.concurrent("a non-boolean allowUnusedPatches does not turn on the error", async () => {
   const dir = await setup({ "package.json": pkgJson({}), "patches/no-deps@1.0.0.patch": NO_DEPS_PATCH });
   await write(join(dir, "package.json"), stringify(pkgJson({}, PATCHED)));
-  await write(join(dir, "bunfig.toml"), '[install]\nallowUnusedPatches = "true"\n');
+  await write(join(dir, "bunfig.toml"), '[install]\nallowUnusedPatches = "false"\n');
   const result = await run(dir, "install");
-  expect(result.stderr).toContain('error: patch "no-deps@1.0.0" was not used (no-deps is not installed)');
-  expect(result.exitCode).toBe(1);
+  expect(warningLines(result.stderr)).toEqual(['warn: patch "no-deps@1.0.0" was not used (no-deps is not installed)']);
+  expect(result.exitCode).toBe(0);
 });
 
 test.concurrent.each([null, false, 17, {}])("ignores a non-string patch value %j", async value => {
@@ -1299,11 +1351,14 @@ test.concurrent.each([null, false, 17, {}])("ignores a non-string patch value %j
 });
 
 test.concurrent("a local copy does not hide unused patches for registry copies", async () => {
-  const dir = await setup({
-    "package.json": pkgJson({ "no-deps": "file:./local", "one-fixed-dep": "1.0.0" }),
-    "local/package.json": { name: "no-deps", version: "1.1.0" },
-    "patches/no-deps@1.0.0.patch": NO_DEPS_PATCH,
-  });
+  const dir = await setup(
+    {
+      "package.json": pkgJson({ "no-deps": "file:./local", "one-fixed-dep": "1.0.0" }),
+      "local/package.json": { name: "no-deps", version: "1.1.0" },
+      "patches/no-deps@1.0.0.patch": NO_DEPS_PATCH,
+    },
+    strict,
+  );
   await write(
     join(dir, "package.json"),
     stringify(
@@ -1324,7 +1379,10 @@ test.concurrent("a local copy does not hide unused patches for registry copies",
 });
 
 test.concurrent("unused patch diagnostics redact credentials", async () => {
-  const dir = await setup({ "package.json": pkgJson({ "no-deps": "1.1.0" }), "patches/old.patch": NO_DEPS_PATCH });
+  const dir = await setup(
+    { "package.json": pkgJson({ "no-deps": "1.1.0" }), "patches/old.patch": NO_DEPS_PATCH },
+    strict,
+  );
   await write(
     join(dir, "package.json"),
     stringify(
@@ -1350,10 +1408,13 @@ test.concurrent("unused patch diagnostics redact credentials", async () => {
 
 // Explicitly allowed unused patches still warn on later installs.
 test.concurrent("allowed unused patch versions keep warning", async () => {
-  const dir = await setup({
-    "package.json": pkgJson({ "no-deps": "1.0.0" }, PATCHED),
-    "patches/no-deps@1.0.0.patch": NO_DEPS_PATCH,
-  });
+  const dir = await setup(
+    {
+      "package.json": pkgJson({ "no-deps": "1.0.0" }, PATCHED),
+      "patches/no-deps@1.0.0.patch": NO_DEPS_PATCH,
+    },
+    strict,
+  );
   // the patch applies
   expect(warningLines(await install(dir))).toEqual([]);
 
@@ -1378,7 +1439,7 @@ test.concurrent.each<[string, (version: string) => string]>([
   ["a tarball file", version => `file:./no-deps-${version}.tgz`],
   ["a tarball URL", version => `${registry.registryUrl()}no-deps/-/no-deps-${version}.tgz`],
 ])("allowed unused patches warn for %s", async (_, spec) => {
-  const dir = await setup({ "package.json": pkgJson({}), "patches/no-deps.patch": NO_DEPS_PATCH });
+  const dir = await setup({ "package.json": pkgJson({}), "patches/no-deps.patch": NO_DEPS_PATCH }, strict);
   for (const tarball of ["no-deps-1.0.0.tgz", "no-deps-1.0.1.tgz"]) {
     await write(join(dir, tarball), file(join(registry.packagesPath, "no-deps", tarball)));
   }
@@ -1401,17 +1462,24 @@ test.concurrent.each<[string, (version: string) => string]>([
 });
 
 test.concurrent.each([
-  { flags: [] },
-  { flags: ["--allow-unused-patches"] },
-  { flags: ["--silent"] },
-  { flags: ["--silent", "--allow-unused-patches"] },
+  { bunfig: "default", flags: [] },
+  { bunfig: "default", flags: ["--silent"] },
+  { bunfig: "allowUnusedPatches = false", flags: [] },
+  { bunfig: "allowUnusedPatches = false", flags: ["--allow-unused-patches"] },
+  { bunfig: "allowUnusedPatches = false", flags: ["--silent"] },
+  { bunfig: "allowUnusedPatches = false", flags: ["--silent", "--allow-unused-patches"] },
 ])(
-  "a patchedDependencies key without a version is pointed out where it is in package.json ($flags)",
-  async ({ flags }) => {
-    const dir = await setup({
-      "package.json": pkgJson({ "no-deps": "1.0.0" }),
-      "patches/no-deps.patch": NO_DEPS_PATCH,
-    });
+  "a patchedDependencies key without a version is pointed out where it is in package.json ($bunfig, $flags)",
+  async ({ bunfig, flags }) => {
+    const layout = bunfig === "default" ? {} : strict;
+    const failing = layout === strict && !flags.includes("--allow-unused-patches");
+    const dir = await setup(
+      {
+        "package.json": pkgJson({ "no-deps": "1.0.0" }),
+        "patches/no-deps.patch": NO_DEPS_PATCH,
+      },
+      layout,
+    );
     await write(
       join(dir, "package.json"),
       JSON.stringify(
@@ -1429,22 +1497,25 @@ test.concurrent.each([
     if (flags.includes("--silent")) {
       expect(stderr).toBe("");
     } else {
-      const level = flags.includes("--allow-unused-patches") ? "warn" : "error";
+      const level = failing ? "error" : "warn";
       expect(stderr).toContain(`${level}: patchedDependencies keys need a version: no-deps@1.0.0`);
       expect(stderr).toMatch(/package\.json:\d+:\d+/);
     }
     expect(await file(join(dir, "node_modules", "no-deps", "patched.txt")).exists()).toBeFalse();
-    expect(exitCode).toBe(flags.includes("--allow-unused-patches") ? 0 : 1);
+    expect(exitCode).toBe(failing ? 1 : 0);
   },
 );
 
 test.concurrent("a key without a version suggests only the copies a patch can apply to", async () => {
   const dependencies = { "no-deps": "file:./local", "one-fixed-dep": "1.0.0" };
-  const dir = await setup({
-    "package.json": pkgJson(dependencies),
-    "local/package.json": { name: "no-deps", version: "1.1.0" },
-    "patches/no-deps.patch": NO_DEPS_PATCH,
-  });
+  const dir = await setup(
+    {
+      "package.json": pkgJson(dependencies),
+      "local/package.json": { name: "no-deps", version: "1.1.0" },
+      "patches/no-deps.patch": NO_DEPS_PATCH,
+    },
+    strict,
+  );
   await write(
     join(dir, "package.json"),
     stringify(pkgJson(dependencies, { patchedDependencies: { "no-deps": "patches/no-deps.patch" } })),
@@ -1456,7 +1527,10 @@ test.concurrent("a key without a version suggests only the copies a patch can ap
 
 test.concurrent("a key without a version redacts credentials in the copies it suggests", async () => {
   const url = `${registry.registryUrl().replace("://", "://user:versionless-url-secret@")}no-deps/-/no-deps-1.0.0.tgz`;
-  const dir = await setup({ "package.json": pkgJson({ "no-deps": url }), "patches/no-deps.patch": NO_DEPS_PATCH });
+  const dir = await setup(
+    { "package.json": pkgJson({ "no-deps": url }), "patches/no-deps.patch": NO_DEPS_PATCH },
+    strict,
+  );
   await write(
     join(dir, "package.json"),
     stringify(pkgJson({ "no-deps": url }, { patchedDependencies: { "no-deps": "patches/no-deps.patch" } })),

@@ -160,7 +160,7 @@ impl Default for Options {
                 ..Features::default()
             },
             patch_features: PatchFeatures::Nothing,
-            allow_unused_patches: false,
+            allow_unused_patches: true,
             filter_patterns: &[],
             add_catalog: None,
             pack_destination: b"",

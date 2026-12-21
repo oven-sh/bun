@@ -367,8 +367,12 @@ pub(crate) fn run_tasks(
                 // Headers can arrive and the connection still die before the
                 // body does; for a 2xx/3xx that is a failed download too (an
                 // error status keeps its own handling below).
-                let (download_failed, retry) =
-                    download_outcome(&task.response, manager.options.runtime_auto_install);
+                let (download_failed, retry) = download_outcome(
+                    manager,
+                    task.http.as_deref(),
+                    &task.response,
+                    manager.options.runtime_auto_install,
+                );
                 if download_failed && task.retried > 0 {
                     throttle_after_network_error(manager, &mut has_network_error);
                 }
@@ -599,8 +603,12 @@ pub(crate) fn run_tasks(
                 // NetworkTask back here to be retried like any failed download.
                 debug_assert!(!matches!(task.streaming, Streaming::Committed(_)));
 
-                let (download_failed, retry) =
-                    download_outcome(&task.response, manager.options.runtime_auto_install);
+                let (download_failed, retry) = download_outcome(
+                    manager,
+                    task.http.as_deref(),
+                    &task.response,
+                    manager.options.runtime_auto_install,
+                );
                 if download_failed && task.retried > 0 {
                     throttle_after_network_error(manager, &mut has_network_error);
                 }
@@ -1163,6 +1171,8 @@ pub(crate) fn run_tasks(
 /// or 3xx response. `blocking` means the caller blocks on this one request, so it isn't retried
 /// after a timeout or a 501 (Not Implemented).
 pub(crate) fn download_outcome(
+    manager: &PackageManager,
+    request: Option<&http::AsyncHTTP<'_>>,
     response: &http::HTTPClientResult<'static>,
     blocking: bool,
 ) -> (bool, bool) {
@@ -1187,7 +1197,8 @@ pub(crate) fn download_outcome(
                 | http::Error::ERR_TLS_CERT_ALTNAME_INVALID
                 | http::Error::TooManyRedirects
         )
-    );
+    ) || request
+        .is_some_and(|request| manager.failed_on_client_certificate(request, response));
     let silence = matches!(response.fail, Some(http::Error::Timeout))
         || response.connect_errno == Some(bun_errno::SystemErrno::ETIMEDOUT);
     let retry = !is_final

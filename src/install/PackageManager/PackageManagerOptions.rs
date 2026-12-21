@@ -46,6 +46,8 @@ pub struct Options {
     pub(crate) registries: Npm::registry::Map,
     /// `.npmrc` `//host/path/` credential lines, resolved by request URL.
     pub(crate) url_auth: Vec<Npm::registry::UrlAuth>,
+    /// `.npmrc` `certfile` and `keyfile` pairs, resolved by request URL.
+    pub(crate) client_certificates: Vec<Npm::registry::ClientCertificate>,
     pub(crate) cache_directory: &'static [u8],
     pub enable: Enable,
     pub do_: Do,
@@ -140,6 +142,7 @@ impl Default for Options {
             scope: Npm::registry::Scope::default(),
             registries: Npm::registry::Map::default(),
             url_auth: Vec::new(),
+            client_certificates: Vec::new(),
             cache_directory: b"",
             enable: Enable::default(),
             do_: Do::default(),
@@ -330,6 +333,57 @@ impl Options {
             };
         }
         own.map(|entry| &entry.credentials)
+    }
+
+    /// The `.npmrc` client certificate of a request to `url`, as the TLS options of that request.
+    /// It is found like `tarball_credentials` finds a credential: under the URL's own key, or else
+    /// under the key of `scope`, the registry that named `url`, if the two share an origin. No
+    /// other source can hold one, so it combines with whatever credential the request has.
+    pub fn client_certificate(
+        &self,
+        scope: Option<&Npm::registry::Scope>,
+        url: &bun_url::URL,
+        // As in `tarball_credentials`.
+        normalized: bool,
+    ) -> Option<bun_http::ssl_config::SharedPtr> {
+        use Npm::registry::ClientCertificate;
+        if self.client_certificates.is_empty() {
+            return None;
+        }
+        let own = (normalized && url.is_https())
+            .then(|| ClientCertificate::find_entry(&self.client_certificates, url))
+            .flatten();
+        let entry = own.or_else(|| {
+            let registry = scope?.url.url();
+            same_origin(url, &registry)
+                .then(|| ClientCertificate::find_entry(&self.client_certificates, &registry))
+                .flatten()
+        })?;
+        Some(entry.tls.get_or_init(|| self.tls_config(entry)).clone())
+    }
+
+    /// The certificate changes who the client is, and not which servers it trusts.
+    fn tls_config(
+        &self,
+        certificate: &Npm::registry::ClientCertificate,
+    ) -> bun_http::ssl_config::SharedPtr {
+        use bun_core::SensitiveCString;
+        use bun_http::ssl_config::{Builder, CertificateList, global_registry};
+        let mut config = Builder::default();
+        config.requires_custom_request_ctx = true;
+        config.cert_file_name = Some(SensitiveCString::new(&certificate.certfile));
+        config.key_file_name = Some(SensitiveCString::new(&certificate.keyfile));
+        // Auto-install starts the HTTP thread without `ca` and `cafile`, so the default context
+        // has neither.
+        if !self.runtime_auto_install {
+            if !self.ca_file_name.is_empty() {
+                config.ca_file_name = Some(SensitiveCString::new(self.ca_file_name));
+            }
+            if !self.ca.is_empty() {
+                config.ca = Some(CertificateList::new(self.ca.iter().map(|ca| &**ca)));
+            }
+        }
+        global_registry::intern(config.build(true, None, None))
     }
 }
 
@@ -758,6 +812,9 @@ impl Options {
                     self.url_auth.push(url_auth);
                 }
             }
+            (self.client_certificates).extend(
+                (config.client_certificates.iter()).map(Npm::registry::ClientCertificate::from_api),
+            );
         }
 
         for config in bunfigs.into_iter().flatten() {

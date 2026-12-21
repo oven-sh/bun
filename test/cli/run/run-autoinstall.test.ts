@@ -15,6 +15,10 @@ import {
   withoutAsanQuarantine,
 } from "harness";
 import { mkfifo } from "mkfifo";
+import { once } from "node:events";
+import { createServer as createHttpsServer } from "node:https";
+import type { AddressInfo } from "node:net";
+import type { TLSSocket } from "node:tls";
 import { join } from "path";
 import { pathToFileURL } from "url";
 
@@ -3203,8 +3207,8 @@ describe("auto-install reads the registries and credentials of .npmrc", () => {
     });
   });
 
-  // `bun install` takes `cache=` from .npmrc and warns about `certfile=`.
-  // The runtime takes the registries only and prints nothing.
+  // `bun install` takes `cache=` from .npmrc. The runtime takes the registries only,
+  // and a `certfile=` without a `keyfile=` is nothing to either.
   cell("other ./.npmrc keys do not reach the runtime", async () => {
     const result = await autoInstall({
       args: ["x.mjs"],
@@ -3215,6 +3219,61 @@ describe("auto-install reads the registries and credentials of .npmrc", () => {
       env: (_, dir) => ({ BUN_INSTALL_CACHE_DIR: undefined, BUN_INSTALL: join(dir, "bun-install") }),
     });
     expect(result).toEqual({ ...fromPrivateRegistry, created: ["app", "bun-install", "home"] });
+  });
+
+  // A `certfile=` + `keyfile=` pair is the TLS client certificate of its registry, as in `bun install`. A pair that
+  // can't be loaded fails the import, and says which file.
+  cell.each([
+    ["the client certificate of .npmrc is presented", true],
+    ["a client certificate whose keyfile doesn't exist", false],
+  ])("%s", async (_, hasKey) => {
+    const [{ manifest, tarball }] = await built.PRIVATE;
+    const certificates: boolean[] = [];
+    // It asks each client for a certificate without requiring one. The harness certificate is self-signed, so it is
+    // the server's, the client's and the CA of both.
+    const server = createHttpsServer(
+      { ...tls, ca: tls.cert, requestCert: true, rejectUnauthorized: false },
+      (req, res) => {
+        certificates.push((req.socket as TLSSocket).authorized);
+        if (req.url!.endsWith(".tgz")) return res.end(tarball);
+        const dist = { tarball: `https://${host}/thing.tgz` };
+        const versions = { "1.0.0": { ...manifest, dist } };
+        res.end(JSON.stringify({ name: manifest.name, "dist-tags": { latest: "1.0.0" }, versions }));
+      },
+    );
+    await once(server.listen(0), "listening");
+    const host = `localhost:${(server.address() as AddressInfo).port}`;
+    try {
+      const result = await autoInstall({
+        args: ["x.mjs"],
+        files: () => ({
+          "app/.npmrc": `@corp:registry=https://${host}/\n//${host}/:certfile=client.pem\n//${host}/:keyfile=client.key\n`,
+          "app/client.pem": tls.cert,
+          ...(hasKey && { "app/client.key": tls.key }),
+          "app/x.mjs": importIt,
+        }),
+        // The runtime reads neither `cafile=` nor `ca=`.
+        env: (_, dir) => ({ NODE_EXTRA_CA_CERTS: join(dir, "app", "client.pem") }),
+      });
+      const keyfile = join("app", "client.key");
+      expect({ ...result, seen: [], certificates }).toEqual(
+        hasKey
+          ? { ...fromPrivateRegistry, seen: [], certificates: [true, true] }
+          : {
+              ...fromPrivateRegistry,
+              stdout: "",
+              stderr: expect.stringMatching(
+                new RegExp(`\nnote: could not find the \\.npmrc keyfile '[^'\n]*${RegExp.escape(keyfile)}'\n`),
+              ),
+              seen: [],
+              certificates: [],
+              exitCode: 1,
+            },
+      );
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
   });
 
   // Neither `.npmrc` path fits in a path buffer, so the default registry is used.

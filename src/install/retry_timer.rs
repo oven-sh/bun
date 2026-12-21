@@ -104,6 +104,18 @@ pub(crate) fn arm(
 }
 
 impl PackageManager {
+    /// Sends a request that the registry must not get twice, and waits for the answer.
+    pub fn send_once(
+        &self,
+        request: Box<AsyncHTTP<'_>>,
+        response_buffer: &mut MutableString,
+    ) -> bun_http::Result<HTTPResponseMetadata> {
+        let (request, response) = request.send_sync_for_result(response_buffer)?;
+        // For what it says. The caller reports the failure.
+        self.failed_on_client_certificate(&request, &response);
+        response.into_metadata()
+    }
+
     /// Sends a request and waits for the answer, retrying as often and as slowly as `bun install`
     /// does. A request that timed out is not retried, because the user has waited long enough.
     /// Do not use this for a request that the registry must not get twice, like `bun publish`'s.
@@ -117,7 +129,7 @@ impl PackageManager {
             response_buffer.reset();
             let response;
             (request, response) = request.send_sync_for_result(response_buffer)?;
-            let (_, retry) = download_outcome(&response, true);
+            let (_, retry) = download_outcome(self, Some(&request), &response, true);
             if !retry || attempt >= self.options.max_retry_count {
                 return response.into_metadata();
             }

@@ -1094,18 +1094,120 @@ impl PackageManager {
         headers_buf: &'a [u8],
         body: &'a [u8],
     ) -> Box<http::AsyncHTTP<'a>> {
-        let mut req = http::AsyncHTTP::init_sync(
+        let tls_props = self.options.client_certificate(None, &url, true);
+        self.registry_request_with(tls_props, method, url, headers, headers_buf, body)
+    }
+
+    /// `registry_request` for a URL that a response of `scope` names, such as a tarball's. Outside
+    /// the path of the registry's `.npmrc` key, the registry's client certificate follows it as far
+    /// as the registry's origin. `normalized` is what `Options::tarball_credentials` takes.
+    pub fn registry_request_named_by<'a>(
+        &self,
+        scope: &crate::npm::registry::Scope,
+        normalized: bool,
+        method: http::Method,
+        url: URL<'a>,
+        headers: http::headers::EntryList,
+        headers_buf: &'a [u8],
+        body: &'a [u8],
+    ) -> Box<http::AsyncHTTP<'a>> {
+        let tls_props = (self.options).client_certificate(Some(scope), &url, normalized);
+        self.registry_request_with(tls_props, method, url, headers, headers_buf, body)
+    }
+
+    fn registry_request_with<'a>(
+        &self,
+        tls_props: Option<http::ssl_config::SharedPtr>,
+        method: http::Method,
+        url: URL<'a>,
+        headers: http::headers::EntryList,
+        headers_buf: &'a [u8],
+        body: &'a [u8],
+    ) -> Box<http::AsyncHTTP<'a>> {
+        let mut req = http::AsyncHTTP::init(
             method,
-            url,
+            url.into(),
             headers,
-            headers_buf,
+            headers_buf.into(),
             body,
-            self.proxy_settings(),
             http::FetchRedirect::Follow,
+            http::async_http::Options {
+                proxy_settings: self.proxy_settings(),
+                tls_props,
+                ..Default::default()
+            },
         );
         req.client.flags.reject_unauthorized = self.tls_reject_unauthorized();
         req.client.flags.redirect_credentials = http::RedirectCredentialsPolicy::HttpsUpgrade;
         req
+    }
+
+    /// True if `request` failed because the HTTP thread cannot load its `.npmrc` client
+    /// certificate, which no other attempt changes. It has said which file is at fault, and
+    /// `bun install` stops there, as it does for a CA file.
+    pub(crate) fn failed_on_client_certificate(
+        &self,
+        request: &http::AsyncHTTP<'_>,
+        response: &http::HTTPClientResult<'_>,
+    ) -> bool {
+        // The HTTP thread has no other name for this failure, and a `connect(2)` that fails at
+        // once gets the same name.
+        matches!(response.fail, Some(http::Error::FailedToOpenSocket))
+            && self.report_unusable_client_certificate(request)
+    }
+
+    #[cold]
+    fn report_unusable_client_certificate(&self, request: &http::AsyncHTTP<'_>) -> bool {
+        let Some(tls) = request.tls_props() else {
+            return false;
+        };
+        let (Some(certfile), Some(keyfile)) = (&tls.cert_file_name, &tls.key_file_name) else {
+            return false;
+        };
+        let exists = |path: &SensitiveCString| {
+            let mut with_drive = Path::from(path.as_bytes());
+            with_drive.add_current_drive();
+            bun_sys::exists_z(&with_drive)
+        };
+        let loads = |key_file_name| {
+            let options = bun_uws::socket_context::BunSocketContextOptions {
+                cert_file_name: Some(certfile.into()),
+                key_file_name,
+                ..Default::default()
+            };
+            let mut err = bun_uws::create_bun_socket_error_t::none;
+            options.create_ssl_context(&mut err).is_some()
+        };
+        let (problem, path, reason) = if !exists(certfile) {
+            ("could not find the .npmrc certfile", certfile, "")
+        } else if !exists(keyfile) {
+            ("could not find the .npmrc keyfile", keyfile, "")
+        } else if !loads(None) {
+            (
+                "could not load the .npmrc certfile",
+                certfile,
+                ": it can't be read, or it holds no valid PEM certificate",
+            )
+        } else if !loads(Some(keyfile.into())) {
+            (
+                "could not load the .npmrc keyfile",
+                keyfile,
+                ": it can't be read, it is encrypted, or it does not match the certfile",
+            )
+        } else {
+            return false;
+        };
+        let path = bstr::BStr::new(path.as_bytes());
+        if self.options.runtime_auto_install {
+            self.log.add_error_fmt(
+                None,
+                bun_ast::Loc::EMPTY,
+                format_args!("{problem} '{path}'{reason}"),
+            );
+            return true;
+        }
+        Output::err_generic("{s} '{s}'{s}", (problem, path, reason));
+        Global::crash();
     }
 
     /// Runs the mini loop, or blocks a JavaScript thread, until `is_done`.
@@ -1588,6 +1690,7 @@ fn overlay_bunfig_install(install: &mut Api::BunInstall, bunfig: Api::BunInstall
         default_registry,
         scoped,
         url_auth,
+        client_certificates,
         lockfile_path,
         save_lockfile_path,
         cache_directory,
@@ -1638,6 +1741,7 @@ fn overlay_bunfig_install(install: &mut Api::BunInstall, bunfig: Api::BunInstall
     }
 
     install.url_auth.extend(url_auth);
+    install.client_certificates.extend(client_certificates);
 
     // `ca` + `cafile` are one setting: bunfig replaces both or neither.
     if ca.is_some() || cafile.is_some() {

@@ -147,6 +147,7 @@ fn make_client<'a>(
         idle_timeout_seconds: None,
         state: InternalState::default(),
         tls_props: None,
+        tls_props_before_redirect: None,
         custom_ssl_ctx: None,
         if_modified_since: Default::default(),
         proxy: None,
@@ -236,6 +237,12 @@ impl<'a> AsyncHTTP<'a> {
     #[inline]
     pub fn max_simultaneous_requests() -> &'static core::sync::atomic::AtomicUsize {
         &MAX_SIMULTANEOUS_REQUESTS
+    }
+
+    /// The TLS options before redirects.
+    pub fn tls_props(&self) -> Option<&SSLConfigSharedPtr> {
+        let client = &self.client;
+        (client.tls_props_before_redirect.as_ref()).or(client.tls_props.as_ref())
     }
 
     /// The URL before redirects.
@@ -704,6 +711,9 @@ impl<'a> AsyncHTTP<'a> {
         (client.header_entries).append_list_assume_capacity(&self.request_headers);
         client.flags = original.flags;
         client.remaining_redirect_count = original.remaining_redirect_count;
+        if let Some(tls_props) = client.tls_props_before_redirect.take() {
+            client.tls_props = Some(tls_props);
+        }
         client.resolve_proxy();
         client.proxy_authorization = None;
         client.unix_socket_path = original.unix_socket_path;

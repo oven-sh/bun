@@ -740,11 +740,12 @@ impl PublishCommand {
     }
 
     fn send_or_crash(
+        manager: &PackageManager,
         req: Box<http::AsyncHTTP<'_>>,
         response_buf: &mut MutableString,
         failure: &str,
     ) -> Result<http::HTTPResponseMetadata, AllocError> {
-        match req.send_sync(response_buf) {
+        match manager.send_once(req, response_buf) {
             Ok(res) => {
                 Self::print_npm_notice(&res);
                 Ok(res)
@@ -818,7 +819,8 @@ impl PublishCommand {
             publish_headers.content.written_slice(),
             publish_req_body,
         );
-        let res = Self::send_or_crash(req, &mut response_buf, "failed to publish package")?;
+        let res =
+            Self::send_or_crash(manager, req, &mut response_buf, "failed to publish package")?;
 
         if res.status_code() < 400 {
             return Ok(true);
@@ -877,7 +879,12 @@ impl PublishCommand {
             otp_headers.content.written_slice(),
             publish_req_body,
         );
-        let otp_res = Self::send_or_crash(otp_req, &mut response_buf, "failed to publish package")?;
+        let otp_res = Self::send_or_crash(
+            manager,
+            otp_req,
+            &mut response_buf,
+            "failed to publish package",
+        )?;
 
         if otp_res.status_code() >= 400 {
             Npm::response_error::<true>(
@@ -1016,14 +1023,18 @@ impl PublishCommand {
             loop {
                 response_buf.reset();
 
-                let req = manager.registry_request(
+                // Not a WHATWG serialization, so only the registry's own `.npmrc` key applies to it.
+                let req = manager.registry_request_named_by(
+                    registry,
+                    false,
                     http::Method::GET,
                     done_url.clone(),
                     auth_headers.entries.clone()?,
                     auth_headers.content.written_slice(),
                     b"",
                 );
-                let res = Self::send_or_crash(req, response_buf, "failed to send OTP request")?;
+                let res =
+                    Self::send_or_crash(manager, req, response_buf, "failed to send OTP request")?;
 
                 match res.status_code() {
                     202 => {

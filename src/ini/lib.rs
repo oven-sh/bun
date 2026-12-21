@@ -124,7 +124,9 @@ mod draft {
     use bun_collections::VecExt;
     use bun_core::{Output, ZStr};
     use bun_dotenv::Loader as DotEnvLoader;
-    use bun_options_types::schema::api::{BunInstall, Ca, NpmRegistry, NpmUrlAuth};
+    use bun_options_types::schema::api::{
+        BunInstall, Ca, NpmClientCertificate, NpmRegistry, NpmUrlAuth,
+    };
     use bun_url::URL;
 
     use super::{
@@ -1240,8 +1242,8 @@ mod draft {
         decoded.into_boxed_slice()
     }
 
-    /// Follows the order of npm's `hasAuth`, without `certfile` and `keyfile` (no mTLS), which
-    /// would stop the walk.
+    /// Follows the order of npm's `hasAuth`, without `certfile` and `keyfile`, which would stop the
+    /// walk. `client_certificate_of_key` reads those, and a walk of its own finds them.
     fn credentials_of_key(configs: &[ConfigItem], key: &[u8]) -> Option<NpmRegistry> {
         // npm's `opts[k]` truthiness test, applied after the collapse, so a later `username=`
         // clears an earlier one.
@@ -1261,8 +1263,22 @@ mod draft {
         Some(credentials)
     }
 
+    /// Like npm, only a `certfile` together with a `keyfile` is a client certificate.
+    fn client_certificate_of_key(
+        configs: &[ConfigItem],
+        key: &[u8],
+    ) -> Option<NpmClientCertificate> {
+        let truthy =
+            |opt| Some(&lookup(configs, key, opt)?.value).filter(|value| !value.is_empty());
+        Some(NpmClientCertificate {
+            key: key.into(),
+            certfile: truthy(ConfigOpt::Certfile)?.clone(),
+            keyfile: truthy(ConfigOpt::Keyfile)?.clone(),
+        })
+    }
+
     /// Fills `install.url_auth`, which mirrors npm's config map: one entry per key that has a
-    /// complete credential.
+    /// complete credential. `install.client_certificates` is the same for `certfile` and `keyfile`.
     fn resolve_url_auth(
         install: &mut BunInstall,
         bunfig: &BunInstall,
@@ -1283,6 +1299,19 @@ mod draft {
                     key: key.clone(),
                     credentials,
                 });
+            }
+        }
+
+        install.client_certificates.clear();
+        for ConfigItem {
+            registry_url: key, ..
+        } in (configs.iter()).filter(|item| item.optname == ConfigOpt::Certfile)
+        {
+            if (install.client_certificates.iter()).any(|entry| entry.key == *key) {
+                continue;
+            }
+            if let Some(certificate) = client_certificate_of_key(configs, key) {
+                install.client_certificates.push(certificate);
             }
         }
 
@@ -1551,28 +1580,14 @@ mod draft {
                 }
                 continue;
             };
-            if matches!(optname, ConfigOpt::Certfile | ConfigOpt::Keyfile) {
-                // `put` stamps the key with the value's loc, so walk back over `<key>=` to the option name.
-                let optname_loc = match keyexpr.loc.to_nullable() {
-                    Some(loc) => Loc {
-                        start: loc.start - i32::try_from(key.len() - colon).expect("int cast"),
-                    },
-                    None => keyexpr.loc,
-                };
-                bun_ast::add_warning_pretty!(
-                    log,
-                    Some(source),
-                    optname_loc,
-                    "<b>{}<r> is not supported; ignoring this .npmrc option",
-                    <&'static str>::from(optname),
-                );
-                continue;
-            }
             // Credentials are resolved later, once, over the lines of every `.npmrc`.
             configs.push(ConfigItem {
                 registry_url: normalize_key(&key[2..colon]),
                 optname,
-                value: value.into(),
+                value: match optname {
+                    ConfigOpt::Certfile | ConfigOpt::Keyfile => resolve_path(value),
+                    _ => value.into(),
+                },
                 loc: keyexpr.loc,
                 source_idx,
             });

@@ -1022,7 +1022,9 @@ fn registry_get(
 
     let mut response_buf = MutableString::init(64 * 1024);
     let display_url = url.href;
-    let req = pm.registry_request(
+    let req = pm.registry_request_named_by(
+        scope,
+        normalized,
         http::Method::GET,
         url,
         headers.entries,

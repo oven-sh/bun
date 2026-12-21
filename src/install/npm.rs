@@ -1,4 +1,5 @@
 use bun_collections::VecExt;
+use core::cell::OnceCell;
 use std::sync::LazyLock;
 
 use crate::Error;
@@ -662,12 +663,47 @@ pub mod registry {
         /// Walks the path like npm does. `url` must be a WHATWG serialization, from `Scope::url` or
         /// `normalize_tarball_url`.
         pub(crate) fn find_entry<'a>(list: &'a [UrlAuth], url: &URL) -> Option<&'a UrlAuth> {
-            if list.is_empty() || !url.has_http_like_protocol() {
-                return None;
+            find_by_key(list, url, |entry| &entry.key)
+        }
+    }
+
+    fn find_by_key<'a, T>(list: &'a [T], url: &URL, key: fn(&T) -> &[u8]) -> Option<&'a T> {
+        if list.is_empty() || !url.has_http_like_protocol() {
+            return None;
+        }
+        bun_ini::RegistryKey::from_parsed(url)
+            .walk()
+            .find_map(|walked| list.iter().find(|entry| key(entry) == walked))
+    }
+
+    /// The `certfile` and `keyfile` of one `.npmrc` key: the TLS client certificate of the requests
+    /// under that key.
+    pub(crate) struct ClientCertificate {
+        /// As in `UrlAuth`.
+        key: Box<[u8]>,
+        pub(crate) certfile: Box<[u8]>,
+        pub(crate) keyfile: Box<[u8]>,
+        /// Set by the first request that presents it. The HTTP thread reads the two files when that
+        /// request connects, and keeps one `SSL_CTX` and one socket pool per value.
+        pub(crate) tls: OnceCell<http::ssl_config::SharedPtr>,
+    }
+
+    impl ClientCertificate {
+        pub(crate) fn from_api(api: &api::NpmClientCertificate) -> ClientCertificate {
+            ClientCertificate {
+                key: api.key.clone(),
+                certfile: api.certfile.clone(),
+                keyfile: api.keyfile.clone(),
+                tls: OnceCell::new(),
             }
-            bun_ini::RegistryKey::from_parsed(url)
-                .walk()
-                .find_map(|key| list.iter().find(|entry| *entry.key == *key))
+        }
+
+        /// Like `UrlAuth::find_entry`.
+        pub(crate) fn find_entry<'a>(
+            list: &'a [ClientCertificate],
+            url: &URL,
+        ) -> Option<&'a ClientCertificate> {
+            find_by_key(list, url, |entry| &entry.key)
         }
     }
 

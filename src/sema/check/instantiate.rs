@@ -1630,7 +1630,11 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> TypeId {
         let mut absent = None;
         let data = self.data(ty);
-        let skips_table = Self::skips_instantiations_table(data, is_cached_by_tsgo);
+        // `links.instantiations` of a type alias holds what the first request got, also inside a cycle of resolutions, where
+        // another request gets something else. So the result is kept there, and looked up everywhere.
+        let is_alias_result = is_cached_by_tsgo && matches!(data, TypeData::Cond { .. });
+        let skips_lookup =
+            Self::skips_instantiations_table(data, is_cached_by_tsgo) && !is_alias_result;
         if let Some(innermost) = self.index_infos_in_instantiation.last() {
             cold_path();
             if let Some(&(known, is_marked)) = innermost.instantiations.get(&(ty, mapper)) {
@@ -1640,7 +1644,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 return known;
             }
-        } else if !skips_table {
+        } else if !skips_lookup {
             match self.p.instantiations.get_or_hash(&self.task, &(ty, mapper)) {
                 Ok(known) => {
                     self.recent_instantiations
@@ -1682,7 +1686,7 @@ impl<'p, 's> Checker<'p, 's> {
 
         self.instantiations_computed += 1;
         // See `instantiations_in_progress`. A call that stores nothing in the table doesn't need to be listed.
-        let is_listed = !skips_table && self.task.writes_immediately();
+        let is_listed = !skips_lookup && self.task.writes_immediately();
         let is_inner = is_listed && self.instantiations_in_progress.contains(&(ty, mapper));
         if is_listed {
             self.instantiations_in_progress.push((ty, mapper));
@@ -1726,8 +1730,9 @@ impl<'p, 's> Checker<'p, 's> {
                     true => stored.held_back(),
                     false => stored,
                 };
+                let skips_store = skips_lookup || is_alias_result && !self.task.is_in_cycle();
                 match absent {
-                    _ if skips_table => {}
+                    _ if skips_store => {}
                     Some(spread) => table.rewrite_absent(&self.task, spread, key, result, stored),
                     None => table.rewrite(&self.task, key, result, stored),
                 }

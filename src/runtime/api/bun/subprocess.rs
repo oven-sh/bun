@@ -676,7 +676,9 @@ impl Subprocess {
             self.close_readable_pipes();
         }
 
+        let mut stdin_error = JSValue::UNDEFINED;
         if let Some(pipe) = stdin {
+            stdin_error = pipe.take_source_error();
             self.update_flags(|f| f.insert(Flags::HAS_STDIN_DESTRUCTOR_CALLED));
 
             // Detach the source first so onAttachedProcessExit's sync FileSink.onClose cannot
@@ -757,10 +759,10 @@ impl Subprocess {
 
                 if let Some(callback) = js::on_exit_callback_take_cached(this_jsvalue, global_this)
                 {
-                    let waitpid_value: JSValue = if let Status::Err(err) = status {
+                    let error = if let Status::Err(err) = status {
                         err.to_js(global_this)
                     } else {
-                        JSValue::UNDEFINED
+                        stdin_error
                     };
 
                     let this_value: JSValue = if this_jsvalue.is_empty_or_undefined_or_null() {
@@ -774,7 +776,7 @@ impl Subprocess {
                         this_value,
                         self.exit_code_to_js(),
                         self.signal_code_to_js(global_this),
-                        waitpid_value,
+                        error,
                     ];
 
                     if !did_update_has_pending_activity {
@@ -786,6 +788,8 @@ impl Subprocess {
                 }
             }
         }
+
+        stdin_error.ensure_still_alive();
 
         if !did_update_has_pending_activity {
             self.update_has_pending_activity();

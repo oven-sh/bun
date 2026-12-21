@@ -107,6 +107,9 @@ impl Writable {
                 subprocess.update_flags(|f| f.remove(Flags::HAS_STDIN_DESTRUCTOR_CALLED));
 
                 if let Stdio::ReadableStream(rs) | Stdio::FileSlice(rs) = &mut stdio {
+                    if !subprocess.flags.get().contains(Flags::IS_SYNC) {
+                        pipe_ref.keep_source_error();
+                    }
                     *promise_for_stream = pipe_ref.assign_to_stream(rs, global)?;
                 }
 

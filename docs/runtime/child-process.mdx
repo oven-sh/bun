@@ -93,6 +93,8 @@ const output = await proc.stdout.text();
 console.log(output); // "Hello from ReadableStream!"
 ```
 
+If the stream fails, the subprocess gets what came before the error and then the end of its input. The error is the fourth argument of [`onExit`](#exit-handling), unless the subprocess exited first.
+
 ## Output streams
 
 Read the subprocess's output from the `stdout` and `stderr` properties. By default `stdout` is an instance of `ReadableStream`; `stderr` is inherited from the parent process, so `proc.stderr` is `undefined`. Pass `stderr: "pipe"` to get a `ReadableStream` for it as well.

@@ -8966,7 +8966,9 @@ declare module "bun" {
         exitCode: number | null,
         signalCode: NodeJS.Signals | number | null,
         /**
-         * If an error occurred in the call to waitpid2, this is the error.
+         * If an error occurred in the call to waitpid2, or if the `ReadableStream` passed as
+         * `stdin` failed before the process exited, this is the error. That of a stream is what it
+         * failed with, such as the argument of `controller.error()`, and need not be an `Error`.
          */
         error?: ErrorLike,
       ): void | Promise<void>;

@@ -57,6 +57,10 @@ pub(crate) struct FileSink {
     /// A write or source failure that is not a JS value; a JS one lives on `pipe` and sets `stream_js_error`.
     stream_error: JsCell<Option<streams::StreamError>>,
     stream_js_error: Cell<bool>,
+    /// It is the stdin of a subprocess that has not exited, whose `onExit` gets `source_error`, and no write has failed.
+    keeps_source_error: Cell<bool>,
+    /// Why the source failed.
+    source_error: bun_jsc::strong::Optional,
     /// A write found the other end closed, before anything else failed.
     reader_closed: Cell<bool>,
     /// `Bun.write` only: why a `flush()` lost its bytes. The source got it too, so an error of its own goes first.
@@ -527,6 +531,28 @@ impl FileSink {
         self.stream_js_error.set(true);
     }
 
+    pub(crate) fn keep_source_error(&self) {
+        self.keeps_source_error.set(true);
+    }
+
+    /// Nothing is kept after that. Undefined if the source has not failed.
+    pub(crate) fn take_source_error(&self) -> JSValue {
+        self.keeps_source_error.set(false);
+        self.source_error.take().get().unwrap_or(JSValue::UNDEFINED)
+    }
+
+    fn on_source_error(&self, global: &JSGlobalObject, error: JSValue) {
+        if !self.keeps_source_error.replace(false) {
+            return;
+        }
+        let error = if error.is_undefined() {
+            global.create_error_instance(format_args!("The stream failed without an error"))
+        } else {
+            error
+        };
+        self.source_error.set(global, error);
+    }
+
     pub(crate) fn ref_guard(&self) -> RefPtr<FileSink> {
         // SAFETY: the writer's owner is the allocation that holds `self`.
         unsafe { RefPtr::init_ref(self.writer.owner().ptr().cast()) }
@@ -824,6 +850,7 @@ impl FileSink {
                 written as u64 // @truncate
             }
             WriteResult::Err(err) => {
+                self.keeps_source_error.set(false);
                 if self.counting_stream_bytes() && self.flush_error.is_none() {
                     self.note_write_error(&err);
                     self.flush_error
@@ -964,6 +991,7 @@ impl FileSink {
     }
 
     fn record_write_error(&self, err: &sys::Error) {
+        self.keeps_source_error.set(false);
         self.note_write_error(err);
         self.record_stream_error(streams::StreamError::Error(err.clone()));
     }
@@ -1056,6 +1084,11 @@ impl FileSink {
         };
         if let Some(err) = err {
             self.held.set(None);
+            if self.keeps_source_error.get()
+                && let Some(global) = self.js_global()
+            {
+                self.on_source_error(global, err.to_js(global));
+            }
             self.record_stream_error(err);
         }
         if !errored || !is_byte_stream {
@@ -1260,7 +1293,8 @@ impl crate::webcore::sink::ControlledSink for FileSink {
         AnyControlledSink::FileSink(this)
     }
     /// The JS pump's source failed, or `controller.close(error)`: a piped stream rejects with `reason`.
-    fn close_with_error(&self, _: &JSGlobalObject, reason: JSValue) -> sys::Result<()> {
+    fn close_with_error(&self, global: &JSGlobalObject, reason: JSValue) -> sys::Result<()> {
+        self.on_source_error(global, reason);
         self.record_js_stream_error(reason);
         // Not a ByteStream source: `end_from_stream` would flush and end the same way.
         let _ = self.end(None);
@@ -1316,6 +1350,8 @@ impl FileSink {
                 streams::Writable::Temporary(amt as u64)
             }
             WriteResult::Err(err) => {
+                // The source gets this error, and can fail with it.
+                self.keeps_source_error.set(false);
                 // A backpressured `write()` left its promise outstanding. `Writable::Err` becomes a
                 // second, already rejected promise, and the caller of `write()` is awaiting the first:
                 // the failure would be reported twice, once as an unhandled rejection. As in `end()`,
@@ -1381,6 +1417,8 @@ impl FileSink {
             pipe: streams::PipeCell::default(),
             stream_error: JsCell::new(None),
             stream_js_error: Cell::new(false),
+            keeps_source_error: Cell::new(false),
+            source_error: bun_jsc::strong::Optional::empty(),
             reader_closed: Cell::new(false),
             flush_error: Cell::new(None),
             stream_bytes: Cell::new(None),
@@ -1449,6 +1487,7 @@ impl FileSink {
 
     /// Does not ref or unref.
     fn handle_reject_stream(&self, global_this: &JSGlobalObject, err: JSValue) -> JsResult<()> {
+        self.on_source_error(global_this, err);
         self.record_js_stream_error(err);
         let aborted = match self.pipe.take_stream() {
             Some(stream) => stream.abort(global_this),

@@ -1,7 +1,7 @@
 // Databases, files and data formats without the engine. The programs are like those of system.test.ts.
 
 import { describe, expect, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { totalmem } from "node:os";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
@@ -256,6 +256,61 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       Object.fromEntries(files.map(([path, text]) => [path, Buffer.from(text, "base64")])),
     );
     await expectOutput(`console.log(${value});`, stdout, { ICU_DATA: `${data}`, TZ: "Europe/Paris" });
+  });
+
+  test.skipIf(!existsSync("/proc/thread-self/io"))("calls go to threads while a server listens", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `import { once } from "node:events";
+        import fs from "node:fs";
+        import http from "node:http";
+        import net from "node:net";
+        const bytes = Buffer.alloc(2 ** 18);
+        function movedByThisThread() {
+          const [read, written] = fs.readFileSync("/proc/thread-self/io", "utf8").match(/[0-9]+/g);
+          return +read + +written;
+        }
+        async function usesLoop() {
+          const before = movedByThisThread();
+          await fs.promises.writeFile("file", bytes);
+          await new Promise(resolve => fs.readFile("file", resolve));
+          await Bun.write("file", bytes);
+          await Bun.file("file").bytes();
+          return movedByThisThread() - before >= bytes.length;
+        }
+        // A slow call also sends the next ones to threads, for up to five seconds.
+        async function returnsToLoop() {
+          for (const end = performance.now() + 30e3; performance.now() < end; ) if (await usesLoop()) return true;
+          return false;
+        }
+        const place = { port: 0, hostname: "127.0.0.1" };
+        const fetch = () => new Response();
+        async function ofNode(server) {
+          await once(server.listen(0, place.hostname), "listening");
+          return { stop: () => server.close() };
+        }
+        const listen = {
+          serve: () => Bun.serve({ ...place, fetch }),
+          listen: () => Bun.listen({ ...place, socket: { data() {} } }),
+          http: () => ofNode(http.createServer()),
+          net: () => ofNode(net.createServer()),
+          engine: () => Bun.serve({ ...place, fetch, http2: true }),
+        }[process.argv[2]];
+        const seen = { before: await returnsToLoop() };
+        const [first, second] = [await listen(), await listen()];
+        seen.withTwo = await usesLoop();
+        first.stop(), first.stop();
+        seen.withOne = await usesLoop();
+        second.stop();
+        console.log(JSON.stringify({ ...seen, after: await returnsToLoop() }));`,
+    });
+    const output = `${directory}/main`;
+    await build(`${output}.mjs`, output);
+    const stdout = JSON.stringify({ before: true, withTwo: false, withOne: false, after: true }) + "\n";
+    for (const kind of ["serve", "listen", "http", "net", "engine"]) {
+      const result = await run([output, kind], { BUN_STATIC_STATS: "requests" });
+      expect({ kind, ...result }).toMatchObject({ kind, stdout, exitCode: 0 });
+      expect(result.stderr !== "").toBe(kind === "engine");
+    }
   });
 
   test.skipIf(totalmem() < 12 * 2 ** 30)("huge.js", async () => {

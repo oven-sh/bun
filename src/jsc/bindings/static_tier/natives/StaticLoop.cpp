@@ -9,6 +9,7 @@
 #include "headers-handwritten.h"
 #include "libusockets.h"
 #include <JavaScriptCore/Protect.h>
+#include <bun-usockets/src/internal/internal.h>
 #include <condition_variable>
 #include <deque>
 #include <list>
@@ -40,6 +41,7 @@ extern "C" bool Bun__hasJobsForCheckpoint(Zig::GlobalObject*);
 extern "C" bool Bun__isNextTickQueueNew();
 extern "C" void Bun__ageNextTickQueue();
 extern "C" us_loop_t* uws_get_loop();
+extern "C" us_loop_t* uws_exchange_loop(us_loop_t*);
 
 namespace Bun::StaticTier::Natives {
 
@@ -112,7 +114,8 @@ constexpr uint64_t ownMark = 1ull << 63;
 // Stands for all of those sockets, with no events. They are at the start of the batch, and only good until the next call of "nextEvent".
 static int lodger;
 static int eventsOfLodger;
-extern "C" bool Bun__StaticTier__lodge(us_loop_t* loop, int fd) { return lodger = fd, Network::serving = loop, !us_loop_lodge(loop, poller()); }
+static us_loop_t* loopOfLodger;
+extern "C" bool Bun__StaticTier__lodge(us_loop_t* loop, int fd) { return lodger = fd, Network::serving = loopOfLodger = loop, !us_loop_lodge(loop, poller()); }
 // Returns how many it has.
 static int putLodgerFirst(std::span<epoll_event> events)
 {
@@ -142,6 +145,25 @@ extern "C" void Bun__StaticTier__runLodger(us_loop_t* loop)
         }
         us_loop_run_events(loop, events.data(), count);
     }
+}
+
+// Those of acceptors.js.
+static int acceptors;
+static void countAcceptors(int change) { acceptors += change; }
+// A loop has a group for each server and each kind of client.
+static bool listens(us_loop_t* loop)
+{
+    auto* group = loop ? loop->data.head : nullptr;
+    while (group && !group->head_listen_sockets)
+        group = group->next;
+    return group;
+}
+bool isServing()
+{
+    // "uws_get_loop" would make one.
+    auto* loopOfEngine = uws_exchange_loop(nullptr);
+    uws_exchange_loop(loopOfEngine);
+    return acceptors || listens(loopOfLodger) || listens(loopOfEngine);
 }
 
 // In the data of a descriptor that does not block, and whose callback may find that it has no input after all.
@@ -504,7 +526,7 @@ static int closeDescriptor(int fd) { return awaitOutbox(fd), close(Network::diso
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
-        STATIC_NATIVE(takeJob), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor) };
+        STATIC_NATIVE(takeJob), STATIC_NATIVE(countAcceptors), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor) };
     return natives;
 }
 

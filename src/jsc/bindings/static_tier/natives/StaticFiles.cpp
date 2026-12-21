@@ -195,6 +195,9 @@ static struct InlineTime {
     // A burst lasts until the loop delivers the reply to its first call.
     bool begin(bool isFirst)
     {
+        // Even a local disk can stall, and all the clients of a server would wait for that one call.
+        if (Loop::isServing())
+            return false;
         began = MonotonicTime::now();
         if (isFirst)
             spent = {};

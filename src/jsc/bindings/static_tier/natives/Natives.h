@@ -195,6 +195,8 @@ std::span<uint8_t> roomForInput();
 
 namespace Loop {
 void start();
+// Whether this thread has a listening socket, its own or the engine's.
+bool isServing();
 bool sendBehind(int fd, std::span<const uint8_t>);
 void awaitOutbox(int fd);
 // Since the runtime has last cleared it.

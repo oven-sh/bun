@@ -22,6 +22,7 @@ class Acceptor {
       }
     });
     this.#watch.want(READABLE);
+    $sys.countAcceptors(1);
   }
   getsockname(out) {
     const name = $sys.socketName(this.fd, false);
@@ -38,6 +39,7 @@ class Acceptor {
     if (this.unix?.charCodeAt(0)) $sys.socketUnlink(this.unix);
     (this.#watch.want(0), $sys.closeDescriptor(this.fd));
     [this.#watch, this.fd] = [undefined, -1];
+    $sys.countAcceptors(-1);
   }
 }
 

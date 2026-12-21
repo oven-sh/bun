@@ -52,6 +52,8 @@ pub(super) struct Server {
     /// Those of HTTP and those of WebSockets.
     pub(super) connections: Cell<usize>,
     pub(super) exchanges: Cell<usize>,
+    /// The latest Host header that was valid and canonical.
+    pub(super) usual_host: RefCell<Vec<u8>>,
 }
 
 struct Route {
@@ -121,6 +123,7 @@ pub(super) fn create(call: &mut Call<'_>) -> Outcome {
         warns_of_timeout: call.flag(),
         connections: Cell::new(0),
         exchanges: Cell::new(0),
+        usual_host: RefCell::default(),
     });
     with_app!(server, |app| {
         // SAFETY: the server does not move, and "free" closes every connection before it drops.

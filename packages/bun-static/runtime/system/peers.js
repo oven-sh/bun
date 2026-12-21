@@ -27,8 +27,11 @@ function compressionOf(given) {
 function readWebSocketOptions(given) {
   const options = $optionsIn(given);
   const handlers = { __proto__: null };
-  for (const name of ["error", "message", "open", "close", "drain", "ping", "pong"])
-    if ((handlers[name] = options[name]) != null && typeof handlers[name] !== "function") return;
+  for (const name of ["error", "message", "open", "close", "drain", "ping", "pong"]) {
+    const handler = options[name] ?? "";
+    if (handler !== "" && typeof handler !== "function") return;
+    handlers[name] = handler || undefined;
+  }
   const compression = compressionOf(options.perMessageDeflate);
   const numbers = [
     options.maxPayloadLength ?? 2 ** 24,
@@ -184,7 +187,7 @@ class Peer {
 const [ANY, ANY_OR_NULL] = [0, 1];
 const [TEXT, BINARY, CONTROL] = ["a string", "a Blob or BufferSource", "a string, Blob, or BufferSource"];
 function payloadOf(name, accepts, message) {
-  if (message instanceof String) message = `${message}`;
+  if (typeof message === "object" && message instanceof String) message = `${message}`;
   if (typeof message === "string" && accepts !== BINARY) return message;
   if (message == null && accepts === ANY) throw new Error(`${name} requires a non-empty message`);
   const bytes = accepts !== TEXT && $isObject(message) && (anyBytesIn(message) ?? bytesOfBlob(name, message));
@@ -199,7 +202,7 @@ function bytesOfBlob(name, blob) {
   throw new Error(`${name} cannot send a file- or S3-backed Blob synchronously; await blob.bytes() first`);
 }
 function validTopic(name, topic, mayBeEmpty) {
-  if (topic instanceof String) topic = `${topic}`;
+  if (typeof topic === "object" && topic instanceof String) topic = `${topic}`;
   if (typeof topic !== "string") throw $ERR_INVALID_ARG_TYPE("topic", "string", topic);
   if (!topic && !mayBeEmpty) throw new Error(`${name} requires a non-empty topic name`);
   return topic;

@@ -626,8 +626,13 @@ void us_wakeup_loop(us_loop_r loop) nonnull_fn_decl;
 void us_loop_set_guest(struct us_loop_t *loop, void (*on_readable)(void), long long (*before_wait)(long long limit));
 /* Starts to watch the descriptor of the guest. That does not keep the loop alive. Returns 0 if successful. */
 int us_loop_watch_guest(int fd);
-/* For a loop of TCP servers that never waits itself, because another loop watches its descriptor:
- * the monotonic time at which it needs a tick even without an event. 0 is now, and -1 is never. */
+/* Makes a new loop a lodger: it has TCP servers whose polls are in that epoll instance, and never waits itself.
+ * The data of each of its events is a pointer. Returns 0 if successful. */
+int us_loop_lodge(struct us_loop_t *loop, int poller);
+struct epoll_event;
+/* A tick of a lodger, with fewer than 1024 events that a wait has found since anything last used it. */
+void us_loop_run_events(struct us_loop_t *loop, const struct epoll_event *events, int count);
+/* The monotonic time at which a lodger needs a tick even without an event. 0 is now, and -1 is never. */
 long long us_loop_next_tick_ns(struct us_loop_t *loop);
 
 /* Public interfaces for polls */

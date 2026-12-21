@@ -1,6 +1,6 @@
 //! The native half of Bun.serve in a program of packages/bun-static, which needs no VM. The other half is "runtime/system/serve.js" there.
 //!
-//! The servers run on a loop of their own, which never waits: the event loop of the program watches its descriptor.
+//! The servers run on a loop of their own, which never waits: the event loop of the program finds its events.
 //! JavaScript knows a server, an exchange or a peer by a number that is never used again, so a stale one does nothing.
 //! Almost any call into uWebSockets can run JavaScript, which can call any of these functions. No borrow may last across one.
 
@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
+use bun_sys::FdExt as _;
 use bun_uws_sys::Loop;
 
 use calls::{Call, Lent};
@@ -26,6 +27,8 @@ unsafe extern "C" {
     fn uws_exchange_loop(other: *const Loop) -> *const Loop;
     fn uws_loop_has_corked_socket(of: &Loop) -> bool;
     safe fn us_loop_next_tick_ns(of: &Loop) -> i64;
+    safe fn Bun__StaticTier__lodge(own: &Loop, fd: i32) -> bool;
+    safe fn Bun__StaticTier__runLodger(own: &Loop);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -219,29 +222,30 @@ fn schedule_tick() {
     };
 }
 
-/// Gives the descriptors of the loop and of its timer. Either of them asks for a tick by being readable.
-fn start_loop(call: &mut Call<'_>) -> Outcome {
+/// Returns the descriptor of a timer, which also gets the events of the sockets. Either asks for a tick.
+fn start_loop(_: &mut Call<'_>) -> Outcome {
     if is_removed(Feature::Serve) {
         return None;
     }
-    swap_loops();
-    let fd = Loop::try_get().map(|own| own.fd());
-    swap_loops();
-    let fd = fd.ok()?;
-    if STATE.timer.get() < 0 {
-        // SAFETY: it takes no pointer.
-        STATE.timer.set(unsafe {
-            libc::timerfd_create(
-                libc::CLOCK_MONOTONIC,
-                libc::TFD_CLOEXEC | libc::TFD_NONBLOCK,
-            )
-        });
+    // SAFETY: it takes no pointer.
+    let timer = unsafe {
+        libc::timerfd_create(
+            libc::CLOCK_MONOTONIC,
+            libc::TFD_CLOEXEC | libc::TFD_NONBLOCK,
+        )
+    };
+    if timer < 0 {
+        return None;
     }
-    if STATE.timer.get() >= 0 {
-        call.give(Lent::number(fd));
-        call.give(Lent::number(STATE.timer.get()));
+    swap_loops();
+    let has_loop = Loop::try_get().is_ok_and(|own| Bun__StaticTier__lodge(own, timer));
+    swap_loops();
+    if !has_loop {
+        bun_sys::Fd::from_native(timer).close();
+        return None;
     }
-    None
+    STATE.timer.set(timer);
+    Some(timer.into())
 }
 
 fn tick(call: &mut Call<'_>) -> Outcome {
@@ -249,7 +253,7 @@ fn tick(call: &mut Call<'_>) -> Outcome {
         let _ = bun_sys::read(bun_sys::Fd::from_native(STATE.timer.get()), &mut [0; 8]);
         STATE.timer_due.set(i64::MAX);
     }
-    Loop::get().tick_without_idle();
+    Bun__StaticTier__runLodger(Loop::get());
     STATE.has_published.set(false);
     DONE
 }

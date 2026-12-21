@@ -16,6 +16,15 @@ async function run(cmd: string[], variables = {}) {
   return { stdout, stderr, exitCode };
 }
 
+// With only an option that is missing there, a server would listen without TLS.
+test("tlsOptions.js names each member of TLSOptions", async () => {
+  const read = (path: string) => Bun.file(join(import.meta.dir, path)).text();
+  const [, members] = (await read("../../../src/runtime/socket/SSLConfig.bind.ts")).split("TLSOptions = b.dictionary(");
+  const [names, known] = [members.match(/(?<=^ {4})\w+/gm)!, await read("../runtime/system/tlsOptions.js")];
+  expect(names).toContain("cert");
+  expect(names.filter(name => !known.includes(`"${name}"`))).toEqual([]);
+});
+
 describe.concurrent.skipIf(!hasTier)("Bun.serve", () => {
   test.each(readdirSync(PROGRAMS).filter(name => name !== "common.js"))("%s", async name => {
     using directory = tempDir("bun-static-serve", {});

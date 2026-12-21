@@ -281,15 +281,20 @@ class Cookie {
   }
 }
 
+function entriesInHeader(header) {
+  const entries = [];
+  for (const part of header.split(";")) {
+    const at = part.indexOf("=");
+    const name = at > 0 && trim(part, 0, at);
+    if (!name) continue;
+    const value = trim(part, at + 1, part.length);
+    entries.push({ name, value: value.includes("%") ? $sys.decodeComponent(value)[0] : value });
+  }
+  return entries;
+}
 function entriesOf(init) {
   if (init == null) return [];
-  if (typeof init === "string")
-    return init.split(";").flatMap(part => {
-      const [name, value] = pairOf(part);
-      return name && value !== undefined
-        ? { name, value: value.includes("%") ? $sys.decodeComponent(value)[0] : value }
-        : [];
-    });
+  if (typeof init === "string") return entriesInHeader(init);
   if (!$isObject(init)) throw new TypeError("Invalid initializer type");
   if (!Array.isArray(init)) return Object.keys(init).map(name => ({ name, value: `${init[name]}` }));
   return Array.from({ length: init.length }, (_, n) => {

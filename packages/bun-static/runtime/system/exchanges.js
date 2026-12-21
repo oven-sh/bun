@@ -24,7 +24,8 @@ class Closing {
   }
   abort(reason = CLOSED) {
     this.#reason = reason;
-    this.#controller?.abort(abortError(reason));
+    // As for_native_caller in AbortSignal.rs.
+    if (this.#controller) $prelude.outlastTimeout(() => this.#controller.abort(abortError(this.#reason)));
   }
 }
 
@@ -42,6 +43,8 @@ class Exchange {
   cookies;
   /** The text or the bytes of the response while they wait for the socket, or its Outflow. */
   unsent;
+  /** Whether nothing else has those bytes. */
+  ownsBytes = false;
   outflow;
   isOver = false;
   isUpgraded = false;
@@ -114,6 +117,7 @@ class Exchange {
   /** For a native that returns the "outcome" of exchange.rs. */
   advance(native, args) {
     const outcome = call(native, args);
+    if (this.ownsBytes && outcome !== NEEDS_UNSENT) $sys.freeBytes(this.unsent);
     if (outcome === GOES_ON) this.unsent = undefined;
     else if (outcome !== NEEDS_UNSENT) this.onEnd();
     // Slow clients must not fill the heap.

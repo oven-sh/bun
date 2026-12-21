@@ -6684,7 +6684,7 @@ test.concurrent(
         const firstGate = Promise.withResolvers(), secondCall = Promise.withResolvers();
         plugin({
           setup(build) {
-            build.onLoad({ filter: /[\\/]k\.js$/ }, async () => {
+            build.onLoad({ filter: /[\\\\/]k\\.js$/ }, async () => {
               const call = ++calls;
               if (call === 1) {
                 await firstGate.promise;

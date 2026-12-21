@@ -1,0 +1,54 @@
+# function serve() { return Bun.serve(); } serve(); let slot = function made0() {}; .. slot = function made11() {}; slot = serve; slot.name; addEventListener("scroll", () => {});
+# `serve` comes to the variable too, so it is one of the lost functions that `name` is read off: the text "serve" is made, and whoever has the global object may call Bun.serve with it.
+# The control: a-function-that-is-only-called-spells-no-member-of-bun-where-a-name-is-read-off-lost-functions.ir.
+# RUN: causes mechanisms=all
+# CHECK: cause RunsUnseenCode BunServe
+# CHECK: unseen-code can-run
+# RUN(LOOKUPS): link lookups mechanisms=all
+# LOOKUPS: lookup name-read "serve"
+# RUN(OLDEST): link lookups oldest-first mechanisms=all
+# OLDEST: lookup name-read "serve"
+# RUN(SCATTERED): link lookups scattered mechanisms=all
+# SCATTERED: lookup name-read "serve"
+
+variable g0 name="slot" module=m0 declared={type=anything} initialization=Undefined place=1
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = NewClosure function=f1
+    v2 = Call v1, - calleeName="serve"
+# REPEAT: i = 0..11
+    v%(i*2+3) = NewClosure function=f%(i+3)
+    PutModuleVariable v%(i*2+3) variable=g0
+# END REPEAT
+    PutModuleVariable v1 variable=g0
+    v28 = GetModuleVariable variable=g0
+    v29 = PropGet v28 key="name"
+    v30 = PropGet v0 key="addEventListener" [isFreeName]
+    v31 = String string="scroll"
+    v32 = NewClosure function=f2
+    v33 = Call v30, -, v31, v32 calleeName="addEventListener"
+    v34 = Undefined
+    Return v34
+}
+function f1 name="serve" module=m0 thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=Bun
+    v1 = PropGet v0 key="serve"
+    v2 = Call v1, v0 calleeKey="serve" calleeName="Bun.serve"
+    Return v2
+}
+function f2 module=m0 kind=Arrow thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Undefined
+    Return v0
+}
+# REPEAT: i = 0..11
+function f%(i+3) name="made%(i)" module=m0 thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Undefined
+    Return v0
+}
+# END REPEAT

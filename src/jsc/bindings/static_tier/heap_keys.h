@@ -8,8 +8,8 @@
 
 static struct { Key* index; u32 mask, count; } lasting_keys;
 PROCESS_VARIABLES
-// By hash, with where a shape last had it.
-static struct { Key key; u32 position; } recent_keys[256];
+// By hash, with the last two places where a shape had it.
+static struct { Key key; u16 position, earlier; } recent_keys[256];
 KEPT_VARIABLES
 INLINE u32 hash_of_text(Key key) { return EXTRA(R_P(key)) >> 3; }
 INLINE auto& recent_key(Key key) { return recent_keys[hash_of_text(key) % std::size(recent_keys)]; }
@@ -53,12 +53,13 @@ RARE void add_lasting_key(P key) {
 OUTLINE i64 search_shared_by_text(Shape* s, Key given) {
   Key key = lasting_key(given);
   if (!key) return -1;
-  u32& position = recent_key(given).position;
+  auto& [_, position, earlier] = recent_key(given);
   if (position < s->count && PROPERTIES(s)[position].key == key) return position;
+  if (earlier < s->count && PROPERTIES(s)[earlier].key == key) return earlier;
   // It is about to be added.
   if (s->index && PROPERTIES((Shape*)R_P(s->index))[s->count].key == key) return position = s->count, -1;
   i64 n = search_in_strides(s, key);
-  return n < 0 ? n : position = n;
+  return n < 0 ? n : (earlier = position, position = n);
 }
 OUTLINE i64 compare_texts_from(const Shape* s, Key key, u32 n) {
   for (; n < s->count; n++) if (same_key(key, PROPERTIES(s)[n].key)) return n;
@@ -83,7 +84,9 @@ INLINE i64 search_by_text(Shape* s, Key key) { return s->flags & UNIQUE ? search
 constexpr u32 FIRST_PRICE = 32, BYTES_PER_DOUBLING = 16 << 10, MAX_DOUBLINGS = 24, MAX_LASTING_LENGTH = 96;
 static_assert(2 * MAX_LASTING_LENGTH <= MAX_SHORT_TEXT);
 // A shared shape has no index, so an object with more keys is better off with a shape of its own.
-constexpr u32 MAX_LATE_KEYS = 64;
+constexpr u32 MAX_LATE_KEYS = 128;
+// For how many of so many values a new record has room in its own cell. "follow" in json.h needs as many as it has read.
+INLINE u32 room_for_record(u64 count) { return count <= MAX_LATE_KEYS ? count : 96; }
 PROCESS_VARIABLES
 static u32 bytes_of_late_shapes;
 // A step takes a vote from another that has the same entry, so those that never come again do not add up.

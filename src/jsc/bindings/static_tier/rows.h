@@ -27,13 +27,13 @@ INLINE Key key_at(V names, u64 n) {
 // The first row shows whether the others can have its shape.
 OUTLINE V record_by_names(Databases::Row& row, u64 how, V names, R prototype) {
   u64 count = row.columns.size();
-  V o = new_object(REALM->empty_shape, i64_min(count, 96), with(), prototype);
+  V o = new_object(REALM->empty_shape, room_for_record(count), with(), prototype);
   for (u64 n = 0; n < count; n++) {
     V x = value_of_column(row.columns[n], how);
     if (!x) return 0;
     put_member(o, (key_at(names, n), ELEMENT(names, n)), x);
   }
-  if (Shape* s = SHAPE(BODY(o)); !s->flags && s->count == count && count <= 96) row.shape = P_R((P)s);
+  if (Shape* s = SHAPE(BODY(o)); !s->flags && s->count == count && count <= MAX_LATE_KEYS) row.shape = P_R((P)s);
   return o;
 }
 // Unless it is a list, it has the prototype of the model. "names" is an array in which this keeps those of the columns.

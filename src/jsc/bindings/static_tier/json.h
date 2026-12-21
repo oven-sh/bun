@@ -554,7 +554,7 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
     } while (eat(','));
     if (!eat('}')) return HOLE;
     u32 others = bottom + shape->count;
-    V out = new_object(P_R((P)shape), i64_min(shape->count + (LEN(stack) - others) / 2 ?: 2, 96), with());
+    V out = new_object(P_R((P)shape), room_for_record(shape->count + (LEN(stack) - others) / 2 ?: 2), with());
     copy_bytes(R_P(BODY(out)->slots), DATA(stack) + 8ul * bottom, 8ul * shape->count);
     for (u32 n = others; n < LEN(stack); n += 2) {
       // Its slots, its keys and their index may all double.

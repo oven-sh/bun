@@ -1916,9 +1916,16 @@ describe("bundler", () => {
   }
 
   // reader.js reads a name that mixed.js stores on its namespace object. The order of e1.js has reader.js first.
-  for (const [name, store] of Object.entries({
-    "": `if (es) exports.late = es + 1;`,
-    "ThroughFunctions": `const store = () => register(); function register() { exports.late = es + 1 } store();`,
+  for (const [name, { store = `if (es) exports.late = es + 1;`, ...files }] of Object.entries<Record<string, string>>({
+    "": {},
+    "ThroughFunctions": {
+      store: `const store = () => register(); function register() { exports.late = es + 1 } store();`,
+    },
+    "ThroughBarrels": {
+      "/reader.js": `import { late } from "./outer.js"; export const r = late + 1;`,
+      "/outer.js": `export * from "./barrel.js";`,
+      "/barrel.js": `export * from "./mixed.js";`,
+    },
   })) {
     itBundled("splitting/SharedChunkOwnerReadOfNameStoredOnExports" + name, {
       files: {
@@ -1926,6 +1933,7 @@ describe("bundler", () => {
         "/e2.js": `import { r } from "./reader.js"; import { es } from "./mixed.js"; console.log("e2", es, r);`,
         "/mixed.js": `import "./reader.js"; export const es = 1; ${store}`,
         "/reader.js": `import { late } from "./mixed.js"; export const r = late + 1;`,
+        ...files,
       },
       entryPoints: ["/e1.js", "/e2.js"],
       splitting: true,

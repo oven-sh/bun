@@ -131,7 +131,7 @@ bitflags::bitflags! {
         const USES_MODULE_REF = 1 << 1;
         // const USES_REQUIRE_REF = 1 << 2;
         const USES_EXPORT_KEYWORD = 1 << 2;
-        /// See `Ast::stores_on_own_namespace`.
+        /// See `Ast::stores_on_own_namespace`. The linker also sets it where an `export *` leads to such a file.
         const STORES_ON_OWN_NAMESPACE = 1 << 3;
         const FORCE_CJS_TO_ESM = 1 << 4;
         const HAS_LAZY_EXPORT = 1 << 5;

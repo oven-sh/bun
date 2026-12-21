@@ -442,6 +442,7 @@ pub(crate) fn scan_imports_and_exports(
         // bundle time.
         {
             let _trace = perf::trace("Bundler.WrapDependencies");
+            let mut has_new_store = false;
             for source_index in &reachable {
                 let id = source_index.get() as usize;
                 if id < ast.flags.len()
@@ -449,6 +450,25 @@ pub(crate) fn scan_imports_and_exports(
                     && ast.exports_kind[id] == ExportsKind::Esm
                 {
                     ast.exports_kind[id] = ExportsKind::EsmWithDynamicFallback;
+                    has_new_store = true;
+                }
+            }
+            while core::mem::take(&mut has_new_store) {
+                for source_index in &reachable {
+                    let id = source_index.get() as usize;
+                    let copies_store = |&record: &u32| {
+                        let other = ast.import_records[id].as_slice()[record as usize].source_index;
+                        other.is_valid()
+                            && ast.flags[other.get() as usize]
+                                .contains(AstFlags::STORES_ON_OWN_NAMESPACE)
+                    };
+                    if id < ast.flags.len()
+                        && !ast.flags[id].contains(AstFlags::STORES_ON_OWN_NAMESPACE)
+                        && ast.export_star_import_records[id].iter().any(copies_store)
+                    {
+                        ast.flags[id].insert(AstFlags::STORES_ON_OWN_NAMESPACE);
+                        has_new_store = true;
+                    }
                 }
             }
             let mut dependency_wrapper = DependencyWrapper {

@@ -12,7 +12,7 @@ use crate::util::SharedSort;
 
 use super::*;
 use crate::bind::{ClassOwner, Decl, FnOwner, MemberOwner, Parent, ScopeId, ScopeKind, SymbolId};
-use crate::program::{ImportAttribute, ImportAttributes};
+use crate::program::ImportAttributes;
 use crate::resolve::{displayed_path, remove_file_extension};
 use crate::verify::is_identifier_text;
 use bun_core::fmt::{ItoaBuf, VecWriter, digit_count, itoa};
@@ -3117,15 +3117,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 return attributes;
             }
         }
-        let attributes = files.attributes_of_module(module).iter();
-        let attributes = attributes.map(|it| ImportAttribute {
-            name: it.name,
-            value: match *it.values {
-                [value] => Some(value),
-                _ => None,
-            },
-        });
-        attributes.collect()
+        files.attributes_of_module(module)
     }
 
     /// `createImportAttributesForModuleSpecifier`: what follows `specifier` in an import type of `module`.

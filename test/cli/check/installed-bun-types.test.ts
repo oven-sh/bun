@@ -173,6 +173,25 @@ test.concurrent.each(["file", "text", "md", "markdown", "bytes"])(
   },
 );
 
+// TypeScript refuses attributes on a module whose name is no pattern (TS1550), and still names them in the type.
+test.concurrent(
+  "the namespace of a module that is declared with attributes and without a pattern is named with them",
+  async () => {
+    const files = {
+      ...worlds["no types of Bun"],
+      "thing.d.ts": `declare module "virtual:thing" with { type: "thing" } {\n  const thing: string;\n  export default thing;\n}\n`,
+      "a.ts": `import * as all from "virtual:thing" with { type: "thing" };\nexport const value: string = all;\n`,
+    };
+    expect(await check(files)).toMatchObject({
+      stdout: [
+        `a.ts(2,14): error TS2322: Type 'typeof import("virtual:thing", { with: { type: "thing" } })' is not assignable to type 'string'.`,
+        `thing.d.ts(1,16): error TS1550: An ambient module declaration with import attributes must use a pattern name with an '*' character.`,
+      ],
+      exitCode: 1,
+    });
+  },
+);
+
 // `require()` of a text file gives the namespace object under `bun run`, and the text in a bundle and in an executable that
 // imports the file nowhere (docs/compiler/compatibility.mdx). No declaration says both. The types of Bun have the namespace
 // object, and a build stops where tsc does.

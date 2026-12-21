@@ -365,6 +365,13 @@ fn resolve_imports_in(
         if is_in_block {
             attributes.clear();
         }
+        // `typeof import("*.txt")` is the printed type of what the pattern has matched, and the bundler knows no such
+        // specifier.
+        let linkage = linkage.or_else(|| {
+            checker
+                .is_pattern_of_bundled_file(file, (specifier, &attributes), linkage_of)
+                .then_some(Linkage::Bundled)
+        });
         let mut resolve = |attributes: &[(&[u8], &[u8])]| {
             let named = (specifier, attributes);
             match checker.resolve_declared_import((file, owner), named, kind, mode, linkage) {

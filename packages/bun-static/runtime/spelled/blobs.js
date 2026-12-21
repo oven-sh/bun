@@ -121,6 +121,9 @@ if (__mixed) {
   provide("Bun", {
     file: function file(path, options) {
       $runtimeOnly();
+      // The engine words the error. For all that inference knows, an argument of the program may be one of these, and a file of the engine would spoil the types of what is read.
+      if (path == null || typeof path === "boolean" || $is(path, "array"))
+        throw forward(file, undefined, path, options);
       if (typeof path !== "string" || options !== undefined) return hostOnly(forward(file, undefined, path, options));
       // The engine may refuse it.
       if (!isPlainPath(path)) onBytes(file, undefined, path);
@@ -143,7 +146,7 @@ if (__mixed) {
           if (fd >= 0) closeFile(fd);
         }
       }
-      return forward(write, undefined, path, data, options);
+      return hostOnly(forward(write, undefined, path, data, options));
     },
   });
 }

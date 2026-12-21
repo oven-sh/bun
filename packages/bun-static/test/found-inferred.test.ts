@@ -29,6 +29,7 @@ slow("an open program", () => agrees(pathOf("open.js"), "--without", "parts"));
 slow("an open program without layouts", () => agrees(pathOf("open.js"), "--without", "parts,layouts"));
 slow("calls of parenthesized chains inside each other", () => agrees(pathOf("chains.js"), "--without", "parts"));
 slow("copies from a dynamic object", () => agrees(pathOf("copies.js"), "--without", "closed"));
+slow("frames with a cell where others have a value", () => agrees(pathOf("frames.js"), "--without", "closed,parts"));
 // What runs during the build, and what runs later. Each needs a program of its own, since it may be what makes that open.
 for (const list of ["changes", "stays-closed"])
   for (const [n, line] of readFileSync(pathOf(list + ".txt"), "utf8")

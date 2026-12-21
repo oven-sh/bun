@@ -124,18 +124,21 @@ SHORTCUT(typed_offset) {
   NEED(bytes);
   return i64_V(bytes_offset(V_P(self), bytes));
 }
-INLINE V part_of_view(V view, V start, V end) {
+INLINE V part_of_view(V view, i32 tag, V start, V end) {
   P bytes = contents_of(buffer_of(view));
   i64 from = relative(start, LEN(view), 0), count = i64_max(relative(end, LEN(view), LEN(view)) - from, 0);
-  return bytes ? view_over(SHORT_TAG(view), body_of(V_P(view))->proto, buffer_of(view), DATA(view) - DATA(bytes) + from * element_size(view), count) : 0;
+  if (!bytes) return 0;
+  u64 size = tag == BUFFER_TAG ? 1 : element_size(view);
+  P part = empty_view(tag, ((Body*)(view + 16))->proto, SLOT((Body*)(view + 16), 0));
+  return bytes_view(part, bytes, DATA(view) - DATA(bytes) + from * size, count, size) ? P_V(part) : 0;
 }
 SHORTCUT(typed_subarray) {
-  V view = is_plain_view(self) && is_position(a) && is_position(b) ? part_of_view(self, a, b) : 0;
+  V view = is_plain_view(self) && is_position(a) && is_position(b) ? part_of_view(self, SHORT_TAG(self), a, b) : 0;
   NEED(view);
   return view;
 }
 SHORTCUT(buffer_view) {
-  V view = has_bytes(self) && body_of(V_P(self))->proto == parts.buffer_prototype && is_position(a) && is_position(b) ? part_of_view(self, a, b) : 0;
+  V view = has_bytes(self) && LAYOUT(self + 16) == layout_of(shapes.view, parts.buffer_prototype) && is_position(a) && is_position(b) ? part_of_view(self, BUFFER_TAG, a, b) : 0;
   NEED(view);
   return view;
 }

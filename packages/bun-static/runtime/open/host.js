@@ -380,7 +380,7 @@ function serveObject(request, o, values) {
     case Op.LEND:
       return lendGlobal(o, textOnly(name));
     case Op.JSON:
-      return __mentions.sendsJSON && JSON.stringify(o);
+      return __mentions.sendsJSON && originalStringify(o);
     case Op.FRAMES:
       return lacksStack(o) ? framesOf(o, 0) : "";
     case Op.COPY:

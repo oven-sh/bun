@@ -274,7 +274,7 @@ function bridge(roots, units, open) {
         if (c) closing.add(a);
         return (undecorated.add(a), binding.followLater(), a);
       case "pattern":
-        if (times.get((o ??= new RegExp(a, b))) !== c || !open)
+        if (times.get((o ??= new RegExp(a, b))) !== c || !open || !times.has(o))
           (times.set(o, c), o.lastIndex === c || Reflect.set(o, "lastIndex", c));
         return o;
       case "date":
@@ -946,8 +946,14 @@ function bridge(roots, units, open) {
   /** The functions that bridge.h has to leave to `call`. */
   const SPECIAL = new WeakSet([fetch, performance.now, Object.freeze, Function.prototype.call, ...methods.keys()]);
   /** Text crosses much faster than instances. */
-  const jsonResponse = Response.json;
+  const [NativeResponse, jsonResponse] = [Response, Response.json];
   SPECIAL.add(jsonResponse);
+  function respondWithJSON(value, options) {
+    const text = request(Op.JSON, value);
+    if (text) return new NativeResponse(text, jsonResponse(null, options));
+    // False means that the program has not looked at the value. Otherwise its toJSON has run already.
+    return jsonResponse(text === false ? value : { toJSON() {} }, options);
+  }
   const addInspector = f => typeof f === "function" && (INSPECTORS.add(f), SPECIAL.add(f));
   [...INSPECTORS, ...TESTS, ...MOVERS].forEach(addInspector);
   /** Nothing else has the results of these. See static_tier/gifts.h. */
@@ -1068,8 +1074,7 @@ function bridge(roots, units, open) {
     if (WEAK_USERS.has(f)) anchor(args[WEAK_USERS.get(f)]);
     if (DESERIALIZERS.has(f)) return binding.noteDeserialized(Reflect.apply(f, self, args), args[0]);
     if (f === fetch) args = args.map(withBody);
-    const text = f === jsonResponse && open && isWrapper(args[0]) && request(Op.JSON, args[0]);
-    if (text) args[0] = JSON.parse(text);
+    if (f === jsonResponse && typeof args[0] === "object" && isWrapper(args[0])) return respondWithJSON(...args);
     if (self === performance && f === performance.now) return request(Op.NOW);
     if (f === Object.freeze && isWrapper(args[0])) return (request(Op.FREEZE, args[0], 6), args[0]);
     if (f === Function.prototype.call && INSPECTORS.has(self)) return call(self, ...args);

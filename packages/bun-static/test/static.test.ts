@@ -960,6 +960,31 @@ await Bun.file(exe).delete();
     expect(await traced(exe)).toEqual({ stdout: "2 2\n", stderr: STATIC, exitCode: 0 });
   });
 
+  test("what is made of the text of a file does not escape", async () => {
+    const { exe, stdout } = await executable(
+      `import { readFileSync } from "node:fs";
+      class Kept { constructor(x) { this.x = x; } } class Lost {}
+      const first = text => text.split(":").map(word => new Kept(word.length))[0].x;
+      const path = "/proc/self/status";
+      console.log(first(readFileSync(path, "utf8")), first(readFileSync(path, { encoding: "utf8" })), first(readFileSync(Buffer.from(path), { encoding: "utf8" })));
+      console.log(Object.setPrototypeOf(new Lost(), { y: n }).y);`,
+      "--explain",
+    );
+    expect(stdout).toContain("Lost is dynamic");
+    expect(stdout).not.toContain("Kept is dynamic");
+    expect(await traced(exe)).toMatchObject({ stdout: "4 4 4\n2\n", exitCode: 0 });
+  });
+
+  test("a boxed string is an encoding, and not options", async () => {
+    const { exe } = await executable(
+      `import { readFileSync } from "node:fs";
+      Object.setPrototypeOf({}, { n });
+      const encoding = Object.assign(new String("utf8"), { encoding: "hex" });
+      console.log(readFileSync(Buffer.from("/proc/self/status"), encoding)[0]);`,
+    );
+    expect(await traced(exe)).toMatchObject({ stdout: "N\n", exitCode: 0 });
+  });
+
   test("--strict makes a use of the engine an error", async () => {
     const { exe, stderr, exitCode } = await executable(RARE, "--strict");
     expect(stderr).toStartWith("error: unsupported:");

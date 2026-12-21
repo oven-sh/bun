@@ -295,7 +295,9 @@ function followInEngine(promise, handle, narrow, isGift) {
     } catch (error) {
       return settleNow(promise, false, error);
     }
-    settleNow(promise, true, value);
+    // What this calls is one instance for all followers, which would give each promise the values of all.
+    if (__open) settleNow(promise, true, value);
+    else ($store(promise, "value", value), settleNow(promise, true));
   };
   return (sendFollower(handle, settled, isGift), promise);
 }
@@ -706,6 +708,7 @@ function serve(request, values) {
   }
   return serveObject(request, o, values);
 }
+const originalStringify = JSON.stringify;
 function serveObject(request, o, values) {
   "use shared";
   const [, name, value] = values;
@@ -719,6 +722,8 @@ function serveObject(request, o, values) {
       return void object.$$onSettled?.(!!name, value);
     case Op.SOURCE:
       return typeof object === "function" ? object.$$source : badReceiver();
+    case Op.JSON:
+      return __mentions.sendsJSON && originalStringify(object);
     case Op.FREEZE:
       return $freeze(object, typeof name === "number" ? name & 7 : 0);
     case Op.METHOD:

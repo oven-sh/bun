@@ -377,6 +377,11 @@ function ownBytes(x, isForText) {
 // A result that may be anything would spoil the types of a closed program, even if the engine is never asked.
 const textOrHandle = (x, options) =>
   isKnownEncoding(encodingIn(options)) || typeof x === "string" ? textOnly(x) : hostOnly(x);
+/** If such a text could be any value, all that an open program makes of its lines would be dynamic. */
+const asksForText = options =>
+  (!$is(options, "object") || (Object.hasOwn(options, "encoding") && !$hasOwn(options, "$$primitive"))) &&
+  isKnownEncoding(encodingIn(options)) &&
+  hasOnlyEncoding(options);
 const narrowerFor = name =>
   name === "readFile"
     ? (x, options) => (encodingIn(options) == null ? ownBytes(x) : textOrHandle(x, options))
@@ -395,7 +400,10 @@ for (const [name, [takes, run]] of Object.entries({ ...FILE_FUNCTIONS, ...SYNCHR
     if (file == null) return name === "exists" ? false : refuse("node:fs", refuser, file);
     // Spreading would mix the types of the path and the encoding.
     if (takes(file, ...rest)) return name === "readFile" ? run(file, rest[0]) : run(file, ...rest);
-    return __open ? forward(call, undefined, file, ...rest) : narrow(onBytes(call, undefined, file, ...rest), rest[0]);
+    if (!__open) return narrow(onBytes(call, undefined, file, ...rest), rest[0]);
+    if (name === "readFile" && asksForText(rest[0]))
+      return textOnly(forward(call, undefined, file, encodingIn(rest[0])));
+    return forward(call, undefined, file, ...rest);
   };
 }
 // Until the engine leads, there is no other input to wait for, so these do the work at once and only answer later.

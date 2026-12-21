@@ -68,7 +68,7 @@ const KEPT_GLOBALS =
 /** The prelude is compiled meanwhile, for these values and keys. A part that needs another makes that start again. */
 export const likelyValues = (system: string, hasSloppyCode: boolean, sealed?: boolean) => [
   ...`__annotations __later __module Object.prototype Map.prototype Set.prototype String.prototype Symbol.iterator
-  appendHole badReceiver copyExcept countKeys disposerOf filled firstNames flattened hasPrivateField importModule
+  appendHole badReceiver copyExcept countKeys disposerOf filled firstNames flattened hasOwn hasPrivateField importModule
   imported iterateAsync linkClass nameFunction namesOf newAsyncGenerator newPrivateName optionsIfSeen preparePrivate
   prototypeToExtend readGlobal rejectPromise setLiteralPrototype staticKey stepsDirectly storeFor suppress tail takeNothing takeRest
   template throwAbout throwNeedsNewFor throwReferenceError throwTypeError toKey METHODS.adopt METHODS.fail METHODS.finish
@@ -567,10 +567,14 @@ export class PartLowering extends OpenLowering {
       for (const { node } of refs) (this.#peeked ??= new Map()).set(node.parent, value);
     }
     const rest = params.at(-1)?.type === "RestElement" && params.at(-1);
-    const list = params.length <= 4 && (all?.refs.length ? !isPeeked && !rest && all : rest && rest.argument.v);
+    // With so many parameters there is usually a list anyway, and it is quicker to read an element from that.
+    const readsList = params.length > 4 && all?.refs.some(({ node }) => node.parent?.computed);
+    const list = all?.refs.length
+      ? !isPeeked && !rest && !readsList && all
+      : params.length <= 4 && rest && rest.argument.v;
     if (list && !fn.node.async && !fn.node.generator && isOnlyPassedOn(list, rest ? rest.start : 0)) {
       const from = rest ? params.length - 1 : 0;
-      this.#incoming = [0, 1, 2, 3].map(n => this.emit("argument", [], n));
+      this.#incoming = Array.from({ length: Math.max(params.length, 4) }, (_, n) => this.emit("argument", [], n));
       const regs = [0, 1, 2, 3].map(n => this.#incoming[from + n] ?? this.const(undefined));
       this.#unlisted = { v: list, given: this.emit("many", [], from), regs };
     } else if (all?.refs.length && !isPeeked)
@@ -602,7 +606,7 @@ export class PartLowering extends OpenLowering {
   /** Arguments that are no list yet. `given` is their number, and then that list. */
   #unlisted?: { v: Var; given: Reg; regs: Reg[] };
   #readUnlisted(n: Node) {
-    const { given, regs } = this.#unlisted!;
+    const { v, given, regs } = this.#unlisted!;
     if (!n.computed)
       return this.if(
         this.is(given, "number"),
@@ -613,7 +617,8 @@ export class PartLowering extends OpenLowering {
     const found = this.runtime("argument_at", given, key, ...regs);
     return this.if(
       this.#isHole(found),
-      () => this.get(this.read(n.object), key),
+      () =>
+        v.kind === "arguments" ? this.#getArgument(v, this.read(n.object), key) : this.get(this.read(n.object), key),
       () => found,
     );
   }
@@ -621,6 +626,33 @@ export class PartLowering extends OpenLowering {
   #revealIfDisturbed(list: Reg) {
     const reveal = () => void this.if(this.is(list, "%array"), () => void this.runtime("arguments", list));
     this.if(this.emit("undisturbed"), undefined, reveal);
+  }
+  /** A name that it lacks could be a method of arrays, so it is read from a real copy. Loops rely on the array staying one. */
+  #getArgument(holder: Var, object: Reg, key: Reg) {
+    const isOwn = () =>
+      holder.reassigned ? this.emit("seq", [object, this.read({ v: argumentsIn(holder) })]) : this.const(true);
+    const isStandIn = this.logical("&&", this.emit("not", [this.is(key, "number")]), () =>
+      this.logical("&&", this.is(object, "%array"), isOwn),
+    );
+    // The conversion may change an element.
+    const name = this.if(
+      isStandIn,
+      () => this.helper("toKey", key, this.const("string")),
+      () => key,
+    );
+    const real = this.if(
+      this.logical("&&", isStandIn, () => this.emit("not", [this.helper("hasOwn", object, name)])),
+      () => this.argumentsObject({ regs: [this.helper("tail", object, this.const(0))], spread: true }),
+      () => object,
+    );
+    return this.get(real, name);
+  }
+  override member(n: Node, object: Reg) {
+    const holder: Var | undefined = n.computed && typeof n.property.value !== "number" ? n.object.v : undefined;
+    const all = holder && argumentsIn(holder);
+    return all && (!holder.reassigned || all.fn === this.fn) && !isCounter(n.property)
+      ? this.#getArgument(holder, object, this.key(n))
+      : super.member(n, object);
   }
   protected override listArguments(v: Var) {
     // Those methods are slower on a real one.
@@ -692,6 +724,9 @@ export class PartLowering extends OpenLowering {
       if (p.type !== "RestElement") this.bind(p, this.#incoming[n], true);
       else if (!this.#unlisted) this.bind(p.argument, this.#incoming[n], true);
     });
+  }
+  protected override argumentIn(_list: Reg, index: number) {
+    return this.#incoming[index];
   }
   override topLevel() {
     if (this.part.sealed && !this.part.isSystem)
@@ -1179,6 +1214,22 @@ const isOnlyPassedOn = (v: Var, declaredAt: number) =>
       (isOnlyPeekedAt(node, true) ||
         forwardedBy(node.parent.type === "SpreadElement" ? node.parent.parent : node.parent) === node),
   );
+
+/** The `arguments` that it is, or is declared with. */
+function argumentsIn(v: Var) {
+  const all = v.kind === "arguments" ? v : v.fn.scope?.parent?.vars.get("arguments");
+  if (all?.kind !== "arguments" || all.reassigned) return;
+  if (all === v || all.refs.some(({ node }) => node.parent?.init === node && node.parent.id.v === v)) return all;
+}
+
+/** Whether it is the `i` of a `for (let i = 0; ; i++)` around it. */
+function isCounter(key: Node) {
+  const v: Var | undefined = key.v;
+  if (!v?.refs.every(({ node }) => /^(Update|Binary|Member|Call)Expression/.test(node.parent?.type))) return false;
+  for (let n = key; n; n = n.parent)
+    if (n.init?.declarations?.some((d: Node) => d.id.v === v && typeof d.init?.value === "number")) return true;
+  return false;
+}
 
 export function calleeOf(fn: Fn): Callee {
   const { params } = fn.node;

@@ -2319,6 +2319,23 @@ class TextSteps extends Steps {
     return at + 1 === this.$$to ? s.charAt(at) : s.slice(at, at + 2);
   }
 }
+// A closed program loops over a string without an iterator.
+function startsPair(s, at) {
+  "use inline";
+  return $c_str_code(s, at) >> 10 === 0x36 && endsPair(s, at + 1);
+}
+function endsPair(s, at) {
+  "use rare";
+  return s.charCodeAt(at) >> 10 === 0x37;
+}
+function pairAt(s, at) {
+  "use rare";
+  return s.slice(at, at + 2);
+}
+function singleAt(s, at) {
+  "use inline";
+  return $c_str_unit($c_str_code(s, at));
+}
 tagged(TextSteps, "String Iterator");
 tagged(IndexSteps, "Array Iterator");
 

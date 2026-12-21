@@ -21,11 +21,12 @@ slot look_into: the same.
 pointer re_search: strings and the code of a pattern never change.
 element re_search: the same.
 argument re_search: the same.
-argument re_search_far: the same.
 argument re_search_by_code: the same.
 element re_search_by_code: the same.
 argument yarr_search: the same.
 pointer yarr_run: the same.
+element re_search_far: the same.
+argument re_overspend: the same.
 element typed_walk: the same, for the typed array that map makes. Until then nothing can detach it.
 element mapped_view: the same.
 element dyn_clone_members: cloneOf runs none of the program's code, which cannot reach the copy either.

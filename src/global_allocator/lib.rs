@@ -67,12 +67,9 @@ pub extern "C" fn mi_new_nothrow(size: usize) -> *mut c_void {
     bun_malloc::mi_malloc(size)
 }
 
+/// WebKit calls it (bmalloc/MimallocDomains.h).
+#[cfg(windows)]
 #[unsafe(no_mangle)]
 extern "C" fn mi_new_aligned(size: usize, align: usize) -> *mut c_void {
     or_crash(bun_malloc::patient::mi_malloc_aligned(size, align))
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn mi_new_aligned_nothrow(size: usize, align: usize) -> *mut c_void {
-    bun_malloc::mi_malloc_aligned(size, align)
 }

@@ -301,8 +301,8 @@ test.if(isWindows)("process.abort() ends the process with exit code 134", async 
   expect(exitCode).toBe(134);
 });
 
-// mimalloc provides `operator new` only on Linux without ASAN.
-describe.if(isLinux && !isASAN)("operator new that fails to allocate", () => {
+// The executable has an `operator new` of its own on Linux and Windows, without ASAN.
+describe.if((isLinux || isWindows) && !isASAN)("operator new that fails to allocate", () => {
   test.concurrent("reports out of memory", async () => {
     await using proc = Bun.spawn({
       cmd: [
@@ -317,7 +317,7 @@ describe.if(isLinux && !isASAN)("operator new that fails to allocate", () => {
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
     expect(stderr).toContain("Bun has run out of memory");
-    expect(proc.signalCode).toBe("SIGABRT");
+    if (!isWindows) expect(proc.signalCode).toBe("SIGABRT");
     expect(exitCode).not.toBe(0);
   });
 
@@ -352,6 +352,52 @@ test.if(isMacOS && !isASAN)(
 
     expect(stderr).toContain("Bun has run out of memory");
     expect(stderr).not.toContain("A C++ exception occurred");
+    expect(proc.signalCode).toBe("SIGABRT");
+    expect(exitCode).not.toBe(0);
+  },
+);
+
+// The inserted library makes it fail in the first call of `isatty`, which every command makes when it starts.
+test.if(isMacOS && !isASAN)(
+  "operator new of the C++ library that fails in a command without JavaScript reports out of memory",
+  async () => {
+    using dir = tempDir("failed-operator-new", {
+      "fail.cpp": `
+        #include <new>
+        #include <unistd.h>
+        static int isattyWithoutMemory(int fd) {
+          static volatile bool hasFailed;
+          if (!hasFailed) {
+            hasFailed = true;
+            volatile size_t size = size_t(1) << 62;
+            ::operator delete(::operator new(size));
+          }
+          return isatty(fd);
+        }
+        __attribute__((used, section("__DATA,__interpose"))) static const struct {
+          int (*replacement)(int);
+          int (*original)(int);
+        } interpose[] = {{isattyWithoutMemory, isatty}};
+      `,
+    });
+    await using compiler = Bun.spawn({
+      cmd: [cc!, "-dynamiclib", "-o", "fail.dylib", "fail.cpp", "-lc++"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    const [errors, compilerExitCode] = await Promise.all([compiler.stderr.text(), compiler.exited]);
+    expect({ errors, compilerExitCode }).toEqual({ errors: "", compilerExitCode: 0 });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--version"],
+      env: { ...noReportEnv, DYLD_INSERT_LIBRARIES: path.join(String(dir), "fail.dylib") },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+    expect(stderr).toContain("Bun has run out of memory");
+    expect(stderr).not.toContain("uncaught exception");
     expect(proc.signalCode).toBe("SIGABRT");
     expect(exitCode).not.toBe(0);
   },

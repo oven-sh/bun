@@ -76,21 +76,22 @@ class HTTPParser {
     const [id, input] = [this.#id, (this.#input = require("./contexts").ownBytes(given))];
     try {
       for (let operation = ADVANCE; id && id === this.#id;) {
-        const [event, ...facts] = $sys.responseParserStep(id, operation, input, Math.max(this.maxHeaderPairs / 2, 0));
+        const facts = $sys.responseParserStep(id, operation, input, Math.max(this.maxHeaderPairs / 2, 0));
+        const event = facts[0];
         operation = ADVANCE;
-        if (event === "done") return facts[0];
-        if (event === "error") return parseError(...facts);
+        if (event === "done") return facts[1];
+        if (event === "error") return parseError(...facts.slice(1));
         if (event === "begin") this.#list?.set(this, { since: performance.now(), hasBegun: true });
         if (event === "head" && this.#list) this.#list.get(this).hasHead = true;
         if (event === "end") this.#list?.set(this, { since: NaN });
         if (event === "begin") this[kOnMessageBegin]?.();
-        if (event === "fields" || (event === "end" && facts.length)) this[kOnHeaders](facts, "");
+        if (event === "fields" || (event === "end" && facts.length > 1)) this[kOnHeaders](facts.slice(1), "");
         if (event === "end") this[kOnMessageComplete]();
-        if (event === "body" || event === "rest") this[kOnBody](Buffer.from(input.subarray(...facts)));
+        if (event === "body" || event === "rest") this[kOnBody]($copyOfRange(input, facts[1], facts[2]));
         if (event === "rest") break;
         if (event !== "head") continue;
-        const [major, minor, status, isUpgrade, keepsAlive, text, ...fields] = facts;
-        this[kOnHeaders](fields, "");
+        const [, major, minor, status, isUpgrade, keepsAlive, text] = facts;
+        this[kOnHeaders](facts.slice(7), "");
         const line = this.#isOfServer ? [status, text, undefined, undefined] : [undefined, undefined, status, text];
         operation = this[kOnHeadersComplete](major, minor, undefined, ...line, !!isUpgrade, !!keepsAlive) >>> 0;
         if (operation > UPGRADE) operation = ABORT;

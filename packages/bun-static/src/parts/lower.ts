@@ -1,5 +1,6 @@
 // Lowering for code that is compiled without the rest of the program. Whatever lies outside is a Link.
 
+import { isSymbolCall, OF_SYMBOL, SYMBOL_CALL } from "../constants";
 import { RUNS_AGAIN } from "../loader";
 import { FRAME_KEYS, implicitVar, isOnlyPeekedAt, NEEDS_SUPER, READY, VALUE, type Args, type Reg } from "../lower";
 import { OpenLowering, usesTarget } from "../open/lower";
@@ -57,7 +58,7 @@ const KEPT_GLOBALS =
 export const likelyValues = (system: string, hasSloppyCode: boolean, sealed?: boolean) => [
   ...`__annotations __later __module Object.prototype Map.prototype Set.prototype String.prototype Symbol.iterator
   appendHole badReceiver copyExcept countKeys disposerOf filled firstNames flattened hasPrivateField importModule
-  imported iterateAsync linkClass nameFunction namesOf newAsyncGenerator newPrivateName preparePrivate
+  imported iterateAsync linkClass nameFunction namesOf newAsyncGenerator newPrivateName optionsIfSeen preparePrivate
   prototypeToExtend readGlobal rejectPromise setLiteralPrototype staticKey stepsDirectly storeFor suppress tail takeNothing takeRest
   template throwAbout throwNeedsNewFor throwReferenceError throwTypeError toKey METHODS.adopt METHODS.fail METHODS.finish
   Symbol.dispose Symbol.asyncDispose REFUSALS REFUSALS[0] NOTHING_LEFT PASSING_PROTOTYPES[0] PASSING_PROTOTYPES[1]`.split(
@@ -69,6 +70,7 @@ export const likelyValues = (system: string, hasSloppyCode: boolean, sealed?: bo
   ...(hasSloppyCode ? ["addCallee", "deleteQuietly", "sloppyThis", "storeQuietlyFor"] : []),
   ...(sealed ? [...SEALED_VALUES, "sealBuiltins"] : []),
   ...(system.match(/\$prelude\.\w+|\bMath\.[a-z]\w+/g) ?? []).map(code => code.replace("$prelude", "SYSTEM")),
+  ...(system.match(SYMBOL_CALL) ?? []).map(call => OF_SYMBOL + call),
 ];
 export const LOWERED_KEYS = "constructor done length name next prototype return then throw value".split(" ");
 /** The members of "$sys" that work on the static heap. A call has to give all of their arguments. */
@@ -78,12 +80,30 @@ const OF_RUNTIME: Record<string, string> = {
   setContext: "set_context",
   copyOfBytes: "copy_of_bytes",
   discardBytes: "discard_bytes",
+  freeBytes: "free_bytes",
   encodePiece: "encode_piece",
   joinBytes: "join_bytes",
+  quickHash: "quick_hash",
+  joinAscii: "join_ascii",
+  joinSpent: "join_spent",
+  roomFor: "room_for",
+  putChunk: "put_chunk",
+  putRange: "put_range",
+  plainPairs: "plain_pairs",
+  plainHead: "plain_head",
+  areUsualBytes: "are_usual_bytes",
+  textsOfRecord: "texts_of_record",
+  isFieldValue: "is_field_value",
+  pendingPromise: "pending_promise",
+  tryFulfill: "try_fulfill",
+  tryReact: "try_react",
+  objectOfFields: "object_of_fields",
   fileStatus: "file_status",
   fileContent: "file_content",
   fileLink: "file_link",
   fileRealPath: "file_real_path",
+  fileRead: "file_read",
+  fileWrite: "file_write",
   callingFromSQL: "calling_from_sql",
   countNative: "count_native",
   sqliteValues: "sqlite_values",
@@ -115,6 +135,9 @@ export interface Part {
   outline: SharedOutline;
   /** It is of the system library. */
   isSystem: boolean;
+  textOf(n: Node): string;
+  /** See ../constants.ts. */
+  constants: Map<Var, string>;
   sealed: boolean;
   without: string[];
   snapshot: Snapshot;
@@ -334,7 +357,18 @@ export class PartLowering extends OpenLowering {
     const fn = this.#functionIn(v);
     return !!fn && !this.#isChecked(v) && this.#isStatic(fn);
   }
-  #isChecked = (v: Var) => v.early && v.kind !== "var" && v.kind !== "function";
+  #isChecked = (v: Var) => v.early && v.kind !== "var" && v.kind !== "function" && !this.#isOfLibrary(v);
+  /** No module of the system library uses a variable of its top level too early. */
+  #isOfLibrary({ fn, scope }: Var) {
+    return this.part.isSystem && scope === fn.scope && !!fn.parent && !fn.parent.parent && this.runsOnce(fn);
+  }
+  #spelled(constant: string) {
+    return (this.#lastSpelled = this.const(isSymbolCall(constant) ? ofPrelude(OF_SYMBOL + constant) : +constant));
+  }
+  #lastSpelled?: Reg;
+  override isPlainKey(key: Reg) {
+    return key === this.#lastSpelled;
+  }
   override isGlobal(v: Var & { isGlobal?: boolean }) {
     return (v.isGlobal ??=
       !!this.#topLevel(v) || this.#isConstant(v) || (v.captured && this.#isReachedOnce(v.scope.node, v.fn)));
@@ -388,7 +422,7 @@ export class PartLowering extends OpenLowering {
   }
   override initialize(v: Var, value: Reg) {
     this.initialized.add(v);
-    if (this.#isConstant(v)) return;
+    if (this.#isConstant(v) || this.part.constants.has(v)) return;
     if (!this.isGlobal(v) && !v.record && needsCell(v) && !v.early) return this.newCell(v, VALUE, value);
     this.#assign(v, value);
   }
@@ -431,6 +465,7 @@ export class PartLowering extends OpenLowering {
       return id.name === "require" ? this.const(ofPrelude("__module")) : super.read(id);
     }
     if (v.kind === "this") this.checkSuper(true);
+    if (this.part.constants.has(v)) return this.#spelled(this.part.constants.get(v)!);
     const top = this.#topLevel(v);
     const { parent, node } = this.fn;
     const runsInOrder = !parent || (!parent.parent && (node.static || node.type === "StaticBlock"));
@@ -983,6 +1018,8 @@ export class PartLowering extends OpenLowering {
       return this.const(n.operator === "!" ? !n.argument.value : undefined);
     if (this.#peeked?.has(n)) return this.emit("mov", [this.#peeked.get(n)!]);
     if (this.part.isSystem && n.object?.name === "$prelude") return this.const(ofPrelude("SYSTEM." + n.property.name));
+    const call = this.part.isSystem && n.type === "CallExpression" && this.part.textOf(n);
+    if (call && isSymbolCall(call)) return this.#spelled(call);
     if (this.#isKept(n)) return this.const(ofPrelude("Math." + n.property.name));
     if (this.part.isSystem && n.object?.name === "$sys") return this.const(numberOfNative(n.property.name));
     if (n.object?.callee?.name === "__module" && this.#isImport(n.object))

@@ -8,8 +8,8 @@ $provide("node_crypto_binding.cpp:createNodeCryptoBinding", {
   Hash,
   Hmac,
   oneShotDigest,
-  Cipher: function (...args) {
-    return new (require("./ciphers").Cipher)(...args);
+  Cipher: function (isDecipher, name, key, iv, options) {
+    return new (require("./ciphers").Cipher)(isDecipher, name, key, iv, options);
   },
   Sign: function () {
     return new ($optional("./signatures") ?? engineBinding()).Sign();
@@ -28,7 +28,10 @@ function Writable(options) {
   inheritFromStreams();
   require("node:stream").Writable.call(this, options);
 }
-const normalizeEncoding = name => require("./adapters").normalizeEncoding(usualName(name && `${name}`));
+const normalizeEncoding = name =>
+  name === "utf8" || name === "hex" || name === "base64"
+    ? name
+    : require("./adapters").normalizeEncoding(usualName(name && `${name}`));
 const [classes, methods] = [{ __proto__: null }, { __proto__: null }];
 /** Its prototype is from open/hashes.js, and passes on to these methods what it does not do itself. */
 function toHashClass(C, name, own) {

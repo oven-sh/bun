@@ -60,11 +60,13 @@ class BunRequest extends Request {
 delete asNativeClass(BunRequest).prototype.constructor;
 
 const METHODS = ["CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "TRACE"];
+/** The same text, which then needs no lookup to be a key. */
+const asKey = text => Object.keys({ [text]: 0 })[0];
 /** The names of the parameters, unless they are invalid. */
 function namesIn(path) {
   const names = path.split("/").flatMap(segment => (segment[0] === ":" ? segment.slice(1) : []));
   if (new Set(names).size < names.length || names.some(name => /^\d/.test(name))) return;
-  return names.map(name => name.slice(name.lastIndexOf(":") + 1));
+  return names.map(name => asKey(name.slice(name.lastIndexOf(":") + 1)));
 }
 /** The native that adds the route, and its last arguments. */
 function contentOf(path, value) {

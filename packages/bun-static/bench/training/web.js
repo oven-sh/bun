@@ -34,7 +34,10 @@ const work = {
     });
     return n % 4 ? request.json() : new Request(request.clone(), { method: "PUT" }).arrayBuffer();
   },
-  blob: n => new Blob([`${n}`, encoder.encode("bytes")], { type: "text/plain" }).slice(1).text(),
+  blob: n =>
+    new Blob([`${n}`, encoder.encode("bytes")], { type: "text/plain" })
+      .slice(1, n % 2 ? 4 : undefined)
+      [n % 3 ? "text" : "bytes"](),
   async form(n) {
     const form = new FormData();
     (form.append("name", `item ${n}`), form.append("file", new File(["content"], "a.txt")));
@@ -65,11 +68,32 @@ const work = {
       pull: c => (count-- ? c.enqueue(new Uint8Array(512)) : c.close()),
     }).bytes();
   },
+  async ownBuffer() {
+    const stream = new ReadableStream({ type: "bytes", pull: c => c.byobRequest.respond(c.byobRequest.view.length) });
+    const reader = stream.getReader({ mode: "byob" });
+    for (let k = 0; k < 5; k++) await reader.read(new Uint8Array(512));
+  },
+  async writer(n) {
+    const writer = new WritableStream({ write() {} }).getWriter();
+    for (let k = 0; k < 10; k++) await (k % 3 ? writer.write(n) : writer.ready);
+    await writer.close();
+  },
+  sink(n) {
+    const sink = new Bun.ArrayBufferSink();
+    for (let k = 0; k < 40; k++) sink.write(n % 2 ? `line ${k} of ${n}` : new Uint8Array(k));
+    return sink.end();
+  },
+  coders: n =>
+    new Blob([`text ${n}`])
+      .stream()
+      .pipeThrough(new CompressionStream("gzip"))
+      .pipeThrough(new DecompressionStream("gzip"))
+      .text(),
   generator: n =>
     new Response(async function* () {
       for (let k = 0; k < 10; k++) yield `${n + k}`;
     }).text(),
-  clone: n => structuredClone(n % 4 ? record(n) : new Map([[new Date(n), [record(n)]]])),
+  clone: n => structuredClone(n % 4 ? record(n) : new Map([[new Date(n), [record(n), new Uint8Array(4)]]])),
   message: n => new Promise(resolve => ((port2.onmessage = resolve), port1.postMessage(n % 2 ? null : record(n)))),
 };
 const { port1, port2 } = new MessageChannel();

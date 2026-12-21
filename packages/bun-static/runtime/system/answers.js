@@ -35,14 +35,10 @@ function reportError(error) {
 
 /** The natives take fields as one text, in which each name and each value ends in a line feed. */
 const line = (name, value) => (value.includes("\n") ? "" : `${name}\n${value}\n`);
-function linesOf(list) {
-  let lines = "";
-  for (let n = 0; n < list.length; n += 2) lines += line(list[n].spelling, list[n + 1]);
-  return lines;
-}
+const linesOf = fields => (fields ? fields.textForResponse(line) : "");
 /** With the cookies that the program has changed in the request. */
 function linesFor(exchange, fields) {
-  const lines = fields ? linesOf(fields.forResponse()) : "";
+  const lines = linesOf(fields);
   if (!exchange.cookies) return lines;
   const { changesOf } = require("./cookies");
   try {
@@ -83,7 +79,8 @@ function send(exchange, answer) {
   if (kind === BLOB && $prelude.isHost(content.bytes)) return sendHuge(exchange, answer, content);
   if (kind === TEXT || kind === BYTES) {
     const type = fields?.has("content-type") ? "" : body.wasText ? LINE_OF_TEXT : LINE_OF_BYTES;
-    return sendPlain(exchange, status, linesFor(exchange, fields) + type, body.take(), framing);
+    exchange.ownsBytes = kind === BYTES;
+    return sendPlain(exchange, status, linesFor(exchange, fields), body.take(), framing, type);
   }
   if (kind === BLOB) {
     if (!isHead) body.take();
@@ -186,7 +183,7 @@ function sendFile(exchange, answer, part) {
 }
 const linesOfRange = (text, total) => line("content-range", `bytes ${text}/${total}`) + line("accept-ranges", "bytes");
 const refuseRange = (exchange, fields, total) =>
-  sendPlain(exchange, 416, linesOf(fields?.forResponse() ?? []) + linesOfRange("*", total), "", WITH_BYTES);
+  sendPlain(exchange, 416, linesOf(fields) + linesOfRange("*", total), "", WITH_BYTES);
 /** The first and the last byte, or 0 for all, or 1 for none. */
 function rangeFor(exchange, fields, total) {
   const [range, condition] = [exchange.firstField("range"), exchange.firstField("if-range")];
@@ -314,10 +311,11 @@ function sendPlain(
   lines,
   content,
   framing = exchange.method === "HEAD" ? LENGTH_OF_BYTES : WITH_BYTES,
+  lastLines = "",
 ) {
   exchange.unsent = content;
   exchange.mayUpgrade = false;
-  exchange.advance($sys.exchangeAnswer, [exchange.id, framing, status, lines, "", content, ""]);
+  exchange.advance($sys.exchangeAnswer, [exchange.id, framing, status, lines, lastLines, content, ""]);
 }
 const refuseVersion = exchange => sendPlain(exchange, 426, line("Sec-WebSocket-Version", "13"), "", LAST_HEAD);
 /** The handler has not returned a Response. */

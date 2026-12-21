@@ -111,6 +111,29 @@ test.concurrent.skipIf(!hasTier)(
   900_000,
 );
 
+test.concurrent.skipIf(!hasTier)(
+  "a list of arguments outlives what a bound function allocates",
+  async () => {
+    using directory = scratch();
+    const [source, exe] = ["main.mjs", "exe"].map(directory.file);
+    await Bun.write(
+      source,
+      `import EventEmitter from "node:events";
+      const [seen, litter] = [new Set(), []];
+      const emitter = new EventEmitter().on("x", ((...all) => seen.add(all.join())).bind(null, 0));
+      for (let n = process.argv.length; n < 20_000; n++) {
+        emitter.emit("x", 1, 2, 3, 4, 5, 6);
+        litter[n % 64] = new Array(n % 29).fill(0.5);
+      }
+      console.log(...seen);`,
+    );
+    const cli = [process.execPath, join(import.meta.dir, "../cli.ts")];
+    await linesOf([...cli, source, "-o", exe, "--without", "inference"], { BUN_STATIC_INSPECT: "1" });
+    expect(await linesOf([exe], { BUN_STATIC_INSPECT: "7x3" })).toEqual(["0,1,2,3,4,5,6", ""]);
+  },
+  900_000,
+);
+
 test("no shortcut has the name of another function, which the emitter would call instead", () => {
   expect([...SHORTCUTS.values()].filter(name => FUNCTIONS.has(name))).toEqual([]);
 });

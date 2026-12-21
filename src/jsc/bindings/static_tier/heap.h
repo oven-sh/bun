@@ -466,9 +466,9 @@ OUTLINE P alloc_long_text(u64 size, B is_string) {
 }
 INLINE P alloc_text(u64 size, B is_string = true) { return fenced(LIKELY(size <= MAX_SMALL) ? take_cell(bin_of(with_fence(size))) : alloc_long_text(with_fence(size), is_string), size); }
 static B has_only_numbers(P array);
-INLINE P alloc_elements(P array, u64 size, B is_typed) {
-  if (size <= MAX_SMALL) return is_typed ? (P)memset(alloc(size), 0, size) : alloc(size);
-  P p = fenced(alloc_pages(with_fence(size), is_typed), size, is_typed * size);
+INLINE P alloc_elements(P array, u64 size, B is_typed, B zeroed = false) {
+  if (size <= MAX_SMALL) return zeroed ? (P)memset(alloc(size), 0, size) : alloc(size);
+  P p = fenced(alloc_pages(with_fence(size), zeroed), size, is_typed * size);
   return PAGE_OF(p)->has_only_numbers = has_only_numbers(array), PAGE_OF(p)->is_bytes = is_typed, p;
 }
 INLINE void unfence(P p) {
@@ -665,14 +665,15 @@ static void array_sink(P a, u64 to, u64 from, u64 size) {
   if (size > sizeof item) std::rotate(first, last, last + size);
   else copy_bytes(item, last, size), memmove(first + size, first, last - first), copy_bytes(first, item, size);
 }
-OUTLINE void array_zeroed(P a, u64 count, u64 size) {
+INLINE void array_typed(P a, u64 count, u64 size, B zeroed) {
   if (count > MAX_LENGTH && count > MAX_BYTES / size) die("out of memory: an array of more than 2^29 elements");
   u64 bytes = count * size;
   collect_before(bytes);
-  set_data(a, alloc_elements(a, bytes, true));
+  set_data(a, alloc_elements(a, bytes, true, zeroed));
   LEN(a) = count;
   EXTRA(a) = OWNS_DATA;
 }
+OUTLINE void array_zeroed(P a, u64 count, u64 size) { array_typed(a, count, size, true); }
 
 // Typed arrays
 

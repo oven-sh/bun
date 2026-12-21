@@ -150,7 +150,8 @@ function startDeadlineTimer(time) {
   }
   const timer = (deadlineTimer = new Timeout(run, 0, false));
   timer.$$due = time + lostTime;
-  (timer.$$change(true, false), $push(timeouts, timer), placeTimeout(timer, timeouts.length - 1));
+  timer.$$timerContext = undefined;
+  (timer.$$change(true, false), addToHeap(timer));
 }
 const newTimeoutReason = () => newException("The operation timed out.", "TimeoutError");
 function askDeadline(signal) {
@@ -227,6 +228,20 @@ SYSTEM.realEvent = (event, C, members, prototype) => {
   if (cancelBubble) real.stopPropagation();
   return adoptReal(real, event, prototype);
 };
+/** For a subclass of the library's, which its "makeReal" stands for. */
+SYSTEM.extendEvent = (event, makeReal, members) => {
+  const state = event.$$event;
+  [state.subclass, state.members] = [$any(makeReal), $any(members)];
+  objectOnly(event).$$makeReal = makeReal;
+};
+SYSTEM.newEvent = (prototype, type) => {
+  const event = $create(objectOnly(prototype));
+  return (startEvent(event, textOnly(type), undefined, undefined), event);
+};
+SYSTEM.membersOfEvent = (o, makeReal) => {
+  const state = $is(o, "object") && $hasOwn(o, "$$event") ? o.$$event : undefined;
+  return state?.subclass === makeReal ? state.members : undefined;
+};
 /** The function gets the record of each listener that is removed. */
 SYSTEM.watchRemovals = (target, f) => void (objectOnly(target).$$onRemoval = $any(f));
 SYSTEM.showTargetAs = (target, face) => void (objectOnly(target).$$face = $any(face));
@@ -245,8 +260,11 @@ SYSTEM.fire = (target, event) => {
   event.$$event.isTrusted = true;
   dispatch(target, event);
 };
-SYSTEM.mayHaveListener = (target, type) =>
-  !isStaticTarget(target) || target.$$listeners.some(entry => entry.type === type);
+SYSTEM.mayHaveListener = (target, type) => {
+  if (!isStaticTarget(target)) return true;
+  for (const entry of listOnly(target.$$listeners)) if (entry.type === type) return true;
+  return false;
+};
 SYSTEM.listenersOf = (target, type) =>
   isStaticTarget(target)
     ? target.$$listeners

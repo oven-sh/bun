@@ -1,7 +1,7 @@
 // What the parts of node:crypto, crypto.subtle and Bun's hashers have in common.
 
 /** Work on more bytes than this is worth a thread. */
-const LARGE = 32768;
+const LARGE = 80 << 10;
 /** A static Buffer has room for this many bytes with a tag or padding. */
 const MAX_INPUT = 2 ** 29 - 64;
 const isHugeText = (x, encoding) =>
@@ -31,6 +31,7 @@ function writableBytesOf(x) {
 }
 /** A typed array that "$sys" can read, for a view or a buffer. Only the engine knows which functions take a detached one. */
 function bytesOf(x) {
+  if ($prelude.hasOwnBytes(x)) return x;
   if ($prelude.isTypedArray(x)) return $prelude.sizeOfView(x) || !isDetached(x) ? x : undefined;
   if (!$isObject(x) || (!$prelude.isHostViewAbove(x, 0) && isDetached(x))) return;
   const { isAnyArrayBuffer, isDataView } = require("node:util/types");
@@ -47,7 +48,7 @@ function inputOf(x, encoding) {
 const viewOrText = (x, encoding) => (typeof x === "string" || ArrayBuffer.isView(x) ? inputOf(x, encoding) : undefined);
 /** What "update" takes. It ignores an unknown encoding. */
 function chunkOf(x, encoding) {
-  if (typeof x !== "string") return ArrayBuffer.isView(x) ? bytesOf(x) : undefined;
+  if (typeof x !== "string") return $prelude.hasOwnBytes(x) ? x : ArrayBuffer.isView(x) ? bytesOf(x) : undefined;
   if (!isEncoding(encoding)) return Buffer.from(x);
   if (x.length % 2 === 0 || encoding.toLowerCase() !== "hex") return Buffer.from(x, encoding);
 }
@@ -58,6 +59,7 @@ const encoded = (bytes, encoding) => $prelude.inEncoding(bytes, encoding);
 const isBetween = (x, least, most) => Number.isInteger(x) && x >= least && x <= most;
 /** It has no getters of its own, which would notice that the engine reads it again. */
 function isRecord(x) {
+  if ($prelude.hasOnlyData(x)) return true;
   if (typeof x !== "object" || x === null || Array.isArray(x) || require("node:util/types").isProxy(x)) return false;
   return Object.getOwnPropertyNames(x).every(key => !Object.getOwnPropertyDescriptor(x, key).get);
 }

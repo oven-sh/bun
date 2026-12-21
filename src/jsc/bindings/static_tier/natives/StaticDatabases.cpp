@@ -212,7 +212,7 @@ static bool tell(Occasion occasion, double subject, double accumulator)
     Value values[] = { static_cast<int>(occasion), subject, accumulator };
     return !std::isnan(callBack(values));
 }
-static bool callProgram(Connection& connection, Call call, Occasion occasion, double subject, double accumulator = 0)
+static bool callProgram(Connection& connection, Call&& call, Occasion occasion, double subject, double accumulator = 0)
 {
     SetForScope isCalling { connection.isCalling, true };
     SetForScope innermost { innermostCall, &call };
@@ -227,7 +227,8 @@ struct UserFunction {
     static UserFunction& of(sqlite3_context* context) { return *static_cast<UserFunction*>(sqlite3_user_data(context)); }
     static bool run(sqlite3_context* context, Occasion occasion, uint32_t accumulator, int count = 0, sqlite3_value** values = nullptr)
     {
-        Call call { context, { Vector<Column>(count) } };
+        Call call { context, {} };
+        call.arguments.columns.grow(count);
         for (int n = 0; n < count; n++)
             readColumn(call.arguments.columns[n], values[n]);
         if (callProgram(of(context).connection, std::move(call), occasion, of(context).number, accumulator))

@@ -8,6 +8,13 @@ describe.concurrent.skipIf(!hasTier)("without the engine", () => {
   test("comparisons and failed assertions", () => expectSameAsBun("surroundings/assertions.js"));
   test("what packages look at while they load", () => expectSameAsBun("surroundings/probes.js"));
   test("a program that replaces things", () => expectSameAsBun("surroundings/replacements.js"));
+  test("deep equality", () => expectSameAsBun("surroundings/equality.js"));
+  test("what is asked again and again", () => expectSameAsBun("surroundings/repeated.js"));
+  test("the numbers in a Buffer", () => expectSameAsBun("surroundings/numbers.js"));
+  test("other digits and weeks", () => expectSameAsBun("surroundings/digits.js"));
+  test("bytes in base64 and hex", () => expectSameAsBun("surroundings/bytetext.js"));
+  test("Intl takes no elements from Object.prototype", () => expectSameAsBun("surroundings/inherited.js"));
+  test("looking into require.cache", () => expectSameAsBun("surroundings/cache.js"));
   test("classes that are native in Bun", () => expectSameAsBun("surroundings/classes.js"));
 });
 
@@ -15,6 +22,31 @@ test.concurrent.skipIf(!hasTier)("what is left to the engine", async () => {
   using directory = tempDir("bun-static-left", {});
   const [source, cwd] = [join(import.meta.dir, "surroundings/left.js"), `${directory}`];
   const expected = await run([bunExe(), "--no-install", source], cwd);
+  expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
+  expect(await run([await buildInParts(source, cwd, "--check")], cwd)).toEqual(expected);
+});
+
+test.concurrent.skipIf(!hasTier)("spread arguments last until a bound function has taken them", async () => {
+  using directory = tempDir("bun-static-spread", {});
+  const [cli, source] = ["../cli.ts", "surroundings/spread.js"].map(path => join(import.meta.dir, path));
+  const inspected = (...cmd: string[]) => run(cmd, `${directory}`, { BUN_STATIC_INSPECT: "1" });
+  expect(await inspected(bunExe(), cli, source, "-o", "main", "--without", "inference")).toMatchObject({ exitCode: 0 });
+  expect(await inspected("./main", "30000")).toMatchObject({ stdout: "180000 6\n", exitCode: 0 });
+});
+
+test.concurrent.skipIf(!hasTier)("what only resembles a polyfill's test gets the real thing", async () => {
+  using directory = tempDir("bun-static-resizable", {});
+  const cwd = `${directory}`;
+  const program = await buildInParts(join(import.meta.dir, "surroundings/resizable.js"), cwd, "--check");
+  const count = +(await run([program], cwd)).stdout;
+  const results = await Promise.all(Array.from({ length: count }, (_, n) => run([program, `${n}`], cwd)));
+  expect(results.map(({ stdout, stderr }) => stdout + stderr)).toEqual(Array(14).fill("true\n"));
+});
+
+test.concurrent.skipIf(!hasTier)("a time limit stops a comparison of plain data", async () => {
+  using directory = tempDir("bun-static-stopped", {});
+  const [source, cwd] = [join(import.meta.dir, "surroundings/stopped.js"), `${directory}`];
+  const expected = await run([bunExe(), source], cwd);
   expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
   expect(await run([await buildInParts(source, cwd, "--check")], cwd)).toEqual(expected);
 });

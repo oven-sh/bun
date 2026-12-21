@@ -369,6 +369,10 @@ static P sys_directory(void) {
   char path[PATH_MAX];
   return getcwd(path, sizeof path) ? str_decode((u8*)path, strlen(path)) : 0;
 }
+static P sys_hostname(void) {
+  char name[HOST_NAME_MAX + 1];
+  return gethostname(name, sizeof name) ? 0 : str_decode((u8*)name, strlen(name));
+}
 static struct { u64 day; f64 first, last; } zone_offsets[251];
 // In milliseconds. NaN where libc and the engine, which has tables of its own, are not known to agree.
 static f64 sys_zone_offset(f64 time) {
@@ -473,7 +477,7 @@ static P sys_read(P path) {
   return s;
 }
 static f64 started;
-static void host_wake(f64 due, u64 news) { Natives::Guest::wakeAt(due + started, news); }
+static void host_wake(f64 due, u64 news) { Natives::Guest::wakeAt(due + started, news | (careful_switches ? Natives::Guest::HasAskedToCollect : 0)); }
 static f64 sys_clock(B monotonic) {
   if (UNLIKELY(is_prebuilding)) leave_step("sys_clock", 0);
   struct timespec now;
@@ -501,6 +505,8 @@ static f64 sys_random(void) {
 
 #include "builtins.h"
 #include "calls.h"
+#include "equality.h"
+#include "web.h"
 #include "files.h"
 #include "rows.h"
 PROCESS_VARIABLES

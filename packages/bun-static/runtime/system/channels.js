@@ -8,6 +8,7 @@ const { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, noteSent } = require("./loop
 
 const [EBADF, EAGAIN, EPIPE, EPROTO, ENOTSOCK, ECONNRESET] = [-9, -11, -32, -71, -88, -104];
 const pendingError = fd => -Math.max($sys.socketOption(fd, 1, 4, -1), 0);
+const isSocket = fd => $sys.socketOption(fd, 1, 3, -1) > 0;
 
 /** After a write that returned false: the program may change its buffer before the rest is sent. */
 function copyLast({ queue }, bytes) {
@@ -33,6 +34,9 @@ function joinFirst(queue) {
 }
 
 class Channel {
+  below = undefined;
+  /** Whether a thread may send what is being written. See sendBehind. */
+  posts = false;
   isHttp = false;
   queue = [];
   /** How much of the first has been sent, and how much of all has not. */
@@ -52,6 +56,7 @@ class Channel {
     this.owner = owner;
     this.isConnecting = isConnecting;
     this.watch = new Watch(fd, events => this.#onEvents(events));
+    this.isSocket = this.watch.takesStaleInput = !!isConnecting || isSocket(fd);
     this.#update();
   }
   /** Whether native code may write to the descriptor. */
@@ -75,7 +80,7 @@ class Channel {
   #flush(hasRoom = true) {
     for (noteSent(); this.unsent; hasRoom = true) {
       if (hasRoom && this.queue.length > 1) joinFirst(this.queue);
-      const count = $sys.writeSome(this.fd, this.queue[0], this.offset);
+      const count = $sys.writeSome(this.fd, this.queue[0], this.offset, this.isSocket);
       if (count === EAGAIN) return false;
       if (count < 0) return ((this.queue = []), (this.offset = this.unsent = 0), count);
       this.unsent -= count;
@@ -87,7 +92,7 @@ class Channel {
   }
   /** The event comes again for as long as this does not close it. */
   #onReset() {
-    const bytes = this.hasEnded ? EAGAIN : $sys.readSome(this.fd);
+    const bytes = this.hasEnded ? EAGAIN : $sys.readSome(this.fd, false, this.isSocket);
     if (bytes === EAGAIN) this.#finish(pendingError(this.fd) || ECONNRESET);
     else if (typeof bytes === "number") this.#finish(bytes);
     else if (bytes.length) this.owner.onData(bytes, true);
@@ -113,7 +118,7 @@ class Channel {
     }
     // Input comes first: a peer that refuses the rest of a request may have said why.
     if (events !== WRITABLE && !this.hasEnded && !this.isPaused) {
-      const bytes = $sys.readSome(this.fd);
+      const bytes = $sys.readSome(this.fd, false, this.isSocket);
       if (bytes.length) this.owner.onData(bytes, true);
       else if (typeof bytes === "number") bytes === EAGAIN || this.#finish(bytes);
       else this.#onEnd();
@@ -128,13 +133,19 @@ class Channel {
   write(bytes) {
     if (this.fd < 0 || this.wantsEnd) return this.fd < 0 ? EBADF : EPIPE;
     if (!bytes.length) return !this.unsent;
-    const count = this.isReady ? (noteSent(), $sys.writeSome(this.fd, bytes, 0)) : EAGAIN;
+    const count = this.isReady ? (noteSent(), $sys.writeSome(this.fd, bytes, 0, this.isSocket, this.posts)) : EAGAIN;
     if (count === bytes.length) return true;
     if (count < 0 && count !== EAGAIN) return count;
     if (count > 0) this.offset = count;
     enqueue(this, bytes);
     this.unsent += bytes.length - Math.max(count, 0);
     return (this.#update(), false);
+  }
+  /** Sends what the socket takes at once, and keeps nothing. The texts are in Latin-1. Returns the count or an errno. */
+  offer(before, bytes, after) {
+    if (!this.isSocket) return 0;
+    const count = (noteSent(), $sys.sendBetween(this.fd, before, bytes, after));
+    return count === EAGAIN ? 0 : count;
   }
   /** Sends what waits, if there is room by now. onDrain still follows. */
   retry() {
@@ -226,7 +237,7 @@ class SecureChannel {
   #send() {
     const { below } = this;
     const isReady = below instanceof Channel && below.isReady;
-    const left = $sys.tlsOutput(this.id, isReady && !$sys.isWithout("pieces") ? below.fd : -1);
+    const left = $sys.tlsOutput(this.id, isReady && !$sys.isWithout("pieces") ? below.fd : -1, below.posts);
     if (typeof left === "number") return (noteSent(), left > 0 || left);
     return left ? below.write(left) : !below.unsent;
   }
@@ -295,12 +306,15 @@ class SecureChannel {
     const [bytes, end] = $sys.tlsRead(this.id);
     this.hasFailed = end !== undefined && end !== true;
     this.hasReadGoodbye ||= end === true;
+    // The end of the handshake leaves in one segment with what has been written before.
+    const sendsLater = isFirst && this.waiting && end === undefined && this.below.isReady;
     // A connection of node:http stops reading while there is any output, even if that is not its own.
-    if (!this.#send() && this.owner.isHttp) this.owesDrain = true;
+    if (!sendsLater && !this.#send() && this.owner.isHttp) this.owesDrain = true;
     this.#report();
     // What comes with the end of a renegotiation is delivered before the writes that have waited for that.
     const retriesLater = !isFirst && this.waiting;
     if (!retriesLater && (this.waiting || this.wantsEnd)) this.onDrain(0);
+    if (sendsLater) this.#send();
     // Each of these is an event of its own, whatever context an earlier one has entered.
     if (bytes.length && !this.isClosed) ($sys.setContext(context), this.owner.onData(bytes));
     if (retriesLater) this.onDrain(0);

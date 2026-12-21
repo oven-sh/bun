@@ -100,12 +100,18 @@ impl Writer {
     }
     fn string(&mut self, text: &[u8]) -> Option<()> {
         self.json.push(b'"');
-        for &byte in text {
-            match byte {
-                b'"' | b'\\' | ..b' ' => write!(self.json, "\\u{byte:04x}").ok()?,
-                _ => self.json.push(byte),
-            }
+        let mut rest = text;
+        while let Some(at) = rest
+            .iter()
+            .position(|it| matches!(it, b'"' | b'\\' | ..b' '))
+        {
+            let [high, low] =
+                [rest[at] >> 4, rest[at] & 15].map(|it| b"0123456789abcdef"[it as usize]);
+            self.json.extend_from_slice(&rest[..at]);
+            self.json.extend([b'\\', b'u', b'0', b'0', high, low]);
+            rest = &rest[at + 1..];
         }
+        self.json.extend_from_slice(rest);
         self.json.push(b'"');
         Some(())
     }

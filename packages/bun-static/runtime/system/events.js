@@ -1,32 +1,27 @@
 // The subclasses of Event with members of their own, and properties such as "onmessage".
 // Spelled: \b(Message|Close|Error)Event\b
 
-const { IN_ENGINE, asInterface, constructInEngine, isDictionary } = require("./interfaces");
+const { IN_ENGINE, asInterface, constructInEngine, readInEngine, isDictionary } = require("./interfaces");
 
 const usv = (x = "") => `${x}`.toWellFormed();
 /** They are read before the other options. */
 const flagsFrom = ({ bubbles, cancelable, composed }) => ({ bubbles, cancelable, composed });
-/** The function makes the members of an event from its options, or else returns nothing. */
+/** The function makes the members of an event from its options, or else returns nothing. Returns the class, and its "makeReal". */
 function eventClass(name, membersFrom, ...others) {
   function makeReal() {
     return $prelude.realEvent(this, $prelude.original(name), membersOf(this), C.prototype);
   }
-  let membersOf, forget;
+  /** Undefined once the engine may have changed them. */
+  const membersOf = o => $prelude.membersOfEvent(o, makeReal);
+  const forget = o => ($prelude.engine("instanceof", o, Object), $prelude.extendEvent(o, makeReal));
   class C extends Event {
-    /** Undefined once the engine may have changed them. */
-    #members;
     constructor(type, options = undefined) {
       const isUsual = typeof type === "string" && isDictionary(options);
       const flags = isUsual && options ? flagsFrom(options) : undefined;
       const members = isUsual && membersFrom(options ?? { __proto__: null });
       if (!members) return constructInEngine(C, new.target, [...arguments]);
       super(type, flags);
-      this.#members = members;
-      $prelude.crossesAs(this, makeReal);
-    }
-    static {
-      membersOf = o => $isObject(o) && #members in o && o.#members;
-      forget = o => ($prelude.engine("instanceof", o, Object), (o.#members = undefined));
+      $prelude.extendEvent(this, makeReal, members);
     }
   }
   for (const key of Object.keys(membersFrom({ __proto__: null })))
@@ -42,7 +37,7 @@ function eventClass(name, membersFrom, ...others) {
     C.prototype[key] = function (_) {
       return (forget(this), IN_ENGINE);
     };
-  return asInterface(Object.defineProperty(C, "name", { value: name }), membersOf);
+  return [asInterface(Object.defineProperty(C, "name", { value: name }), membersOf), makeReal];
 }
 function messageFrom({ data = null, lastEventId = "", origin, ports, source = null }) {
   const isPort = x => $hasPortBrand?.(x);
@@ -59,23 +54,27 @@ function messageFrom({ data = null, lastEventId = "", origin, ports, source = nu
     ports: ports && Object.freeze([...ports]),
   };
 }
-/** The members of the event that the library is making. */
-let ready;
-const MessageEvent = eventClass("MessageEvent", options => ready ?? messageFrom(options), "initMessageEvent");
+const [MessageEvent, makeRealMessage] = eventClass("MessageEvent", messageFrom, "initMessageEvent");
+const MESSAGES = MessageEvent.prototype;
+// Nearly every listener reads it, so it does without the usual wrapper.
+Object.defineProperty(MESSAGES, "data", {
+  __proto__: null,
+  get() {
+    const members = $prelude.membersOfEvent(this, makeRealMessage);
+    return members ? members.data : readInEngine("MessageEvent", "data", this);
+  },
+});
 function messageEvent(type, data, origin = "", ports) {
-  ready = { origin, lastEventId: "", source: null, data, ports };
-  try {
-    return new MessageEvent(type);
-  } finally {
-    ready = undefined;
-  }
+  const event = $prelude.newEvent(MESSAGES, type);
+  $prelude.extendEvent(event, makeRealMessage, { origin, lastEventId: "", source: null, data, ports });
+  return event;
 }
-const CloseEvent = eventClass("CloseEvent", ({ code, reason, wasClean }) => ({
+const [CloseEvent] = eventClass("CloseEvent", ({ code, reason, wasClean }) => ({
   wasClean: !!wasClean,
   code: +code & 65535,
   reason: usv(reason),
 }));
-const ErrorEvent = eventClass("ErrorEvent", ({ colno, error = null, filename, lineno, message = "" }) => ({
+const [ErrorEvent] = eventClass("ErrorEvent", ({ colno, error = null, filename, lineno, message = "" }) => ({
   message: `${message}`,
   filename: usv(filename),
   lineno: lineno >>> 0,
@@ -89,26 +88,27 @@ $provide("ErrorEvent", ErrorEvent);
 const { addEventListener, removeEventListener } = EventTarget.prototype;
 const setInEngine = (name, key, o, value) =>
   void $prelude.engine("reflect", "set", $prelude.original(name).prototype, key, value, o);
-/** Comes before "asInterface". Takes a function that gives an object's handlers by their types, if it is the library's. */
+/** Comes before "asInterface". Takes a function that gives the Map of an object's handlers, if it is the library's. */
 function defineHandler(C, type, handlersOf, afterSet) {
   function listener(event) {
-    const f = handlersOf(this)[type];
+    const f = handlersOf(this).get(type);
     const result = typeof f === "function" ? Reflect.apply(f, this, [event]) : undefined;
     return result === false ? event.preventDefault() : result;
   }
   Object.defineProperty(C.prototype, `on${type}`, {
     __proto__: null,
     get() {
-      return handlersOf(this)[type] ?? null;
+      return handlersOf(this).get(type) ?? null;
     },
     set(f) {
       const handlers = handlersOf(this);
       if (!handlers) return setInEngine(C.name, `on${type}`, this, f);
-      ((handlers[type] = $isObject(f) ? f : null) ? addEventListener : removeEventListener).call(this, type, listener);
+      handlers.set(type, $isObject(f) ? f : null);
+      ($isObject(f) ? addEventListener : removeEventListener).call(this, type, listener);
       afterSet?.(this, f);
     },
     configurable: true,
   });
 }
 
-module.exports = { CloseEvent, ErrorEvent, messageEvent, defineHandler, setInEngine };
+module.exports = { CloseEvent, ErrorEvent, MessageEvent, messageEvent, defineHandler, setInEngine };

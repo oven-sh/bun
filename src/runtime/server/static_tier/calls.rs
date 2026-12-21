@@ -55,6 +55,14 @@ impl<'a> Lent<'a> {
         Self::new(Kind::Bytes, bytes)
     }
 
+    /// For an event that gives a Uint8Array, not a Buffer.
+    pub(super) fn plain_bytes(bytes: &'a [u8]) -> Self {
+        Self {
+            number: 1.0,
+            ..Self::bytes(bytes)
+        }
+    }
+
     pub(super) fn latin1(text: &'a [u8]) -> Self {
         Self::new(Kind::Latin1, text)
     }

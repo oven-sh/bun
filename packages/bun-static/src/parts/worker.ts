@@ -2,6 +2,7 @@
 
 import { edenGC, fullGC } from "bun:jsc";
 import { appendFileSync, writeFileSync } from "node:fs";
+import { constantsIn } from "../constants";
 import { directionOf } from "../direction";
 import { ownerOf, type FrameOwner } from "../frames";
 import { forgetSites } from "../lower";
@@ -253,7 +254,9 @@ function load(start: number, end: number) {
   functions.length = 0;
   const isSystem = start < outline.systemEnd;
   useNames(isSystem ? new Map() : setup.names);
-  if (isSystem) for (const n of roots) if (n.id?.name.startsWith(SYSTEM_BODY)) n.runsOnce = true;
+  const modules = isSystem ? roots.filter(n => n.id?.name.startsWith(SYSTEM_BODY)) : [];
+  for (const n of modules) n.runsOnce = true;
+  const textOf = (n: Node) => source.slice(n.start, n.end);
   const has = (name: string) => outline.variables.has(name) && (isSystem ? name.startsWith(SYSTEM_PREFIX) : true);
   const main = resolve(program, false, true, { has });
   if (!setup.without.includes("settling")) settleVariables(functions);
@@ -268,6 +271,8 @@ function load(start: number, end: number) {
   const part: Part = {
     outline,
     isSystem,
+    textOf,
+    constants: new Map(modules.flatMap(n => constantsIn(n, textOf))),
     without: setup.without,
     sealed,
     snapshot,

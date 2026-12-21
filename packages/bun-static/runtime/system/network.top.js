@@ -67,3 +67,10 @@ function $hidesFields({ prototype }, name) {
 }
 /** Once node:tls is loaded: whether it is a native SecureContext or the object around one. They print as any object does. */
 var $isSecureContext;
+/** Unlike a view, this needs no ArrayBuffer for the bytes. */
+function $copyOfRange(bytes, from, to) {
+  return $prelude.copyOfRange(bytes, from, to);
+}
+function $isPlainBytes(x) {
+  return $prelude.isPlainBytes(x);
+}

@@ -7,11 +7,26 @@ const { IN_ENGINE, OURS, nothing, amended, constructInEngine, callInEngine, read
   codedTypeError, invalidState, isDictionary, enforcedSize } = require("./interfaces");
 
 const upon = (promise, fulfilled, rejected) => $prelude.promiseThen.call(promise, fulfilled, rejected);
+/** The same, if nothing needs the result. */
+const react = (promise, fulfilled, rejected) =>
+  void ($sys.tryReact(promise, fulfilled, rejected) || upon(promise, fulfilled, rejected));
+const resolvePromise = (promise, x) => void ($sys.tryFulfill(promise, x) || $prelude.resolvePromise(promise, x));
+/** As Promise.withResolvers, but with methods, which is far cheaper. */
+class Deferred {
+  promise = $sys.pendingPromise();
+  #isOpen = true;
+  resolve(value) {
+    if (this.#isOpen) ((this.#isOpen = false), resolvePromise(this.promise, value));
+  }
+  reject(error) {
+    if (this.#isOpen) ((this.#isOpen = false), $prelude.rejectPromise(this.promise, error));
+  }
+}
 const DONE = Promise.resolve();
 const promiseOf = x => ($isObject(x) ? new Promise(resolve => resolve(x)) : Promise.resolve(x));
 /** A static promise for one of either tier. Otherwise undefined. */
 const asPromise = x => (x instanceof Promise ? ($prelude.isHost(x) ? promiseOf(x) : x) : undefined);
-const quietly = promise => void upon(promise, undefined, nothing);
+const quietly = promise => react(promise, undefined, nothing);
 /** Calls a function in the asynchronous context of a stream, if that has one. */
 function callIn(context, f, self, args) {
   const outer = $sys.context();
@@ -39,7 +54,7 @@ function algorithm(f, self) {
 let linkDepth = 0;
 /** For a step from one stream to another. A long chain of those goes on in a microtask, to spare the stack. */
 function linked(step) {
-  if (linkDepth > 64) return void upon(DONE, step);
+  if (linkDepth > 64) return react(DONE, step);
   try {
     (linkDepth++, step());
   } finally {
@@ -62,16 +77,18 @@ class Outcome {
   #error;
   get promise() {
     if (!this.#made) {
-      upon((this.#made = Promise.withResolvers()).promise, undefined, nothing);
+      this.#made = $sys.pendingPromise();
       if (!this.isPending) this.#deliver();
     }
-    return this.#made.promise;
+    return this.#made;
   }
   get isWatched() {
     return !!this.#made;
   }
   #deliver() {
-    this.#error ? this.#made?.reject(this.#error()) : this.#made?.resolve();
+    const promise = this.#made;
+    if (!promise) return;
+    this.#error ? (quietly(promise), $prelude.rejectPromise(promise, this.#error())) : resolvePromise(promise);
   }
   /** Returns the one to keep, which is new if this has settled already. */
   settle(makeError) {
@@ -135,7 +152,7 @@ class Source {
   }
   start(result) {
     const begin = () => ((this.hasStarted = true), this.pull());
-    $isObject(result) ? upon(promiseOf(result), begin, error => this.fail(error)) : upon(DONE, begin);
+    $isObject(result) ? react(promiseOf(result), begin, error => this.fail(error)) : react(DONE, begin);
     return this;
   }
   takeFeed() {
@@ -180,7 +197,7 @@ class Source {
       this.isPulling = false;
       if (this.pullsAgain) ((this.pullsAgain = false), this.pull());
     };
-    upon(this.onPull(), this.#pulled, (this.#failed ??= error => this.fail(error)));
+    react(this.onPull(), this.#pulled, (this.#failed ??= error => this.fail(error)));
   }
   enqueue(chunk) {
     if (!this.accepts()) return;
@@ -253,6 +270,8 @@ class Source {
 class Lock {
   requests = [];
   closed = new Outcome();
+  /** Of an iterator, until it has settled. */
+  latestTurn;
   constructor(source, isBYOB = false) {
     if (source.isLocked) throw invalidState("ReadableStream is locked");
     if (source.feed) openFeed(source);
@@ -265,7 +284,7 @@ class Lock {
     const { source } = this;
     if (source.queue.items.length)
       return ((source.isDisturbed = true), Promise.resolve({ value: source.takeChunk(), done: false }));
-    const request = Promise.withResolvers();
+    const request = new Deferred();
     return (source.read(request), request.promise);
   }
   /** The result, or a promise of it. */
@@ -324,7 +343,7 @@ function sourceOf(stream) {
 }
 /** What the two branches of a stream of any type do about cancellation and errors. */
 class Fork {
-  #cancelled = Promise.withResolvers();
+  #cancelled = new Deferred();
   #reasons = [undefined, undefined];
   #left = 2;
   branches;
@@ -343,7 +362,7 @@ class Fork {
   /** Of the present lock. */
   passErrorOn() {
     const { lock } = this;
-    upon(lock.closed.promise, undefined, error => {
+    react(lock.closed.promise, undefined, error => {
       if (lock === this.lock) (this.branches.forEach(branch => branch.fail(error)), this.settle());
     });
   }
@@ -352,14 +371,15 @@ function teeOfValues(fork) {
   let [isReading, readsAgain] = [false, false];
   function resolve({ value, done }) {
     if (done) return linked(() => (branches.forEach(branch => branch.close()), fork.settle()));
-    upon(DONE, () => {
+    react(DONE, () => {
       readsAgain = false;
       for (const branch of branches) branch.enqueue(value);
       isReading = false;
       if (readsAgain) pull();
     });
   }
-  const read = () => fork.source.read({ resolve, reject: nothing });
+  const request = { resolve, reject: nothing };
+  const read = () => fork.source.read(request);
   const pull = () => (isReading ? (readsAgain = true) : ((isReading = true), linked(read)), DONE);
   const branches = [0, 1].map(n => new Source(pull, reason => fork.cancel(n, reason), 1).start());
   return branches;
@@ -671,44 +691,54 @@ class ReadableStreamDefaultReader {
 }
 
 const ITERATOR = "ReadableStreamAsyncIterator";
+/** A call of an iterator's method. */
+class Turn {
+  promise = $sys.pendingPromise();
+  /** The step may run a "pull" that calls the iterator. */
+  constructor(lock, step) {
+    const before = lock.latestTurn;
+    (this.lock = lock).latestTurn = this;
+    if (!before) return void step(this);
+    const run = () => void step(this);
+    react(before.promise, run, run);
+  }
+  resolve(step) {
+    if (step.done) this.lock.release();
+    react(DONE, () => resolvePromise(this.#end(), step));
+  }
+  reject(error) {
+    this.lock.release();
+    react(DONE, () => $prelude.rejectPromise(this.#end(), error));
+  }
+  #end() {
+    if (this.lock.latestTurn === this) this.lock.latestTurn = undefined;
+    return this.promise;
+  }
+}
+const notAnIterator = method =>
+  Promise.reject(codedTypeError("ERR_INVALID_THIS", `Can only call ${ITERATOR}.${method} on instances of ${ITERATOR}`));
 class Chunks {
   #staysOpen;
   #lock;
-  #latest;
   constructor(staysOpen, lock) {
     [this.#staysOpen, this.#lock] = [staysOpen, lock];
   }
-  /** The step gets the functions that settle its promise. It may run a "pull" that calls the iterator. */
-  static #inTurn(iterator, method, step) {
-    if (!($isObject(iterator) && #lock in iterator))
-      return Promise.reject(
-        codedTypeError("ERR_INVALID_THIS", `Can only call ${ITERATOR}.${method} on instances of ${ITERATOR}`),
-      );
-    const before = iterator.#latest;
-    const { promise, resolve, reject } = Promise.withResolvers();
-    iterator.#latest = promise;
-    const later = settle => x =>
-      void upon(DONE, () => (iterator.#latest === promise && (iterator.#latest = undefined), settle(x)));
-    const run = () => void step(iterator.#lock, later(resolve), later(reject));
-    return (before ? upon(before, run, run) : run(), promise);
-  }
   next() {
-    return Chunks.#inTurn(this, "next", readNext);
+    return $isObject(this) && #lock in this ? new Turn(this.#lock, readNext).promise : notAnIterator("next");
   }
   return(value) {
-    return Chunks.#inTurn(this, "return", (lock, resolve, reject) => {
-      const cancelled = !this.#staysOpen && lock.source?.cancel(value);
-      lock.release();
-      cancelled ? upon(cancelled, () => resolve({ value, done: true }), reject) : resolve({ value, done: true });
-    });
+    if (!($isObject(this) && #lock in this)) return notAnIterator("return");
+    return new Turn(this.#lock, turn => {
+      const cancelled = !this.#staysOpen && turn.lock.source?.cancel(value);
+      const finish = () => turn.resolve({ value, done: true });
+      turn.lock.release();
+      cancelled ? react(cancelled, finish, error => turn.reject(error)) : finish();
+    }).promise;
   }
 }
-function readNext(lock, resolve, reject) {
-  if (!lock.source) return resolve({ value: undefined, done: true });
-  lock.source.read({
-    resolve: step => (step.done && lock.release(), resolve(step)),
-    reject: error => (lock.release(), reject(error)),
-  });
+function readNext(turn) {
+  const { source } = turn.lock;
+  source ? source.read(turn) : turn.resolve({ value: undefined, done: true });
 }
 delete Chunks.prototype.constructor;
 for (const key of ["next", "return"]) Object.defineProperty(Chunks.prototype, key, { enumerable: true });
@@ -720,5 +750,5 @@ $provide("ReadableStream", ReadableStream);
 $provide("ReadableStreamDefaultController", ReadableStreamDefaultController);
 $provide("ReadableStreamDefaultReader", ReadableStreamDefaultReader);
 // prettier-ignore
-module.exports = { OPEN, CLOSED, ERRORED, DONE, upon, promiseOf, asPromise, quietly, callIn, attempt, algorithm, doNothing, linked, areCallbacks, strategyOf, refusal,
+module.exports = { OPEN, CLOSED, ERRORED, DONE, upon, react, Deferred, promiseOf, asPromise, quietly, callIn, attempt, algorithm, doNothing, linked, areCallbacks, strategyOf, refusal,
   detached, dataOfLock, Outcome, Queue, Source, Lock, ReadableStream, streamOf, sourceOf, lazySource, emptySource, openFeed, tee, drain, whileUnclaimed };

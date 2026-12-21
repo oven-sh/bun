@@ -23,6 +23,8 @@ struct Lent {
 
 extern "C" double Bun__StaticServer__callBack(const Lent*, size_t) { return NAN; }
 extern "C" void Bun__StaticServer__give(void*, const Lent*) {}
+extern "C" bool Bun__StaticTier__lodge(void*, int) { return false; }
+extern "C" void Bun__StaticTier__runLodger(void*) {}
 extern "C" void* Bun__StaticTier__tlsContext(uint64_t) { return nullptr; }
 
 #else
@@ -54,8 +56,21 @@ static Value borrow(const Lent& lent)
 
 extern "C" double Bun__StaticServer__callBack(const Lent* lent, size_t count)
 {
-    Vector<Value, maxArguments> values(count, [&](size_t n) { return borrow(lent[n]); });
-    return callBack(values.span());
+    Vector<String> decoded;
+    Vector<Argument, maxArguments> views(count, [&](size_t n) -> Argument {
+        auto [kind, number, data, length] = lent[n];
+        std::span bytes(static_cast<uint8_t*>(const_cast<void*>(data)), length);
+        if (kind == Lent::Number)
+            return { number, {}, {} };
+        if (kind == Lent::Bytes)
+            return { number, {}, bytes };
+        std::span narrow(static_cast<const Latin1Character*>(data), length);
+        if (kind == Lent::Latin1 || (kind == Lent::Utf8 && charactersAreAllASCII(narrow)))
+            return { 0, narrow, {} };
+        decoded.append(std::get<String>(borrow(lent[n]).held));
+        return { 0, decoded.last(), {} };
+    });
+    return callBack({}, views.span());
 }
 
 extern "C" void Bun__StaticServer__give(List* results, const Lent* lent) { results->push_back(borrow(*lent)); }

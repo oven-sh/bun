@@ -21,6 +21,7 @@ export const patches: Area["patches"] = {
     [/(function isInsideNodeModules\(.*\) \{)[^]*?\n\}/, "$1 return true; }"],
     [/\$putByIdDirectPrivate\(kInternalSendOptions.*/, ""],
   ],
+  "internal/streams/writable": [["Number(kDestroyed !== 0)", "1"]],
   "internal/url": [[/\$bindgen\(/g, `require("support")["$$bindgen"](`]],
   "internal/util/deprecate": [[/const codesWarned = .*/, "const codesWarned = $$codesWarned();"]],
   "node:async_hooks": [

@@ -2,7 +2,7 @@
 // Spelled: (C|Dec)ompressionStream
 
 const { constructInEngine, anyBytesIn, piecesOf, encodeText, codedTypeError } = require("./interfaces");
-const { ERRORED, strategyOf } = require("./readable");
+const { ERRORED, Deferred, strategyOf } = require("./readable");
 const { Transformer, asPair } = require("./writable");
 
 const FORMATS = ["deflate", "deflate-raw", "gzip", "brotli", "zstd"];
@@ -64,7 +64,7 @@ class Coder extends Transformer {
   #begin(input, isLast) {
     // This throws.
     if (!this.#token.release) this.enqueue(NOTHING);
-    const { promise } = (this.#pending = Promise.withResolvers());
+    const { promise } = (this.#pending = new Deferred());
     this.#usesThread = input.length > MAX_ON_MAIN_THREAD;
     return (this.#run(input, isLast), promise);
   }

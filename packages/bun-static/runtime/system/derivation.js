@@ -6,7 +6,8 @@ const { kindOf } = require("./digests");
 
 /** The engine has longer keys, for which memory may run out. */
 const isLength = x => isBetween(x, 1, 2 ** 26);
-const areInputs = (...list) => list.every(bytes => bytes?.byteLength <= MAX_INT32);
+const isInput = bytes => bytes?.byteLength <= MAX_INT32;
+const areInputs = (...list) => list.every(isInput);
 
 /** "plan" has the arguments of the native. If it fails, the engine tries again and reports that. */
 function deriveLater(name, args, native, plan, callback) {
@@ -16,10 +17,10 @@ function deriveLater(name, args, native, plan, callback) {
   return DONE;
 }
 
-function planPBKDF2(password, salt, iterations, length, digest) {
-  const [inputs, kind] = [[inputOf(password), inputOf(salt)], kindOf(digest)];
-  if (areInputs(...inputs) && isBetween(iterations, 1, MAX_INT32) && isLength(length) && kind !== undefined)
-    return [...inputs, iterations, length, kind];
+function planPBKDF2(givenPassword, givenSalt, iterations, length, digest) {
+  const [password, salt, kind] = [inputOf(givenPassword), inputOf(givenSalt), kindOf(digest)];
+  if (isInput(password) && isInput(salt) && isBetween(iterations, 1, MAX_INT32) && isLength(length) && kind >= 0)
+    return [password, salt, iterations, length, kind];
 }
 function pbkdf2Sync(...args) {
   const plan = planPBKDF2(...args);
@@ -54,11 +55,11 @@ function scrypt(...args) {
 $provide("node:crypto.scryptSync", cryptoFunction(scryptSync, 4));
 $provide("node:crypto.scrypt", cryptoFunction(scrypt, 5));
 
-function hkdfSync(digest, key, salt, info, length) {
-  const kind = kindOf(digest);
-  const inputs = [inputOf(key) ?? $optional("./keys")?.secretIn(key), inputOf(salt), inputOf(info)];
-  if (kind !== undefined && areInputs(...inputs) && inputs[2].byteLength <= 1024 && isLength(length))
-    return $sys.deriveWithHKDF(kind, ...inputs, length)?.buffer;
+function hkdfSync(digest, givenKey, givenSalt, givenInfo, length) {
+  const key = inputOf(givenKey) ?? $optional("./keys")?.secretIn(givenKey);
+  const [kind, salt, info] = [kindOf(digest), inputOf(givenSalt), inputOf(givenInfo)];
+  if (kind >= 0 && isInput(key) && isInput(salt) && info?.byteLength <= 1024 && isLength(length))
+    return $sys.deriveWithHKDF(kind, key, salt, info, length)?.buffer;
 }
 /** It takes less time than a thread would cost. */
 function hkdf(digest, key, salt, info, length, callback) {

@@ -26,7 +26,7 @@ struct Column {
     };
 };
 struct Row {
-    Vector<Column> columns;
+    Vector<Column, 3> columns;
     // What rows.h has found for these names, or 0.
     uint32_t shape { 0 };
 };

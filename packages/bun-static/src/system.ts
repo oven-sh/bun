@@ -3,8 +3,18 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { basename, join } from "node:path";
+import { withImportedConstants, withPlainConstants } from "./constants";
 import { ownFile } from "./home";
-import { callForError, COMPUTES_MODULES, ERROR_CALL, NAMES_MODULE, replaceInCode, SUPPORT, TWINS } from "./library";
+import {
+  callForError,
+  COMPUTES_MODULES,
+  ERROR_CALL,
+  isProvided,
+  NAMES_MODULE,
+  replaceInCode,
+  SUPPORT,
+  TWINS,
+} from "./library";
 import { matchesInCode } from "./skim";
 import { applyEdits, type Edit } from "./sloppy";
 import { ProgramText } from "./text";
@@ -56,6 +66,7 @@ export interface Area {
 }
 
 function fileOf(id: string) {
+  if (id === "node:undici") id = "thirdparty:undici";
   const stem = id.includes(":") ? id.replace("/", ".").replace(":", "/") : id;
   const file = [".ts", ".js"].map(ending => join(SOURCES, stem + ending)).find(existsSync);
   if (!file) throw new Error(`the system library has no module ${id}`);
@@ -114,7 +125,8 @@ export function withSystemLibrary(program: string, system: SystemLibrary, cuts?:
   return system.source + applyEdits(program, edits);
 }
 
-const withPrefix = (name: string) => (isBuiltin(name) && !name.includes(":") ? `node:${name}` : name);
+const withPrefix = (name: string) =>
+  isProvided(name) && !name.includes(":") ? `${isBuiltin(name) ? "node" : "thirdparty"}:${name}` : name;
 function modulesNamedBy(program: ProgramText) {
   const patterns = program.has(COMPUTES_MODULES) ? NAMES_MODULE : NAMES_MODULE.slice(0, 1);
   const names = new Set(patterns.flatMap(pattern => program.all(pattern)).map(withPrefix));
@@ -151,9 +163,9 @@ export function systemLibrary(
   for (const [id, code] of own)
     for (const [, key] of code.matchAll(/^\$provide\w*\("([^"]+)"/gm))
       if (providers.getOrInsert(key, id) !== id) throw new Error(`two files provide ${key}`);
-  for (const id of shares ? areas.flatMap(area => area.unshared ?? []) : [])
-    (spelled.set(providers.get(id)!, false), providers.delete(id));
   const compiled = new Set(areas.flatMap(area => area.compiles ?? []));
+  for (const id of shares ? areas.flatMap(area => area.unshared ?? []) : [])
+    if (!compiled.delete(id)) (spelled.set(providers.get(id)!, false), providers.delete(id));
   const allModules = [...new Set([...compiled, ...providers.keys().filter(key => /^(node|bun):[^.]+$/.test(key))])];
   const allMembers = [...providers.keys()].filter(key => /^((node|bun):[^.]+\.)?[\w.@]+$/.test(key));
 
@@ -192,10 +204,12 @@ export function systemLibrary(
   const linkedTop = link("top", top);
   for (const key of [...allModules.filter(id => named?.has(id) ?? true), ...allMembers, ...spelled.keys()])
     if (spelled.get(fileFor(key)) ?? true) needed.add(fileFor(key));
-  for (const id of needed) {
-    const patches = areas.flatMap(area => area.patches?.[id] ?? []);
-    bodies.set(id, link(id, own.get(id) ?? fromBun(id, patches)));
-  }
+  const codes = new Map<string, string>();
+  const patchesOf = (id: string) => areas.flatMap(area => area.patches?.[id] ?? []);
+  const codeOf = (id: string) =>
+    codes.getOrInsertComputed(id, () => withPlainConstants(id, own.get(id) ?? fromBun(id, patchesOf(id))));
+  const privateCodeOf = (id: string) => (withPrefix(id).includes(":") || providers.has(id) ? undefined : codeOf(id));
+  for (const id of needed) bodies.set(id, link(id, withImportedConstants(codeOf(id), privateCodeOf)));
   const isIncluded = (key: string) => needed.has(fileFor(key));
   const [modules, members] = [allModules.filter(isIncluded), allMembers.filter(isIncluded)];
   const withOptions = (id: string, code: string) =>

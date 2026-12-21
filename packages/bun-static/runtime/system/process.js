@@ -184,8 +184,10 @@ function reallyExit(given) {
   const code = Number.isInteger(given) ? given & 255 : 0;
   $prelude.engineLeads() ? $leaveToEngine("process.reallyExit", code) : $prelude.exit(code);
 }
+let hasOutlasted = false;
 function exit(code) {
   hooks.uncork?.();
+  if (hasOutlasted) process.exitCode ??= 1;
   if ($prelude.engineLeads() && !isExiting) return $leaveToEngine("process.exit", code);
   if (code != null) process.exitCode = Number.isSafeInteger(code) ? code & 255 : code;
   isExitCalled = !isExiting && !hasDrained;
@@ -217,8 +219,15 @@ function whileHandling(...args) {
 }
 const printReport = error => $prelude.printError(require("./printedErrors").reportOf(error));
 const endAsFailed = () => (emitExit((process.exitCode = 1)), reallyExit(process.exitCode));
-const outlasts = error =>
-  !isExiting && $prelude.outlastsError(endAsFailed) && (printReport(error), (process.exitCode = 1));
+function outlasts(error) {
+  if (isExiting || !$prelude.outlastsError(endAsFailed)) return false;
+  printReport(error);
+  // Only a program that has set the code sees it change.
+  if (process.exitCode !== undefined) process.exitCode = 1;
+  // An engine that starts later has not heard of the error.
+  if (!hasOutlasted) process.prependListener("beforeExit", endAsFailed);
+  return (hasOutlasted = true);
+}
 function fail(error, code, goesOn) {
   printReport(error);
   if (isExitCalled && code === 1) return void (process.exitCode = code);

@@ -36,15 +36,24 @@ function currentDateLine() {
   return dateLine;
 }
 
-const [MAX_KEYS, MAX_KEY_LENGTH] = [256, 64];
-const recentKeys = new Map();
-/** The name in lower case, as an object lists it. Such a string is a faster key than a new one. */
-function keyOfField(name) {
-  let key = recentKeys.get(name);
-  if (key || name.length > MAX_KEY_LENGTH) return key ?? name.toLowerCase();
-  if (recentKeys.size === MAX_KEYS) recentKeys.clear();
-  [key] = Object.keys({ [name.toLowerCase()]: 0 });
-  return (recentKeys.set(name, key), key);
+// Most responses begin and end as the one before.
+let [lastCode, lastMessage, lastStatusLine] = [];
+function statusLine(code, message) {
+  if (code === lastCode && message === lastMessage) return lastStatusLine;
+  if (/[\0-\b\n-\x1f\x7f]/.test(message))
+    throw codedError("ERR_INVALID_CHAR", "Invalid character in statusMessage", TypeError);
+  [lastCode, lastMessage] = [code, message];
+  return (lastStatusLine = `HTTP/1.1 ${code} ${message || STATUS_TEXTS[code] || "HM"}\r\n`);
+}
+let [lastBits, lastSeconds, lastDate, lastLines] = [];
+function automaticLines(bits, seconds) {
+  let lines = bits & DATE ? currentDateLine() : "";
+  if (lines === lastDate && bits === lastBits && seconds === lastSeconds) return lastLines;
+  [lastDate, lastBits, lastSeconds] = [lines, bits, seconds];
+  if (bits & (KEEP_ALIVE | CLOSE)) lines += bits & KEEP_ALIVE ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
+  if (bits & TIMEOUT) lines += `Keep-Alive: timeout=${seconds}\r\n`;
+  if (bits & ENCODING) lines += "Transfer-Encoding: chunked\r\n";
+  return (lastLines = lines);
 }
 
 /** A chunk that waits without a copy, because one read can bring thousands of requests for the same large body. */
@@ -240,14 +249,7 @@ class NodeHTTPResponse {
   }
   /** The module joins fields of the same name itself. */
   headersObject() {
-    const [fields, headers] = [this.#fields, {}];
-    if (!fields?.length) return;
-    for (let n = 0; n < fields.length; n += 2) {
-      const name = keyOfField(fields[n]);
-      if (name in headers || name === "set-cookie") return;
-      headers[name] = fields[n + 1];
-    }
-    return headers;
+    return this.#fields?.length ? $sys.objectOfFields(this.#fields) : undefined;
   }
   takeRequestTrailers() {
     const fields = this.#requestTrailers;
@@ -300,14 +302,8 @@ class NodeHTTPResponse {
     if (this.#flags & (COMPLETED | ENDED)) throw codedError("ERR_STREAM_ALREADY_FINISHED", "Stream is already ended");
     if (this.flags & CLOSED) return;
     if (this.#hasHead) throw codedError("ERR_HTTP_HEADERS_SENT", "Stream already started");
-    if (/[\0-\b\n-\x1f\x7f]/.test(message))
-      throw codedError("ERR_INVALID_CHAR", "Invalid character in statusMessage", TypeError);
 
-    let head = `HTTP/1.1 ${code} ${message || STATUS_TEXTS[code] || "HM"}\r\n${narrowed(lines)}`;
-    if (bits & DATE) head += currentDateLine();
-    if (bits & (KEEP_ALIVE | CLOSE)) head += bits & KEEP_ALIVE ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
-    if (bits & TIMEOUT) head += `Keep-Alive: timeout=${seconds}\r\n`;
-    if (bits & ENCODING) head += "Transfer-Encoding: chunked\r\n";
+    const head = `${statusLine(code, message)}${narrowed(lines)}${automaticLines(bits, seconds)}`;
     this.#framing = (bits >> 5) & 3 || (code < 200 || code === 204 ? NOTHING : hasLength ? COUNTED : UNDECIDED);
     [this.#hasHead, this.#head, this.#hasEncoding] = [true, head, hasEncoding];
     this.#heldSize += head.length;

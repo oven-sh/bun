@@ -27,11 +27,6 @@ static B take_path(V path) {
 }
 INLINE V usual_failure(i64 error) { return error == -ENOENT || error == -ENOTDIR || error == -EACCES ? f64_V(error) : 0; }
 
-static V new_bigint(i128 x) {
-  V words = P_V(big_small(x));
-  P box = new_cell(8, true);
-  return HEADER(box) = (x ? BIGINT_TAG : ZERO_TAG), UNTYPED(R, box + 4) = words, P_V(box);
-}
 OUTLINE V exact_status(const struct statx& s, V prototype) {
   i128 numbers[18] = { makedev(s.stx_dev_major, s.stx_dev_minor), s.stx_ino, s.stx_mode, s.stx_nlink, s.stx_uid, s.stx_gid, makedev(s.stx_rdev_major, s.stx_rdev_minor),
     s.stx_size, s.stx_blksize, s.stx_blocks };
@@ -95,3 +90,20 @@ static V part_file_real_path(V path) {
   V real = read_link(link, path);
   return system_call(SYS_close, fd, 0, 0), V_is_number(real) ? 0 : real;
 }
+
+// Of a range of bytes that is not empty, at a position or none. A text has to be ASCII, and a long one flat, or it would keep its copy.
+template<B writes> INLINE V transfer_directly(V file, V data, V start, V size, V position) {
+  auto whole = [](V x, i64 most) -> i64 { return V_is_number(x) && V_f64(x) >= 0 && V_f64(x) <= most && V_i64(x) == V_f64(x) ? V_i64(x) : -1; };
+  B is_narrow = writes && is_text(data) && !IS_WIDE(V_P(data)) && (LEN(data) <= 1024 || !is_rope(V_P(data)));
+  if (is_prebuilding || !(is_narrow || is_bytes(data))) return 0;
+  i64 fd = whole(file, INT32_MAX), from = whole(start, LEN(data)), count = whole(size, LEN(data) - from), at = whole(position, 1ul << 50), result;
+  if (fd < 0 || from < 0 || count <= 0 || (at < 0 && position > 1)) return 0;
+  P bytes = (is_narrow ? CHARS(data) : DATA(data)) + from;
+  if (is_narrow && !is_ascii(bytes, count)) return 0;
+  Natives::Files::Bun__StaticFiles__prepare(false);
+  do result = writes || at >= 0 ? system_call(at < 0 ? SYS_write : writes ? SYS_pwrite64 : SYS_pread64, fd, bytes, count, at) : Natives::Files::Bun__StaticFiles__read(fd, { bytes, (u64)count });
+  while (result == -EINTR);
+  return keep(data), i64_V(result);
+}
+static V part_file_read(V file, V data, V start, V size, V position) { return transfer_directly<false>(file, data, start, size, position); }
+static V part_file_write(V file, V data, V start, V size, V position) { return transfer_directly<true>(file, data, start, size, position); }

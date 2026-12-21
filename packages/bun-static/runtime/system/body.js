@@ -62,7 +62,7 @@ class Body {
   }
   get kind() {
     if (this.#inflow?.hasFailed && !this.#hasConsumer) this.#become(FAILED, this.#inflow.error);
-    else if (this.#source?.facts & NATIVE_STREAM && this.#source.error && !this.isForeign && this.isUsable)
+    else if (this.#source?.error && this.#source.facts & NATIVE_STREAM && !this.isForeign && this.isUsable)
       ((this.hasFailedStream = !!this.#stream), this.#become(FAILED, this.#source.error));
     return this.#kind;
   }
@@ -220,7 +220,7 @@ class Body {
       if (kind !== TEXT) return Promise.resolve(valueOfBytes(content ?? NO_BYTES, how, true));
       if (how === "text") return Promise.resolve(plainText(content));
       return Promise.resolve(
-        how === "json" ? jsonOf(plainText(content)) : valueOfBytes(encodeText(content), how, true),
+        how === "json" ? jsonOf(plainText(content), !content) : valueOfBytes(encodeText(content), how, true),
       );
     } catch (error) {
       return Promise.reject(error);

@@ -1,5 +1,6 @@
 // The parts of Bun's console that look at no value.
 #include "Natives.h"
+#include "escapeHTML.h"
 
 #ifdef HAS_STATIC_TIER
 
@@ -44,22 +45,12 @@ static bool floatsAreEqual(Bytes a, Bytes b, bool areDoubles)
     return areDoubles ? areEqualAs(0.0) : areEqualAs(0.0f);
 }
 
-// In highway_strings.cpp.
-extern "C" size_t highway_index_of_html_escape_char8(const uint8_t*, size_t);
-extern "C" size_t highway_index_of_html_escape_char16(const uint16_t*, size_t);
-// Undefined if there is nothing to escape.
+// False if there is nothing to escape, and undefined if there is no room.
 static Value escapedHTML(StringView text)
 {
-    StringBuilder out;
-    while (true) {
-        size_t at = text.is8Bit() ? highway_index_of_html_escape_char8(static_cast<const uint8_t*>(text.rawCharacters()), text.length())
-                                  : highway_index_of_html_escape_char16(static_cast<const uint16_t*>(text.rawCharacters()), text.length());
-        if (at == text.length())
-            return out.isEmpty() ? Value() : (out.append(text), Value(String(out.toString())));
-        constexpr ASCIILiteral entities[] = { "&quot;"_s, "&amp;"_s, "&#x27;"_s, "&lt;"_s, "&gt;"_s };
-        out.append(text.left(at), entities[std::string_view("\"&'<>").find(text[at])]);
-        text = text.substring(at + 1);
-    }
+    String escaped = escapeHTMLIfNeeded(text);
+    return escaped.isNull() ? Value() : escaped.isEmpty() ? Value(false)
+                                                          : Value(std::move(escaped));
 }
 
 std::span<const Native> all()

@@ -122,6 +122,7 @@ function enforcedSize(x) {
 /** The static bytes of a view or a buffer, only to be read, and none of a detached one. Otherwise undefined. */
 function bytesIn(x) {
   if (typeof x !== "object" || x === null) return;
+  if ($sys.areUsualBytes(x) && x.length) return x;
   if (ArrayBuffer.isView(x)) {
     const isOwn = x instanceof Uint8Array && !$prelude.isHost(x);
     return isOwn || x.buffer.byteLength ? $steadyBytes(x) : new Uint8Array(0);
@@ -146,26 +147,36 @@ function* piecesOf(data) {
 const { utf8Slice, utf8Write } = Buffer.prototype;
 const decodeText = (bytes, from = 0, to = bytes.length) => utf8Slice.call(bytes, from, to);
 function encodeText(text) {
+  const short = text.length < 256 && $sys.joinBytes([text]);
+  if (short) return short;
   if ($isHugeText(text)) return joinAnything([...piecesOf(text)]);
   const bytes = new Uint8Array(Buffer.byteLength(text));
   return (utf8Write.call(bytes, text), bytes);
 }
 function copyOf(bytes) {
+  const quick = $sys.copyOfBytes(bytes, 0, bytes.length);
+  if (quick) return quick;
   const copy = new Uint8Array(bytes.length);
   return (bytes.length && copy.set(bytes), copy);
 }
 const [MAX_STATIC, STEP] = [2 ** 29, 2 ** 22];
-/** Gives their pages back on the way. Returns where they end. */
+/** As gather_pieces in web.h. */
+const MIN_DISCARDED = 2 ** 24;
+function putRange(out, at, bytes, from, to) {
+  if (!$sys.putRange(out, at, bytes, from, to)) out.set(bytes.subarray(from, to), at);
+}
+/** Gives their pages back on the way, and may empty them. Returns where they end. */
 function moveBytes(bytes, count, out, start) {
   for (let at = 0; at < count; at += STEP) {
-    out.set(bytes.subarray(at, Math.min(at + STEP, count)), start + at);
-    if (out.length > STEP && !$prelude.isHost(bytes)) $sys.discardBytes(bytes, at, at + STEP);
+    putRange(out, start + at, bytes, at, Math.min(at + STEP, count));
+    if (out.length > MIN_DISCARDED && !$prelude.isHost(bytes)) $sys.discardBytes(bytes, at, at + STEP);
   }
-  return start + count;
+  return ($sys.freeBytes(bytes), start + count);
 }
+const roomFor = count => $sys.roomFor(count) ?? new Uint8Array(count);
 /** Gathers texts and bytes, which it copies at once. */
 class ByteBuffer {
-  /** It doubles up to a step. After that, new ones follow it. */
+  /** It grows up to a step. After that, new ones follow it. */
   #room;
   #used = 0;
   /** The earlier rooms with their counts, and the sum of their lengths. */
@@ -174,33 +185,47 @@ class ByteBuffer {
   size = 0;
   /** Returns the count of bytes. */
   add(chunk) {
+    const count = (this.size < MAX_STATIC && $sys.putChunk(this.#room, this.#used, chunk)) || this.#put(chunk);
+    return ((this.#used += count), (this.size += count), count);
+  }
+  addRange(bytes, from, to) {
+    if (!(this.#room && this.#used + to - from <= this.#room.length)) this.#makeRoom(to - from);
+    putRange(this.#room, this.#used, bytes, from, to);
+    ((this.#used += to - from), (this.size += to - from));
+  }
+  #put(chunk) {
     const count = typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
     if (!count) return 0;
     if (this.size + count > 2 ** 32) throw new RangeError("Out of memory");
     if (!(this.#used + count <= this.#room?.length)) this.#makeRoom(count);
-    typeof chunk === "string" ? utf8Write.call(this.#room, chunk, this.#used) : this.#room.set(chunk, this.#used);
-    return ((this.#used += count), (this.size += count), count);
+    const [room, used] = [this.#room, this.#used];
+    if (typeof chunk === "string") return utf8Write.call(room, chunk, used);
+    // Its "length" may not be the true one.
+    return $sys.putChunk(room, used, chunk) ?? (room.fill(0, used, used + count).set(chunk, used), count);
   }
   #makeRoom(count) {
     const [old, used] = [this.#room, this.#used];
     if (!used || (!this.#earlier && used + count <= STEP)) {
-      this.#room = new Uint8Array(Math.max(used + count, Math.min(2 * used, STEP), 64));
-      return void moveBytes(old, used, this.#room, 0);
+      const room = roomFor(Math.max(used + count, Math.min(4 * used, STEP), 256));
+      return void (moveBytes(old, used, room, 0), (this.#room = room));
     }
     const reserved = this.#reserved + old.length;
     // The static heap cannot hold much more, and a larger room is the engine's. A large chunk would leave much of a step unused.
     const least = reserved >= 2 * MAX_STATIC ? MAX_STATIC + STEP : count < STEP / 16 ? STEP : 0;
-    this.#room = new Uint8Array(Math.max(count, least));
+    const room = roomFor(Math.max(count, least));
     (this.#earlier ??= []).push([old, used]);
-    [this.#used, this.#reserved] = [0, reserved];
+    [this.#room, this.#used, this.#reserved] = [room, 0, reserved];
   }
   /** Nothing else has the result or its buffer. */
   take() {
     const [room, used, earlier, size] = [this.#room, this.#used, this.#earlier, this.size];
     [this.size, this.#used, this.#reserved, this.#earlier] = [0, 0, 0, undefined];
-    if (size === room?.length || size > 65536) this.#room = undefined;
+    if (earlier || size === room?.length || size > 65536) this.#room = undefined;
     if (!earlier && size === room?.length) return room;
-    const out = new Uint8Array(size);
+    if (!size) return new Uint8Array(0);
+    const copy = !earlier && $sys.copyOfBytes(room, 0, size);
+    if (copy) return (this.#room || $sys.freeBytes(room), copy);
+    const out = roomFor(size);
     moveBytes(room, used, out, earlier?.reduce((at, [bytes, count]) => moveBytes(bytes, count, out, at), 0) ?? 0);
     return out;
   }
@@ -214,17 +239,21 @@ function viewOf(x) {
 }
 /** A new Uint8Array, which is static unless it is huge. */
 const joinBytes = chunks => $sys.joinBytes(chunks) ?? joinAnything(chunks);
-/** For bytes that nothing else has. Their pages are given back on the way, so that a large body is not in memory twice. */
+/** For bytes that nothing else has, which are used up. Their pages are given back on the way, so that a large body is not in memory twice. */
 function joinOwned(chunks) {
+  const quick = $sys.joinSpent(chunks);
+  if (quick) return quick;
   const size = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
-  if (size < 2 ** 22) return joinBytes(chunks);
+  if (size < MIN_DISCARDED) return joinBytes(chunks);
   const out = new Uint8Array(size);
   chunks.reduce((at, chunk) => (out.set(chunk, at), $sys.discardBytes(chunk, 0, chunk.length), at + chunk.length), 0);
   return out;
 }
+const textOfOwned = chunks =>
+  $sys.joinAscii(chunks, true) ?? joinAnyText(chunks.length > 8 ? [joinOwned(chunks.splice(0))] : chunks);
 /** After a chunk was added. Only large ones have pages to give back. */
 function compactOwned(chunks) {
-  if (chunks.length < 32) return;
+  if (chunks.length < 128) return;
   const sizes = chunks.slice(-32).map(chunk => chunk.length);
   const total = sizes.reduce((sum, size) => sum + size);
   // A heap that is not nearly full has room for no more than that.
@@ -239,7 +268,8 @@ function joinAnything(chunks) {
   return out;
 }
 /** It may empty the list. */
-function joinText(chunks) {
+const joinText = chunks => $sys.joinAscii(chunks, false) ?? joinAnyText(chunks);
+function joinAnyText(chunks) {
   if (chunks.reduce((size, chunk) => size + (ArrayBuffer.isView(chunk) ? chunk.byteLength : 0), 0) >= 2 ** 31)
     throw new RangeError("Out of memory");
   // Texts in a row are joined first, since a pair of surrogates may be split between them.
@@ -266,4 +296,4 @@ function joinText(chunks) {
 
 // prettier-ignore
 module.exports = { IN_ENGINE, OURS, nothing, newInEngine, amended, constructInEngine, readInEngine, callInEngine, withOwnProperties, asInterface, asBareInterface, addInterfaceTest, isOfInterface, listStatics, inspectsAs, tag, hide,
-  testedPrototypes, codedError, codedTypeError, invalidState, isDictionary, enforcedSize, viewOf, bytesIn, anyBytesIn, piecesOf, decodeText, encodeText, copyOf, ByteBuffer, joinBytes, joinOwned, compactOwned, joinText };
+  testedPrototypes, codedError, codedTypeError, invalidState, isDictionary, enforcedSize, viewOf, bytesIn, anyBytesIn, piecesOf, decodeText, encodeText, copyOf, ByteBuffer, joinBytes, joinOwned, textOfOwned, compactOwned, joinText };

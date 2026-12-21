@@ -66,9 +66,11 @@ function tlsFrom(options = {}) {
 const variable = name =>
   [process.env[name] || process.env[name.toUpperCase()]].find(x => x && x !== '""' && x !== "''");
 const noProxyList = () => variable("no_proxy") ?? variable("NO_PROXY") ?? "";
-const NO_PROXIES = { __proto__: null };
+const NO_PROXIES = { isOwn: false, plain: undefined, secure: undefined, fields: undefined, exceptions: undefined };
+const mayNameProxy = env =>
+  env.http_proxy || env.HTTP_PROXY || env.https_proxy || env.HTTPS_PROXY || env.all_proxy || env.ALL_PROXY;
 function proxiesFrom(given) {
-  if (given === false) return NO_PROXIES;
+  if (given === false || (given === undefined && !mayNameProxy(process.env))) return NO_PROXIES;
   if (typeof given === "symbol") return;
   const isOwn = given != null && given !== "";
   const { url, headers, respectNoProxy = true } = $isObject(given) && !(given instanceof URL) ? given : { url: given };
@@ -265,13 +267,14 @@ function send(args, session) {
 const fetcher = (name, session) =>
   Object.defineProperty({ [name]: (...args) => send(args, session) }[name], "length", { value: 1 });
 const fetch = fetcher("fetch");
-fetch.preconnect = {
+const { preconnect } = {
   preconnect(given) {
     const url = (typeof given === "string" || given instanceof URL) && !isWatched() && URL.parse(given);
     const plan = isWeb(url) && url.port !== "0" && planOf(new Call(url));
     plan ? require("./exchange").preconnect(plan) : $inEngine("fetch.preconnect")(...arguments);
   },
-}.preconnect;
+};
+fetch.preconnect = preconnect;
 
 function copyOfItem(x) {
   const bytes = bytesIn(x);
@@ -329,5 +332,5 @@ $provideLazily(
     },
 );
 $provide("fetch", fetch);
-$provide("Bun.fetch", fetch);
+$provideLazily("Bun.fetch", () => Object.assign(fetcher("fetch"), { preconnect }));
 module.exports = { isWatched, tlsFrom, noProxyList };

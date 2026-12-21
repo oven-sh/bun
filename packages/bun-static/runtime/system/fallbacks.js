@@ -257,5 +257,6 @@ module.exports = {
   answer: (...question) => answer(...question) ?? refuse(require("./refusals").ofQuestion(...question)),
   newMeta: () => require("./loading").newMeta(),
   extensions: () => require("./loading").extensions(),
+  cache: () => require("./loading").cache(),
   resolver: () => require("./loading").resolve,
 };

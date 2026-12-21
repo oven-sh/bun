@@ -53,6 +53,8 @@ describe.concurrent.skipIf(!hasTier)("cryptography", () => {
     expect(await growth("passwords")).toBeLessThan(4 * 64);
     expect(await growth("digest")).toBeLessThan(64);
     expect(await growth("sign")).toBeLessThan(128 + 64);
+    // The padding of each kind of key would take 128 MB.
+    expect(await growth("keys")).toBeLessThan(64);
   });
   // With ASAN, the collector may be under stress.
   test.skipIf(isASAN)("frees many unfinished ciphers with each collection", async () => {

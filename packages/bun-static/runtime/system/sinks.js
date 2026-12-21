@@ -18,6 +18,12 @@ function flushFiles() {
   for (const writer of unflushed) writer.flushEarly();
 }
 
+/** Each would take a system call. The first has been begun. */
+function joinSmall(queue) {
+  if (queue.length > 32 && queue.at(-32).length < 256 && queue.slice(-32).every(bytes => bytes.length < CHUNK))
+    queue.push(Buffer.concat(queue.splice(-32)));
+}
+
 class Writer {
   #fd = -1;
   #kind;
@@ -92,7 +98,7 @@ class Writer {
       else if (errno && bytes && !this.#sent) this.#keep(kept.subarray(0, size));
       if (more) bytes = undefined;
     }
-    if (bytes && (errno ||= this.#send(bytes))) queue.push(isOurs ? bytes : Buffer.from(bytes));
+    if (bytes && (errno ||= this.#send(bytes))) (queue.push(isOurs ? bytes : Buffer.from(bytes)), joinSmall(queue));
     if (errno === EAGAIN) this.#watch ??= new Watch(this.#fd, () => this.#goOn());
     errno = this.#watch?.hold(true).want(errno === EAGAIN ? WRITABLE : 0) || errno;
     if (errno && errno !== EAGAIN) queue.length = this.#offset = 0;

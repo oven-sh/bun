@@ -33,6 +33,14 @@ describe.concurrent.skipIf(!hasTier)("the system library", () => {
     expect(await slotsFor()).toMatchObject(slots);
   });
 
+  test.each([
+    ["Database.prototype.run = f;", true],
+    ["new Bun.SQL();", true],
+    ["Database.prototype.run = f; new Bun.SQL();", false],
+  ])("has bun:sqlite unless Bun.SQL has to see changes to it: %s", async (program, hasModule) => {
+    expect("body_bun_sqlite" in (await slotsFor(`import { Database } from "bun:sqlite"; ${program}`))).toBe(hasModule);
+  });
+
   test.skipIf(isASAN)("has a current profile", async () => {
     const cmd = [bunExe(), join(import.meta.dir, "../src/train.ts"), "--check"];
     await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });

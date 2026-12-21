@@ -124,10 +124,11 @@ provide("node:crypto", {
     if (!size) return hashLibrary().members.createHash(name, options);
     return hashWith((HASH_PROTOTYPES.Hash ??= newHashPrototype("Hash")), $create(HASH_HANDLES), size);
   },
-  createHmac: function createHmac(name, key, options) {
+  createHmac: function createHmac(name, given, options) {
+    const key = typeof given === "string" || $is(given, "typed") ? given : SYSTEM_HOOKS.secretIn?.(given);
     const isUsualKey = (typeof key === "string" || $is(key, "typed")) && key.length > 0 && key.length < PIECE;
     const size = options === undefined && isUsualKey && digestSize(name);
-    if (!size) return hashLibrary().members.createHmac(name, key, options);
+    if (!size) return hashLibrary().members.createHmac(name, given, options);
     return hashWith((HASH_PROTOTYPES.Hmac ??= newHashPrototype("Hmac")), $create(HMAC_HANDLES), size, bytesOf(key));
   },
 });

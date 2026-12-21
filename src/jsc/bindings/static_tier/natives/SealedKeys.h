@@ -6,7 +6,7 @@
 
 #ifdef HAS_STATIC_TIER
 
-#include <openssl/chacha.h>
+#include <openssl/aes.h>
 #include <openssl/rand.h>
 #include <wtf/Lock.h>
 #include <wtf/UnalignedAccess.h>
@@ -31,13 +31,17 @@ inline Serial nextSerial()
 inline void applyCipher(Bytes bytes, Serial serial)
 {
     static const auto key = [] {
-        std::array<uint8_t, 32> random;
-        RAND_bytes(random.data(), random.size());
-        return random;
+        uint8_t random[32];
+        RAND_bytes(random, sizeof random);
+        AES_KEY expanded;
+        AES_set_encrypt_key(random, 8 * sizeof random, &expanded);
+        return expanded;
     }();
-    uint8_t nonce[12] {};
-    WTF::unalignedStore<Serial>(nonce, serial);
-    CRYPTO_chacha_20(bytes.data(), bytes.data(), bytes.size(), key.data(), nonce, 0);
+    // Only the second half of the counter counts.
+    uint8_t counter[AES_BLOCK_SIZE] {}, lastBlock[AES_BLOCK_SIZE] {};
+    WTF::unalignedStore<Serial>(counter, serial);
+    unsigned used = 0;
+    AES_ctr128_encrypt(bytes.data(), bytes.data(), bytes.size(), &key, counter, lastBlock, &used);
 }
 
 template<typename Facts> Buffer seal(std::span<const uint8_t> material, const Facts& facts)

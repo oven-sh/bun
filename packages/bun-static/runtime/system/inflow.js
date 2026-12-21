@@ -8,8 +8,6 @@ const [CHUNK, ALL, NEVER] = [1, 2, 3];
 const PIECE = 2 ** 24;
 /** A chunk takes far more room than so many bytes. After too many such, those that come in one turn are joined. */
 const [TINY, MAX_TINY_CHUNKS] = [32, 4096];
-const isOwnArray = bytes =>
-  Object.getPrototypeOf(bytes) === Uint8Array.prototype && bytes.buffer.byteLength === bytes.length;
 const releaserOf = id => ({ release: () => $sys.uploadFree(id) });
 function takeUpload(id, size) {
   const bytes = new Uint8Array(size);
@@ -90,11 +88,11 @@ class Inflow {
     if (bytes.length) {
       this.#isWanted = false;
       if (bytes.length < TINY) this.#tinyChunks++;
-      source.enqueue(isOwnArray(bytes) ? bytes : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.length));
+      source.enqueue(bytes);
     } else if (this.#isWanted && !this.isDone) return this.#demand(CHUNK);
     if (this.isDone && !this.hasFailed) source.close();
   }
-  /** Gives all the bytes to "resolve", perhaps at once. They may be a Buffer. */
+  /** Gives all the bytes to "resolve", perhaps at once. */
   gather(gatherer) {
     if (this.hasFailed) return gatherer.reject(this.error);
     this.#gatherer = gatherer;

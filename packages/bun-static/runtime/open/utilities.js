@@ -187,6 +187,16 @@ Object.assign(SYSTEM, {
   localBytes: x => localBytes(x, true),
   /** It is static, and its elements are numbers. */
   isTypedArray: x => $is(x, "typed"),
+  /** These three throw for a detached one. */
+  attachedView: x => attachedView(x),
+  hexOf: x => textOfBytes(attachedView(x), 0, viewOnly(x).length, "hex"),
+  base64Of(x, isURL, pads) {
+    const bytes = attachedView(x);
+    if (bytes.length > HUGE) needRoomToDecode(bytes, 0, bytes.length, "base64");
+    return $c_bytes_digits(bytes, 0, bytes.length, isURL ? BASE64_URL : BASE64, pads ? 1 : 0);
+  },
+  /** Such an array is neither empty nor shared. */
+  hasOwnBytes: x => $is(x, "typed") && x.length > 0 && !isSharedBuffer(x.$$buffer),
   /** The count of the bytes of such an array, whatever it says of itself. */
   sizeOfView: x => ($is(x, "typed") ? x.length * x.$$size : 0),
   /** "ArrayBuffer.isView" does not know one that is too large to copy. */
@@ -195,6 +205,19 @@ Object.assign(SYSTEM, {
     $c_host_view_size(idOf(x) | 0, 2) >= 0 &&
     $c_host_view_size(idOf(x) | 0, 0) >>> 0 > numberOnly(size),
   randomized: bytes => ($is(bytes, "typed") ? randomized(bytesOf(bytes)) : undefined),
+  /** The size must be one that a static Buffer may have. */
+  newBuffer(size) {
+    const length = numberOnly(size) >>> 0;
+    return (length > HUGE && needRoom(length), $typed("Buffer", length));
+  },
+  randomBelow: end => randomBelow(numberOnly(end)),
+  /** It is no proxy, array, function or built-in, and has no accessors of its own. */
+  hasOnlyData(o) {
+    if (typeof o !== "object" || !o || $is(o, "list") || $is(o, "typed") || isExotic(o) || isBuiltin(o)) return false;
+    const keys = ownKeys(o);
+    for (let n = 0; n < keys.length; n++) if ($c_dyn_flags(o, keys[n]) & ACCESSOR) return false;
+    return true;
+  },
   // The digests of crypto.js, which it knows by their sizes. They are faster than those of "$sys".
   /** Its state is large enough for those too. */
   startDigest(size) {

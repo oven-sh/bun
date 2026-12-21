@@ -895,6 +895,8 @@ OUTLINE V store_growing(V v, V memo, V value) {
   Answer answer = store_answer((Memo*)memo);
   return store_as(&answer, (Body*)(v + 4), value), keep(v), 0;
 }
+INLINE V call_on(V f, V self, u64 count, const V* args, V target);
+COUNTED(setter, V v, V setter, V value) { return call_on(setter, v, 1, &value, 0), 0; }
 // The result of a match, a list of nodes with its position, or the length.
 template<B defines, B has_site, B quiet> OUTLINE V store_in_array(V v, V where, V value) {
   Body* b = (Body*)(v + 16);
@@ -918,6 +920,9 @@ template<B defines, B has_site, B quiet = false> static V store_named(V v, V whe
       TAIL store_growing(v, (V)m, value);
     }
     if (!defines && is_packed(V_P(v))) TAIL store_packed<has_site, quiet>(v, where, value);
+    // As in `set_key`.
+    if (Memo* m = first_memo(READS, LAYOUT(b), key); !defines && is_for(m, LAYOUT(b), key + UNUSUAL) && SHORT_TAG(v) == OBJECT_TAG && !(SHAPE(b)->flags & (EXOTIC | BUILTIN)))
+      if (V setter = ELEMENT(value_by(m, b), 1)) TAIL counted<setter_counted>(v, setter, value);
   } else if (is_tagged(v, ARRAY_TAG, ARRAY_TAG)) TAIL store_in_array<defines, has_site, quiet>(v, where, value);
   TAIL counted<store_counted<defines, has_site, quiet>>(v, where, value);
 }
@@ -1052,6 +1057,7 @@ static V part_delete(V v, V name) {
       return SLOT(b, known.position) = 0, set_shape(b, known.to), 0;
   TAIL through<delete_counted>(v, name);
 }
+static V part_truthy(V);
 COUNTED(instanceof, V v, V f) {
   // The prelude reads both keys through sites of its own, so it would never replace a memo that has been pushed out.
   if (Body* b = (Body*)(f + 4); is_tagged(f, FUNCTION_TAG, FUNCTION_TAG)) {
@@ -1059,7 +1065,10 @@ COUNTED(instanceof, V v, V f) {
     if (!find_memo(READS, b, REALM->prototype_key))
       if (i64 n = shape_find(SHAPE(b), REALM->prototype_key); n >= 0 && !(PROPERTIES(SHAPE(b))[n].flags & LAZY)) look_up(f, REALM->prototype_key);
   }
-  return dyn_instanceof(v, f);
+  V method = is_tagged(f, FUNCTION_TAG, FUNCTION_TAG) && is_tagged(v, OBJECT_TAG, OBJECT_TAG) ? recall((Body*)(f + 4), REALM->has_instance_key) : 0;
+  if (method == REALM->has_instance || !is_tagged(method, FUNCTION_TAG, FUNCTION_TAG)) return dyn_instanceof(v, f);
+  V answer = call_on(method, f, 1, &v, 0);
+  return !*throwing && (answer < 16 ? answer == 3 : part_truthy(answer));
 }
 // Or a hole. Only the last of a chain can be exotic.
 INLINE V has_above(V v, V wanted) {

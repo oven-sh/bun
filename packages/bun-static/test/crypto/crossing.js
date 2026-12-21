@@ -156,3 +156,16 @@ class Hasher extends Bun.CryptoHasher {
   }
 }
 for (const name of ["md5", "shake128"]) show(new Hasher(name).twice("a").digest(), new Hasher(name) instanceof Hasher);
+
+// A public key that shares a private one cannot be used as that.
+for (const [name, privateKey] of Object.entries(privateKeys(0))) {
+  const key = crypto.createPublicKey(privateKey);
+  await attempt(name, () => crypto.sign(null, bytes(9), key));
+  await attempt(name, () => crypto.createSign("sha256").sign({ key }));
+  await attempt(name, () => crypto.privateEncrypt(key, bytes(9)));
+  await attempt(name, () => crypto.privateDecrypt(key, bytes(256)));
+  await attempt(name, () => crypto.diffieHellman({ privateKey: key, publicKey: key }));
+  await attempt(name, () => crypto.createPrivateKey(key));
+  await attempt(name, () => key.export({ type: "pkcs8", format: "pem" }));
+  await attempt(name, () => privateKey.export.call(key, { format: "jwk" }));
+}

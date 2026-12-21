@@ -11,6 +11,8 @@ class Watch {
   context = $sys.context();
   round;
   turns = 0;
+  /** Whether the callback may get input that has gone meanwhile, which saves a call of the kernel. */
+  takesStaleInput = false;
   constructor(fd, callback) {
     this.fd = fd;
     this.callback = callback;
@@ -24,7 +26,7 @@ class Watch {
   /** Returns an errno, which is -EPERM for a regular file. It has to want nothing before its descriptor is closed. */
   want(events) {
     if (events === this.#events) return 0;
-    const error = $sys.changeWatch(this.fd, this.#events, events);
+    const error = $sys.changeWatch(this.fd, this.#events, events, this.takesStaleInput);
     if (error && events) return error;
     while (watches.length <= this.fd) watches.push(undefined);
     watches[this.fd] = events ? this : undefined;
@@ -44,17 +46,20 @@ const MAX_TURNS = 6;
 /** The answer to what a turn has sent over a socket comes after its immediates. */
 let hasSent = false;
 const noteSent = () => void (hasSent = true);
+/** A watch whose "turns" are infinite has ended this round, but for the rest of the batch. */
+let endedRound = -1;
 function serve(event, round) {
   const watch = event >= 0 && watches[Math.floor(event / 65536)];
   if (!watch) return event >= 0;
   [watch.turns, watch.round] = [round && round === watch.round && watch !== jobWatch ? watch.turns + 1 : 1, round];
   ($sys.setContext(watch.context), watch.callback(event % 65536));
-  return watch.turns < MAX_TURNS;
+  if (round && watch.turns === Infinity) endedRound = round;
+  return watch.turns < MAX_TURNS || round === endedRound;
 }
 $prelude.hooks.pollBatch = () => serve($sys.nextEvent(0, true));
-$prelude.pollWith((timeout, round, hasImmediates) => {
+$prelude.pollWith((timeout, round, hasImmediates, onlyOfBatch) => {
   if (!round) hasSent = false;
-  return serve($sys.nextEvent(timeout, hasSent && hasImmediates), round);
+  return serve($sys.nextEvent(timeout, onlyOfBatch || (hasSent && hasImmediates) || round === endedRound), round);
 });
 
 const jobs = new Map();

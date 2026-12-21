@@ -1,6 +1,5 @@
 // Bun.hash, and questions about bytes.
 
-const cell = Buffer.alloc(8);
 /** In the order of static_tier_utilities.rs. */
 const KINDS =
   "wyhash adler32 crc32 cityHash32 cityHash64 xxHash32 xxHash64 xxHash3 murmur32v2 murmur32v3 murmur64v2 rapidhash".split(
@@ -9,17 +8,11 @@ const KINDS =
 function hasher(name, kind) {
   const isShort = name.includes("32");
   const hash = (data, seed = 0) => {
-    const input = typeof data === "string" ? data : $typedArrayOf(data);
-    if (
-      input === undefined ||
-      (typeof seed === "number" && !(Number.isInteger(seed) && seed >= -(2 ** 31) && seed < 2 ** 51))
-    )
-      return $leaveToEngine(`Bun.hash.${KINDS[kind]}`, data, seed);
-    if (seed && (typeof seed === "number" || typeof seed === "bigint"))
-      cell.writeBigUInt64LE(BigInt.asUintN(64, BigInt(seed)));
-    else cell.fill(0);
-    $sys.quickHash(kind, input, cell);
-    return isShort ? cell.readUInt32LE(0) : cell.readBigUInt64LE(0);
+    const isUsual = seed === 0 || typeof seed !== "number" || (seed % 1 === 0 && seed >= -(2 ** 31) && seed < 2 ** 51);
+    const result = isUsual
+      ? ($sys.quickHash(kind, data, seed, isShort) ?? $sys.quickHash(kind, $typedArrayOf(data), seed, isShort))
+      : undefined;
+    return result ?? $leaveToEngine(`Bun.hash.${KINDS[kind]}`, data, seed);
   };
   return Object.defineProperty(hash, "name", { value: name });
 }

@@ -1404,6 +1404,7 @@ function bridge(roots, units, open) {
       makeError: binding.makeError,
       native: nativeAt,
       addLoader: (_, extension, load) => void (process.getBuiltinModule("module")._extensions[extension] = load),
+      moduleCache: () => process.getBuiltinModule("module")._cache,
       describeResponse: binding.describeResponse,
       pairsInLines: text => text.split("\0").map(line => line.split("\n")),
       amend: (o, ...list) => void binding.amend(o, list),

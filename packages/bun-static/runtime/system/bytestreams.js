@@ -3,7 +3,19 @@
 
 // prettier-ignore
 const { OURS, nothing, constructInEngine, asInterface, inspectsAs, invalidState, isDictionary, enforcedSize, anyBytesIn, copyOf } = require("./interfaces");
-const { OPEN, CLOSED, ERRORED, DONE, upon, linked, detached, dataOfLock, Source, Lock } = require("./readable");
+const {
+  OPEN,
+  CLOSED,
+  ERRORED,
+  DONE,
+  upon,
+  Deferred,
+  linked,
+  detached,
+  dataOfLock,
+  Source,
+  Lock,
+} = require("./readable");
 
 const { transferToFixedLength } = ArrayBuffer.prototype;
 function detachable(buffer) {
@@ -13,7 +25,9 @@ function detachable(buffer) {
 const moved = buffer =>
   $prelude.isHost(buffer) ? buffer.transferToFixedLength() : transferToFixedLength.call(detachable(buffer));
 /** To detach a static buffer takes a search of the heap for its views, which is too slow for every chunk. It is copied instead. */
-function ownChunk({ buffer, byteOffset, byteLength }) {
+function ownChunk(view) {
+  const { buffer, byteOffset, byteLength } = view;
+  if ($sys.areUsualBytes(view) && byteLength === detachable(buffer).byteLength) return copyOf(view);
   const whole = copyOf(anyBytesIn($prelude.isHost(buffer) ? moved(buffer) : detachable(buffer)));
   return byteLength === whole.length ? whole : whole.subarray(byteOffset, byteOffset + byteLength);
 }
@@ -368,7 +382,7 @@ class ReadableStreamBYOBReader {
     return this.#lock.source?.cancel(reason) ?? detached();
   }
   read(view = undefined, options) {
-    const request = Promise.withResolvers();
+    const request = new Deferred();
     try {
       const count = minimumOf(view, options);
       if (!this.#lock.source) return detached();

@@ -5,7 +5,7 @@ const { BLOB, STREAM, FAILED } = require("./body");
 
 /** A larger file is read while it is sent. */
 const MAX_READ_AT_ONCE = 2 ** 20;
-const [FIFO, SOCKET] = [1, 12];
+const [FIFO, SOCKET, EAGAIN] = [1, 12, -11];
 
 /** Calls a function that may throw the error of a system call. */
 function withTypeErrors(f, facts) {
@@ -103,6 +103,12 @@ function loadOf(body, method, compresses) {
 
 /** A server may read as fast as this writes. After so many writes, other events get a turn. */
 const WRITES_PER_TURN = 64;
+function byteOfFile(fd, at) {
+  const byte = Buffer.alloc(1);
+  try {
+    return require("./files").binding.readSync(fd, byte, 0, 1, at) && byte;
+  } catch {}
+}
 /** See drain.js. */
 class Sink {
   name = "FetchRequestBodySink";
@@ -114,6 +120,8 @@ class Sink {
   #socket;
   #written = 0;
   #flow;
+  /** A descriptor, in place of that. */
+  #file;
   #onEnd;
   #onError;
   /** In a list, once it has been aborted. */
@@ -122,8 +130,36 @@ class Sink {
     [this.#load, this.#socket, this.#onEnd, this.#onError] = [load, socket, onEnd, onError];
   }
   begin() {
-    this.#flow = require("./readable").drain(this.#load.takeSource(), this);
+    const path = this.#socket.channel.isReady && this.#load.framing && this.#load.file?.range?.store.path;
+    if (!path) return this.#drain(this.#load.takeSource());
+    this.#file = withTypeErrors(() => require("./files").binding.openSync(path));
+    this.#sendFile();
+  }
+  #drain(source) {
+    this.#flow = require("./readable").drain(source, this);
     if (this.#reason) this.#flow.abort(this.#reason[0]);
+  }
+  /** The kernel copies it, a piece in each turn. */
+  #sendFile() {
+    if (this.#file === undefined) return;
+    const [socket, { file, size }] = [this.#socket, this.#load];
+    const [at, left] = [file.range.describe().from + this.#written, size - this.#written];
+    if (!left) return (this.#closeFile(), this.end());
+    if (!socket.channel.isReady) return;
+    const count = $sys.socketSendFile(socket.channel.fd, this.#file, at, Math.min(left, MAX_READ_AT_ONCE));
+    // The socket only waits for room while it has something to send.
+    const byte = count === EAGAIN && byteOfFile(this.#file, at);
+    if (byte || count > 0) {
+      this.#written += byte ? 1 : count;
+      if (!byte || socket.write(byte)) $prelude.soon(() => this.#sendFile());
+      return;
+    }
+    // A stream of the rest finds out what is wrong.
+    const rest = file.copy();
+    (rest.range.narrow(this.#written, left, true), this.#closeFile(), this.#drain(rest.source()));
+  }
+  #closeFile() {
+    if (this.#file !== undefined) this.#file = void $sys.closeDescriptor(this.#file);
   }
   #mismatch() {
     const { file, size } = this.#load;
@@ -171,10 +207,11 @@ class Sink {
   resume() {
     this.#unblock?.(0);
     this.blocked = this.#unblock = undefined;
+    this.#sendFile();
   }
   abort(reason) {
     this.#reason = [reason];
-    (this.#flow?.abort(reason), this.resume());
+    (this.#flow?.abort(reason), this.#closeFile(), this.resume());
   }
 }
 

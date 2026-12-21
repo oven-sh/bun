@@ -133,11 +133,13 @@ With `--disallow-code-generation-from-strings`, `Function("return this")` and wh
 An entry that reads `isMainThread` and its own path may be its own worker, so the executable also has all of it in AOT, and the build says so. Further entries are workers and addons, as with `bun compile`, and `--root` and `--asset-naming` decide the names in the executable. `--allow-code-from-disk` lets the engine import other files. Those get the engine's built-in modules. So that the program can share objects with them, it then also has the engine's servers of TLS, `http2`, `ws` and `dgram`, and its servers of HTTP too if it first looks at their classes. `--without sharing` keeps them static. Their subscribers of `diagnostics_channel`, defaults of `tls` and servers of `dns` count for static code.
 
 These still start the engine: evaluated text that is invalid, is very large, looks like a script of its own or has `eval` or `import()`, `node:vm`, WebAssembly that the build has not found or that has exceptions, GC types or shared memory, workers, the sockets of a `cluster` worker, `Bun.listen` and `Bun.connect` with TLS, `Bun.serve` with HTTP/2, HTTP/3 or HTML routes, `blob:` URLs, IPC, [some cryptography](DESIGN.md#cryptography), `assert.partialDeepStrictEqual`,
-ranges, durations and `-u-` tags in `Intl`, most members of `Bun`, and the rarer invalid arguments. The library differs from Bun in these ways:
+ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the rarer invalid arguments. The library differs from Bun in these ways:
 
+- `require.cache` cannot be frozen or get a permanent property, and is another object than a `Module._cache` that is read by a computed name.
 - It uses the methods and iterators of arrays as the program has left them.
 - A printed error has no lines of source. A custom `inspect` runs twice if a later value of the same message takes the engine.
-- Most asynchronous calls on local files block. `fetch` makes no progress while the program is busy, and resumes no TLS session.
+- Most asynchronous calls on local files block. `fetch` makes no progress while the program is busy, and resumes no TLS session. A thread sends the short requests of a program that keeps making many at once.
+- With an `agent`, in a program that uses no module for TLS, `node-fetch` is the engine's, and its response is no instance of the imported `Response`.
 - A change to `http.STATUS_CODES` or to the prototype of `Request`, `Response`, `Headers` or `ReadableStream` does not reach the engine's servers. One to that of `IncomingMessage` does not reach a client.
 - In a `cluster` worker, classes such as `http.IncomingMessage` are the engine's, so a change to them does not reach a client.
   A response that emits `close` before its end closes the connection, where Bun goes on to the next request.

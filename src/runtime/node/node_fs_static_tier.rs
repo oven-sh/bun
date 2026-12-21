@@ -117,10 +117,14 @@ impl Reply {
                     CharacterDevice,
                     BlockDevice,
                 ];
-                for entry in &entries {
+                for (n, entry) in entries.iter().enumerate() {
                     self.text(&entry.name);
                     self.number(kinds.iter().position(|it| *it == entry.kind).unwrap_or(0) as f64);
-                    self.text(&entry.path);
+                    if n > 0 && entry.path.eql(&entries[n - 1].path) {
+                        self.number(0.0)
+                    } else {
+                        self.text(&entry.path)
+                    }
                 }
             }
         }
@@ -378,6 +382,18 @@ extern "C" fn Bun__StaticFiles__prepare(is_embedded: bool) {
         let _ = bun_standalone_graph::Graph::from_executable();
     }
     node_fs::move_waiting_descriptors();
+}
+
+/// The count or a negative errno, for `static_tier/files.h`.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticFiles__read(fd: i32, mut room: Lent<u8>) -> i64 {
+    match node_fs::read_descriptor(
+        Fd::from_native(fd),
+        BorrowedBuf::from(room.get_mut()).unfilled(),
+    ) {
+        Ok(count) => count as i64,
+        Err(error) => -i64::from(error.errno),
+    }
 }
 
 #[repr(C)]

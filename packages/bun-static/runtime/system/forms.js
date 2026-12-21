@@ -38,8 +38,8 @@ function removeFrom(list, from, name) {
 const positionsIn = list => Map.groupBy(allPositions(list), n => list[n]);
 const allPositions = list => Array.from({ __proto__: null, length: list.length / 2 }, (_, n) => 2 * n);
 
-const Cursor = iteratorClass("FormData", o => $formEntriesOf(o), shown);
-const { next } = Cursor.prototype;
+const ITERATION = { name: "FormData", listOf: o => $formEntriesOf(o), shown };
+const Cursor = iteratorClass(ITERATION);
 const LOCKED = { __proto__: null, enumerable: true, writable: false, configurable: false };
 class FormData {
   /** Names and values in turn. */
@@ -83,6 +83,7 @@ class FormData {
     return formOfBytes(bytes, decodeText(mark) || true);
   }
   append(name, value, ...rest) {
+    if (typeof value === "string" && !rest.length) return this.#add(usvString(name), value.toWellFormed());
     if (isForeign(value)) return IN_ENGINE;
     this.#add(usvString(name), stored(value, rest));
   }
@@ -118,7 +119,7 @@ class FormData {
     return new Cursor(this, "values");
   }
   forEach(f, self = undefined) {
-    forEachEntry(new Cursor(this, "entries"), next, this, f, self);
+    forEachEntry(ITERATION, this, f, self);
   }
   toJSON() {
     const list = this.#list;
@@ -146,8 +147,11 @@ class FormData {
 
 // Bodies
 
-const withLineEnds = text => text.replace(/\r\n?|\n/g, "\r\n");
-const escaped = text => text.replace(/["\r\n]/g, c => (c === '"' ? "%22" : c === "\r" ? "%0D" : "%0A"));
+const withLineEnds = text => ($sys.isFieldValue(text) ? text : text.replace(/\r\n?|\n/g, "\r\n"));
+const escaped = text =>
+  $sys.isFieldValue(text) && !text.includes('"')
+    ? text
+    : text.replace(/["\r\n]/g, c => (c === '"' ? "%22" : c === "\r" ? "%0D" : "%0A"));
 /** As from_dom_form_data in Blob.rs. */
 function partOfForm(form) {
   const [list, boundary, chunks] = [$formEntriesOf(form), $sys.formBoundary(), []];
@@ -177,9 +181,10 @@ function pairsIn(bytes) {
   const list = [];
   for (let from = 0, to; from < bytes.length; from = to) {
     to = bytes.indexOf(AMPERSAND, from + PIECE) >>> 0;
-    const found = !(from && $prelude.isHeapNearlyFull()) && $sys.formPairs(bytes.subarray(from, to));
+    const piece = !from && to > bytes.length ? bytes : bytes.subarray(from, to);
+    const found = !(from && $prelude.isHeapNearlyFull()) && ($sys.plainPairs(piece) ?? $sys.formPairs(piece));
     if (!found) throw new RangeError("Out of memory");
-    if (!from && to > bytes.length) return found;
+    if (piece === bytes) return found;
     for (const text of found) list.push(text);
   }
   return list;

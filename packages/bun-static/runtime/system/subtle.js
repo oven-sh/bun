@@ -125,7 +125,7 @@ function generateKey(algorithm, isExtractable, usageNames) {
   const parameters = usages !== undefined && parametersOf(algorithm, GENERATE);
   const made = parameters && checked($sys.subtleGenerate(!!isExtractable, usages, ...parameters));
   if (!made || made.includes(undefined)) return;
-  const [key, publicKey] = made.map(newKey);
+  const [key, publicKey] = made.map(one => newKey(one, nameIn(parameters)));
   checkHasUsages(key, "creating a key");
   return Promise.resolve(publicKey ? { privateKey: key, publicKey } : key);
 }
@@ -148,7 +148,7 @@ function imported(format, source, parameters, isExtractable, usages) {
   const result = data && $sys.subtleImport(FORMATS.indexOf(format), data, !!isExtractable, usages, ...parameters);
   // These failures may have a cause.
   if (!result || (typeof result === "string" && isPostQuantum(nameIn(parameters)))) return;
-  return checkHasUsages(newKey(checked(result)));
+  return checkHasUsages(newKey(checked(result), nameIn(parameters)));
 }
 /** For the second step of a method. Only that may still go to the engine. */
 function importedAnyway(format, source, parameters, isExtractable, usages) {
@@ -248,14 +248,15 @@ $provide("SubtleCrypto.prototype.unwrapKey", subtleMethod("unwrapKey", unwrapKey
 /** Its type, and its bytes as they are or as PKCS #8 or SPKI. */
 function contentsOf(given) {
   const key = stateOf(given);
-  if (key?.isExtractable) return { type: key.type, bytes: $sys.subtleContents(key.sealed), family: undefined };
+  const contents = key?.isExtractable && $sys.subtleContents(key.sealed);
+  if (contents) return { type: key.type, bytes: contents, family: undefined };
 }
 function cryptoKeyOf(formatName, data, algorithm, isExtractable, usageNames) {
   const usages = bitsOfUsages(usageNames);
   const parameters = usages !== undefined && parametersOf(algorithm, IMPORT);
   const format = parameters && nameIn(parameters) !== "AES-CFB-8" && formatFor(formatName, nameIn(parameters));
   const made = format && $sys.subtleImport(FORMATS.indexOf(format), data, !!isExtractable, usages, ...parameters);
-  if (Array.isArray(made)) return checkHasUsages(newKey(made));
+  if (Array.isArray(made)) return checkHasUsages(newKey(made, nameIn(parameters)));
 }
 
 module.exports = { contentsOf, cryptoKeyOf };

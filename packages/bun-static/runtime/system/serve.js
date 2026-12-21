@@ -2,6 +2,7 @@
 // Spelled: \bserve\b
 
 const { Request, arrivalOf } = require("./bodies");
+const { OF_TLS, TLS_DEFAULTS, hasNoTLS, mayBeProxyOfList } = require("./tlsOptions");
 const { Exchange } = require("./exchanges");
 const { bytesIn, codedTypeError, copyOf } = require("./interfaces");
 const { addressOf, asNativeClass, call, receivers, start, warn } = require("./serving");
@@ -11,16 +12,11 @@ const invalid = message => codedTypeError("ERR_INVALID_ARG_TYPE", message);
 
 // Options, as in ServerConfig.rs
 
-// prettier-ignore
-const OF_TLS = [
-  "key", "cert", "ca", "crl", "keyFile", "certFile", "caFile", "dhParamsFile", "passphrase", "ciphers", "sigalgs", "ecdhCurve",
-  "serverName", "servername", "secureOptions", "minVersion", "maxVersion", "lowMemoryMode", "requestCert", "rejectUnauthorized",
-  "sessionTimeout", "allowPartialTrustChain", "clientRenegotiationLimit", "clientRenegotiationWindow",
-];
-const FOR_ENGINE = ["app", "baseURI", "onNodeHTTPRequest", "ALPNProtocols", ...OF_TLS];
+const FOR_ENGINE = ["app", "baseURI", "onNodeHTTPRequest"];
 const isGiven = x => x != null && x !== "";
 const isPort = port => Number.isInteger(port) && port >= 0 && port <= 65535;
 const isText = x => typeof x === "string";
+const firstName = (...names) => names.find(x => isGiven(x) && x !== false) ?? "";
 function defaultPort() {
   const texts = ["BUN_PORT", "PORT", "NODE_PORT"].map(name => $sys.serverVariable(name)[0] ?? "");
   const options = $sys.startupOptions().flatMap(option => option.split(/(?<=^--port)=/));
@@ -36,26 +32,39 @@ function snapshotOf(x) {
 }
 /** The first one is the default, and the others are for their names. */
 function certificatesOf(tls) {
-  const certificates = (Array.isArray(tls) ? Array.from(tls) : tls ? [tls] : []).map((given, n) => {
-    if (!$isObject(given) || Object.getPrototypeOf(given) !== Object.prototype) return;
+  if (mayBeProxyOfList(tls)) return;
+  const certificates = [];
+  const list = Array.isArray(tls) ? tls : tls ? [tls] : [];
+  for (let n = 0, count = list.length; n < count; n++) {
+    const given = list[n];
+    if (!$isObject(given) || ![null, Object.prototype].includes(Object.getPrototypeOf(given))) return;
     // A copy would lack the options that are not listed.
     if ($prelude.partsOfProxy(given) || Object.getOwnPropertyNames(given).length > Object.keys(given).length) return;
-    const options = { __proto__: null, ...given };
+    const options = { __proto__: null };
+    for (const key of new Set([...OF_TLS, "ALPNProtocols", ...Object.keys(given)])) {
+      const value = $optionsIn(given)[key];
+      if ((value === null && key in TLS_DEFAULTS) || mayBeProxyOfList(value)) return;
+      if (OF_TLS.includes(key)) options[key] = value;
+      else if (key === "ALPNProtocols" ? value != null : value) return;
+    }
+    if (hasNoTLS(options)) continue;
     const name = options.serverName ?? options.servername ?? "";
-    if (!Object.keys(options).every(key => OF_TLS.includes(key)) || !(options.cert || options.certFile)) return;
-    if (!isText(name) || name.includes("\0") || (n && !name)) return;
+    if (!(options.cert || options.certFile)) return;
+    if (!isText(name) || name.includes("\0") || (certificates.length && !name)) return;
     const context = require("./contexts").contextFor(options, true, true, [...contextsInUse.values()].flat());
     for (const key in options) options[key] = snapshotOf(options[key]);
-    return context && { context, name, options };
-  });
-  if (!certificates.includes(undefined)) return certificates;
+    if (!context) return;
+    certificates.push({ context, name, options });
+  }
+  return certificates;
 }
 /** Undefined for those of the engine. The listener is the one that reloads. */
 function readOptions(given, listener) {
   if (!$isObject(given)) return;
   const options = $optionsIn(given);
   const { development = listener?.development ?? false, http1 = true, id = "" } = options;
-  if (FOR_ENGINE.some(key => options[key] !== undefined) || options.http2 || options.http3 || !http1) return;
+  if (FOR_ENGINE.some(key => isGiven(options[key])) || !hasNoTLS(options)) return;
+  if (options.http2 || options.http3 || !http1) return;
   if ($isObject(development)) {
     const {
       hmr = true,
@@ -88,7 +97,7 @@ function readOptions(given, listener) {
   } = options;
   if (idleTimeout != null && !(Number.isSafeInteger(idleTimeout) && idleTimeout <= 255)) return;
   const port = !isGiven(givenPort) ? defaultPort() : isText(givenPort) ? +givenPort : givenPort;
-  const [hostname, unix] = [[options.hostname, options.host].find(isGiven) ?? "", options.unix ?? ""];
+  const [hostname, unix] = [firstName(options.hostname, options.host), firstName(options.unix)];
   if (!isPort(port) || ![hostname, unix, id ?? ""].every(isText)) return;
   if (!/^[\w.:[\]%-]*$/.test(hostname) || (hostname && unix) || unix.includes("\0", 1)) return;
   const certificates = certificatesOf(options.tls);

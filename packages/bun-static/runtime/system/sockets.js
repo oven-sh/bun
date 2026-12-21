@@ -61,7 +61,9 @@ class Connection {
   #stage = "lookup";
   #tls;
   #name;
-  constructor({ host = "localhost", port, path, tls }, handlers) {
+  #sendsProbes;
+  constructor({ host = "localhost", port, path, tls, sendsProbes = true }, handlers) {
+    this.#sendsProbes = sendsProbes;
     this.handlers = handlers;
     this.host = withoutBrackets(host);
     const start = found =>
@@ -90,7 +92,7 @@ class Connection {
       this.fd = fd;
       // A connection may outlive the request that made it.
       channel.watch.context = undefined;
-      if (port >= 0) $sys.socketKeepAlive(fd, true, 60);
+      if (port >= 0 && this.#sendsProbes) $sys.socketKeepAlive(fd, true, 60);
       tls ? this.startTLS(tls) : this.onOpen();
     };
     const fd = $sys.socketConnect(addresses.shift(), port);
@@ -165,6 +167,13 @@ class Connection {
   /** Takes a static Uint8Array, after open. A failure shows when the input has been read. */
   write(bytes) {
     return this.channel.write(bytes) === true;
+  }
+  /** As write, for the whole of a message, which a thread may send. */
+  post(bytes) {
+    const plain = this.channel.below ?? this.channel;
+    plain.posts = true;
+    const hasRoom = this.write(bytes);
+    return ((plain.posts = false), hasRoom);
   }
   end() {
     this.channel.end();

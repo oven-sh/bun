@@ -162,6 +162,16 @@ __native(ArrayBuffer, function (length, options) {
   if (__mentions.transfer && $c_dyn_view_epoch()) buffer.$$epoch = $c_dyn_view_epoch();
   return buffer;
 });
+const DECODING = { ArrayBuffer, Uint8Array, setFromHex: Uint8Array.prototype.setFromHex };
+const isAsForDecoding = (o, key) => $c_dyn_own(objectOnly(o), key) === DECODING[key];
+/** See src/open/probes.ts. */
+const optionsIfSeen = options =>
+  !engineLeads &&
+  isAsForDecoding(globalThis, "ArrayBuffer") &&
+  isAsForDecoding(globalThis, "Uint8Array") &&
+  isAsForDecoding(Uint8Array.prototype, "setFromHex")
+    ? undefined
+    : options;
 const detach = buffer => void ($c_dyn_detach(buffer.$$bytes, buffer.$$epoch | 0), (buffer.$$detached = true));
 const isOnThread = buffer => false;
 /** Undefined if it has to be copied. */
@@ -421,6 +431,22 @@ class Promise {
   static race(items) {
     return gatherPlainly(this, items, 1) ?? combine(this, items, "race");
   }
+}
+/** Polyfills look at these, and only a call should start the engine. */
+const KEYED = {
+  __proto__: null,
+  allKeyed(promises) {
+    return $call(engine("get", Promise, "allKeyed"), this, promises);
+  },
+  allSettledKeyed(promises) {
+    return $call(engine("get", Promise, "allSettledKeyed"), this, promises);
+  },
+};
+function otherMemberOfPromise(key) {
+  let member = KEYED[key];
+  for (let i = 0, entry; (entry = $c_sys_environment(i)) !== undefined; i++)
+    if (entry.startsWith("BUN_JSC_useAwaitDictionary=")) member = undefined;
+  return member ?? engine("get", Promise, key);
 }
 globalThis.queueMicrotask = function queueMicrotask(job) {
   $runtimeOnly();

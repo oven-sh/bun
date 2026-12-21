@@ -250,7 +250,9 @@ const OPERATIONS = {
 const ENAMETOOLONG = -36;
 function errorOf(errno, [syscall, path, dest], call, key) {
   if (key === "readv" || key === "writev") syscall = call.c < 0 ? key : `p${key}`;
-  const fd = (syscall === "close" || syscall === "fdatasync") && typeof call?.file === "number" ? call.file : undefined;
+  const showsFd =
+    syscall === "close" || syscall === "fdatasync" || ((key === "read" || key === "write") && call.c >= 0);
+  const fd = showsFd && typeof call?.file === "number" ? call.file : undefined;
   const error = require("./errors").systemError(errno, syscall, call?.shown ?? path, dest, fd);
   // No call was made.
   if (errno === ENAMETOOLONG && Buffer.byteLength(path) >= 4096)
@@ -318,6 +320,11 @@ for (const key in OPERATIONS) {
   const [parse, name] = [OPERATIONS[key], key.endsWith("v") ? key.slice(0, -1) : key];
   binding[key] = (...args) => {
     const call = parsed(parse, args);
+    // Packages tell by this whether a file system has promises.
+    if (key === "readFile" && args[0] === undefined)
+      return Promise.reject(
+        require("./interfaces").codedTypeError("ERR_INVALID_ARG_TYPE", "path must be a string or a file descriptor"),
+      );
     if (!call) return realBinding()[key](...args);
     return call.signal?.aborted
       ? Promise.reject(abortError(call.signal))
@@ -374,6 +381,27 @@ binding.realpathSync = (path, options) =>
   (wantsText(options) && foundName($sys.fileRealPath(path), "lstat", path)) || realpathSync(path, options);
 binding.realpathNativeSync = (path, options) =>
   (wantsText(options) && foundName($sys.fileRealPath(path), "realpath", path)) || realpathNativeSync(path, options);
+const { readSync, writeSync } = binding;
+function counted(count, key, file, position) {
+  if (count < 0) throw errorOf(count, [key, "", ""], { __proto__: null, file, c: position ?? -1 }, key);
+  return count;
+}
+binding.readSync = (fd, view, from, count, position) =>
+  counted($sys.fileRead(fd, view, from, count, position), "read", fd, position) ??
+  readSync(fd, view, from, count, position);
+binding.writeSync = function (fd, data, from, count, position) {
+  const isText = typeof data === "string";
+  const written =
+    from === undefined && count === undefined
+      ? $sys.fileWrite(fd, data, 0, isText ? data.length : $prelude.sizeOfView(data), undefined)
+      : isText
+        ? undefined
+        : $sys.fileWrite(fd, data, from, count, position);
+  return (
+    counted(written, "write", fd, from === undefined ? -1 : position) ??
+    (arguments.length > 2 ? writeSync(fd, data, from, count, position) : writeSync(fd, data))
+  );
+};
 
 for (const [key, syscall, ask] of [
   ["stat", "stat", path => statusOf(path, true, false)],

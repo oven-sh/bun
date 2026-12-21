@@ -5,7 +5,6 @@ use core::ffi::c_void;
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use bun_collections::smallvec::SmallVec;
 use bun_core::{StringView, strings};
 use bun_http::Method;
 use bun_http_types::MimeType::{self as mime, MimeType};
@@ -184,10 +183,14 @@ impl Exchange {
     }
 }
 
-fn url_of(request: &Request, response: AnyResponse, url: &mut SmallVec<[u8; 256]>) {
+fn url_of(server: &Server, request: &Request, response: AnyResponse, url: &mut Vec<u8>) {
     let target = crate::webcore::Request::request_target_path(request.url());
-    let host = request.header(b"host").filter(|host| {
-        target.starts_with(b"/") && crate::webcore::Request::is_valid_host_header(host)
+    let host = request.header(b"host").filter(|host| !host.is_empty());
+    let mut usual_host = server.usual_host.borrow_mut();
+    let mut is_usual = host == Some(&usual_host);
+    let host = host.filter(|host| {
+        target.starts_with(b"/")
+            && (is_usual || crate::webcore::Request::is_valid_host_header(host))
     });
     let Some(host) = host else {
         return url.extend_from_slice(&target);
@@ -200,10 +203,14 @@ fn url_of(request: &Request, response: AnyResponse, url: &mut SmallVec<[u8; 256]
     for part in [scheme.as_bytes(), host, &target] {
         url.extend_from_slice(part);
     }
-    if !is_canonical_host(host, default_port) || !is_canonical_target(&target) {
+    if !is_usual && is_canonical_host(host, default_port) {
+        host.clone_into(&mut usual_host);
+        is_usual = true;
+    }
+    if !is_usual || !is_canonical_target(&target) {
         let href = bun_url::href_from_string(&StringView::from_bytes(url));
         if !href.is_empty() {
-            *url = SmallVec::from_slice(href.to_utf8().slice());
+            href.to_utf8().slice().clone_into(url);
         }
     }
 }
@@ -241,26 +248,28 @@ pub(super) fn dispatch(
         response.on_data(on_data, exchange.id.as_pointer());
     }
 
-    let mut url = SmallVec::new();
-    url_of(request, response, &mut url);
-    let mut lines = SmallVec::<[u8; 2048]>::new();
+    let mut text = Vec::with_capacity(1024);
+    url_of(&exchange.server, request, response, &mut text);
+    let end_of_url = text.len();
     for field in request.parsed().fields() {
-        for line in [field.name, field.value] {
-            lines.extend_from_slice(line);
-            lines.push(b'\n');
-        }
+        text.extend_from_slice(field.name);
+        text.push(b'\n');
+        text.extend_from_slice(field.value);
+        text.push(b'\n');
     }
-    let mut parameters = SmallVec::<[u8; 128]>::new();
+    let end_of_lines = text.len();
     for index in 0..handler.parameters {
-        parameters.extend_from_slice(request.parameter(index));
-        parameters.push(b'/');
+        text.extend_from_slice(request.parameter(index));
+        text.push(b'/');
     }
+    let (head, parameters) = text.split_at(end_of_lines);
+    let (url, lines) = head.split_at(end_of_url);
     let details = [
         Lent::number(handler.key),
         Lent::latin1(method.unwrap_or(Method::GET).as_str().as_bytes()),
-        Lent::utf8(&url),
-        Lent::latin1(&lines),
-        Lent::utf8(&parameters),
+        Lent::utf8(url),
+        Lent::latin1(lines),
+        Lent::utf8(parameters),
         Lent::number(has_body),
         Lent::number(upgrade.is_some()),
         match url.ends_with(request.url()) {
@@ -297,7 +306,7 @@ fn on_data(id: *mut c_void, _: AnyResponse, chunk: &[u8], is_last: bool) {
         emit(
             Event::Data,
             id,
-            &[Lent::bytes(chunk), Lent::number(is_last)],
+            &[Lent::plain_bytes(chunk), Lent::number(is_last)],
         );
         return;
     }

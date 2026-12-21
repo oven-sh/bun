@@ -113,6 +113,9 @@ function ofInput(module, name, ...args) {
     case "globalThis.setInterval":
     case "globalThis.setImmediate":
       return typeError(`${name} expects a function`);
+    case "URL.canParse":
+    case "URL.parse":
+      return Object.assign(new TypeError("Not enough arguments"), { code: "ERR_MISSING_ARGS" });
     case "node:process.nextTick":
       return unlessOfType(a, "callback", "function");
     case "node:util.inherits":

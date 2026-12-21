@@ -55,7 +55,7 @@ function deliver<Value>(name: string, value: Value) {
   return (writeSync(1, `\0${name}\n`), value);
 }
 
-const NAMESPACES = [/__module\("([^"]+)"\)\.__namespace/g, /import\("(?<!\wimport..)([\w:/]+)"/g];
+const NAMESPACES = [/__module\("([^"]+)"\)\.__namespace/g, /import\("(?<!\wimport..)([\w:/-]+)"/g];
 /** The linker has use for these too. */
 const PROTOTYPES = [
   ...["Object", "Function", "Array", "String"].map(name => `${name}.prototype`),
@@ -122,7 +122,7 @@ async function supply(snapshot: Snapshot, { system }: Order, { members, ...needs
   const [{ prelude, realm }, modules] = [snapshot, new Set(needs.modules)];
   const stated = new Set(system && snapshot.text.own.all(/=__module\("([^"]+)"/g));
   for (const id of system?.modules ?? [])
-    for (const name of [id, id.replace("node:", "")]) {
+    for (const name of [id.replace("thirdparty:", ""), id.replace(/node:|thirdparty:/, "")]) {
       prelude("SYSTEM_MODULES")[name] = id;
       modules.delete(name);
     }
@@ -145,7 +145,14 @@ async function compilePrelude(source: string, order: Order) {
   const [text, words] = [new ProgramText(source, order.system?.end), new Words(source, order.words)];
   const imported = new Set(order.system && NAMESPACES.flatMap(pattern => text.all(pattern)));
   // Here "bun:main" is this file, which would wait for itself.
-  const namespaces = [...imported].filter(name => isBuiltin(name) && name !== "bun" && name !== "bun:main").sort();
+  const namespaces = [...imported]
+    .filter(
+      name =>
+        (isBuiltin(name) || order.system!.modules.includes(`thirdparty:${name}`)) &&
+        name !== "bun" &&
+        name !== "bun:main",
+    )
+    .sort();
   // That makes the lazy members of a module.
   for (const name of namespaces) await import(name);
   const snapshot = new Snapshot("", {

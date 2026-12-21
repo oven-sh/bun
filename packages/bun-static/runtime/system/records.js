@@ -38,56 +38,64 @@ function checkCallback(f) {
   if (typeof f !== "function") throw codedTypeError("ERR_INVALID_ARG_TYPE", "Cannot call callback on a non-function");
 }
 
-/** The class of the iterators of an interface. "listOf" gives the names and values of an object in turn, or undefined once the engine has it. */
-function iteratorClass(name, listOf, shown = value => value) {
+/** The state of an iteration. "listOf" gives the names and values of an object in turn, or undefined once the engine has it. */
+class Walk {
+  #at = 0;
+  #real;
+  /** That of the last step. */
+  #list;
+  constructor({ name, listOf, shown }, owner, kind) {
+    [this.name, this.listOf, this.shown, this.owner, this.kind] = [name, listOf, shown, owner, kind];
+  }
+  #moveTo(list) {
+    if (this.#list?.isOutdated) {
+      const seen = new Set(this.#list.filter((_, n) => !(n & 1) && n < this.#at));
+      const names = list ? list.filter((_, n) => !(n & 1)) : [...callInEngine(this.name, "keys", this.owner, [])];
+      this.#at = Math.min(this.#at, 2 * (names.findLastIndex(key => seen.has(key)) + 1));
+    }
+    this.#list = list;
+  }
+  next() {
+    const { owner, kind } = this;
+    const list = owner && this.listOf(owner);
+    if (owner && list !== this.#list) this.#moveTo(list);
+    if (owner && !list) {
+      this.#real ??= callInEngine(this.name, kind, owner, []);
+      for (; this.#at; this.#at -= 2) this.#real.next();
+      return this.#real.next();
+    }
+    const at = this.#at;
+    if (!list || at >= list.length) return ((this.owner = undefined), { value: undefined, done: true });
+    this.#at += 2;
+    if (kind === "keys") return { value: list[at], done: false };
+    const value = typeof list[at + 1] === "string" ? list[at + 1] : this.shown(list[at + 1]);
+    return { value: kind === "entries" ? [list[at], value] : value, done: false };
+  }
+}
+/** The class of the iterators of an interface. It takes the first argument of a Walk. */
+function iteratorClass(traits) {
+  const { name } = traits;
   class Cursor {
-    #owner;
-    #kind;
-    #at = 0;
-    #real;
-    /** That of the last step. */
-    #list;
+    #walk;
     constructor(owner, kind) {
-      this.#owner = owner;
-      this.#kind = kind;
+      this.#walk = new Walk(traits, owner, kind);
     }
     next() {
-      if (!($isObject(this) && #kind in this)) return newInEngine(name).entries().next.call(this);
-      const list = this.#owner && listOf(this.#owner);
-      if (this.#owner && list !== this.#list) {
-        if (this.#list?.isOutdated) {
-          const seen = new Set(this.#list.filter((_, n) => !(n & 1) && n < this.#at));
-          const names = list ? list.filter((_, n) => !(n & 1)) : [...callInEngine(name, "keys", this.#owner, [])];
-          this.#at = Math.min(this.#at, 2 * (names.findLastIndex(key => seen.has(key)) + 1));
-        }
-        this.#list = list;
-      }
-      if (this.#owner && !list) {
-        this.#real ??= callInEngine(name, this.#kind, this.#owner, []);
-        for (; this.#at; this.#at -= 2) this.#real.next();
-        return this.#real.next();
-      }
-      const at = this.#at;
-      if (!(at < list?.length)) return ((this.#owner = undefined), { value: undefined, done: true });
-      this.#at += 2;
-      const kind = this.#kind;
-      return {
-        value: kind === "entries" ? [list[at], shown(list[at + 1])] : kind === "keys" ? list[at] : shown(list[at + 1]),
-        done: false,
-      };
+      return $isObject(this) && #walk in this ? this.#walk.next() : newInEngine(name).entries().next.call(this);
     }
     static {
-      addInterfaceTest(o => #kind in o);
+      addInterfaceTest(o => #walk in o);
     }
   }
   const { prototype } = Cursor;
   listStatics(Object.setPrototypeOf(tag(prototype, `${name} Iterator`), Iterator.prototype), "next");
   return (delete prototype.constructor, Cursor);
 }
-/** The method "forEach", by the iterator of entries. */
-function forEachEntry(cursor, next, owner, f, self) {
+/** The method "forEach". */
+function forEachEntry(traits, owner, f, self) {
   checkCallback(f);
-  for (let step; !(step = next.call(cursor)).done;) Reflect.apply(f, self, [step.value[1], step.value[0], owner]);
+  const walk = new Walk(traits, owner, "entries");
+  for (let step; !(step = walk.next()).done;) Reflect.apply(f, self, [step.value[1], step.value[0], owner]);
 }
 
 module.exports = { flatPairs, usvString, iteratorClass, forEachEntry };

@@ -1,6 +1,7 @@
 // What src/js/bun/sqlite.ts gets from JSSQLStatement.cpp, over StaticDatabases.cpp. The checks come in the same order.
 // A connection cannot move to the engine, so nothing is left to that.
-// Spelled: bun:sqlite
+// Bun.SQL uses the engine's classes. So does a program that has it and may change their methods.
+// Spelled: ^(?=[^]*?bun:sqlite)(?!(?=[^]*?\b(Database|Statement)\d*\.prototype\b)[^]*?(\bBun\.(SQL|sql)\b|\b(SQL|sql)\b.{0,200}\} = (globalThis\.)?Bun\b))
 
 const { releaseWith } = require("./finalizers");
 

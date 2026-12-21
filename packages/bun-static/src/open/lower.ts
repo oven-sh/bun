@@ -32,6 +32,7 @@ import { LINKED_GLOBAL, NeedsRunTime } from "../snapshot";
 import type { RegBlock } from "../ssa";
 import { refusalOfCall } from "../wording";
 import { guessKind } from "./guess";
+import { isOfUnseenBuffer } from "./probes";
 
 /** Positions of the `argument` instruction in front of the arguments. */
 export const [CALLEE, RECEIVER, TARGET] = [-3, -2, -1];
@@ -119,7 +120,7 @@ export class OpenLowering extends Lowering {
     // With a known count, passing the arguments on takes no array.
     const list: Var | undefined = fn.node.params?.at(-1)?.argument?.v ?? implicitVar(fn, "arguments");
     const forwards =
-      (!fn.prelude || fn.parent?.name === "bind") &&
+      (!fn.prelude || fn.parent?.name === "bind" || fn.name === "onceWrapper") &&
       !list?.captured &&
       list?.refs.every(({ node: { parent: p } }) => p.type === "SpreadElement" || p.callee?.property?.name === "apply");
     const byCount = (count: number): Reg =>
@@ -836,6 +837,9 @@ export class OpenLowering extends Lowering {
         if (Object.hasOwn(known, n.property.name)) return this.const(known[n.property.name]);
         break;
       }
+      case "ObjectExpression":
+        if (isOfUnseenBuffer(n)) return this.helper("optionsIfSeen", super.evaluate(n));
+        break;
       case "MetaProperty":
         if (n.isUndefined) break;
         return n.v ? this.read(n) : this.helper("importMeta");

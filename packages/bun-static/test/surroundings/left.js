@@ -34,3 +34,7 @@ for (const C of [Intl.DateTimeFormat, Intl.NumberFormat]) {
 console.log(new Intl.Collator("en-u-kn").resolvedOptions().locale);
 console.log((1).toLocaleString(new Intl.Locale("en", { numberingSystem: "arab" })));
 console.log([Buffer.alloc(0).toString("unknown")]);
+
+Object.prototype.tag = "ar";
+console.log(new Intl.RelativeTimeFormat("de").formatToParts(1, "day")[0].value);
+delete Object.prototype.tag;

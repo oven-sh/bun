@@ -563,13 +563,13 @@ SHORTCUT(promise) {
   PROPAGATE;
   return promise;
 }
-// It captures the promise, the next one, both handlers and the context.
+// It captures the promise, the next one if any, both handlers and the context.
 static V part_reaction(SIX) {
   V promise = CAPTURE(f, 0), next = CAPTURE(f, 1), fails = !is_fulfilled(promise), handler = CAPTURE(f, 2 + fails);
   V value = fails ? get_named(promise, parts.reason_key, 0) : FIELD(promise, PROMISE_VALUE);
   enter_context(CAPTURE(f, 4));
   if (is_callable(handler) && (value = call<1>(handler, 0, value), fails = *throwing)) value = part_catch();
-  call<2>(fails ? parts.helpers[REJECT] : parts.resolve_promise, 0, next, value);
+  if (next || fails) call<2>(fails ? parts.helpers[REJECT] : parts.resolve_promise, 0, next ?: new_promise(), value);
   PROPAGATE;
   return drop_closure(f);
 }

@@ -113,7 +113,7 @@ provide("node:os", {
   arch: () => __arch,
   endianness: () => "LE",
   release: () => $c_sys_read("/proc/sys/kernel/osrelease")?.trim() ?? askModule("node:os", "release"),
-  hostname: () => $c_sys_read("/proc/sys/kernel/hostname")?.trim() ?? askModule("node:os", "hostname"),
+  hostname: () => $c_sys_hostname() ?? askModule("node:os", "hostname"),
   homedir: () => ($runtimeOnly(), process.env.HOME || homeOfUser() || askModule("node:os", "homedir")),
   tmpdir() {
     const path = ($runtimeOnly(), `${process.env.TMPDIR || process.env.TMP || process.env.TEMP || "/tmp"}`);

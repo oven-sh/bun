@@ -6,7 +6,7 @@
 // The result has "abort(reason)", for when the other side has gone.
 
 const { tag, listStatics, codedTypeError, piecesOf } = require("./interfaces");
-const { OPEN, CLOSED, DONE, upon, asPromise, quietly, Lock } = require("./readable");
+const { OPEN, CLOSED, DONE, react, asPromise, quietly, Lock } = require("./readable");
 
 function writeTo(sink, chunk) {
   if (
@@ -56,7 +56,7 @@ class Pump {
         const chunk = chunks[this.#at];
         chunks[this.#at++] = undefined;
         writeTo(sink, chunk);
-        if (sink.blocked) return void upon(sink.blocked, this.#advance, error => this.#fail(error));
+        if (sink.blocked) return react(sink.blocked, this.#advance, error => this.#fail(error));
       }
       if (!this.#sink) return;
       this.#at = chunks.length = 0;
@@ -70,10 +70,10 @@ class Pump {
   };
   resolve({ value, done }) {
     if (!done) this.#chunks.push(value);
-    upon(DONE, this.#advance);
+    react(DONE, this.#advance);
   }
   reject() {
-    upon(DONE, this.#advance);
+    react(DONE, this.#advance);
   }
   #fail(error) {
     const sink = this.#sink;
@@ -131,7 +131,7 @@ class Tap {
     const fail = error => void (this.sink?.pullFailed?.(error), this.close(error || new Error("pull() rejected")));
     try {
       const pulled = asPromise(steps.pull(new ReadableSinkController(this)));
-      if (pulled) upon(pulled, () => void this.close(), fail);
+      if (pulled) react(pulled, () => void this.close(), fail);
     } catch (error) {
       // Even if it has closed the sink first.
       (sink.pullFailed?.(error), fail(error));

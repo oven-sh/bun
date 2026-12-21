@@ -9,16 +9,18 @@ function authorizationOf({ username, password }) {
 }
 /** Unlike a WebSocket, "fetch" sends none that are badly escaped. */
 const credentialsOf = url =>
-  /%(?![\da-f]{2})/i.test(`${url.username}:${url.password}`) ? undefined : authorizationOf(url);
+  !url.href.includes("@") || /%(?![\da-f]{2})/i.test(`${url.username}:${url.password}`)
+    ? undefined
+    : authorizationOf(url);
 function linesOf(fields, defaults) {
   let text = "";
-  const list = fields.forRequest();
+  const list = fields.count ? fields.forRequest() : [];
   for (let n = 0; n < list.length; n += 2) text += `${list[n]}: ${list[n + 1]}\r\n`;
-  return text + missingLines(fields, defaults);
+  return defaults ? text + missingLines(fields, defaults) : text;
 }
 function missingLines(fields, defaults) {
   let text = "";
-  for (const name of Object.keys(defaults ?? {}))
+  for (const name of Object.keys(defaults))
     if (defaults[name] && !fields.has(nameOf(name).key)) text += `${name}: ${defaults[name]}\r\n`;
   return text;
 }

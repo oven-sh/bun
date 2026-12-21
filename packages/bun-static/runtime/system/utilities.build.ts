@@ -29,6 +29,7 @@ export const data = {
   unsafeNames: Object.keys(Bun.unsafe),
   diffNames: Object.keys((Bun as any).diff),
   intlOptions: intlOptions(),
+  numberingSystems: Intl.supportedValuesOf("numberingSystem"),
   intlUnits: Intl.supportedValuesOf("unit"),
   /** Each member of the prototype, whether it is a getter, and its length. */
   intlMembers: Object.fromEntries(

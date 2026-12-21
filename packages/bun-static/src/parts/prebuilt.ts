@@ -29,7 +29,6 @@ const PURE = [
   "textStrip",
   "bytesAreText",
   "bytesOrder",
-  "quickHash",
   "bytesCopy",
   "digestNamed",
   "digestSize",

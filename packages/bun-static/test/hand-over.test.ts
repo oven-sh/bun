@@ -125,6 +125,31 @@ describe.concurrent.skipIf(!hasTier)("once the engine has started", () => {
     expect(await run([output, "diagnostics_channel"])).toMatchObject({ lines: ["started"] });
   });
 
+  test("its own frames of a turn keep nothing from a collection that the program asks for", async () => {
+    using directory = tempDir("bun-static-turns", {
+      "main.js": `
+        let collected = 0;
+        const registry = new FinalizationRegistry(() => collected++);
+        async function useTerminal() {
+          const { promise, resolve } = Promise.withResolvers();
+          const { terminal, exited } = Bun.spawn(["true"], { terminal: { exit: () => resolve() } });
+          registry.register(terminal);
+          await exited;
+          await promise;
+          terminal.write("x");
+        }
+        for (let n = 0; n < 4; n++) await useTerminal();
+        for (let n = 0; n < 50 && collected < 4; n++) {
+          Bun.gc(true);
+          await new Promise(resolve => setImmediate(resolve));
+        }
+        console.log(collected);`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    await run([bunExe(), cli, `${output}.js`, "-o", output, "--without=inference"]);
+    expect(await run([output])).toMatchObject({ lines: ["4"] });
+  });
+
   const POLYFILL = `/* bun:jsc */
     const { URL: RealURL } = globalThis;
     const classes = { Headers: class Headers { get = () => "mine" }, URL: class URL extends RealURL {} };

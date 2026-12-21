@@ -2,8 +2,10 @@
 #pragma once
 
 #include "Natives.h"
+#include <numeric>
 #include <wtf/HashMap.h>
 #include <wtf/HashSet.h>
+#include <wtf/text/StringBuilder.h>
 #include <wtf/unicode/icu/ICUHelpers.h>
 
 extern "C" void Bun__ensureICUDefaultLocale();
@@ -40,6 +42,26 @@ template<auto close> auto* cached(const String& key, auto open)
         return U_SUCCESS(error) ? std::move(made) : nullptr;
     };
     return all->ensure(key, make).iterator->value.get();
+}
+// The same for a key in parts. A program mostly asks for the one that it has just had.
+template<auto close> auto* cached(std::initializer_list<StringView> parts, auto open)
+{
+    static NeverDestroyed<String> key;
+    static decltype(cached<close>(String(), open)) latest;
+    auto rest = key->is8Bit() ? key->span8() : std::span<const Latin1Character>();
+    auto comesNext = [&](StringView part) {
+        size_t length = part.length();
+        if (!part.is8Bit() || rest.size() <= length || rest[length] != '\n' || !WTF::equal(rest.data(), part.span8()))
+            return false;
+        return rest = rest.subspan(length + 1), true;
+    };
+    if (std::ranges::all_of(parts, comesNext) && rest.empty())
+        return latest;
+    StringBuilder joined;
+    joined.reserveCapacity(std::accumulate(parts.begin(), parts.end(), 0u, [](unsigned sum, StringView part) { return sum + part.length() + 1; }));
+    for (StringView part : parts)
+        joined.append(part, '\n');
+    return latest = cached<close>(key.get() = joined.toString(), open);
 }
 Value produced(auto f, auto... arguments)
 {

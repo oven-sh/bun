@@ -343,47 +343,54 @@ static int64_t writeStream(int fd, int kind, Bytes bytes, size_t from)
 // What each FileSink has yet to write, by its descriptor. It is here because the process can exit without running any more of the program.
 struct Kept {
     int kind;
-    std::string bytes;
+    Vector<uint8_t> bytes;
 };
 extern "C" void Bun__atexit(void (*)(void));
-static std::unordered_map<int, Kept>* keptIfAny;
+static std::vector<Kept>* keptIfAny;
 static void writeKept()
 {
     if (gettid() != getpid())
         return;
-    for (auto& [fd, kept] : std::exchange(*keptIfAny, {}))
-        writeStream(fd, kept.kind, byteCast<uint8_t>(std::span(kept.bytes)), 0);
+    for (int fd = 0; auto& kept : std::exchange(*keptIfAny, {})) {
+        if (!kept.bytes.isEmpty())
+            writeStream(fd, kept.kind, kept.bytes.mutableSpan(), 0);
+        fd++;
+    }
 }
-static std::unordered_map<int, Kept>& allKept()
+static Kept& keptFor(unsigned fd)
 {
     if (!keptIfAny) {
-        keptIfAny = new std::unordered_map<int, Kept>;
+        keptIfAny = new std::vector<Kept>;
         // Either tier may end the process.
         Bun__atexit(flushSinks = writeKept);
     }
-    return *keptIfAny;
+    if (fd >= keptIfAny->size())
+        keptIfAny->resize(fd + 1ul);
+    return (*keptIfAny)[fd];
 }
 // Returns the number of bytes, or 0 if there would be no less than the limit in all.
-static size_t streamKeep(int fd, int kind, Argument data, size_t limit)
+static size_t streamKeep(int fd, int kind, const Argument& data, size_t limit)
 {
     std::string encoded;
     std::span<const char> bytes = byteCast<char>(data.bytes);
     if (bytes.empty())
         bytes = data.text.is8Bit() && data.text.containsOnlyASCII() ? byteCast<char>(data.text.span8()) : std::span<const char>(encoded = data.utf8());
-    if (bytes.size() >= limit)
+    if (bytes.size() >= limit || fd < 0)
         return 0;
-    auto& kept = allKept()[fd];
+    auto& kept = keptFor(fd);
     if (kept.bytes.size() + bytes.size() >= limit)
         return 0;
     kept.kind = kind;
-    kept.bytes.append(bytes.data(), bytes.size());
+    kept.bytes.append(byteCast<uint8_t>(bytes));
     return bytes.size();
 }
 // Forgets all of it, and copies as much as fits.
 static void streamTakeKept(int fd, Bytes to)
 {
-    if (auto node = allKept().extract(fd))
-        node.mapped().bytes.copy(byteCast<char>(to.data()), to.size());
+    if (fd < 0)
+        return;
+    auto bytes = std::exchange(keptFor(fd).bytes, {});
+    std::copy_n(bytes.begin(), std::min(bytes.size(), to.size()), to.begin());
 }
 
 static Value terminalSize(int fd)

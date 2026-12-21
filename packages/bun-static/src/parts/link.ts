@@ -223,6 +223,7 @@ export class Linker {
     this.#withdraw(await front.withdrawals);
     await this.#awaitPrelude();
     this.#image = new ShapedImage(this.prelude.image);
+    this.#image.symbols = this.prelude.addresses;
     const placer = this.#placer();
     await placer.next();
     progress("placed the links");

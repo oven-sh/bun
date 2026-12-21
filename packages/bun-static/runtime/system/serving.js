@@ -100,14 +100,12 @@ function whileCorked(id, f) {
 /** Returns whether servers can run. */
 function start() {
   if ($prelude.hooks.isServing) return true;
-  const descriptors = $sys.serverLoop();
-  if (!Array.isArray(descriptors)) return false;
-  descriptors.forEach((fd, isTimer) => {
-    const args = [isTimer];
-    // A tick serves every socket that is ready, so timers and immediates come before the next.
-    const watch = new Watch(fd, () => (call($sys.serverTick, args, true), (watch.turns = Infinity))).inBackground();
-    ((watch.context = undefined), watch.want(READABLE));
-  });
+  const timer = $sys.serverLoop();
+  if (!(timer >= 0)) return false;
+  // A tick serves every socket that is ready, so timers and immediates come before the next.
+  const tick = isDue => (call($sys.serverTick, [isDue], true), (watch.turns = Infinity));
+  const watch = new Watch(timer, tick).inBackground();
+  ((watch.context = undefined), watch.want(READABLE));
   const { uncork } = $prelude.hooks;
   $prelude.hooks.uncork = () => (uncork?.(), call($sys.serverFlush, []));
   // Unless process.js takes care of that.

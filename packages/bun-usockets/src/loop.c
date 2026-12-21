@@ -724,6 +724,30 @@ int us_loop_watch_guest(int fd) {
     us_poll_init(&guest.poll, fd, POLL_TYPE_CALLBACK);
     return us_poll_start_rc(&guest.poll, loop, LIBUS_SOCKET_READABLE);
 }
+
+/* As us_loop_run_bun_tick with a timeout of zero. */
+void us_loop_run_events(struct us_loop_t *loop, const struct epoll_event *events, int count) {
+    if (!us_internal_loop_has_polls(loop))
+        return;
+
+    /* First, so that anything that stops a poll scrubs this batch. */
+    memcpy(loop->ready_polls, events, count * sizeof(*events));
+    loop->num_ready_polls = count;
+    loop->current_ready_poll = 0;
+    us_internal_loop_pre(loop);
+
+    long long now = -1;
+    us_internal_next_wakeup_ns(loop, NULL, &now);
+    const uint32_t idle_sweeps = us_internal_idle_sweeps(loop);
+    if (idle_sweeps && now >= loop->data.sweep_next_tick_ns)
+        us_internal_skip_idle_sweeps(loop, idle_sweeps, now);
+
+    us_internal_loop_dispatch(loop);
+    /* Nothing is left for a tick that this one is nested in. The next wait finds its events again. */
+    loop->num_ready_polls = 0;
+    us_internal_sweep_if_due(loop, idle_sweeps);
+    us_internal_loop_post(loop);
+}
 #endif
 
 void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout, uint64_t now_ns) {

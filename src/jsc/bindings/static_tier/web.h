@@ -1,0 +1,173 @@
+// clang-format off
+// What the streams, bodies and headers of the system library do most. Each gives undefined for what it leaves to the library.
+
+// Promises
+
+static V part_pending_promise(void) { return new_promise(); }
+// It has to be pending.
+static V part_try_fulfill(V promise, V value) { return has_shape(promise, shapes.promise) && has_no_then(value) ? fulfill(promise, value), boolean(true) : 0; }
+// As `then`, without its result.
+static V part_try_react(V promise, V fulfilled, V rejected) {
+  if (!can_subscribe(promise)) return 0;
+  return subscribe(promise, box_of(parts.reaction, promise, 0ul, fulfilled, rejected, (V)context_handle)), boolean(true);
+}
+
+// Bytes
+
+// No other thread can change them.
+static V part_are_usual_bytes(V v) {
+  return boolean(is_bytes(v) && (((Body*)(v + 16))->proto == parts.bytes_prototype || ((Body*)(v + 16))->proto == parts.buffer_prototype) && !is_connected());
+}
+// Writes bytes or a short text, if all of it fits, and returns the count.
+static V part_put_chunk(V room, V start, V chunk) {
+  P piece = is_bytes(room) && V_is_number(start) ? bytes_of_chunk(chunk) : nullptr;
+  u64 at = piece ? clamped(start, LEN(room), 0) : 0;
+  if (!piece || LEN(piece) > LEN(room) - at) return 0;
+  return memmove(DATA(room) + at, DATA(piece), LEN(piece)), i64_V(LEN(piece));
+}
+static V part_put_range(V room, V start, V bytes, V first, V end) {
+  if (!is_bytes(room) || !is_bytes(bytes) || !V_is_number(start) || !V_is_number(first) || !V_is_number(end)) return 0;
+  u64 at = clamped(start, LEN(room), 0), to = clamped(end, LEN(bytes), 0), from = clamped(first, to, 0);
+  return to - from > LEN(room) - at ? 0 : (memmove(DATA(room) + at, DATA(bytes) + from, to - from), boolean(true));
+}
+// Zeroed bytes that will soon be filled. The constructor takes pages for an array that may stay blank, which cost more.
+static V part_room_for(V count) {
+  u64 size = V_is_number(count) ? clamped(count, MAX_LENGTH, 0) : 0;
+  V room = size && size <= 16 * MB && !is_prebuilding && has_room(size) ? new_bytes(U8_TAG, parts.bytes_prototype, size) : 0;
+  return room ? memset(DATA(room), 0, size), room : 0;
+}
+// Zero unless all are bytes, and none is empty.
+static u64 size_of_pieces(V list, B must_be_ascii) {
+  u64 size = 0;
+  for (u32 n = 0; is_plain_list(list) && n < LEN(list); n++) {
+    V piece = ELEMENT(list, n);
+    if (!is_bytes(piece) || !LEN(piece) || (must_be_ascii && !is_ascii(DATA(piece), LEN(piece)))) return 0;
+    size += LEN(piece);
+  }
+  return size;
+}
+// Those that are "spent" are lost. The pages of a few megabytes are soon needed again, and it costs more to get them back than to fill them.
+static void gather_pieces(V list, P at, u64 size, B are_spent) {
+  for (u32 n = 0; n < LEN(list); n++) {
+    V piece = ELEMENT(list, n);
+    memcpy(at, DATA(piece), LEN(piece)), at += LEN(piece);
+    if (are_spent && size >= 16 * MB) part_discard_bytes(piece, i64_V(0), i64_V(LEN(piece)));
+  }
+  // Not before, since one may be in the list twice.
+  for (u32 n = 0; are_spent && n < LEN(list); n++) part_free_bytes(ELEMENT(list, n));
+}
+static V part_join_spent(V list) {
+  u64 size = size_of_pieces(list, false);
+  // A single one that has had no view only needs to be no Buffer.
+  V only = size && LEN(list) == 1 ? +ELEMENT(list, 0) : 0;
+  if (Body* b = (Body*)(only + 16); only && (EXTRA(only) & 3) == OWNS_DATA && b->shape == REALM->empty_shape && part_are_usual_bytes(only) == boolean(true))
+    return SHORT_TAG(only) = U8_TAG, b->proto = parts.bytes_prototype, only;
+  if (!size || size >= MAX_LENGTH / 2 || is_prebuilding || !has_room(size)) return 0;
+  V whole = new_bytes(U8_TAG, parts.bytes_prototype, size);
+  return gather_pieces(list, DATA(whole), size, true), whole;
+}
+static V part_join_ascii(V list, V are_spent) {
+  u64 size = size_of_pieces(list, true);
+  if (size < 2 || !str_fits(size, 0)) return 0;
+  P text = str_new(size, 0);
+  return gather_pieces(list, DATA(text), size, are_spent == boolean(true)), P_V(text);
+}
+
+// Forms
+
+// Null unless it is UTF-8.
+static P text_of_field(std::span<const u8> field) {
+  if (field.empty()) return EMPTY;
+  if (std::ranges::none_of(field, [](u8 c) { return c == '%' || c == '+'; })) return str_latin1((const char*)field.data(), field.size());
+  WTF::Vector<u8, 256> out(field.size());
+  u64 count = 0;
+  for (u64 n = 0; n < field.size(); n++)
+    if (field[n] == '%' && n + 2 < field.size() && isASCIIHexDigit(field[n + 1]) && isASCIIHexDigit(field[n + 2])) out[count++] = toASCIIHexValue(field[n + 1], field[n + 2]), n += 2;
+    else out[count++] = field[n] == '+' ? ' ' : field[n];
+  return simdutf::validate_utf8((const char*)out.span().data(), count) ? str_decode(out.span().data(), count) : nullptr;
+}
+// The names and values of a short query in ASCII, in turn.
+static V part_plain_pairs(V bytes) {
+  if (!is_bytes(bytes) || LEN(bytes) > 1 << 17 || !is_ascii(DATA(bytes), LEN(bytes))) return 0;
+  V list = new_list(16);
+  for (const u8 *at = (u8*)DATA(bytes), *last = at + LEN(bytes), *end; at < last; at = end + 1) {
+    if (end = std::find(at, last, '&'); end == at) continue;
+    const u8* sign = std::find(at, end, '=');
+    for (auto field : { std::span(at, sign), std::span(sign + (sign < end), end) })
+      if (P text = text_of_field(field)) part_push(list, P_V(text));
+      else return 0;
+  }
+  return keep(bytes), list;
+}
+
+// Headers
+
+// The keys and values of an object in turn, if all are strings.
+static V part_texts_of_record(V o) {
+  Shape* s = record_shape(o);
+  for (u32 n = 0; s && n < s->count; n++) if (!is_text(SLOT(BODY(o), n))) return 0;
+  return s ? P_V(list_from(2 * s->count, [&](u64 n) -> V { return n & 1 ? +SLOT(BODY(o), n / 2) : PROPERTIES(s)[n / 2].key; })) : 0;
+}
+// Whether it is a string that is valid, and needs no trimming.
+static V part_is_field_value(V v) {
+  if (!is_text(v) || (flatten(v), IS_WIDE(v)) || !LEN(v)) return 0;
+  std::span text((u8*)DATA(v), LEN(v));
+  u8 least = 255;
+  for (u8 c : text) least = std::min(least, c);
+  return boolean(least >= ' ' && text.front() != ' ' && text.back() != ' ');
+}
+
+// Of a whole head of a response that has nothing unusual: where it ends, its status, its reason, and its names and values in turn.
+static V part_plain_head(V bytes) {
+  if (!is_bytes(bytes)) return 0;
+  std::string_view rest((const char*)DATA(bytes), std::min<u64>(LEN(bytes), 1 << 16));
+  auto skip = [&](std::string_view text) { return rest.starts_with(text) && (rest.remove_prefix(text.size()), true); };
+  auto take = [&](auto test) {
+    auto taken = rest.substr(0, std::ranges::find_if_not(rest, test) - rest.begin());
+    return rest.remove_prefix(taken.size()), taken;
+  };
+  auto is_visible = [](u8 c) { return c >= ' ' && c < 127; };
+  auto string = [](std::string_view text) { return P_V(text.empty() ? EMPTY : str_latin1(text.data(), text.size())); };
+  auto digits = skip("HTTP/1.1 ") ? take(isASCIIDigit<char>) : "";
+  if (digits.size() != 3 || digits[0] == '0' || !skip(" ") || skip(" ")) return 0;
+  V reason = string(take(is_visible)), lines = new_list(16);
+  while (!skip("\r\n\r\n")) {
+    auto name = skip("\r\n") ? take([](u8 c) { return isASCIIAlphanumeric(c) || c == '-' || c == '_'; }) : "";
+    if (name.empty() || !skip(":")) return 0;
+    auto value = (skip(" "), take(is_visible));
+    if (value.starts_with(' ') || value.ends_with(' ')) return 0;
+    part_push(lines, string(name)), part_push(lines, string(value));
+  }
+  V head = new_list(4);
+  part_push(head, i64_V(rest.data() - (const char*)DATA(bytes))), part_push(head, i64_V(100 * digits[0] + 10 * digits[1] + digits[2] - 111 * '0'));
+  return part_push(head, reason), part_push(head, lines), head;
+}
+
+// structuredClone
+
+// One with the same members, of an array or a literal that has nothing but those.
+static V dyn_plain_copy(V o) {
+  if (!program.has_system) return 0;
+  if (is_plain_list(o)) return P_V(list_from(LEN(o), [&](u64 n) -> V { return ELEMENT(o, n); }));
+  Shape* s = record_shape(o);
+  if (!s || BODY(o)->proto != REALM->object) return 0;
+  if (s->flags || is_of_struct(s) || std::ranges::any_of(std::span(PROPERTIES(s), s->count), &Property::flags)) return clone_counted(o, 0);
+  return new_object(BODY(o)->shape, s->count ?: 4, [=](P at) { copy_bytes(at, R_P(BODY(o)->slots), 8 * s->count); });
+}
+// Replaces each member of that which has to be copied with the result of "cloneOf". False if that gives up.
+static B dyn_clone_members(P copy, P clone_of, V copies, V depth) {
+  B is_list = TAG(copy) == ARRAY_TAG;
+  auto member = [&](u32 n) { return P_V(is_list ? DATA(copy) : R_P(body_of(copy)->slots)) + 8ul * n; };
+  for (u32 n = 0, count = is_list ? LEN(copy) : shape_of(copy)->count; n < count; n++) {
+    V v = UNTYPED(V, member(n));
+    if (v == HOLE) continue;
+    // Every NaN arrives with the same bits.
+    if (V_is_number(v) && std::isnan(V_f64(v))) part_store(member(n), f64_V(NAN));
+    if (!V_is_ref(v)) continue;
+    if (!is_text(v)) v = call<3>(P_V(clone_of), 0, v, copies, depth);
+    else if (LEN(v) <= 256) v = P_V(str_excerpt(V_P(v), 0, LEN(v)));
+    if (*throwing || v == copies) return false;
+    part_store(member(n), v);
+  }
+  return true;
+}

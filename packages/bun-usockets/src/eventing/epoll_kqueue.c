@@ -725,6 +725,15 @@ struct us_internal_async *us_internal_create_async(struct us_loop_t *loop) {
     return a;
 }
 
+int us_loop_lodge(struct us_loop_t *loop, int poller) {
+    struct us_poll_t *wakeup = &loop->data.wakeup_async->p;
+    struct epoll_event event = {.events = EPOLLIN | EPOLLET, .data.ptr = wakeup};
+    if (epoll_ctl(poller, EPOLL_CTL_ADD, us_poll_fd(wakeup), &event)) return -1;
+    close(loop->fd);
+    loop->fd = poller;
+    return 0;
+}
+
 void us_internal_async_close(struct us_internal_async *a) {
     us_poll_stop(&a->p, a->loop);
     close(us_poll_fd(&a->p));

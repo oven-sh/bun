@@ -1,7 +1,7 @@
 // What keeps a program closed, and the `closed` rule.
 
 import { describe, expect, test } from "bun:test";
-import { mkdtempDisposableSync } from "node:fs";
+import { existsSync, mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -55,6 +55,29 @@ describe.concurrent.skipIf(!hasTier)("the name and length of a closure", () => {
     `const bound = f.bind(null); ${RENAME} show(bound.name, f.bind(null).name);`,
     `${RENAME} show(require("node:util").inspect(f));`,
   ])("is right: %s", async body => void (await agrees(body)));
+});
+
+test.concurrent.skipIf(!hasTier).each([
+  ["count", false],
+  ["Bun.inspect(count)", true],
+])("a program with timers has an engine only if %s needs one", async (printed, hasEngine) => {
+  using directory = mkdtempDisposableSync(join(tmpdir(), "bun-static-closed-"));
+  const [entry, exe, kept] = ["a.mjs", "a", "kept"].map(name => join(directory.path, name));
+  await Bun.write(
+    entry,
+    `let count = process.argv.length;
+    const watchdog = setTimeout(() => count--, 1e5).unref();
+    const interval = setInterval(step => {
+      watchdog.refresh().ref();
+      if ((count += step) < 5 || !watchdog.hasRef()) return;
+      clearInterval(interval), clearTimeout(watchdog), clearImmediate(setImmediate(() => count--));
+      setImmediate(() => console.log(${printed}));
+    }, 1, 1);`,
+  );
+  const build = await run(process.execPath, join(import.meta.dir, "../cli.ts"), entry, "-o", exe, "--keep", kept);
+  expect(build).toMatchObject({ stderr: "", exitCode: 0 });
+  expect(existsSync(join(kept, "a-static-engine"))).toBe(hasEngine);
+  expect(await run(exe)).toEqual({ stdout: "5\n", stderr: "", exitCode: 0 });
 });
 
 describe.concurrent.skipIf(!hasTier)("the closed rule", () => {

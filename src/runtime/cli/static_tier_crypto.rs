@@ -144,8 +144,8 @@ extern "C" fn Bun__StaticTier__passwordVerify(
 extern "C" fn Bun__StaticTier__uuid7(
     has_time: bool,
     time: u64,
-    entropy: FfiSlice<'_>,
-    answer: &Answer,
+    entropy: &[u8; 10],
+    bytes: &mut [u8; 16],
 ) {
     let (time, source) = if has_time {
         (time, TimestampSource::Explicit)
@@ -153,9 +153,7 @@ extern "C" fn Bun__StaticTier__uuid7(
         let now = bun_core::time::milli_timestamp().max(0).unsigned_abs();
         (now, TimestampSource::Clock)
     };
-    if let Ok(entropy) = entropy.as_slice().try_into() {
-        answer.give(&UUID7::init(time, entropy, source).bytes);
-    }
+    *bytes = UUID7::init(time, *entropy, source).bytes;
 }
 
 #[unsafe(no_mangle)]
@@ -163,8 +161,8 @@ extern "C" fn Bun__StaticTier__uuid5(
     name: FfiSlice<'_>,
     namespace: FfiSlice<'_>,
     is_text: bool,
-    answer: &Answer,
-) {
+    bytes: &mut [u8; 16],
+) -> bool {
     let given = namespace.as_slice();
     let namespace = if is_text {
         let parsed = UUID::parse(given).ok().map(|uuid| uuid.bytes);
@@ -173,8 +171,9 @@ extern "C" fn Bun__StaticTier__uuid5(
         given.try_into().ok()
     };
     if let Some(namespace) = namespace {
-        answer.give(&UUID5::init(&namespace, name.as_slice()).bytes);
+        *bytes = UUID5::init(&namespace, name.as_slice()).bytes;
     }
+    namespace.is_some()
 }
 
 #[unsafe(no_mangle)]

@@ -72,9 +72,14 @@ for (const encoding of ["utf8", "latin1", "ascii", "hex", "base64", "base64url",
 const { toBase64, toHex } = Uint8Array.prototype;
 const { fromBase64, fromHex } = Uint8Array;
 const hasBytes = x => isBytes(x) && (x.length > 0 || !__mentions.transfer);
-const alphabetIn = options => (options === undefined ? undefined : objectOnly(options).alphabet);
+function alphabetIn(options, name) {
+  if ($is(options, "object")) return options.alphabet;
+  if (options !== undefined) throwTypeError(`Uint8Array.${name} requires that options be an object`);
+}
 const isAlphabet = name => name === undefined || name === "base64" || name === "base64url";
 const arrayOf = binary => filledWith(new Uint8Array(binary.length), binary);
+/** The library or the engine has made them. */
+const decoded = bytes => new Uint8Array(__open && $is(bytes, "typed") ? bytes : bytesOf(hostOnly(bytes)));
 implement(Uint8Array.prototype, {
   toHex() {
     return $is(this, "typed") && hasBytes(this)
@@ -83,7 +88,7 @@ implement(Uint8Array.prototype, {
   },
   toBase64(options) {
     if (!$is(this, "typed") || !isBytes(this)) return textOnly(onBytes(toBase64, this, options));
-    const alphabet = alphabetIn(options);
+    const alphabet = alphabetIn(options, "prototype.toBase64");
     const pads = isAlphabet(alphabet) && !options?.omitPadding;
     if (this.length > HUGE) needRoomToDecode(this, 0, this.length, "base64");
     return isAlphabet(alphabet) && hasBytes(this)
@@ -95,10 +100,10 @@ implement(Uint8Array, {
   fromHex(text) {
     const binary = typeof text === "string" ? unpackDigits(text, 4) : undefined;
     if (binary !== undefined && 2 * binary.length === text.length) return arrayOf(binary);
-    return new Uint8Array(bytesOf(hostOnly(onBytes(fromHex, undefined, text))));
+    return decoded(onBytes(fromHex, undefined, text));
   },
   fromBase64(text, options) {
-    const alphabet = typeof text === "string" ? alphabetIn(options) : "";
+    const alphabet = typeof text === "string" ? alphabetIn(options, "fromBase64") : "";
     const lastChunkHandling = isAlphabet(alphabet) ? options?.lastChunkHandling : undefined;
     if (typeof text === "string" && isAlphabet(alphabet) && lastChunkHandling === undefined) {
       const others = alphabet === "base64url" ? "+/" : "-_";
@@ -107,6 +112,6 @@ implement(Uint8Array, {
         isWhole && !text.includes(others[0]) && !text.includes(others[1]) ? unpackDigits(text, 6) : undefined;
       if (binary !== undefined) return arrayOf(binary);
     }
-    return new Uint8Array(bytesOf(hostOnly(onBytes(fromBase64, undefined, text, { alphabet, lastChunkHandling }))));
+    return decoded(onBytes(fromBase64, undefined, text, { alphabet, lastChunkHandling }));
   },
 });

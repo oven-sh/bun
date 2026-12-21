@@ -67,16 +67,19 @@ static Value formEncoding(std::string type)
     bool isOfForm = Bun__StaticWeb__formEncoding(type, { &list });
     return list.empty() ? Value(isOfForm) : list[0];
 }
+constexpr size_t usualForm = 48;
 // Undefined is a lack of memory.
 static Value formPairs(Bytes input)
 {
     List list;
+    list.reserve(usualForm);
     return Bun__StaticWeb__formPairs(input, { &list }) ? Value(std::move(list)) : Value();
 }
 // A list, or what is wrong.
 static Value formParts(Bytes input, std::string boundary)
 {
     List list;
+    list.reserve(usualForm);
     return Bun__StaticWeb__formParts(input, boundary, { &list }) ? Value(std::move(list)) : list.back();
 }
 // Its type and its bytes, or nothing.

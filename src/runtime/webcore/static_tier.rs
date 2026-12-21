@@ -269,6 +269,7 @@ fn describe_response(global: &JSGlobalObject, value: JSValue) -> JsResult<JSValu
     push_number(u8::from(blob.content_type_was_set.get()).into())?;
     push_number(blob.body_facts.get().bits().into())?;
     push_number(u8::from(is_embedded_file(&blob)).into())?;
+    push_number(u8::from(blob.charset.get() == bun_core::strings::AsciiStatus::AllAscii).into())?;
     if let Some(Data::File(file)) = blob.store().map(|store| &store.data) {
         match &file.pathlike {
             PathOrFileDescriptor::Fd(fd) => push_number(fd.native().into())?,

@@ -8,6 +8,8 @@ for (const strict of [false, true]) {
   db.run("create table orders (id integer primary key, name text unique, price real, note text, data blob)");
   const add = db.prepare("insert into orders (name, price, note, data) values (?, ?, ?, ?)");
   const change = db.query("update orders set price = $price where id = $id returning id, price");
+  db.function("twice", x => 2 * x);
+  db.aggregate("added", { start: 0, step: (sum, x) => sum + x });
   const addTen = db.transaction(first => {
     for (let n = first; n < first + 10; n++)
       total += add.run(`order ${n}`, n / 4, n % 3 ? null : "é", n % 7 ? null : new Uint8Array(8)).lastInsertRowid;
@@ -23,6 +25,7 @@ for (const strict of [false, true]) {
     for (const { price } of db.query("select price from orders limit 3").iterate()) total += price;
     total += db.run("update orders set note = ? where id = ?", [id % 2 === 0, id]).changes;
     total += db.prepare("select max(id) as last from orders").get().last;
+    total += db.query("select added(twice(price)) as price from orders where id < 5").get().price;
     try {
       if (id % 20 === 0) addTen(10);
     } catch (error) {

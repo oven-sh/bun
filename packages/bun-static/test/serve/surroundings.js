@@ -20,6 +20,7 @@ const later = () => new Promise(resolve => setTimeout(resolve, 1, new Response("
   using server = serve({ fetch() {} });
   Promise.reject(new Error("unhandled"));
   await later();
+  show(process.exitCode);
   process.exitCode = 5;
 }
 {

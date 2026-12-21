@@ -35,16 +35,15 @@ function fieldsOfOption(given) {
 
 /** What both classes have. */
 class Message {
-  body;
-  /** Undefined while there are none, and nothing has asked for them. */
-  fields;
-  headers;
-  method = "GET";
-  /** The engine's object. */
-  real;
+  // As fields of two classes, these would take far longer to define.
   constructor(body, fields) {
     this.body = body;
+    /** Undefined while there are none, and nothing has asked for them. */
     this.fields = fields;
+    this.headers = undefined;
+    this.method = "GET";
+    /** The engine's object. */
+    this.real = undefined;
   }
   get usualType() {
     return this.body.type;
@@ -193,6 +192,9 @@ class Reply extends Message {
   statusText = "";
   url = "";
   redirected = false;
+  constructor(body, fields) {
+    super(body, fields);
+  }
   /** Only an answer of the engine has one. */
   get head() {
     return undefined;

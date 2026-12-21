@@ -97,7 +97,9 @@ const CASES = {
     fs.writeFileSync("written", "");
     (midway(), process.stdout.once("drain", () => process.stdout.end(`${results} ${describe(process.stdout)}`)));
   },
-  "SELF | (sleep .5; wc -c)": () => (process.stdout.write("x".repeat(3e5)), midway(), process.exit()),
+  "(SELF; : > ended) | (until [ -e ended ]; do sleep .1; done; wc -c)"() {
+    (process.stdout.write("x".repeat(3e5)), midway(), process.exit());
+  },
   "SELF <&- >&-": () => process.stdin.on("end", () => process.stdout.write("x", () => process.exit(6))).resume(),
   "exec 3>&1; SELF | true"() {
     process.stdout.on("error", e => (fs.writeSync(3, e.message), process.exit()));

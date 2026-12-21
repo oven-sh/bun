@@ -656,12 +656,12 @@ const modulesByName = () =>
     null,
   ));
 const spelledModule = name => $fold(modulesByName)[textOnly(name)];
-/** That package adds its exports to the engine's class, which this tier does not look at. */
+/** That package only adds its exports to the class. */
 const loadInEngine = __spells(/["'`]abort-controller["'`]/)
   ? name => {
-      const module = engine("load", name);
-      if (name === "abort-controller" && !module.default)
-        Object.assign(module, { AbortSignal, AbortController: module, default: module });
+      if (name !== "abort-controller") return engine("load", name);
+      const module = ($runtimeOnly(), AbortController);
+      if (!module.default) Object.assign(module, { AbortSignal, AbortController: module, default: module });
       return module;
     }
   : name => engine("load", name);

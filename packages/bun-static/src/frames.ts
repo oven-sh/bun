@@ -50,6 +50,7 @@ export const SHORTCUT_FRAMES = `forEach some every find findIndex findLast findL
     },
     placeAt(0, CALLBACK),
   ]);
+SHORTCUT_FRAMES.push([{ name: "emit", file: "node:events", flags: BUILTIN, end: 0 }, placeAt(0, CALLBACK)]);
 /** The number of a frame that is never shown. See parts/tails.ts. */
 export const NO_TAIL_CALL = SHORTCUT_FRAMES.push([{ name: "", flags: UNSEEN | BUILTIN, end: 0 }, placeAt(0)]);
 const ADDED = "internal:system";

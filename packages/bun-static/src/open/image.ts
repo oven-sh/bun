@@ -1,5 +1,6 @@
 // The dynamic objects of the build, and the tables of static_tier/dynamic.h.
 
+import { isOfSymbol } from "../constants";
 import { hashOf, Image, type SavedImage } from "../image";
 import { isIndex, type Class, type Instance } from "../infer";
 import { evaluates } from "../library";
@@ -24,7 +25,7 @@ export const TAG = { hidden: 10, cell: 11, object: 16, function: 18, array: 20, 
 export const [UNLISTED, ACCESSOR, LAZY, MAX_SHARED_KEYS, IMMORTAL] = [1, 8, 32, 96, 0x80000000];
 
 /** As in dynamic.h. */
-export const nameOfKey = (key: Key) => (typeof key === "string" && key ? hashOf(key) : 0);
+export const nameOfKey = (key: Key) => (typeof key === "string" && key && !isOfSymbol(key) ? hashOf(key) : 0);
 export function nameAfter(name: number, [key, flags]: [Key, number]) {
   name = Math.imul(name + nameOfKey(key) + (flags << 16), 0x9e3779b1) + 1;
   return (name ^ (name >>> 15)) >>> 0;
@@ -39,6 +40,8 @@ export class ShapedImage extends Image {
   #shapes = new Map<string, number>();
   #hidden = new Map<Key, number>();
   #named = new Map<number, string>();
+  /** Has the addresses of the system library's, by their keys. */
+  symbols?: Map<string, number>;
 
   constructor(from: Plan | SavedShapes) {
     super(from);
@@ -49,6 +52,7 @@ export class ShapedImage extends Image {
   }
   /** No string is the key of an internal slot or a private name. */
   dynamicKey(key: Key): number {
+    if (isOfSymbol(key)) return this.symbols!.get(key as string)!;
     if (!isHidden(key)) return this.key(key);
     if (!this.#hidden.has(key))
       this.#hidden.set(

@@ -2,8 +2,8 @@
 // Spelled: CryptoHasher|^(?=[^]*?\b[Bb]un\b)[^]*?\b(MD[45]|SHA(1|224|256|384|512|512_256)|sha)\b
 
 // prettier-ignore
-const { bytesOf, inputOf, isEncoding, nativeClass, nativeFunction, usualName, writableBytesOf } = require("./cryptocommon");
-const { addAccepted, addTo, kindOf, newState } = require("./digests");
+const { bytesOf, encoded, inputOf, isEncoding, nativeClass, nativeFunction, usualName, writableBytesOf } = require("./cryptocommon");
+const { addAccepted, addTo, finish, kindOf, newState, sizeOf } = require("./digests");
 const { addInterfaceTest, constructInEngine, tag } = require("./interfaces");
 
 const isBuffer = x => $isObject(x) && !$prelude.isTypedArray(x) && require("node:util/types").isAnyArrayBuffer(x);
@@ -13,6 +13,9 @@ const isAnyBuffer = x => ArrayBuffer.isView(x) || isBuffer(x);
 const unwrapped = x =>
   $isObject(x) && !$prelude.isTypedArray(x) && require("node:util/types").isStringObject(x) ? String(x) : x;
 
+/** Returns whether it has taken the data, which needs no conversion. */
+const addsAtOnce = (state, kind, data) =>
+  state && (typeof data === "string" || $prelude.isTypedArray(data)) && addTo(state, kind, data);
 /** "inEngine" returns a new hasher of the same sort, which throws what there is to throw. */
 function add(state, kind, data, encoding, inEngine) {
   if (typeof data !== "string" || encoding === undefined || typeof encoding === "string") {
@@ -28,6 +31,7 @@ const inputName = name => (name?.length === 6 && name.toLowerCase?.() === "buffe
 /** Whether a digest of this size can be returned so. */
 const isUsualOutput = (output, size) =>
   output === undefined ||
+  output === "hex" ||
   output === "buffer" ||
   isEncoding(output) ||
   (isAnyBuffer(output) && output.byteLength >= size);
@@ -38,8 +42,7 @@ function delivered(digest, output, makesBuffers) {
     writableBytesOf(output).set(digest);
     return output;
   }
-  const encoding = usualName(String(output));
-  return isEncoding(encoding) ? digest.toString(encoding) : digest;
+  return encoded(digest, usualName(typeof output === "string" ? output : String(output)));
 }
 function hashAtOnce(kind, data, output, makesBuffers) {
   const input = typeof data === "string" ? data : bytesOf(data);
@@ -57,13 +60,18 @@ function hasherClass(C, isOurs, statics) {
 }
 
 $provideLazily("Bun.CryptoHasher", () => {
-  const nameOf = algorithm => (typeof algorithm === "string" ? $sys.hasherNamed(algorithm) : "");
+  let lastGiven, lastName;
+  function nameOf(given) {
+    if (typeof given !== "string") return "";
+    if (given !== lastGiven) [lastGiven, lastName] = [given, $sys.hasherNamed(given)];
+    return lastName;
+  }
   let isOurs;
   class CryptoHasher {
     #algorithm;
     #kind;
     #hasKey;
-    /** An HMAC has none after its digest. */
+    /** There is none after the digest, which is the end of an HMAC. */
     #state;
     /** Bun keeps it once it has been read. */
     #hasToldAlgorithm = false;
@@ -80,12 +88,15 @@ $provideLazily("Bun.CryptoHasher", () => {
       this.#state = key ? $sys.digestStartWithKey(this.#kind, key) : newState(this.#kind);
     }
     #liveState() {
-      if (!this.#state) throw new Error("HMAC has been consumed and is no longer usable");
-      return this.#state;
+      if (this.#hasEnded()) throw new Error("HMAC has been consumed and is no longer usable");
+      return (this.#state ??= newState(this.#kind));
+    }
+    #hasEnded() {
+      return !this.#state && this.#hasKey;
     }
     #likeInEngine() {
       const real = new ($inEngine("Bun.CryptoHasher"))(this.#algorithm, this.#hasKey ? "" : undefined);
-      if (!this.#state) real.digest();
+      if (this.#hasEnded()) real.digest();
       return real;
     }
     get algorithm() {
@@ -95,7 +106,7 @@ $provideLazily("Bun.CryptoHasher", () => {
     }
     get byteLength() {
       this.#liveState();
-      return $sys.digestSize(this.#kind);
+      return sizeOf(this.#kind);
     }
     copy() {
       const copy = new CryptoHasher(this.#algorithm);
@@ -104,16 +115,17 @@ $provideLazily("Bun.CryptoHasher", () => {
       return copy;
     }
     digest(output = undefined) {
-      if (!this.#state || !isUsualOutput(output, $sys.digestSize(this.#kind))) this.#likeInEngine().digest(output);
-      const digest = $sys.digestEnd(this.#kind, this.#liveState());
-      this.#state = this.#hasKey ? undefined : newState(this.#kind);
-      return delivered(digest, output, true);
+      if (this.#hasEnded() || !isUsualOutput(output, sizeOf(this.#kind))) this.#likeInEngine().digest(output);
+      const state = this.#liveState();
+      this.#state = undefined;
+      return delivered(this.#hasKey ? $sys.digestEnd(this.#kind, state) : finish(state, this.#kind), output, true);
     }
     update(given, encoding) {
+      if (encoding === undefined && addsAtOnce(this.#state, this.#kind, given)) return this;
       if (!arguments.length) this.#likeInEngine().update();
       const data = unwrapped(given);
-      if (!this.#state) this.#likeInEngine().update(data, encoding);
-      add(this.#state, this.#kind, data, encoding, () => this.#likeInEngine());
+      if (this.#hasEnded()) this.#likeInEngine().update(data, encoding);
+      add(this.#liveState(), this.#kind, data, encoding, () => this.#likeInEngine());
       return this;
     }
   }
@@ -152,6 +164,7 @@ function classOfDigest(name) {
         return delivered($sys.digestEnd(kind, state), output, false);
       }
       update(given) {
+        if (addsAtOnce(this.#state, kind, given)) return this;
         if (!arguments.length) this.#likeInEngine().update();
         const data = unwrapped(given);
         if (!this.#state) this.#likeInEngine().update(data);

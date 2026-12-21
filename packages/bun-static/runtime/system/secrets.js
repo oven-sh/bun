@@ -5,7 +5,8 @@
 const { DONE, LARGE, bytesOf, cryptoFunction, fail, inBackground, isBetween, writableBytesOf } = require("./cryptocommon");
 
 function timingSafeEqual(first, second) {
-  const [a, b] = [bytesOf(first), bytesOf(second)];
+  const a = bytesOf(first);
+  const b = bytesOf(second);
   if (!a || !b) return;
   return (
     $sys.secretsAreEqual(a, b) ??
@@ -22,23 +23,12 @@ const { timingSafeEqual: method } = {
 };
 $provide("Crypto.prototype.timingSafeEqual", method);
 
-const drawn = Buffer.alloc(6);
-function randomBelow(end) {
-  for (;;) {
-    $prelude.randomized(drawn);
-    let x = 0;
-    for (let n = 0; n < 6; n++) x = x * 256 + drawn[n];
-    const start = x - (x % end);
-    // The incomplete round at the top would favor the low results.
-    if (start + end <= 2 ** 48) return x - start;
-  }
-}
-function randomInt(...args) {
-  const [least, end, callback] =
-    args.length < 2 || args[1] === undefined || typeof args[1] === "function" ? [0, ...args] : args;
+const randomInt = (a, b, c) =>
+  b === undefined || typeof b === "function" ? randomBetween(0, a, b) : randomBetween(a, b, c);
+function randomBetween(least, end, callback) {
   const range = Number.isSafeInteger(least) && Number.isSafeInteger(end) ? end - least : 0;
   if (range <= 0 || range >= 2 ** 48 || (callback !== undefined && typeof callback !== "function")) return;
-  const result = least + randomBelow(range);
+  const result = least + $prelude.randomBelow(range);
   if (!callback) return result;
   process.nextTick(callback, undefined, result);
   return DONE;

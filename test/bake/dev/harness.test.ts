@@ -86,12 +86,12 @@ async function runFixture(name: string) {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "test", require.resolve(name)],
     env: { ...bunEnv, DEV_SERVER_STRESS: undefined },
-    stdout: "ignore",
+    stdout: "pipe",
     stderr: "pipe",
   });
-  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   const cases = Array.from(stderr.matchAll(/^\((pass|fail)\).*: ([a-z ]+) \[/gm), it => `${it[2]}: ${it[1]}`).sort();
-  return { stderr, cases, exitCode };
+  return { output: stdout + stderr, cases, exitCode };
 }
 // Longer than the cases of a fixture may take, so that they report first.
 const timeOfFixture = 60_000 * WAIT_MULTIPLIER;
@@ -100,10 +100,9 @@ const timeOfFixture = 60_000 * WAIT_MULTIPLIER;
 test.skipIf(isWindows)(
   "a case beside others fails when its server ends, and its client ends with it",
   async () => {
-    const { stderr, cases, exitCode } = await runFixture("./harness-server-ends-fixture.ts");
-    expect(stderr).toContain("DevServer ended with SIGTERM");
-    expect(cases).toEqual(["goes on: pass", "loses its server: fail"]);
-    expect(exitCode).toBe(1);
+    const { output, ...end } = await runFixture("./harness-server-ends-fixture.ts");
+    expect(output).toContain("DevServer ended with SIGTERM");
+    expect(end, output).toEqual({ cases: ["goes on: pass", "loses its server: fail"], exitCode: 1 });
   },
   timeOfFixture,
 );
@@ -111,9 +110,8 @@ test.skipIf(isWindows)(
 test(
   "a case that is out of time leaves the server of the next one alone",
   async () => {
-    const { cases, exitCode } = await runFixture("./harness-out-of-time-fixture.ts");
-    expect(cases).toEqual(["comes next: pass", "hangs: fail"]);
-    expect(exitCode).toBe(1);
+    const { output, ...end } = await runFixture("./harness-out-of-time-fixture.ts");
+    expect(end, output).toEqual({ cases: ["comes next: pass", "hangs: fail"], exitCode: 1 });
   },
   timeOfFixture,
 );

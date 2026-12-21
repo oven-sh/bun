@@ -367,6 +367,30 @@ fn find_first_calls<'a>(file: &'a File<'a>, calls: &Calls) -> IdMap<Symbol<'a>, 
     first_calls
 }
 
+/// Where the values of a variable are read or written, found once for all of its declarations.
+struct Uses {
+    /// The offset of each use, or of the function it's in, in order. With it, the offset from which on one of the uses up to
+    /// there can run: 0 for a use that isn't in a function.
+    places: Vec<(u32, u32)>,
+    /// The offset from which on one of the function declarations, or variables that hold a function, with a use can run.
+    first_call: u32,
+}
+
+impl Uses {
+    /// True if a use can run before the end of the declaration from `start` to `end`. `has_self_reference_in_tdz` decides about
+    /// a function in the declaration itself.
+    fn is_any_before(&self, start: u32, end: u32) -> bool {
+        let before = self.places.partition_point(|it| it.0 < start);
+        let first_run = before.checked_sub(1).and_then(|last| self.places.get(last));
+        self.first_call < end || first_run.is_some_and(|it| it.1 < end)
+    }
+
+    fn is_any_in(&self, span: Span) -> bool {
+        let first = self.places.partition_point(|it| it.0 < span.start);
+        self.places.get(first).is_some_and(|it| it.0 < span.end)
+    }
+}
+
 /// Per-file caches for the fixes.
 #[derive(Default)]
 pub struct State<'a> {
@@ -375,6 +399,7 @@ pub struct State<'a> {
     /// ESLint's `isInLoop`
     loops: RefCell<AncestorMemo<'a, bool>>,
     calls: OnceCell<Calls>,
+    uses: RefCell<IdMap<Symbol<'a>, Uses>>,
     /// [`find_first_calls`]
     first_calls_of_functions: OnceCell<IdMap<Symbol<'a>, u32>>,
     ambient: AmbientAncestors<'a>,
@@ -443,41 +468,53 @@ impl<'a> State<'a> {
     /// and a `let` throws. ESLint and oxlint only look for calls by name.
     fn can_be_used_early(&self, statement: Stmt<'a>, declarations: List<'a, VarDecl<'a>>) -> bool {
         let iterated = iterated_by(statement).map(Expr::span);
+        let mut uses = self.uses.borrow_mut();
         declarations.iter().any(|declarator| {
             let Span { start, end } = declarator.span();
             let end = iterated.map_or(end, |it| it.end);
             let variables = Node::VarDecl(declarator).declared_symbols();
             variables.into_iter().any(|variable| {
-                let home = variable.scope().variable_scope();
-                let mut references = variable
-                    .references()
-                    .filter(|it| !it.is_init() && it.is_value());
-                references.any(|reference| {
-                    let is_iterated =
-                        |at: u32| iterated.is_some_and(|it| it.start <= at && at < it.end);
-                    let Some(outermost) = outermost_function(reference, home) else {
-                        let at = reference.span().start;
-                        return at < start || is_iterated(at);
-                    };
-                    let file = declarator.file();
-                    let calls = || self.calls.get_or_init(|| Calls::new(file));
-                    let (at, first_run) = match availability_of(outermost) {
-                        Availability::At(at) => (at, at),
-                        Availability::Value(node) => {
-                            (node.span().start, calls().first_after(node, home))
-                        }
-                        Availability::Symbol(function) => {
-                            let first_calls = self
-                                .first_calls_of_functions
-                                .get_or_init(|| find_first_calls(file, calls()));
-                            return first_calls.get(function).is_some_and(|&at| at < end);
-                        }
-                    };
-                    // `has_self_reference_in_tdz` decides about a function in the declaration itself.
-                    is_iterated(at) || at < start && first_run < end
-                })
+                let uses =
+                    uses.get_or_insert_with(variable, || self.uses_of(variable, declarator.file()));
+                uses.is_any_before(start, end) || iterated.is_some_and(|it| uses.is_any_in(it))
             })
         })
+    }
+
+    fn uses_of(&self, variable: Symbol<'a>, file: &'a File<'a>) -> Uses {
+        let home = variable.scope().variable_scope();
+        let calls = || self.calls.get_or_init(|| Calls::new(file));
+        let mut uses = Uses {
+            places: Vec::new(),
+            first_call: u32::MAX,
+        };
+        let references = variable.references();
+        for reference in references.filter(|it| !it.is_init() && it.is_value()) {
+            let Some(outermost) = outermost_function(reference, home) else {
+                uses.places.push((reference.span().start, 0));
+                continue;
+            };
+            let place = match availability_of(outermost) {
+                Availability::At(at) => (at, at),
+                Availability::Value(node) => (node.span().start, calls().first_after(node, home)),
+                Availability::Symbol(function) => {
+                    let first_calls = self
+                        .first_calls_of_functions
+                        .get_or_init(|| find_first_calls(file, calls()));
+                    let first_call = first_calls.get(function).copied();
+                    uses.first_call = uses.first_call.min(first_call.unwrap_or(u32::MAX));
+                    continue;
+                }
+            };
+            uses.places.push(place);
+        }
+        uses.places.sort_numbers();
+        let mut first = u32::MAX;
+        for (_, run) in &mut uses.places {
+            first = first.min(*run);
+            *run = first;
+        }
+        uses
     }
 
     /// ESLint's `canFix`.

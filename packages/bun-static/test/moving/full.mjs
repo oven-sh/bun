@@ -1,6 +1,7 @@
 // Each case runs in a process of its own. Without an argument, this lists them.
 import assert from "node:assert";
 import { randomBytes } from "node:crypto";
+import fs from "node:fs";
 import net from "node:net";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
@@ -46,6 +47,46 @@ const cases = {
     const kept = Array.from({ length: 200 }, (_, n) => JSON.parse(JSON.stringify({ text: textOf(n, MB) })));
     for (let n = 0; n < 200; n++) assert(kept[n].text === textOf(n, MB));
   },
+  "JSON without room"() {
+    const json = (start, item, count, end) => Buffer.from(start + item.repeat(count) + end).toString();
+    const texts = [
+      json("[", '{"a":[1]},', 2 * MB, "1]"),
+      json("[", "1,", 12 * MB, "1]"),
+      json('"', "a", 96 * MB, '\\n"'),
+      json("[", Array.from({ length: MB / 2 }, (_, n) => `"${n}`.padEnd(200) + '"').join(), 1, "]"),
+      json("{", Array.from({ length: 2 * MB }, (_, n) => `"k${n}":1`).join(), 1, "}"),
+    ];
+    const plain = json('"', "a", 96 * MB, '"');
+    Bun.gc(true);
+    leave(32);
+    // Gaps would take small cells.
+    const room = ballast.findIndex(Boolean);
+    assert.throws(() => {
+      for (;;) ballast.push(new Uint8Array(2 * MB));
+    }, RangeError);
+    ballast.fill(null, room, room + 2);
+    for (const reviver of [undefined, (_, value) => value])
+      refuses(...texts.map(text => () => JSON.parse(text, reviver)));
+    assert.equal(JSON.parse(plain).length, 96 * MB);
+    ballast.fill(null);
+    assert.equal(JSON.parse(texts[0]).length + JSON.parse(texts[2]).length, 98 * MB + 2);
+  },
+  "sources of JSON without room"() {
+    const long = JSON.stringify("a".repeat(90 * MB) + "\n");
+    const texts = ["[" + long + "]", "{" + long + ":1}"].map(text => Buffer.from(text).toString());
+    Bun.gc(true);
+    leave(128);
+    for (const text of texts) refuses(() => JSON.parse(text, (key, value, { source }) => source));
+  },
+  "JSON in the gaps of the heap"() {
+    const text = Buffer.from(JSON.stringify(Array.from({ length: 12 }, (_, n) => textOf(2 * n + 1, 1e5)))).toString();
+    Bun.gc(true);
+    assert.throws(() => {
+      for (;;) ballast.push(new Uint8Array(3 * MB));
+    }, RangeError);
+    for (let n = 16; n < ballast.length - 16; n += 2) ballast[n] = null;
+    for (const reviver of [undefined, (_, value) => value]) assert.equal(JSON.parse(text, reviver).length, 12);
+  },
   "sums with one long operand"() {
     leave(512);
     const [name, kept] = [textOf(1, 8000), []];
@@ -83,6 +124,31 @@ const cases = {
         for (;;) text += text;
       });
   },
+  "replacing without room"() {
+    const text = Buffer.alloc(96 * MB, "abcdefghijklmnopqrstuvwxyz012%20").toString();
+    const start = text.slice(0, 12 * MB);
+    const expected = start.split("b").join("xy");
+    Bun.gc(true);
+    leave(32);
+    assert(start.replace(/b/g, "xy") === expected);
+    refuses(
+      () => text.replace(/b/g, "xy"),
+      () => text.replace(/b/g, found => found + "字"),
+      () => text.replaceAll("b", "$&$&"),
+      () => decodeURIComponent(text),
+    );
+    ballast.fill(null);
+    assert.equal(text.replace(/b/g, "xy").length + decodeURIComponent(text).length, 189 * MB);
+  },
+  "splitting without room"() {
+    const text = Buffer.alloc(48 * MB, "abc, ").toString();
+    leave(32);
+    refuses(...["", ",", ", ", /,/, /(a)(b)/].map(separator => () => text.split(separator)));
+    refuses(() => Array.from({ length: 64 }, () => text.slice(0, MB / 2).split("")));
+    assert.equal(text.split(",", 1e5).length, 1e5);
+    ballast.fill(null);
+    assert.equal(text.split(",").join(), text);
+  },
   "long lengths of arrays"() {
     leave(128);
     const lists = [[], [1, 2]];
@@ -106,6 +172,7 @@ const cases = {
       () => bytes.toString("base64"),
       () => bytes.toBase64(),
       () => new StringDecoder("hex").write(bytes),
+      () => Bun.escapeHTML('"'.repeat(90 * MB)),
     );
   },
   "results without room"() {
@@ -139,6 +206,30 @@ const cases = {
     ballast.fill(null);
     assert.equal(Buffer.from(wide).length + narrow.toLowerCase().length + bytes.toString().length, 352 * MB);
   },
+  async "decoding and copying without room"() {
+    const bytes = Buffer.alloc(128 * MB, "abcd");
+    const [text, cut] = [bytes.toString(), Buffer.from([0xe5])];
+    const numbers = new Float64Array(MB / 2);
+    leave(32);
+    refuses(
+      () => Buffer.from(bytes),
+      () => Buffer.from(text, "latin1"),
+      () => Buffer.from(text, "base64"),
+      () => atob(text),
+      () => btoa(text),
+      () => new Uint8Array(bytes.buffer).slice(),
+      () => new SharedArrayBuffer(128 * MB),
+      () => new TextDecoder("latin1").decode(bytes),
+      () => new TextDecoder("utf-16le").decode(bytes),
+      () => Array.from({ length: 64 }, () => new Float64Array(MB / 2)),
+      () => Array.from({ length: 64 }, () => new Float64Array(numbers)),
+      () => Array.from({ length: 64 }, () => numbers.slice()),
+    );
+    const decode = () => Array.fromAsync(ReadableStream.from([cut, bytes]).pipeThrough(new TextDecoderStream()));
+    await assert.rejects(decode(), RangeError);
+    ballast.fill(null);
+    assert.equal((await decode())[0].length, 128 * MB + 1);
+  },
   async "more output of a codec than fits"() {
     const many = pack => Buffer.concat(Array(400).fill(pack(Buffer.alloc(MB))));
     const [gzip, zstd] = [many(zlib.gzipSync), zlib.zstdCompressSync(Buffer.alloc(400 * MB))];
@@ -169,6 +260,37 @@ const cases = {
     assert.equal(size, 4 * MB);
     assert.equal((await new Response(ReadableStream.from(Array(20).fill(Buffer.from("a")))).text()).length, 20);
   },
+  async "results of native functions without room"() {
+    const bytes = Buffer.alloc(96 * MB, "a");
+    const [gzip, zstd] = [Bun.gzipSync(bytes), Bun.zstdCompressSync(bytes)];
+    (fs.writeFileSync("large", ""), fs.truncateSync("large", bytes.length));
+    const decoder = new TextDecoder("shift_jis");
+    leave(32);
+    refuses(
+      () => fs.readFileSync("large"),
+      () => fs.readFileSync("large", "utf8"),
+      () => Bun.gunzipSync(gzip),
+      () => Bun.spawnSync(["cat", "large"]),
+      () => decoder.decode(bytes),
+    );
+    assert.equal(decoder.decode(bytes.subarray(-2)), "aa");
+    await assert.rejects(Bun.zstdDecompress(zstd), RangeError);
+    await assert.rejects(fs.promises.readFile("large"), { code: "ENOMEM" });
+    await assert.rejects(Bun.file("large").bytes(), { code: "ENOMEM" });
+    ballast.fill(null);
+    assert.equal((await fs.promises.readFile("large")).length, bytes.length);
+  },
+  async "forms without room"() {
+    const field = '--z\r\nContent-Disposition: form-data; name="a"\r\n\r\n' + "a".repeat(MB / 2) + "\r\n";
+    const formOf = (body, type) => new Response(body, { headers: { "content-type": type } }).formData();
+    const body = new Blob([...Array(192).fill(Buffer.from(field)), "--z--\r\n"]);
+    for (const type of ["multipart/form-data; boundary=z", "application/x-www-form-urlencoded"]) {
+      leave(128);
+      await assert.rejects(formOf(body, type), RangeError);
+      ballast.fill(null).length = 0;
+      assert.equal([...(await formOf(body, type))].length, type[0] === "m" ? 192 : 1);
+    }
+  },
   async "a body without end"() {
     leave(128);
     for (const coding of ["identity", "gzip"]) {
@@ -186,6 +308,17 @@ const cases = {
       await closed.promise;
       server.close();
     }
+  },
+  "garbage after a cell that takes most of the room"() {
+    ballast.push(new Uint8Array(64 * MB));
+    for (const size of [64 * MB, 8 * MB, MB + 1])
+      assert.throws(() => {
+        for (;;) ballast.push(new Uint8Array(size));
+      }, RangeError);
+    ballast[2] = null;
+    Bun.gc(true);
+    ballast[2] = new Uint8Array(63 * MB);
+    for (let n = 0; n < 2e6; n++) ballast[ballast.length - 1].last = { n, text: "n" + n };
   },
   "stores to a buffer of the engine"() {
     const values = [0, -0, 1.5, 2.5, -1, 255.5, 70000, 2 ** 31, -(2 ** 40) - 3, 1e300, NaN, "7", true];

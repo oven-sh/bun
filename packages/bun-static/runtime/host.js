@@ -295,7 +295,9 @@ function followInEngine(promise, handle, narrow, isGift) {
     } catch (error) {
       return settleNow(promise, false, error);
     }
-    settleNow(promise, true, value);
+    // What this calls is one instance for all followers, which would give each promise the values of all.
+    if (__open) settleNow(promise, true, value);
+    else ($store(promise, "value", value), settleNow(promise, true));
   };
   return (sendFollower(handle, settled, isGift), promise);
 }
@@ -691,11 +693,14 @@ function serve(request, values) {
       // The first tick of all does not wait for the jobs. The engine asks again.
       if ($c_host_microtasks() > 0) return;
       for (const promise of rejections.splice(0)) {
+        if (__open && promise.$$handled) takeRejectionContext(promise);
         if (promise.$$handled) continue;
         beforeRejection();
         if (__open) sealRejected(promise);
         // A listener gets the promise too. The engine's copy of it is rejected in turn, and comes back as this one.
         if (__mentions.unhandled && $prototypeOf(promise) === Promise.prototype) engine("list", promise);
+        else if (__open && __mentions.unhandled && __mentions.context)
+          inRejectionContext(promise, () => engine("reject", rejectionOf(promise)));
         else engine("reject", rejectionOf(promise));
       }
       return;
@@ -711,7 +716,7 @@ function serve(request, values) {
   if (request === Op.THEN && o instanceof Promise) {
     // Unless the program subscribes too, a rejection is for the engine's promise to report.
     const handled = o.$$handled || 1;
-    const tell = () =>
+    const settleCopy = () =>
       engine(
         "settle",
         name,
@@ -719,12 +724,15 @@ function serve(request, values) {
         o.$$state === FULFILLED,
         o.$$state === FULFILLED ? $load(o, "value") : rejectionOf(o),
       );
+    const tell =
+      __open && __mentions.unhandled && __mentions.context ? () => inRejectionContext(o, settleCopy) : settleCopy;
     if (o.$$state === PENDING) subscribe(o, tell);
     o.$$handled = handled;
     return void (o.$$state === PENDING || tell());
   }
   return serveObject(request, o, values);
 }
+const originalStringify = JSON.stringify;
 function serveObject(request, o, values) {
   "use shared";
   const [, name, value] = values;
@@ -738,6 +746,8 @@ function serveObject(request, o, values) {
       return void object.$$onSettled?.(!!name, value);
     case Op.SOURCE:
       return typeof object === "function" ? object.$$source : badReceiver();
+    case Op.JSON:
+      return __mentions.sendsJSON && originalStringify(object);
     case Op.FREEZE:
       return $freeze(object, typeof name === "number" ? name & 7 : 0);
     case Op.METHOD:
@@ -1161,14 +1171,18 @@ async function collectAsync(C, items, f, self) {
   const length = iterates ? 0 : arrayLength(lengthOfAny(items));
   const other = __open && C !== Array && $c_dyn_is_constructor(C) && (iterates ? new C() : new C(length));
   const out = [];
-  if (iterates) for await (const item of items) $push(out, f ? await $call(f, self, item, out.length) : item);
+  if (iterates)
+    for await (const item of items) {
+      $push(out, f ? await $call(f, self, item, out.length) : item);
+      if (other) $define(other, out.length - 1, $at(out, out.length - 1));
+    }
   else
     for (let i = 0; i < length; i++) {
       const item = await items[i];
       $push(out, f ? await $call(f, self, item, i) : item);
+      if (other) $define(other, i, $at(out, i));
     }
   if (!other) return out;
-  for (let i = 0; i < out.length; i++) $define(other, i, $at(out, i));
   return ((other.length = out.length), other);
 }
 // During the build, the real one would make a promise that is not the prelude's.

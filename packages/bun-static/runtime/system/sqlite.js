@@ -147,6 +147,9 @@ class Prepared {
   get isFinalized() {
     return !this.#id;
   }
+  get hasLock() {
+    return !this.connection.isCalling && $sys.sqliteIsOnRow(this.#id);
+  }
   /** Returns the id, for the caller to finalize. */
   take() {
     const id = this.#id;
@@ -241,6 +244,9 @@ class Connection {
   /** SQLite is calling a function of the program's. */
   get isCalling() {
     return this.canCall && $sys.sqliteIsCalling(this.id);
+  }
+  get hasLock() {
+    return !this.isCalling && $sys.sqliteIsInTransaction(this.id);
   }
   open(complaint = "Database has closed", C = Error) {
     if (this.isClosed) throw new C(complaint);

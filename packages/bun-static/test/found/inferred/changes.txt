@@ -17,3 +17,7 @@ class Heir extends RegExp {} | /(a)/.test("a" + zero); try { return Heir.lastPar
 const maps = [new Map(), new Map()]; Object.defineProperty(maps[0], "k", { get: () => 1 }); | return [maps[zero].set(1, 2).k, maps[zero + 1].k, maps[0].get(1), maps[1].size];
 const o = {}; [1].forEach(() => { Error.captureStackTrace(o); }); | return [o.stack.split("\n").map(line => line.slice(0, 7)), o.stack.includes("snapshot.ts")];
 const e = new TypeError("m"); Error.captureStackTrace(e); | return [e.stack.split("\n")[0], e.stack.split("\n").length, e.stack.includes("snapshot.ts")];
+let closed = 0; Iterator.prototype.return = () => (closed++, {}); | for (const x of new Set([zero, 1])) break; return closed;
+let closed = 0; Object.getPrototypeOf(""[Symbol.iterator]()).return = () => (closed++, {}); | for (const x of "a" + zero) break; return closed;
+let closed = 0; Object.getPrototypeOf([].values()).return = () => (closed++, {}); | for (const x of [zero, 1]) break; return closed;
+let closed = 0; Object.prototype.return = () => (closed++, {}); | for (const x of [zero, 1]) break; return closed;

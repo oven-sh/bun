@@ -40,8 +40,8 @@ const ofView = (view, key) => Reflect.get(Int8Array.prototype, key, view);
 const hasSameBytes = (a, b) => $sys.bytesOrder(a, 0, ofView(a, "byteLength"), b, 0, ofView(b, "byteLength")) === 0;
 const ofPattern = (pattern, key) => Reflect.get(RegExp.prototype, key, pattern);
 function messageOf(error) {
-  const message = ownData(error, "message");
-  return $prelude.flagsOf(error, "message") < 0 || $isObject(message) ? "" : `${message}`;
+  const [flags, message] = [$prelude.flagsOf(error, "message"), ownData(error, "message")];
+  return flags < 0 || flags & ACCESSOR || $isObject(message) ? undefined : `${message}`;
 }
 
 class Comparison {
@@ -137,25 +137,40 @@ class Comparison {
     }
     return true;
   }
-  sets(a, b) {
+  sets(a, b, isReversed) {
     const { has, values } = Set.prototype;
     if (Reflect.get(Set.prototype, "size", a) !== Reflect.get(Set.prototype, "size", b)) return false;
-    for (const value of values.call(a)) if (!has.call(b, value) && !this.find(value, values.call(b))) return false;
-    return true;
+    const matches = [];
+    for (const value of values.call(a)) {
+      if (has.call(b, value)) continue;
+      const found = this.find(value, values.call(b));
+      if (!found) return false;
+      matches.push(found[0]);
+    }
+    return isReversed || !this.needsReverse(a, has, matches) || this.sets(b, a, true);
   }
-  maps(a, b) {
+  maps(a, b, isReversed) {
     const { entries, get, has, keys } = Map.prototype;
     if (Reflect.get(Map.prototype, "size", a) !== Reflect.get(Map.prototype, "size", b)) return false;
+    const matches = [];
+    let common;
     for (const [key, value] of entries.call(a)) {
       let other = get.call(b, key);
       if (other === undefined) {
         const found = $isObject(key) ? this.find(key, keys.call(b)) : has.call(b, key) && [key];
         if (!found) return false;
+        if ($isObject(key)) matches.push(found[0]);
         other = get.call(b, found[0]);
-      }
+      } else if ($isObject(key)) common = key;
       if (!this.values(value, other, true)) return false;
     }
-    return true;
+    // A search in the other direction may find that one first.
+    if (common && matches.length) matches.push(common);
+    return isReversed || !this.needsReverse(a, has, matches) || this.maps(b, a, true);
+  }
+  /** That of Node goes both ways, which matters if a key of the second collection has served for two of the first. */
+  needsReverse(first, has, matches) {
+    return this.isOfNode && matches.some((key, n) => matches.indexOf(key) < n || has.call(first, key));
   }
   /** The first that is equal to it, in a list. */
   find(key, others) {

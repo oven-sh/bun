@@ -321,6 +321,14 @@ function needRoomToDecode(bytes, from, to, encoding) {
   "use rare";
   if (!$c_bytes_text_fits(bytes, from, to, encodingOf(encoding))) throwTooLong();
 }
+function fromUTF8(bytes, end) {
+  if (bytes.length > HUGE && !$c_bytes_text_fits(bytes, 0, end, 0)) throwTooLong();
+  return $c_bytes_text(bytes, 0, end, 1);
+}
+function latin1Of(bytes) {
+  if (bytes.length > HUGE && !$c_str_fits(bytes.length, 0)) throwTooLong();
+  return $c_bytes_text(bytes, 0, bytes.length, 0);
+}
 const utf8Of = s => (s.length > HUGE && !$c_str_utf8_fits(s) && throwTooLong(), $c_str_utf8(s));
 const utf16Of = s => (s.length > HUGE && !$c_str_fits(2 * s.length, 0) && throwTooLong(), $c_str_utf16(s));
 const throwReadOnly = () => throwTypeError("Attempted to assign to readonly property.");
@@ -1352,7 +1360,7 @@ const FORMATS = "Int8 Uint8 Uint8Clamped Int16 Uint16 Int32 Uint32 Float32 Float
 /** A new typed array of the same kind. */
 const viewLike = (view, count) =>
   __open
-    ? $c_dyn_view_like(viewOnly(view), count)
+    ? (count > HUGE / 8 && needRoom(count * viewOnly(view).$$size), $c_dyn_view_like(viewOnly(view), count))
     : view instanceof Buffer
       ? $typed("Buffer", count)
       : new view.constructor(count);
@@ -1376,13 +1384,13 @@ for (const [format, Typed] of FORMATS.map(name => globalThis[`${name}Array`]).en
       const count = Math.trunc(source) || 0;
       if ($fold(isTooLarge, count))
         return __open ? engine("new", Typed, count) : $unsupported("a typed array this long");
-      if (count > HUGE && count <= limit) needRoom(count * size);
+      if (count > (__inParts ? HUGE / 8 : HUGE) && count <= limit) needRoom(count * size);
       return count >= 0 && count <= limit ? $typed(name, count >>> 0) : unusualView(Typed, count);
     }
     const items = $is(source, "typed") || ($is(source, "list") && spreadsByIndex(source)) ? source : arrayFrom(source);
     const count = $is(items, "indexed") ? items.length : 0;
     if (size > 1 && count > limit) refuseLength(0, "");
-    if (count > HUGE) needRoom(count * size);
+    if (count > (__inParts ? HUGE / 8 : HUGE)) needRoom(count * size);
     const out = $typed(name, count);
     __open && $is(items, "list") ? convertItems(out, items) : $call(VIEW_SET, out, items);
     return out;
@@ -2319,6 +2327,23 @@ class TextSteps extends Steps {
     return at + 1 === this.$$to ? s.charAt(at) : s.slice(at, at + 2);
   }
 }
+// A closed program loops over a string without an iterator.
+function startsPair(s, at) {
+  "use inline";
+  return $c_str_code(s, at) >> 10 === 0x36 && endsPair(s, at + 1);
+}
+function endsPair(s, at) {
+  "use rare";
+  return s.charCodeAt(at) >> 10 === 0x37;
+}
+function pairAt(s, at) {
+  "use rare";
+  return s.slice(at, at + 2);
+}
+function singleAt(s, at) {
+  "use inline";
+  return $c_str_unit($c_str_code(s, at));
+}
 tagged(TextSteps, "String Iterator");
 tagged(IndexSteps, "Array Iterator");
 
@@ -2405,7 +2430,18 @@ const lastOfJSON = () => $c_re_capture(1);
 function refuseJSON(text) {
   "use shared";
   "use rare";
-  throw new SyntaxError($c_json_problem(text));
+  const problem = $c_json_problem(text);
+  // A valid text has a string that has found no room.
+  if (__inParts && !problem) throwTooLong();
+  throw new SyntaxError(problem);
+}
+/** As "next_look" in json.h. */
+let nextLookInJSON = 0;
+function needRoomForJSON(growth) {
+  "use shared";
+  "use rare";
+  nextLookInJSON = $c_re_capture(0) + 2 ** 16;
+  isHeapNearlyFull() ? throwTooLong() : needRoom($min(growth + HUGE, 2 ** 32 - 1));
 }
 /** Takes a value and the character behind it. */
 function readJSON(text) {
@@ -2417,15 +2453,20 @@ function readMembers(text) {
   if (lastOfJSON() === 91) {
     const list = [];
     if (!$c_json_take(text, 93))
-      do $push(list, readJSON(text));
-      while (lastOfJSON() === 44);
+      do {
+        if (__inParts && $c_re_capture(0) > nextLookInJSON) needRoomForJSON(16 * list.length);
+        $push(list, readJSON(text));
+      } while (lastOfJSON() === 44);
     return lastOfJSON() === 93 ? ($c_json_take(text, 0), list) : refuseJSON(text);
   }
   if (lastOfJSON() !== 123) refuseJSON(text);
   const object = {};
+  let count = 0;
   if (!$c_json_take(text, 125))
-    do $define(object, $c_json_key(text) ?? refuseJSON(text), readJSON(text));
-    while (lastOfJSON() === 44);
+    do {
+      if (__inParts && (count++, $c_re_capture(0) > nextLookInJSON)) needRoomForJSON(64 * count);
+      $define(object, $c_json_key(text) ?? refuseJSON(text), readJSON(text));
+    } while (lastOfJSON() === 44);
   return lastOfJSON() === 125 ? ($c_json_take(text, 0), object) : refuseJSON(text);
 }
 implement(JSON, {
@@ -2447,6 +2488,7 @@ implement(JSON, {
   },
   parse(given, reviver) {
     const text = `${given}`;
+    if (__inParts) nextLookInJSON = text.length > HUGE ? 0 : 2 * HUGE;
     const value = ($c_re_set(0, 0), readJSON(text));
     if (lastOfJSON() >= 0) refuseJSON(text);
     return typeof reviver === "function" ? reviveAll(value, reviver, text) : value;
@@ -2491,6 +2533,7 @@ function rejectPromise(promise, reason) {
   if (__open) noteRejection(promise, reason);
   setRejection(promise, reason);
   if (!promise.$$handled) $push(rejections, promise);
+  if (__open && __mentions.unhandled && __mentions.context) keepRejectionContext(promise);
   settle(promise, REJECTED);
 }
 function resolvePromise(promise, value) {

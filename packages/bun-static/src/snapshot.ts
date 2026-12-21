@@ -778,6 +778,8 @@ export class Snapshot {
       const isLocked = !Object.isExtensible(o) && !this.#frozenData.has(o as object);
       if (open && (isLocked || Reflect.ownKeys(o as object).some(key => !Object.hasOwn(members, key))))
         this.refuse("changing a built-in");
+      // The loops of a closed program do not look for it on a built-in iterator.
+      if (Object.hasOwn(o as object, "return") && !Object.hasOwn(members, "return")) this.refuse("changing a built-in");
     }
     for (const [, name] of runsNothing ? [] : source.matchAll(/\b(?:globalThis|global|window)\.((?:\$|__)\w+)/g))
       if (Object.hasOwn(this.library.get(this.realm), name) && !this.hasGlobal(name) && !this.missingGlobals.has(name))

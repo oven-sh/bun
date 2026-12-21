@@ -156,8 +156,14 @@ const SHORT_RUN = 6;
 const FEW_ROUNDS = 16;
 /** Before Yarr takes over, a search may go 2^8 rounds for each character, each instruction and 512 more. As `re_search`. */
 const [BUDGET_SHIFT, BUDGET_BASE] = [8, 512];
+/** Yarr is asked what a match needs much earlier in a long text: after 2^4 rounds for each character, and half of the rest. */
+const EARLY_SHIFT = 4;
 /** Going back into a run takes about as long as eight rounds of a group, and one round as long as 2^3 characters of a run. */
 const [RETRY_COST, RUN_SHIFT] = [8, 3];
+/** The same for a run that is read in chunks or has a bound, and for a reference to a group. */
+const CHEAP_SHIFT = 8;
+/** So many runs of a pattern remember where they have failed. */
+const MAX_KEPT = 3;
 /** A run of up to so many characters costs nothing. */
 const FREE_RUN = 32;
 /** How far a search goes back from the end. See `tail`. */
@@ -170,6 +176,9 @@ const [from, last, at, top, data, length, lowest, limit, entry, tried, budget, p
     .split(" ")
     .map(name => variable(name));
 const advance = set(at, add(at, 1));
+const isEarly = variable("isEarly");
+/** The end of a stretch, and in the upper half its start. */
+const failedStretch = (run: number) => variable(`failed${run}`);
 const findEntry = set(entry, add(load(state("re_stack")), shl(top, 2)));
 const word = (n: number) => place("i32", entry, 4 * n, "backtracking");
 const pushEntry = (...words: Operand[]): Code => [
@@ -191,6 +200,8 @@ class Program {
   /** The instructions that not every match passes exactly once. */
   conditional = new Set<number>();
   refersBack = false;
+  /** Where a round of a repetition ends. */
+  #rounds?: number[];
   #next = new Map<number, Next | undefined>();
 
   constructor(public code: Int32Array) {
@@ -282,12 +293,30 @@ class Program {
     return sets;
   }
 
+  /** The first instruction that may take more or fewer units, and how many come before it. As `re_first_choice`. */
+  firstChoice() {
+    const { code } = this;
+    for (let pc = this.positions[0], offset = 0; ; pc = this.successors(pc)[0])
+      if (code[pc] === CHAR) offset++;
+      else if (code[pc] === RUN && code[pc + 2] === code[pc + 3] && offset + code[pc + 2] < 2 ** 29)
+        offset += code[pc + 2];
+      else if (![SAVE, START, END, BOUNDARY, LOOK, TICK].includes(code[pc])) return [pc, offset];
+  }
+
   /** As in `.*?`, or in `.*` for code points. */
   repeatsSet(pc: number) {
     const [op, , inner, size, least, most] = this.code.subarray(pc);
     const isSet = (inner === RUN || inner === POINT) && least === 1 && most === 1;
     const [next, by] = this.code.subarray(pc + 2 + size);
     return (op === FORK || op === FORK_LAZY) && isSet && next === JUMP && by === -2 - size;
+  }
+
+  /** Whether each end of this run has failed for good by the time that it is entered again. */
+  failsForGood(pc: number) {
+    const { code } = this;
+    this.#rounds ??= this.positions.filter(at => code[at] === PROGRESS || (code[at] === JUMP && code[at + 1] < 0));
+    const isAround = (at: number) => at > pc && (code[at] === PROGRESS || at + code[at + 1] <= pc);
+    return !this.refersBack && !this.#rounds.some(isAround);
   }
 
   /** Whether it takes exactly one UTF-16 unit. */
@@ -495,6 +524,8 @@ export class Patterns {
       ),
     );
     const merged = new Set<number>();
+    /** The runs whose last long stretch is kept, each with its lookaround. */
+    const kept = new Map<number, number | undefined>();
     const dispatched = new Set<number>();
     /** The registers that a failed attempt may leave set. */
     const stale = new Set<number>();
@@ -504,8 +535,8 @@ export class Patterns {
     );
     const expect = (condition: Node) => when(not(condition), fail());
     const moveTo = (position: Node) => [set(at, position), expect(ge(at, 0))];
-    // If a pattern that starts with a repetition fails, it does from anywhere in that repetition.
-    const lead = positions.find(pc => code[pc] !== SAVE && (code[pc] !== BOUNDARY || code[pc + 1] !== 2))!;
+    // If a pattern fails whose first choice is a repetition, it does from wherever it gets into that repetition again.
+    const [lead, leadOffset] = program.firstChoice();
     const skipsLead =
       !program.refersBack && (code[lead] === RUN ? code[lead + 3] >= 2 ** 29 : program.repeatsSet(lead));
     const start = program.next(positions[0], true);
@@ -516,6 +547,14 @@ export class Patterns {
     /** These are only filled in if an attempt can go back. */
     const ticks = new Map<Code[], Code>();
     const tick = (payment: Code = spend(1), place: Code[] = []) => (ticks.set(place, payment), place);
+    /** Yarr would be slower at this, unless it can skip it. So it costs less once Yarr has been asked. */
+    const spendCheaply = (begin: Node) =>
+      when(
+        unlikely(gt(sub(at, begin), 1 << CHEAP_SHIFT)),
+        when(ne(isEarly, 0), spend(shr(sub(at, begin), RUN_SHIFT)), spend(shr(sub(at, begin), CHEAP_SHIFT))),
+      );
+    const cheapTicks = new Set<Code[]>();
+    const tickCheaply = (payment: Code, place = tick(payment)) => (cheapTicks.add(place), place);
 
     /** The rounds that are skipped cost as much as others. The jump back that follows tests the budget. */
     const goAround = (pc: number): Code => {
@@ -541,7 +580,9 @@ export class Patterns {
     };
 
     const instruction = (pc: number): Code => {
-      const [op, x, least, most] = code.subarray(pc, pc + 4);
+      const [op, x, least] = code.subarray(pc, pc + 3);
+      // Nothing depends on where a lookaround ends.
+      const most = op === RUN && looks.length && code[pc + x] === MATCH ? least : code[pc + 3];
       switch (op) {
         case MATCH: {
           const look = looks.pop();
@@ -556,6 +597,7 @@ export class Patterns {
           );
           return [
             isStacked ? [set(top, saved), findEntry, set(at, load(word(1)))] : set(at, saved),
+            [...kept].map(([run, around]) => around === look.pc && set(failedStretch(run), 0)),
             matched,
             label(`F${look.pc}`),
             isStacked ? goto("fail") : set(at, saved),
@@ -582,27 +624,53 @@ export class Patterns {
           const ranges = program.ranges(pc);
           const after = program.next(pc + x);
           const retries = least < most && (after ? overlap(after.ranges, ranges) : !program.cannotFail(pc + x));
+          const leapsBack =
+            after &&
+            !wide &&
+            !after.ends &&
+            after.ranges.length === 2 &&
+            after.ranges[0] === after.ranges[1] &&
+            after.ranges[0] < 256;
           const mayRescan =
-            most >= 2 ** 29 &&
+            most > FEW_ROUNDS &&
             (isAnchored ? goesBack() : pc !== lead || !skipsLead) &&
             (looks.length > 0 || !program.cannotFail(pc + x));
+          const isCheap = most < 2 ** 29 || (isChunked(runOf(ranges)) && (!retries || leapsBack));
+          const isKept = mayRescan && most >= 2 ** 29 && kept.size < MAX_KEPT && program.failsForGood(pc);
+          if (isKept) kept.set(pc, looks.at(-1)?.pc);
           return [
+            isKept &&
+              tickCheaply(
+                when(unlikely(lt(low(at), low(failedStretch(pc)))), [
+                  set(limit, shr(failedStretch(pc), 32)),
+                  when(ge(at, limit), [spend(RETRY_COST), fail()]),
+                  // If it leads into the stretch, that grows, and only the ends in front of it are left.
+                  set(lowest, at),
+                  loop(and(lt(lowest, limit), isIn(ranges, lowest)), set(lowest, add(lowest, 1))),
+                  when(eq(lowest, limit), [
+                    set(failedStretch(pc), sub(failedStretch(pc), shl(sub(limit, at), 32))),
+                    spend(add(shr(sub(limit, at), RUN_SHIFT), 1)),
+                    retries ? [set(lowest, add(at, least)), set(at, add(limit, least - 1)), goto(`R${pc}`)] : fail(),
+                  ]),
+                ]),
+              ),
             set(lowest, add(at, least)),
             most === 1
               ? when(comes({ ranges, ends: false }), advance)
               : skip(ranges, true, most >= 2 ** 29 ? length : min(length, add(at, most)), most >= 2 ** 29),
             pc === lead && set(tried, at),
             least > 0 && expect(ge(at, lowest)),
-            // Chunks are too cheap to leave this code for. Such a run only pays for its retries.
-            mayRescan && (isChunked(runOf(ranges)) ? retries && tick([]) : tick(spendSince(lowest))),
+            mayRescan &&
+              (isCheap ? tickCheaply : tick)(
+                when(unlikely(gt(sub(at, lowest), FREE_RUN)), [
+                  isKept && set(failedStretch(pc), add(shl(sub(lowest, least), 32), at)),
+                  // This pays for the way back too.
+                  isCheap ? spendCheaply(lowest) : spend(shr(sub(at, lowest), RUN_SHIFT)),
+                ]),
+              ),
             retries && [
               label(`R${pc}`),
-              after &&
-                !wide &&
-                !after.ends &&
-                after.ranges.length === 2 &&
-                after.ranges[0] === after.ranges[1] &&
-                after.ranges[0] < 256 &&
+              leapsBack &&
                 when(unlikely(gt(sub(at, lowest), 32)), set(at, native("re_back", data, lowest, at, after.ranges[0]))),
               after && loop(not(comes(after)), expect(gt(at, lowest)), set(at, sub(at, 1))),
               when(gt(at, lowest), push(`R${pc}`, sub(at, 1), lowest)),
@@ -642,7 +710,7 @@ export class Patterns {
         case JUMP:
           return [x < 0 && tick(), goto(`L${pc + x}`)];
         case TICK:
-          return tick();
+          return x ? tickCheaply(spend(choose(ne(isEarly, 0), int(x), int(1)))) : tick();
         case SAVE:
         case UNSET: {
           // Going back to before a register is set for sure leads to its being set again.
@@ -663,7 +731,7 @@ export class Patterns {
           if (x === 2 || (wide && x & 4)) return wide && expect(native("at_boundary", s, at, x));
           return expect((x & 1 ? ne : eq)(and(ne(at, 0), isIn(WORD, sub(at, 1))), and(lt(at, length), isIn(WORD))));
         case BACKREF:
-          return moveTo(native("match_again", s, at, x));
+          return [set(lowest, at), moveTo(native("match_again", s, at, x)), tickCheaply(spendCheaply(lowest))];
         case STEP:
           return moveTo(wide && x ? native("step_back", s, at, x) : sub(at, 1));
       }
@@ -693,7 +761,7 @@ export class Patterns {
       set(at, native(wide ? "re_seek_wide" : "re_seek", this.#table(prefix.flatMap(nibbles)), data, at, add(last, 1)));
     // A repetition or a space, and then a text, as in `.*word`.
     const repeats =
-      positions.find(pc => code[pc] === RUN && (code[pc + 3] >= 2 ** 29 || has([...code.subarray(pc, pc + 12)], 32))) ??
+      positions.find(pc => code[pc] === RUN && (code[pc + 3] > FREE_RUN || has([...code.subarray(pc, pc + 12)], 32))) ??
       Infinity;
     const requires =
       !isAnchored &&
@@ -714,6 +782,14 @@ export class Patterns {
       ]);
     const saved = { ...register(0), base: add(shl(bitXor(load(word(0)), -1), 2), RUNTIME.STATE) };
     const backIntoRun = () => [set(lowest, load(word(2))), isLimited && spend(RETRY_COST)];
+    const grant = (early: boolean) => [
+      set(isEarly, +early),
+      [...kept.keys()].map(pc => set(failedStretch(pc), 0)),
+      set(
+        budget,
+        add(shl(length, early ? EARLY_SHIFT : BUDGET_SHIFT), (BUDGET_BASE + positions.length) << (BUDGET_SHIFT - 1)),
+      ),
+    ];
     const retry = [
       set(at, load(word(1))),
       select(
@@ -733,7 +809,7 @@ export class Patterns {
       farthest < 2 ** 29 && !isAnchored && set(at, max(at, sub(length, farthest))),
       requires && set(patience, add(at, 128)),
       skipToTail && set(tailStart, -1),
-      isLimited && set(budget, shl(add(length, BUDGET_BASE + positions.length), BUDGET_SHIFT)),
+      isLimited && grant(true),
       label("search"),
       skipToTail,
       requires &&
@@ -752,7 +828,7 @@ export class Patterns {
       when(gt(at, last), ret(int(-1))),
       // Every failure seems to lead into each lookaround.
       stacked.map(pc => set(variable(`look${pc}`), 0)),
-      skipsLead && wide && code[positions[0]] === BOUNDARY && set(tried, at),
+      skipsLead && positions.some(pc => pc < lead && code[pc] !== SAVE) && set(tried, at),
       [set(from, at), set(top, 0), [...stale].map(n => store(register(n), -1))],
       body,
       label("fail"),
@@ -764,21 +840,26 @@ export class Patterns {
           when(stale.size ? lt(load(word(0)), 0) : NO, store(saved, load(word(1))), retry),
         ),
       // An attempt that never goes back only pays once it has failed.
-      isLimited && !goesBack() && spendSince(from),
-      isAnchored ? ret(int(-1)) : [set(at, skipsLead ? max(tried, add(from, 1)) : add(from, 1)), goto("search")],
+      isLimited && !goesBack() && (ticks.size > cheapTicks.size ? spendSince : spendCheaply)(from),
+      isAnchored
+        ? ret(int(-1))
+        : [set(at, skipsLead ? max(sub(tried, leadOffset), add(from, 1)) : add(from, 1)), goto("search")],
       isLimited && [
         label("limit"),
-        ret(
+        set(
+          at,
           native(
             "re_hand_over",
             this.image.dataOf(code),
-            2 * (this.image.lengthOfCode?.(code) ?? code.length) + +wide,
+            add(isEarly, 4 * (this.image.lengthOfCode?.(code) ?? code.length) + 2 * +wide),
             data,
             length,
             from,
             isAnchored ? from : last,
           ),
         ),
+        when(ge(at, -1), ret(at)),
+        [grant(false), set(at, from), goto("search")],
       ],
     );
   }

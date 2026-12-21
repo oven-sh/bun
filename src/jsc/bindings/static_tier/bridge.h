@@ -113,7 +113,19 @@ RARE void make_bridge(void) { the_bridge = new Bridge; }
 #define PART(name) BRIDGE.parts[(int)Part::name]
 INLINE u64 table_key(i32 id) { return (u32)id + 1ul; }
 
-static String text_of(P s) { return flatten(s), IS_WIDE(s) ? String(std::span((const char16_t*)DATA(s), LEN(s))) : String(std::span((const Latin1Character*)DATA(s), LEN(s))); }
+template<typename Unit> static String copy_for_engine(P s) {
+  constexpr u64 PIECE = 1024;
+  if (LEN(s) <= PIECE) return String(std::span((const Unit*)DATA(s), LEN(s)));
+  std::span<Unit> units;
+  String copy = String::createUninitialized(LEN(s), units);
+  P to = (P)units.data(), from = DATA(s);
+  // On AMD, the instruction that libc uses for long copies takes 16 times as long if the target is a few bytes further into its page.
+  // That is so whenever both strings have pages of their own, since the engine's header is longer.
+  u64 size = units.size_bytes(), step = ((u64)to - (u64)from) % 4096 < 64 ? PIECE : size;
+  for (u64 at = 0; at < size; at += step) memcpy(to + at, from + at, std::min(step, size - at));
+  return copy;
+}
+static String text_of(P s) { return flatten(s), IS_WIDE(s) ? copy_for_engine<char16_t>(s) : copy_for_engine<Latin1Character>(s); }
 static P str_of(StringView text) {
   if (text.isEmpty()) return EMPTY;
   P s = str_new(text.length(), !text.is8Bit());
@@ -218,6 +230,8 @@ RARE void find_collected(void) {
   BRIDGE.collected.shrink(0);
   for (auto& [key, wrapper] : BRIDGE.wrappers) if (!wrapper.object) BRIDGE.collected.append(key);
 }
+// See weak.h.
+static void drop_loose_targets(std::span<const u8> is_alive);
 // See webassembly.h.
 struct Marker;
 namespace WebAssembly {
@@ -915,6 +929,8 @@ BINDING(weaken) {
   if (u32 id = ARGUMENT(0).asNumber(); BRIDGE.hosts[id]) BRIDGE.weakened.append({ id, ARGUMENT(1).isTrue(), nullptr, {} });
   return JSC::jsUndefined();
 }
+// Takes for each node of the last trace whether it has survived.
+BINDING(dropTargets) { return drop_loose_targets(downcast<JSC::JSArrayBufferView>(ARGUMENT(0))->span()), JSC::jsUndefined(); }
 // Takes whether it has to look at old objects too, the edges of `mirror` if any, and whether sweeping can wait. In the first case, it returns the size of the heap.
 BINDING(collect) {
   auto& vm = realm->vm();
@@ -949,7 +965,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   JSObject* binding = JSC::constructEmptyObject(realm);
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
-  X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(wasmMemory)
+  X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(wasmMemory)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
 #undef X
   return binding;

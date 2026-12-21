@@ -32,6 +32,8 @@ INLINE B is_usual(V v) {
 // It may have any other names too. With a constructor or an iterator of its own, it would not be regular.
 INLINE B has_usual_protocol(V v) { return LIKELY(is_plain_list(v)) || (is_regular(v) && ((Body*)(v + 16))->proto == REALM->array); }
 INLINE B is_changeable(V v) { return is_tagged(v, ARRAY_TAG, ARRAY_TAG) && !list_flags(V_P(v)); }
+// Whether a shortcut may make so many elements, and a copy of them. Otherwise the prelude asks for room.
+INLINE B plainly_fits(u64 count) { return LIKELY(count <= 1 << 17) || (page_top + 4) * PAGE + 16 * count < HEAP_END; }
 INLINE B can_call(V f) { return is_callable(f) && !is_stack_low(); }
 // In place of a count that is already in the state.
 constexpr u32 AS_ANNOUNCED = ~0u;
@@ -66,6 +68,16 @@ INLINE B same_value_zero(V a, V b) { return a == b || part_seq(a, b) || (V_is_nu
 // Functions
 
 #include "tails.h"
+// A recursion of accessors, conversions or bound built-ins has no check that node:vm could stop it at.
+// The system library makes such calls too and has to go on, so this only stops one that leads to very many others.
+RARE V call_at_limit(V f, V self, u64 count, const V* args, V target) {
+  static u32 depth, calls;
+  calls = depth ? calls + 1 : 0;
+  if (is_stack_low() || (calls > 100000 && !setups && is_stopping())) return overflow_counted(0);
+  SetForScope deeper(depth, depth + 1);
+  V result = call_unchecked(f, self, count, args, target);
+  return keep((V)args), result;
+}
 SHORTCUT(function_call) {
   NEED(is_callable(self) && state.call);
   V fifth = --state.call >= 4 ? UNTYPED(V, ++state.arguments + 3) : 0;
@@ -170,6 +182,11 @@ static V part_bound(SIX) {
   if (UNLIKELY(state.call + count > 4)) TAIL counted<bound_counted>(f, self, a, b, c, d);
   for (state.call += count; count; count--) d = c, c = b, b = a, a = CAPTURE(f, 1 + count);
   TAIL DIRECT(CAPTURE(f, 0))(CAPTURE(f, 0), CAPTURE(f, 1), a, b, c, d);
+}
+// In a program that names node:vm.
+static V part_stoppable_bound(SIX) {
+  if (UNLIKELY(is_stopping())) TAIL counted<bound_counted>(f, self, a, b, c, d);
+  TAIL part_bound(f, self, a, b, c, d);
 }
 OUTLINE V new_wrapper(SIX);
 // For all but a plain call of String or Number.
@@ -622,7 +639,15 @@ template<B keys, B values> OUTLINE V list_unordered(SIX) {
   NEED(SHAPE(BODY(a))->count <= 4 * live + 64);
   return list_with_indices(a, keys, values);
 }
+// The keys of a short plain array. The prelude is as quick for a long one.
+template<Home home> OUTLINE V list_positions(SIX) {
+  NEED(is_plain_list(a) && LEN(a) <= 64);
+  V out = new_list<home>(LEN(a) - std::count((V*)DATA(a), (V*)DATA(a) + LEN(a), HOLE));
+  for (u32 n = 0; n < LEN(a); n++) if (ELEMENT(a, n) != HOLE) part_push(out, numeral(i64_V(n)));
+  return out;
+}
 template<B keys, B values, Home home, Home inner> static V list_properties(SIX) {
+  if (!values && UNLIKELY(is_tagged(a, ARRAY_TAG, ARRAY_TAG))) TAIL list_positions<home>(f, self, a, b, c, d);
   if (V_is_ref(a)) a = values ? unpacked(a) : with_same_keys(a);
   if (UNLIKELY(!is_in_order(a, values ? ACCESSOR : 0))) TAIL list_unordered<keys, values>(f, self, a, b, c, d);
   Shape* s = SHAPE(BODY(a));
@@ -657,6 +682,7 @@ SHORTCUT(lend_keys) {
 }
 #include "for_in.h"
 SHORTCUT(names_of) {
+  if (b == 3 && UNLIKELY(is_plain_list(a)) && !dyn_inherits_keys(V_P(a))) TAIL list_positions<IN_HEAP>(f, self, a, b, c, d);
   NEED(b == 3 && is_record(with_same_keys(a)));
   if (UNLIKELY(dyn_inherits_keys(V_P(a)))) TAIL names_with_inherited(f, self, a, b, c, d);
   TAIL part_lend_keys(f, self, a, b, c, d);
@@ -734,6 +760,7 @@ template<B is_method> static V has_own(SIX) {
   TAIL search_own<is_method>(f, self, a, b, c, d);
 }
 constexpr auto part_has_own = has_own<false>, part_has_own_property = has_own<true>;
+SHORTCUT(prepare_private) { NEED(is_tagged(a, OBJECT_TAG, OBJECT_TAG) && b == boolean(false)); return 0; }
 SHORTCUT(lookup_getter) {
   NEED(is_plain_name(a) && !may_be_unseen(a));
   for (V o = self; is_record(o) && !is_packed(V_P(o)); o = BODY(o)->proto)
@@ -1006,7 +1033,12 @@ SHORTCUT(code_at) {
   NEED(code >> 10 != 0x36);
   return f64_V(code);
 }
-SHORTCUT(char_at) { NEED(is_text(self) && (u64)V_i64(a) < LEN(self)); return P_V(str_unit(str_lone_code(V_P(self), V_i64(a)))); }
+SHORTCUT(char_at) {
+  NEED(is_text(self));
+  if (LIKELY((u64)V_i64(a) < LEN(self))) return P_V(str_unit(str_lone_code(V_P(self), V_i64(a))));
+  NEED(V_f64(a) >= LEN(self) || V_f64(a) <= -1);
+  return P_V(EMPTY);
+}
 #define NEED_TEXTS NEED(is_text(self) && is_text(a) && is_position(b))
 SHORTCUT(from_code) { NEED(state.call == 1 && V_is_number(a)); return P_V(str_unit(to_int32(V_f64(a)))); }
 SHORTCUT(from_point) { NEED(state.call == 1 && i64_V((u16)V_i64(a)) == a); return P_V(str_unit(V_i64(a))); }
@@ -1102,6 +1134,7 @@ WITH_HOMES(trim, trim, true, true)
 constexpr auto part_trim_start = trim<true, false>, part_trim_end = trim<false, true>;
 SHORTCUT(same_text) { NEED(is_text(self)); return self; }
 SHORTCUT(substr) {
+  if (u64 from = V_i64(a), count = V_i64(b); LIKELY(is_text(self) && from < LEN(self) && count <= LEN(self) - from)) return slice_of(self, from, from + count);
   NEED(is_text(self) && is_position(a) && is_position(b));
   i64 from = relative(a, LEN(self), 0);
   return slice_of(self, from, from + clamped(b, LEN(self) - from, LEN(self) - from));
@@ -1181,9 +1214,16 @@ SHORTCUT(normalize) {
   NEED(form == "NFC" || ((form == "NFD" || form == "NFKC" || form == "NFKD") && is_ascii(CHARS(self), LEN(self))));
   return self;
 }
-template<Home, Home> OUTLINE V split_by_pattern(SIX);
+// Whether its pieces might not fit. With "is_tight", the list of them is 0 if they do not.
+INLINE B is_tight_split(V s) { return UNLIKELY(LEN(s) > 1 << 20) && (lacks_pages_for(64ul * LEN(s)) || STRESSING); }
+RARE B has_room_for_piece(V list) { return LEN(list) < 1 << 16 || (!is_nearly_full() && (LEN(list) < EXTRA(list) >> 2 || has_room(16ul * LEN(list)))); }
+template<B is_tight> INLINE V with_piece(V list, V piece) {
+  if (is_tight && UNLIKELY(!(u16)LEN(list) || LEN(list) == EXTRA(list) >> 2) && !has_room_for_piece(list)) return 0;
+  return part_push(list, piece), list;
+}
+#define ADD_PIECE(piece) if (!with_piece<is_tight>(out, piece) && is_tight) return 0
 // The separator is one character of Latin-1.
-template<Home inner, B wide> INLINE void split_at_unit(V out, V s, V separator) {
+template<Home inner, B wide, B is_tight> INLINE V split_at_unit(V out, V s, V separator) {
   constexpr u64 STEP = 16 >> wide, BITS = HIT_BITS << wide;
   i64 from = 0, length = LEN(s);
   u8 unit = *DATA(separator);
@@ -1192,10 +1232,11 @@ template<Home inner, B wide> INLINE void split_at_unit(V out, V s, V separator) 
     Chunk same = wide ? (Chunk)(*(WideChunk*)(DATA(s) + 2 * at) == (u16)unit) : (Chunk)(CHUNK(DATA(s) + at) == unit);
     for (u64 hits = hits_of(same & first_bytes(i64_min(length - at, STEP) << wide)) & ~0ul / ((1 << BITS) - 1); hits; hits &= hits - 1) {
       i64 to = at + __builtin_ctzl(hits) / BITS;
-      part_push(out, (inner == IN_HEAP ? P_V(ready_slice<wide>(V_P(s), from, to - from)) : 0) ?: slice_of<inner>(s, from, to)), from = to + 1;
+      ADD_PIECE((inner == IN_HEAP ? P_V(ready_slice<wide>(V_P(s), from, to - from)) : 0) ?: slice_of<inner>(s, from, to));
+      from = to + 1;
     }
   }
-  part_push(out, slice_of<inner>(s, from, length));
+  return with_piece<is_tight>(out, slice_of<inner>(s, from, length));
 }
 // Adds each unit of a text to a list, or with "keeps_pairs" each code point.
 OUTLINE V add_characters(V list, V s, B keeps_pairs) {
@@ -1211,17 +1252,25 @@ OUTLINE V add_characters(V list, V s, B keeps_pairs) {
   for (u64 n = 0; n < length; n++) UNTYPED(V, to + 8 * n) = (u32)IMAGE + 20u * units[n];
   return LEN(list) += length, list;
 }
-MAKER(split) {
-  if (!is_text(a)) TAIL split_by_pattern<home, inner>(f, self, a, b, c, d);
-  NEED(is_text(self) && (LEN(a) ? is_position(b) : !b && LEN(self) < HUGE_TEXT));
-  if (!LEN(a)) return add_characters(new_list<home>(LEN(self)), self, false);
+template<Home home, Home inner, B is_tight> INLINE V pieces_by_text(V self, V a, V b) {
   flatten(self);
   V out = new_list<home>(home == IN_HEAP ? 6 : OWNED_ROOM);
-  if (LEN(a) == 1 && !b && !IS_WIDE(a)) return IS_WIDE(self) ? split_at_unit<inner, true>(out, self, a) : split_at_unit<inner, false>(out, self, a), out;
+  if (LEN(a) == 1 && !b && !IS_WIDE(a)) return IS_WIDE(self) ? split_at_unit<inner, true, is_tight>(out, self, a) : split_at_unit<inner, false, is_tight>(out, self, a);
   i64 from = 0;
-  for (i64 to = 0, limit = b ? (u32)to_int32(V_f64(b)) : MAX_LENGTH; to >= 0 && LEN(out) < limit; from = to + LEN(a))
-    to = str_find_any(V_P(self), V_P(a), from), part_push(out, slice_of<inner>(self, from, to < 0 ? LEN(self) : to));
+  for (i64 to = 0, limit = b ? (u32)to_int32(V_f64(b)) : MAX_LENGTH; to >= 0 && LEN(out) < limit; from = to + LEN(a)) {
+    to = str_find_any(V_P(self), V_P(a), from);
+    ADD_PIECE(slice_of<inner>(self, from, to < 0 ? LEN(self) : to));
+  }
   return out;
+}
+OUTLINE V split_tightly(SIX);
+template<Home, Home> OUTLINE V split_by_pattern(SIX);
+MAKER(split) {
+  if (!is_text(a)) TAIL split_by_pattern<home, inner>(f, self, a, b, c, d);
+  NEED(is_text(self) && (LEN(a) ? is_position(b) : !b && LEN(self) < HUGE_TEXT && plainly_fits(LEN(self))));
+  if (!LEN(a)) return add_characters(new_list<home>(LEN(self)), self, false);
+  if (is_tight_split(self)) TAIL split_tightly(f, self, a, b, c, d);
+  return pieces_by_text<home, inner, false>(self, a, b);
 }
 
 // Of a string with the default encoding or "utf8", which has no lone surrogate. Otherwise -1.
@@ -1414,19 +1463,29 @@ MAKER(exec) {
   return execute<home, inner>(self, a, flags);
 }
 INLINE i64 behind_match(void) { return i64_max(state.re_registers[1], state.re_registers[0] + 1); }
-template<Home home, Home inner> OUTLINE V split_by_pattern(SIX) {
-  NEED(is_text(self) && !b);
-  NEED_PATTERN(a, 0);
-  NEED(look(a, parts.split_symbol) == parts.regexp_split);
+template<Home home, Home inner, B is_tight> INLINE V pieces_by_pattern(V self, V a) {
   V out = new_list<home>(home == IN_HEAP ? 6 : OWNED_ROOM);
   if (!LEN(self) && search(a, self, 0, 0)) return out;
   i64 from = 0;
   for (i64 at = 0; (at ? search_on(a, self, at) : search(a, self, 0, 0)) && (at = state.re_registers[0]) < LEN(self);) {
     if (state.re_registers[1] == from && ++at) continue;
-    part_push(out, slice_of<inner>(self, from, at)), at = from = state.re_registers[1];
-    for (const i32* range = latest_match.registers; (range += 2) < latest_match.registers + 2 * latest_match.groups;) part_push(out, range[1] < 0 ? 0 : slice_of<inner>(self, range[0], range[1]));
+    ADD_PIECE(slice_of<inner>(self, from, at));
+    at = from = state.re_registers[1];
+    for (const i32* range = latest_match.registers; (range += 2) < latest_match.registers + 2 * latest_match.groups;) ADD_PIECE(range[1] < 0 ? 0 : slice_of<inner>(self, range[0], range[1]));
   }
-  return part_push(out, slice_of<inner>(self, from, LEN(self))), out;
+  return with_piece<is_tight>(out, slice_of<inner>(self, from, LEN(self)));
+}
+template<Home home, Home inner> OUTLINE V split_by_pattern(SIX) {
+  NEED(is_text(self) && !b);
+  NEED_PATTERN(a, 0);
+  NEED(look(a, parts.split_symbol) == parts.regexp_split);
+  if (is_tight_split(self)) TAIL split_tightly(f, self, a, b, c, d);
+  return pieces_by_pattern<home, inner, false>(self, a);
+}
+OUTLINE V split_tightly(SIX) {
+  V out = is_text(a) ? pieces_by_text<IN_HEAP, IN_HEAP, true>(self, a, b) : pieces_by_pattern<IN_HEAP, IN_HEAP, true>(self, a);
+  if (UNLIKELY(!out)) TAIL counted<too_long<V, V, V, V, V, V>>(f, self, a, b, c, d);
+  return out;
 }
 OUTLINE V all_matches(V re, V s) {
   if (FIELD(re, LAST_INDEX) = f64_V(0); !search(re, s, 0, 0)) return 1;

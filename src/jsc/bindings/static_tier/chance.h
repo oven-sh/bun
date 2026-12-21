@@ -4,7 +4,7 @@
 // Input that spans the gap would need no address. It is made of huge pages, so the heap fills those in the same way in each run.
 constexpr u64 STACK_SLIDE = 4 << 20, HEAP_SLIDE = (ASAN_ENABLED ? 16 : 512) << 20;
 
-// It stays readable, like the rest of the heap that is not in use.
+// It stays readable, like the rest of the heap that is not in use. The loads that src/hoisting.ts moves depend on that.
 static void forbid_stores(u64 from, u64 to) {
   if (mprotect((P)from, to - from, PROT_READ)) die("out of memory");
 }

@@ -245,6 +245,8 @@ RARE V end_by_fact(void* at, const char* message) {
 // In place of code that is proven not to run.
 RARE V part_removed(void) { return end_by_fact(__builtin_return_address(0), "the program has reached code that its build removed. Build it with --without solver"); }
 INLINE B is_stopping(void) { return (i64)__atomic_load_n(&state.stack_limit, __ATOMIC_RELAXED) < 0; }
+// That, or the stack is low.
+INLINE B is_at_limit(void) { return UNLIKELY((u64)currentStackPointer() < __atomic_load_n(&state.stack_limit, __ATOMIC_RELAXED)); }
 ONLY_COUNTED(overflow, V) { return state.waiter = 0, is_stopping() ? throw_counted(P_V(str_ascii("Script execution was terminated"))) : helper(COMPLAIN, 0); }
 ONLY_COUNTED(catch_unless_stopped, V) { return is_stopping() ? (*throwing = true, 0) : part_catch(); }
 
@@ -507,7 +509,7 @@ OUTLINE V get_rarely(V v, V key, V site, V, V, V) {
   if (Memo* m = V_is_ref(v) && !is_bodiless(V_P(v)) ? find_memo(READS, quick_body(v), key) : 0) {
     V found = value_by(m, quick_body(v));
     if (m->key == key && !site) return found;
-    if (V getter = m->key != key ? +ELEMENT(found, 0) : 0; getter && (u64)__builtin_frame_address(0) >= STACK_BOTTOM + STACK_GUARD) {
+    if (V getter = m->key != key ? +ELEMENT(found, 0) : 0; getter && !is_at_limit()) {
       state.call = 0;
       TAIL DIRECT(getter)(getter, v, 0, 0, 0, 0);
     }
@@ -604,7 +606,7 @@ template<Home home> static V new_instance(V target, V fields) {
 }
 constexpr auto part_instance = new_instance<IN_HEAP>;
 static V part_get_accessor(V v, V key, SPARE) {
-  IF_REMEMBERED(v, key + UNUSUAL, pair) if (V getter = ELEMENT(pair, 0); LIKELY(getter && (u64)currentStackPointer() >= STACK_BOTTOM + STACK_GUARD)) {
+  IF_REMEMBERED(v, key + UNUSUAL, pair) if (V getter = ELEMENT(pair, 0); LIKELY(getter && !is_at_limit())) {
     state.call = 0;
     TAIL DIRECT(getter)(getter, v, 0, 0, 0, 0);
   }
@@ -613,7 +615,10 @@ static V part_get_accessor(V v, V key, SPARE) {
 // Such a site only ever finds the pair of an accessor.
 static V part_get_accessor_at(V v, V site, SPARE) {
   Key key = ((Site*)site)->answer.key;
-  if (Memo* m = is_tagged(v, OBJECT_TAG, HOST_FUNCTION_TAG) ? find_memo(READS, (Body*)(v + 4), key) : 0; m && m->key != key) fill((Site*)site, m);
+  if (Memo* m = is_tagged(v, OBJECT_TAG, HOST_FUNCTION_TAG) ? find_memo(READS, (Body*)(v + 4), key) : 0; m) {
+    if (m->key == key) return value_by(m, (Body*)(v + 4));
+    fill((Site*)site, m);
+  }
   TAIL part_get_accessor(v, key, 0, 0, 0, 0);
 }
 OUTLINE V answer_site(V result, V site, V memo, V, V, V) { return refill_site((Site*)site, (Memo*)memo), result; }
@@ -624,7 +629,7 @@ static V part_get_at(V v, V site, SPARE) {
       if (wants_answer((Site*)site)) TAIL answer_site(value_by(m, b), site, (V)m, 0, 0, 0);
       return value_by(m, b);
     }
-    if (V getter = m->key == key + UNUSUAL ? +ELEMENT(value_by(m, b), 0) : 0; getter && (u64)currentStackPointer() >= STACK_BOTTOM + STACK_GUARD) {
+    if (V getter = m->key == key + UNUSUAL ? +ELEMENT(value_by(m, b), 0) : 0; getter && !is_at_limit()) {
       state.call = 0;
       TAIL DIRECT(getter)(getter, v, 0, 0, 0, 0);
     }
@@ -812,6 +817,7 @@ OUTLINE V get_computed_rarely(V v, V name, SPARE) {
   // What the first memo of a row lacks.
   if (V found = is_tagged(v, FUNCTION_TAG, BYTES_TAG) && name - IMAGE < CODE - IMAGE && name != parts.length_key ? recall(quick_body(v), name) : HOLE; found != HOLE) return found;
   if (V found = get_quickly(v, name); LIKELY(found != HOLE)) return found;
+  if (is_plain_list(v) && is_text(name) && (u64)short_index(V_P(name)) < MAX_LENGTH) return 0;
   if (has_tag(v, HOST_TAG, HOST_TAG) && i64_V(V_i64(name)) == name) if (i64 byte = host_byte(id_of_handle(v), V_i64(name)); byte >= 0) return f64_V(byte);
   TAIL through<get_computed_counted>(v, name, 0, 0, 0, 0);
 }
@@ -964,16 +970,25 @@ template<auto otherwise> OUTLINE V set_packed_element(V v, V name, V value) {
   if (const Field* f = field_of(V_P(v), name); f && write_field(V_P(v), *f, value)) return 0;
   TAIL counted<otherwise>(v, name, value);
 }
+template<auto otherwise> static V set_element(V v, V name, V value);
+// A store that leaves so few holes does not make an array sparse.
+constexpr u64 MAX_SKIPPED = 16;
+OUTLINE V set_behind_end(V list, u64 n, V value) {
+  array_reserve(V_P(list), n + 1, 8);
+#pragma clang loop vectorize(disable) unroll(disable)
+  for (u64 at = LEN(list); at < n; at++) UNTYPED(V, DATA(list) + 8 * at) = HOLE;
+  return ELEMENT(list, n) = value, LEN(list) = n + 1, 0;
+}
 // As in a for...in.
 template<auto otherwise> OUTLINE V set_spelled_element(V v, V name, V value) {
   u64 n = short_index(V_P(name));
-  TAIL counted<otherwise>(v, n < MAX_LENGTH && !list_flags(V_P(v)) ? i64_V(n) : name, value);
+  if (n < MAX_LENGTH && !list_flags(V_P(v))) [[clang::noinline]] TAIL set_element<otherwise>(v, i64_V(n), value);
+  TAIL counted<otherwise>(v, name, value);
 }
 template<auto otherwise> OUTLINE V set_by_integer(V v, V name, V value) {
   if (append_index((Body*)(v + 4), V_i64(name), value) || LIKELY(set_unremembered((Body*)(v + 4), 2 * V_i64(name) + 1, value, false))) return keep(v), 0;
   TAIL counted<otherwise>(v, name, value);
 }
-template<auto otherwise> static V set_element(V v, V name, V value);
 // "v" has the tag of an ordinary object.
 template<auto otherwise> OUTLINE V search_and_set_by_text(V v, V name, V value) {
   Key atom = 0;
@@ -997,6 +1012,7 @@ template<auto otherwise> static V set_element(V v, V name, V value) {
     if (SHORT_TAG(v) == ARRAY_TAG && !list_flags(V_P(v))) {
       if (n < LEN(v)) return V_is_number(value) ? UNTYPED(V, DATA(v) + 8 * n) = value, 0 : part_store(P_V(DATA(v)) + 8 * n, value);
       if (n == LEN(v) && n < EXTRA(v) >> 2) return ELEMENT(v, n) = value, LEN(v) = n + 1, 0;
+      if (n - LEN(v) <= MAX_SKIPPED && n < 1 << 17) TAIL set_behind_end(v, n, value);
     } else if (SHORT_TAG(v) >= I8_TAG && n < LEN(v) && V_is_number(value)) TAIL set_typed(v, n, value);
   } else if (Body* b = (Body*)(v + 4); name - IMAGE < CODE - IMAGE && is_tagged(v, OBJECT_TAG, OBJECT_TAG)) {
     if (Memo* m = first_memo(STORES, LAYOUT(b), name); is_for(m, LAYOUT(b), name)) {
@@ -1237,13 +1253,17 @@ OUTLINE V construct_plainly(V f, V target, V a, V b, V c, V d) {
   return *throwing || is_object(result) ? result : self;
 }
 INLINE B is_stack_low(void) { return UNLIKELY((u64)currentStackPointer() < STACK_BOTTOM + STACK_GUARD); }
-INLINE V call_on(V f, V self, u64 count, const V* args, V target) {
-  if (is_stack_low()) return overflow_counted(0);
+INLINE V call_unchecked(V f, V self, u64 count, const V* args, V target) {
   state.call = count | target << 32;
   state.arguments = args;
   auto at = [&](u64 n) { return n < count ? UNTYPED(V, args + n) : 0; };
   B is_plain = UNLIKELY(target) && INFO(f)->kind()->constructs == TAKES_THIS;
   return (is_plain ? construct_plainly : DIRECT(f))(f, is_plain ? target : self, at(0), at(1), at(2), at(3));
+}
+RARE V call_at_limit(V f, V self, u64 count, const V* args, V target);
+INLINE V call_on(V f, V self, u64 count, const V* args, V target) {
+  if (is_at_limit()) return call_at_limit(f, self, count, args, target);
+  return call_unchecked(f, self, count, args, target);
 }
 // A function may allocate before it reads state.arguments, which is no root, and its caller may be done with the list.
 OUTLINE V call_and_keep(V f, V self, u64 count, const V* args, V target) {
@@ -1489,6 +1509,11 @@ OUTLINE V add_numeral(V a, V b) {
   if (V_is_number(a)) TAIL operate<ADD>(numeral(a), b);
   TAIL operate<ADD>(a, numeral(b));
 }
+template<u32 op> OUTLINE V compare_texts(V a, V b) {
+  // The image begins with the strings of one Latin-1 character, in order.
+  i64 order = std::max(a, b) < IMAGE + 20 * 256 ? a - b : str_compare(V_P(a), V_P(b));
+  return keep(a), keep(b), op == LT ? order < 0 : op == LE ? order <= 0 : op == GT ? order > 0 : order >= 0;
+}
 INLINE B is_bigint(V v) { return is_tagged(v, BIGINT_TAG, ZERO_TAG); }
 template<u32 op> OUTLINE V operate_bigints(V a, V b);
 template<u32 op> static V operate(V a, V b) {
@@ -1501,6 +1526,7 @@ template<u32 op> static V operate(V a, V b) {
     TAIL add_texts(a, b);
   }
   if (op == ADD && (V_is_number(b) ? is_text(a) : V_is_number(a) && is_text(b))) TAIL add_numeral(a, b);
+  if constexpr (op >= LT && op <= GE) if (is_text(a) && is_text(b)) TAIL compare_texts<op>(a, b);
   if (is_bigint(a)) TAIL operate_bigints<op>(a, b);
   TAIL counted<operate_counted<op>>(a, b);
 }

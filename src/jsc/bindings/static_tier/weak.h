@@ -57,6 +57,14 @@ static struct Question {
 static Hidden bridge_lists[3];
 static void ask(Question asked) { std::ranges::fill(bridge_lists, Hidden {}), question = &asked, collect(FULLY), question = nullptr; }
 
+// A WeakRef in parts is a table with one key. These are pairs of such a table, if the last trace has found its key loose, and the node that decides on that.
+static Vector loose_targets;
+// The engine has freed what their handles stood for, so they must not come back while they wait for the next collection here.
+static void drop_loose_targets(std::span<const u8> is_alive) {
+  for (u64 n = 0, end = std::exchange(loose_targets.length, 0); n < end; n += 2)
+    if (V t = loose_targets.items[n]; t && !is_alive[loose_targets.items[n + 1]] && ELEMENT(t, 0) != HOLE) remove_entry(t, DATA(t), 1);
+}
+
 static void hide_weak_lists(Marker& m) {
   if (question) m.idle_limit = 0;
   if (m.is_young()) return;
@@ -70,6 +78,7 @@ static void show_weak_lists(Marker& m) {
   for (u64 n = old *= m.keeps_marks(); n < weak_lists.length; n += 2)
     if (R keys = weak_lists.items[n], values = weak_lists.items[n + 1]; !m.is_dead(keys) && !m.is_dead(values)) weak_lists.items[old++] = keys, weak_lists.items[old++] = values;
   weak_lists.length = old;
+  for (u64 n = 0; n < loose_targets.length; n += 2) if (m.is_dead(loose_targets.items[n])) loose_targets.items[n] = 0;
 }
 OUTLINE void sift(Marker&, List<Waiting>&, List<Hidden*>&, const WTF::ScopedLambda<void()>&);
 static void settle_weakly(Marker& m) {
@@ -197,7 +206,7 @@ struct LooseGraph {
   List<Group> groups {};
   List<Start> starts {};
   List<u32> pending {}, open {}, found {};
-  u32 closings = 0;
+  u32 closings = 0, nodes = ISOLATED;
 
   B is_loose(V v) { return m.is_dead(v) && TAG(v) != STRING_TAG; }
   u32 rank(R p) { return ranks[p / GRANULE / 64] + std::popcount(seen[p / GRANULE / 64] & ((1ul << p / GRANULE % 64) - 1)); }
@@ -261,6 +270,7 @@ struct LooseGraph {
     }
     found.shrink(0);
   }
+  u32 node_for(Group& group) { return group.node = group.node ?: ++nodes; }
   // A group that has an owner leaves its edges and its size to that.
   void write_edges(Vector& words) {
     for (u64 n = edges.size(); n--;) {
@@ -268,12 +278,16 @@ struct LooseGraph {
       owner = !owner || owner == from ? from : edges[n].to;
     }
     for (Group& group : groups) group.seen_from = 0, groups[group.owner].size += std::exchange(group.size, 0);
-    u32 nodes = ISOLATED;
-    auto write_node = [&](Group& group) { vector_push(&words, group.node = group.node ?: ++nodes); };
+    auto write_node = [&](Group& group) { vector_push(&words, node_for(group)); };
     for (Group& group : groups) if (group.size >= LARGE_GROUP) write_node(group), vector_push(&words, -group.size);
     for (Edge edge : edges)
       if (u32 from = groups[edge.from].owner; groups[edge.to].owner == edge.to && std::exchange(groups[edge.to].seen_from, from) != from)
         write_node(groups[from]), write_node(groups[edge.to]);
+  }
+  // If that node stays, so does all that the key leads to. If not, nothing leads to the key.
+  void note_target(Waiting w) {
+    if (w.values || LEN(R_P(w.keys)) != 2 || !m.is_dead(w.key) || !has_bit(seen, w.key)) return;
+    if (u32 group = states[rank(w.key)]; group != DEAD_END) vector_push(&loose_targets, w.keys), vector_push(&loose_targets, node_for(groups[groups[group].owner]));
   }
   u32 node_of(V v) { return !is_loose(v) ? 0 : groups[states[rank(v)]].node ?: ISOLATED; }
 };
@@ -294,6 +308,8 @@ static P dyn_trace(P held) {
     vector_push(&words, m.work / 48);
     for (u64 n = 0; n < listed.size(); n++) vector_push(&words, 0);
     graph.write_edges(words);
+    loose_targets.length = 0;
+    for (Waiting w : waiting) graph.note_target(w);
     for (u64 n = 0; n < listed.size(); n++) words.items[1 + n] = graph.node_of(listed[n]);
   } });
   P out = dyn_array(words.length);

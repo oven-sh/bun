@@ -40,6 +40,9 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     ["statements", "open"],
     ["unfinished", "closed"],
     ["unfinished", "open"],
+    ["json", "closed"],
+    ["json", "open"],
+    ["json", "parts"],
   ] as const)("%s, %s", async (name, mode) => {
     using directory = tempDir("bun-static-bridge", {});
     const [entry, exe] = [join(import.meta.dir, `bridge/${name}.js`), `${directory}/main`];
@@ -85,6 +88,12 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
 
   test.each(["open", "parts"] as const)("an early trace is a pause of its own, %s", async mode => {
     expect(await resultOf("pauses.js", mode)).toBeLessThan(10);
+  });
+
+  test("a WeakRef does not bring back what tracing has freed", async () => {
+    const { cleared, ...rest } = await resultOf("targets.js", "parts");
+    expect(rest).toMatchObject({ broken: 0, lost: 0 });
+    expect(cleared).toBeGreaterThan(1000);
   });
 
   test("the lists that tracing makes keep no cycles alive", async () => {

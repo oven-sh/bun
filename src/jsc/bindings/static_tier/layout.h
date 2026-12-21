@@ -128,7 +128,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   \
   Y(X, guard) Y(X, census) Y(X, holds) Y(X, doubt) Y(X, doubt_function) Y(X, doubt_key) Y(X, doubt_site) Y(X, doubt_made) Y(X, doubt_calls) Y(X, doubt_entry) Y(X, doubt_frame) Y(X, doubt_exit) \
   Y(X, expect) Y(X, step) Y(X, end_step) Y(X, reveal) Y(X, variable) Y(X, checked_variable) Y(X, declare) Y(X, at_run_time) Y(X, use_function) Y(X, note_store) \
-  Y(X, bound) Y(X, resolver) Y(X, reaction) Y(X, in_context) Y(X, tick) Y(X, wasm_export) Y(X, noting_get) Y(X, noting_get_computed) \
+  Y(X, bound) Y(X, stoppable_bound) Y(X, resolver) Y(X, reaction) Y(X, in_context) Y(X, tick) Y(X, wasm_export) Y(X, noting_get) Y(X, noting_get_computed) \
   Y(X, get_by_symbol) Y(X, set_by_symbol) Y(X, offer_by_symbol)
 #define PART_FUNCTION(X, name, ...) X(part_##name, writes)
 #define DATE_SHORTCUTS(Y, X, name, field) \
@@ -196,6 +196,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, weak_map_get, "WeakMap#get") Y(X, map_size, "Map#__lookupGetter__('size')") Y(X, set_size, "Set#__lookupGetter__('size')") Y(X, map_keys, "Map#keys") \
   Y(X, map_values, "Map#values") Y(X, map_entries, "Map#entries") Y(X, map_clear, "Map#clear") Y(X, set_clear, "Set#clear") Y(X, new_generator, "newGenerator") \
   Y(X, generator_next, "Generator#next") Y(X, delegate_step, "delegateStep") Y(X, cursor_next, "EntrySteps#next") Y(X, set_cursor_next, "SetSteps#next") Y(X, same_object, "iteratorResult") \
+  Y(X, prepare_private, "preparePrivate") \
   Y(X, group_in_map, "Map.groupBy") Y(X, group_in_object, "Object.groupBy") \
   Y(X, get_store, "getStore") Y(X, new_promise, "newPromise") Y(X, resolve_promise, "resolvePromise") Y(X, promise_of, "Promise.resolve") Y(X, promise, "Promise") \
   Y(X, reject_promise, "rejectPromise") Y(X, rejection, "Promise.reject") Y(X, with_resolvers, "Promise.withResolvers") Y(X, promise_finally, "Promise#finally") \
@@ -261,7 +262,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(emitter_prototype, "pEventEmitter.prototype") X(events_key, "s_events") X(events_count_key, "s_eventsCount") X(shape_mode_key, "pSHAPE_MODE") \
   X(error_event, "serror") X(addition_event, "snewListener") X(removal_event, "sremoveListener") X(tick, "qtick 7 0") \
   X(listener_key, "slistener") X(max_listeners_key, "s_maxListeners") X(listener_limit, "plistenerLimit") \
-  X(refusals, "pREFUSALS") X(rejections, "prejections") X(immediates, "pimmediates") X(tasks, "ptasks") \
+  X(refusals, "pREFUSALS") X(rejections, "prejections") X(rejection_contexts, "prejectionContexts") X(immediates, "pimmediates") X(tasks, "ptasks") \
   X(iterator_symbol, "pSymbol.iterator") X(match_symbol, "pSymbol.match") X(replace_symbol, "pSymbol.replace") X(utf8_text, "sutf8") X(bound_text, "sbound ") X(length_key, "slength") \
   X(name_key, "sname") X(last_index_key, "slastIndex") X(get_key, "sget") X(set_key, "sset") X(value_key, "svalue") X(writable_key, "swritable") \
   X(enumerable_key, "senumerable") X(configurable_key, "sconfigurable") X(add_key, "sadd") X(next_key, "snext") X(then_key, "sthen") X(to_json_key, "stoJSON") \
@@ -322,7 +323,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(array_rotate, writes) X(array_sink, writes) X(typed_move, writes) X(typed_repeat, writes) X(str_repeat, writes) X(str_find_last, reads) X(str_digits, reads) \
   X(num_precision, writes) X(num_digits, writes) X(str_escape_uri, writes) X(bytes_digits, writes) X(str_undigits, writes) X(host_byte, writes) X(date_field, none) X(date_parse, writes) \
   X(math_asinh, none) X(math_acosh, none) X(math_atanh, none) X(math_hypot3, none) X(str_concat_onto, writes) X(str_piece, writes) X(str_count, reads) X(str_split, writes) X(re_skip, reads) X(re_seek, reads) X(re_adopt, writes) \
-  X(re_expand, writes) X(text_replace, writes) X(str_splice, writes) X(json_leaf, writes) X(json_key, writes) X(json_take, writes) X(text_number, writes) X(text_unit, writes) X(text_key, writes) \
+  X(re_expand, writes) X(text_replace, writes) X(str_splice, writes) X(str_add_up, writes) X(json_leaf, writes) X(json_key, writes) X(json_take, writes) X(text_number, writes) X(text_unit, writes) X(text_key, writes) \
   X(str_map_case, writes) X(str_is_well_formed, writes) X(str_utf8_size, writes) X(str_is_plain, writes) X(str_unescape_uri, writes) X(path_tidied, writes) X(path_between, writes) X(symbol_hide, writes) \
   X(str_append, writes) X(str_extend, writes) X(str_extend_all, writes) X(str_rehash, writes) X(str_case, writes) X(str_integer, writes) X(str_float, writes) \
   X(num_fixed, writes) X(num_exponential, writes) X(text_begin, writes) X(text_reset, writes) X(text_copy, writes) X(text_end, writes) \
@@ -368,7 +369,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
 constexpr u32 MEMOS = 16384, READS_MASK = 16 * 4095, STORES_MASK = 16 * 2047;
 
 #define SHARED_CONSTANTS(X) \
-  X(INTERFACE) X(SHADOW) X(STACK_BOTTOM) X(LARGE_TABLES) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) X(SOURCE_BLOCK) \
+  X(INTERFACE) X(SHADOW) X(STACK_BOTTOM) X(LARGE_TABLES) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(HEAP_END) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) X(SOURCE_BLOCK) \
   X(sizeof(Page)) X(&state.functions) X(&state.stack_top) X(&state.free) X(&state.runs) X(&state.allocated) X(WIDE_UNITS) X(&state.used_pages) X(&state.arena.next) \
   X(&state.arena.end) X(&state.re_stack) X(&state.re_stack.capacity) X(&state.re_registers) \
   X(STRUCT_SHIFT) X(MAX_DECLARED) X(IS_BODILESS) X(SHAPE_BITS) X(HIDES_THIS) X(INHERITS_ROOM) \

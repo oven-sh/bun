@@ -40,11 +40,12 @@ class BroadcastChannel extends EventTarget {
     const wasHeld = this.#isHeld;
     ((this.#hasMoved = true), this.#leave());
     const real = newInEngine("BroadcastChannel", this.#name);
-    const catchUp = () => {
-      while (this.#waiting.length) this.#receive();
+    const catchUp = ({ isTrusted }) => {
+      while (isTrusted && this.#waiting.length) this.#receive();
+      if (!this.#waiting.length) real.removeEventListener("message", catchUp, true);
     };
-    // A later message of the engine's must not overtake those.
-    if (this.#waiting.length) real.addEventListener("message", catchUp, { __proto__: null, capture: true, once: true });
+    // A later message of the engine's must not overtake those. They come by here too, but are not trusted.
+    if (this.#waiting.length) real.addEventListener("message", catchUp, true);
     $prelude.moveListeners(this, real, BroadcastChannel.prototype);
     if (!wasHeld) callInEngine("BroadcastChannel", this.#isClosed ? "close" : "unref", this, []);
   }

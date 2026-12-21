@@ -375,7 +375,9 @@ export class OpenLowering extends Lowering {
     return super.parameters(args, named);
   }
   #stopIfAsked() {
-    if (!this.fn.prelude && this.snapshot.realm?.__mentions?.timeLimits) this.helper("stopIfAsked");
+    // Bound built-ins can call each other. Parts have "call_at_limit" for that.
+    const stops = !this.fn.prelude || (!this.snapshot.parts && this.fn.parent?.name === "bind");
+    if (stops && this.snapshot.realm?.__mentions?.timeLimits) this.helper("stopIfAsked");
   }
   override typeofOperand(n: Node): Reg {
     const { snapshot } = this;

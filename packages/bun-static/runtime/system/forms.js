@@ -186,6 +186,7 @@ function partOfForm(form) {
 }
 const parseError = message => codedTypeError("ERR_FORMDATA_PARSE_ERROR", message);
 const [AMPERSAND, PIECE] = [38, 2 ** 16];
+const needRoomToGrow = length => $prelude.needRoom(Math.min(16 * length, 2 ** 32 - 1));
 /** A piece at a time, since a native list takes far more room than this one. */
 function pairsIn(bytes) {
   const list = [];
@@ -195,6 +196,7 @@ function pairsIn(bytes) {
     const found = !(from && $prelude.isHeapNearlyFull()) && ($sys.plainPairs(piece) ?? $sys.formPairs(piece));
     if (!found) throw new RangeError("Out of memory");
     if (piece === bytes) return found;
+    needRoomToGrow(list.length + found.length);
     for (const text of found) list.push(text);
   }
   return list;
@@ -212,10 +214,15 @@ function addEntries(list, bytes, boundary, mostCopied) {
   const found = $sys.formParts(bytes, boundary);
   if (!found) throw new RangeError("Out of memory");
   if (typeof found === "string") throw parseError(`FormData parse error ${found}`);
+  let nextLook = list.length ? 0 : 2 ** 20;
   for (let n = 0, to = 0, mime = NO_TYPE; n < found.length;) {
     if (n === found.length - 1) return bytes.subarray(to, found[n]);
     const [name, from, size, isFile] = [found[n++], found[n++], found[n++], found[n++]];
     to = from + size;
+    if (from > nextLook) {
+      if ($prelude.isHeapNearlyFull()) throw new RangeError("Out of memory");
+      (needRoomToGrow(list.length + PIECE), (nextLook = from + PIECE));
+    }
     if (!isFile) {
       list.push(name, decodeText(bytes, from, to));
       continue;

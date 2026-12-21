@@ -11,7 +11,7 @@ INLINE ProxySlots proxy_slots(P o) {
 }
 // A function or undefined. A hole if it takes the prelude to tell.
 INLINE V trap_in(V handler, Key name) {
-  V trap = handler && !is_stack_low() ? look(handler, name) : HOLE;
+  V trap = handler && !is_at_limit() ? look(handler, name) : HOLE;
   return !trap || is_callable(trap) ? trap : HOLE;
 }
 // Whether any answer of a trap about that key is allowed, since it does not have any of those attributes.

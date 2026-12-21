@@ -1262,8 +1262,11 @@ export class Lowering {
     this.fn.node.params.forEach((p: Node, i: number) => {
       if (p.type === "RestElement") list(p.argument, i);
       else if (named) this.bind(p, named[i], true);
-      else this.bind(p, spread ? this.get(regs[0], this.const(i)) : (regs[i] ?? this.const(undefined)), true);
+      else this.bind(p, spread ? this.argumentIn(regs[0], i) : (regs[i] ?? this.const(undefined)), true);
     });
+  }
+  protected argumentIn(list: Reg, index: number) {
+    return this.get(list, this.const(index));
   }
   argumentsObject({ regs, spread }: Args) {
     const object = this.emit("array", spread ? [] : regs, this.snapshot.prelude("ARGUMENTS"));
@@ -1530,10 +1533,11 @@ export class Lowering {
       // Only the first fields can be marked for the collector.
       allKeys.splice(FRAME_KEYS.length, 0, ...idleKeys.filter(key => !allKeys.includes(key)));
       // A frame has to fit a cell, so in a long function the registers of different suspensions share fields.
-      const keys = saved.map(
-        (r, n) =>
-          `${HIDDEN}${allKeys.length < 100 || !this.snapshot.open || !this.isValue(r) ? r : `${n} shared`} of ${this.fn.id}`,
-      );
+      const keys = saved.map((r, n) => {
+        const name = allKeys.length < 100 || !this.snapshot.open ? r : `${n} shared`;
+        // Dynamic frames have one class, and another lowering of this function may have a value in the same register.
+        return `${HIDDEN}${this.isValue(r) ? name : r === this.self ? "self" : `${r} cell`} of ${this.fn.id}`;
+      });
       allKeys.push(...keys.filter(key => !allKeys.includes(key)));
       this.if(this.emit("seq", [state, this.const(index)]), () => {
         saved.forEach((r, i) => this.emit("take", [this.frame], keys[i], r));
@@ -1583,7 +1587,13 @@ export class Lowering {
   }
   iterate(source: Reg, labels: string[], body: (value: Reg) => void): Reg {
     const indexed = () => this.is(iterator, "%indexed");
-    const iterator = this.listOr(source, "%indexed", "iterate");
+    const ifText = <T extends Reg | void>(x: Reg, yes: () => T, no: () => T) =>
+      (this.snapshot.open ? no() : this.if(this.is(x, "string"), yes, no)) as T;
+    const iterator = ifText(
+      source,
+      () => source,
+      () => this.listOr(source, "%indexed", "iterate"),
+    );
     const index = this.const(0);
     const [head, done] = [this.newBlock(), this.newBlock()];
     const stop = () => this.jump(done);
@@ -1598,13 +1608,32 @@ export class Lowering {
         this.move(index, this.emit("binary", [index, this.const(1)], "+"));
         return element;
       },
-      () => {
-        return this.step(iterator, stop);
-      },
+      () =>
+        ifText(
+          iterator,
+          () => this.#nextCharacter(iterator, index, stop),
+          () => this.step(iterator, stop),
+        ),
     );
-    const close = (how: string) => void this.if(indexed(), undefined, () => this.invoke(iterator, HIDDEN + how));
+    const close = (how: string) =>
+      void this.if(indexed(), undefined, () =>
+        ifText(
+          iterator,
+          () => {},
+          () => void this.invoke(iterator, HIDDEN + how),
+        ),
+      );
     this.loopBody(head, done, labels, close, () => body(value));
     return iterator;
+  }
+  #nextCharacter(text: Reg, index: Reg, stop: () => void): Reg {
+    this.if(this.emit("lt", [index, this.emit("get", [text, this.const("length")])]), undefined, stop);
+    const take = (helper: string, length: number) => () => {
+      const character = this.helper(helper, text, index);
+      this.move(index, this.emit("binary", [index, this.const(length)], "+"));
+      return character;
+    };
+    return this.if(this.helper("startsPair", text, index), take("pairAt", 2), take("singleAt", 1));
   }
   protected get entersContext(): boolean {
     return this.snapshot.realm?.__mentions?.entersContext;

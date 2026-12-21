@@ -381,8 +381,8 @@ class Exchange {
     // Level 0 is only done in steps, and its output depends on the room for it.
     const room = Math.min(1.01 * content.length + 64, 2 ** 27);
     const inSteps = () => finish([$sys.codecDrain(id, content, isZlib(encoding) ? FINISH : 2, room, 2 ** 29)]);
-    // A number says that there is no thread.
-    const takeWhole = made => (Array.isArray(made) ? finish(made) : inSteps());
+    // A number says that there is no thread, or that the result has found no room.
+    const takeWhole = made => (Array.isArray(made) ? finish(made) : made === -12 ? finish() : inSteps());
     if (typeof content === "string") this.deflate(new Deflation(id, content), finish);
     else if (!level) inSteps();
     else if (content.length <= MAX_INLINE_COMPRESSION) takeWhole($sys.codecWhole(id, content, 2 ** 29));

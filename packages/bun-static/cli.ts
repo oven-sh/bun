@@ -54,14 +54,14 @@ if (
   extras.some(name => name !== "tours" && (name !== "records" || !values.sealed)) ||
   without.some(
     name =>
-      !/^(values|stack|borrow|drops|turns|regions|integers|chains|versions|hunches|loops|walks|patterns|closed|layouts|structs|snapshot|caution|inference|parts|solver|annotations|decoys|rare|ownership|proofs|trust|scalars|records|embedding|packing|recursion|leanings|order|modules|system|wasm|idioms|delays|settling|appends|ropes|moving|compression|cold|trimming|bundler|paths|steps|futures|pieces|wss|sharing|linker|overlap|removal|pages|leads|heat|predictions|training|precompiled|bootstrap)$/.test(
+      !/^(values|stack|borrow|drops|turns|regions|integers|hoisting|chains|versions|hunches|loops|walks|patterns|closed|layouts|structs|snapshot|caution|inference|parts|solver|annotations|decoys|rare|ownership|proofs|trust|scalars|records|embedding|packing|recursion|leanings|order|modules|system|wasm|idioms|delays|settling|appends|ropes|moving|compression|cold|trimming|bundler|paths|steps|futures|pieces|wss|sharing|linker|overlap|removal|pages|leads|heat|predictions|training|precompiled|bootstrap)$/.test(
         name,
       ),
   )
 ) {
   console.error(`usage: bun cli.ts <entry> -o <outfile> [--strict] [--image] [--explain] [--check] [--no-collector] [--allow-traps]
   [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--sealed [--verify-prebuilt] [--with records]] [--with tours]
-  [--signatures <file>] [--assume-env] [--without values,stack,borrow,drops,turns,regions,integers,chains,versions,hunches,loops,walks,patterns,closed,layouts,structs,snapshot,caution,inference,parts,solver,annotations,decoys,rare,ownership,proofs,trust,scalars,records,embedding,packing,recursion,leanings,order,modules,system,wasm,idioms,delays,settling,appends,ropes,moving,compression,cold,trimming,bundler,paths,steps,futures,pieces,wss,sharing,linker,overlap,removal,pages,leads,heat,predictions,training,precompiled,bootstrap]
+  [--signatures <file>] [--assume-env] [--without values,stack,borrow,drops,turns,regions,integers,hoisting,chains,versions,hunches,loops,walks,patterns,closed,layouts,structs,snapshot,caution,inference,parts,solver,annotations,decoys,rare,ownership,proofs,trust,scalars,records,embedding,packing,recursion,leanings,order,modules,system,wasm,idioms,delays,settling,appends,ropes,moving,compression,cold,trimming,bundler,paths,steps,futures,pieces,wss,sharing,linker,overlap,removal,pages,leads,heat,predictions,training,precompiled,bootstrap]
   [--record <profile>] [--profile <profile> [--save-profile <file>] [--map-by-page]] [--observe <file>] [--no-bundle] [--keep <directory>] [--asset <path>]...
    or: bun cli.ts --rehearse <executable> -- <command that starts it>`);
   process.exit(2);

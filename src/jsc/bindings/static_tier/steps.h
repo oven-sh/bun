@@ -203,7 +203,7 @@ INLINE B is_protocol_steps(V steps) { return LAYOUT(steps + 4) == layout_of(shap
 // Its Symbol.iterator, if that is a method of the program. Otherwise 0.
 INLINE V own_iterator_method(V v) {
   V method = is_tagged(v, OBJECT_TAG, OBJECT_TAG) ? look(v, parts.iterator_symbol) : 0;
-  return is_of_part(method) && !is_stack_low() ? method : 0;
+  return is_of_part(method) && !is_at_limit() ? method : 0;
 }
 OUTLINE V other_steps(V source) {
   if (is_attached_view(source) && look(source, parts.iterator_symbol) == parts.view_values && look(parts.index_prototype, parts.next_key) == parts.index_next)
@@ -629,6 +629,8 @@ static void subscribe(V promise, V reaction) {
   if (V others = FIELD(promise, PROMISE_REACTION))
     return (void)(has_several_reactions(promise) ? part_push(others, reaction) : set_field(promise, PROMISE_REACTION, array_of(others, reaction)));
   for (P list = R_P(parts.rejections); LEN(list) && FIELD(+ELEMENT(list, LEN(list) - 1), PROMISE_IS_HANDLED) != 2;) ELEMENT(list, --LEN(list)) = 0;
+  for (P list = R_P(parts.rejection_contexts); LEN(list) && FIELD(+ELEMENT(list, LEN(list) - 2), PROMISE_IS_HANDLED) == 3; LEN(list) -= 2)
+    ELEMENT(list, LEN(list) - 1) = 0, ELEMENT(list, LEN(list) - 2) = 0;
   queue_job(reaction);
 }
 static void subscribe_to_any(V promise, V reaction) { takes_handler_quietly(promise) ? subscribe(promise, reaction) : (void)helper(SUBSCRIBE, promise, reaction); }
@@ -650,8 +652,15 @@ SHORTCUT(new_promise) { return new_promise(); }
 static void dyn_pass_context(V promise);
 // The prelude gives an error of the system library the frames of those that await it. Such an error has a code.
 INLINE B is_usual_reason(V v) { return is_object(v) ? !(dyn_state(v) & EXOTIC) && shape_find(shape_of(V_P(v)), parts.code_key) < 0 : !host_is_stopping(); }
+// As "keepRejectionContext" of the prelude, to which a context of the engine's is left.
+INLINE B can_keep_context(void) { return LIKELY(program.has_system) || !is_connected() || !BRIDGE.realm->m_asyncContextData->getInternalField(0).isObject(); }
+INLINE V keep_rejection_context(V promise) {
+  if (context_handle && program.has_system) part_push(parts.rejection_contexts, promise), part_push(parts.rejection_contexts, context_handle);
+  return promise;
+}
 SHORTCUT(reject_promise) {
-  NEED(has_shape(a, shapes.promise) && is_usual_reason(b));
+  NEED(has_shape(a, shapes.promise) && is_usual_reason(b) && can_keep_context());
+  if (FIELD(a, PROMISE_IS_HANDLED) != 3) keep_rejection_context(a);
   if (FIELD(a, PROMISE_IS_HANDLED) == 2) part_push(parts.rejections, a);
   return dyn_pass_context(a), conclude(a, IS_REJECTED, b);
 }
@@ -755,8 +764,8 @@ SHORTCUT(promise_of) {
   return promise_with(IS_FULFILLED, a);
 }
 SHORTCUT(rejection) {
-  NEED(self == parts.promise_constructor && !host_is_stopping());
-  return part_push(parts.rejections, promise_with(IS_REJECTED, a));
+  NEED(self == parts.promise_constructor && !host_is_stopping() && can_keep_context());
+  return part_push(parts.rejections, keep_rejection_context(promise_with(IS_REJECTED, a)));
 }
 // Of the two functions of an executor, the first has the promise until one is called. The second captures the first.
 INLINE V first_resolver(V f) { return +CAPTURE(f, 1) ?: f; }

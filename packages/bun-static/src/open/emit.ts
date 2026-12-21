@@ -194,7 +194,7 @@ export class OpenEmitter extends Emitter {
     const last = new Set(this.plan.instances.filter(f => !this.#heat.likely.has(f)).map(nameOf));
     for (const name of patterns.values()) last.add(`wide_${name}`);
     const own = this.inference.entries.values().filter(f => !f.fn.prelude);
-    return { first: [...ENTRIES, ...own.map(nameOf)], last };
+    return { ...super.arrangement(patterns), first: [...ENTRIES, ...own.map(nameOf)], last };
   }
   /** The names of those that no short loop calls, directly or through one other. */
   protected idleProcedures() {

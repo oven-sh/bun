@@ -184,11 +184,6 @@ function takeContext() {
   "use reserve";
   if (sharedFrame ? $c_host_masks(sharedFrame.$$id | 0) !== sharedFrame.$$masks : $c_host_context()) changeContext();
 }
-function frameOfEngine() {
-  "use reserve";
-  const id = $c_host_context();
-  return id ? handleFor(id, false) : undefined;
-}
 function changeContext() {
   "use reserve";
   "use shared";
@@ -281,6 +276,14 @@ function leaveContexts(frame) {
   "use reserve";
   $c_dyn_enter((sharedContext = sharedFrame = undefined));
   $c_host_enter(frame ? frame.$$id | 0 : 0);
+}
+function inRejectionContext(promise, tell) {
+  const outer = $c_dyn_context();
+  try {
+    ($c_dyn_enter(takeRejectionContext(promise)), tell());
+  } finally {
+    $c_dyn_enter(outer);
+  }
 }
 function beginSetup() {
   if (!$c_begin_setup()) throw newStackOverflow();
@@ -439,9 +442,11 @@ function drainQueues(keepsRejections, wasDraining) {
       n--
     ) {
       const promise = $shift(rejections);
+      const context = takeRejectionContext(promise);
       if (promise.$$handled) continue;
       promise.$$isReported = true;
       sealRejected(promise);
+      if (context) $c_dyn_enter(context);
       runReporting(() => (SYSTEM_HOOKS.rejected ?? SYSTEM.report)(rejectionOf(promise), promise));
     }
     if (hasDeferred && !ticks.length) runReporting(runDeferred);
@@ -644,6 +649,7 @@ function runTimers() {
   let timeout =
     immediates.length || tasks.length ? 0 : timeouts.length ? $max($at(timeouts, 0).$$due - now, 0) : 2 ** 30;
   if (timeout && !(timeout = $min(timeout, $c_sys_until_rest(now)))) rest();
+  if (timeout && SYSTEM_HOOKS.nextTurn) timeout = $min(timeout, SYSTEM_HOOKS.nextTurn - now);
   if (!SYSTEM_HOOKS.poll) timeout && $c_sys_sleep(timeout);
   else if (timeout || now >= quietUntil)
     (runReporting(() => (quietUntil = SYSTEM_HOOKS.poll(Math.ceil(timeout)) ? 0 : now + 0.25)), finishEvent());
@@ -847,6 +853,13 @@ function releaseUnused(isForced) {
   survivorLimit = 2 * tokens.length + 128;
 }
 
+/** Whether it is a Uint8Array whose `length` is not up to a property or a subclass. */
+const tellsItsLength = x =>
+  $is(x, "typed") &&
+  x.$$size === 1 &&
+  ($prototypeOf(x) === Buffer.prototype || $prototypeOf(x) === Uint8Array.prototype) &&
+  $c_dyn_flags(x, "length") < 0;
+
 /** "$prelude" of the library. */
 const SYSTEM = {
   hooks: SYSTEM_HOOKS,
@@ -952,7 +965,8 @@ const SYSTEM = {
       promise.$$state === FULFILLED ? onValue(promise.$$value) : onError?.(rejectionOf(promise)),
     ),
   /** Whether it is a Uint8Array that natives can take as it is. */
-  isPlainBytes: x => !engineLeads && isBytes(x) && $c_dyn_flags(x, "length") < 0,
+  isPlainBytes: x => !engineLeads && tellsItsLength(x),
+  tellsItsLength,
   copyOfRange(bytes, from, to) {
     const copy = allocUnsafe(to - from);
     if ($is(copy, "typed") && $is(bytes, "typed"))
@@ -990,6 +1004,7 @@ const SYSTEM = {
   },
   noteKeys: () => void (hasKeys = true),
   isHeapNearlyFull,
+  needRoom: bytes => needRoom(numberOnly(bytes)),
   /** Calls back in a turn of its own, as finished input does. */
   /** As "soon", but before the immediates that are waiting. */
   post: f => ((hasPosted = true), SYSTEM.soon(f)),

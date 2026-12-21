@@ -56,6 +56,7 @@ template<typename Unit> struct Tokens {
       for (u16 c : std::span(t.units + from, end - from)) all |= c;
       wide |= all > 255;
     }
+    if (HAS_PARTS && UNLIKELY(end - from > 1 << 19) && !str_fits(end - from - saved, wide)) return {};
     P out = str_new(end - from - saved, wide);
     for (;; str_put(out, count++, t.escaped()), from = t.at) {
       t.skip_plain();

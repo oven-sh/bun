@@ -8,6 +8,8 @@ import { NeedsRunTime, type Key } from "./snapshot";
 const { IMAGE, SEGMENT } = RUNTIME;
 const IMAGE_LIMIT = RUNTIME.WIDE_UNITS - IMAGE;
 const IMMORTAL = 0x80000000;
+/** In hoisting.ts, one test of an address is good for loads at offsets up to this. */
+export const REACH = 256;
 export const STRING_TAG = 8;
 export const HOLE = Symbol("hole");
 const SPECIALS: unknown[] = [undefined, null, false, true, HOLE, NaN, -0];
@@ -103,6 +105,10 @@ export class Image {
     return new Uint8Array(this.#view.buffer.slice(from - IMAGE, to - IMAGE));
   }
 
+  /** What has been reserved so far is mapped up to here, with room for reads that pass its end. */
+  get mappedEnd() {
+    return IMAGE + ((this.#size + REACH + 64 + SEGMENT) & -SEGMENT);
+  }
   reserve(bytes: number): number {
     const at = this.#size;
     this.#size += 4 * Math.ceil(bytes / 4);
@@ -369,7 +375,7 @@ export class Image {
     const pieces = this.array([...this.#pieces].flat());
     this.#isFinished = true;
     return {
-      data: new Uint8Array(this.#view.buffer, 0, (this.#size + 32 + SEGMENT) & -SEGMENT),
+      data: new Uint8Array(this.#view.buffer, 0, this.mappedEnd - IMAGE),
       atoms,
       atom_mask,
       atom_filter,

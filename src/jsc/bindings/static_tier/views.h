@@ -3,6 +3,7 @@
 
 // The prelude asks whether there is room for a longer one.
 constexpr u64 MAX_USUAL_VIEW = 1 << 20;
+INLINE B is_usual_count(u64 count) { return count <= MAX_USUAL_VIEW && plainly_fits(count); }
 INLINE u64 element_size(V view) { return format_size(format_of(V_P(view))); }
 INLINE R prototype_of_views(u32 tag) { return UNTYPED(R, (P)&parts + offsetof(Parts, i8_prototype) + sizeof(R) * (tag - I8_TAG)); }
 // Its species is the class of its tag. GUARDS of the prelude sees to that.
@@ -38,13 +39,13 @@ static V view_over(i32 tag, R prototype, V buffer, u64 offset, u64 count) {
 
 OUTLINE V view_of_items(i32 tag, V items) {
   B is_list = is_plain_list(items);
-  if (!(is_list || is_attached_view(items)) || LEN(items) > MAX_USUAL_VIEW) return 0;
+  if (!(is_list || is_attached_view(items)) || !is_usual_count(LEN(items))) return 0;
   P view = new_view(tag, prototype_of_views(tag), LEN(items));
   if (is_list) return dyn_copy_numbers(view, 0, V_P(items)) == LEN(items) ? P_V(view) : 0;
   return typed_convert(view, format_of(view), 0, V_P(items), format_of(V_P(items))), P_V(view);
 }
 OUTLINE V view_of_arguments(i32 tag, V source, V start, V count) {
-  if (is_count(source, MAX_USUAL_VIEW)) return P_V(new_view(tag, prototype_of_views(tag), V_i64(source)));
+  if (is_count(source, MAX_USUAL_VIEW)) return is_usual_count(V_i64(source)) ? P_V(new_view(tag, prototype_of_views(tag), V_i64(source))) : 0;
   P bytes = contents_of(source);
   if (!bytes) return view_of_items(tag, source);
   if ((start && !is_count(start, LEN(bytes))) || (count && !is_count(count, LEN(bytes)))) return 0;
@@ -87,8 +88,8 @@ SHORTCUT(typed_from) {
   B is_list = is_plain_list(a) || is_plain_view(a);
   if (V view = tag && is_list && !b ? view_of_items(tag, a) : 0) return view;
   NEED(tag && can_call(b) && !c);
-  if (is_list || (is_text(a) && texts_iterate_plainly())) { NEED(LEN(a) <= MAX_USUAL_VIEW); }
-  else NEED(has_only_length(a) && is_count(FIELD(a, 0), MAX_USUAL_VIEW) && !look(a, parts.iterator_symbol));
+  if (is_list || (is_text(a) && texts_iterate_plainly())) { NEED(is_usual_count(LEN(a))); }
+  else NEED(has_only_length(a) && is_count(FIELD(a, 0), MAX_USUAL_VIEW) && is_usual_count(V_i64(FIELD(a, 0))) && !look(a, parts.iterator_symbol));
   TAIL within_frame<FROM_FRAME, mapped_view>(f, self, a, b, tag, d);
 }
 SHORTCUT(data_view_new) {
@@ -124,25 +125,28 @@ SHORTCUT(typed_offset) {
   NEED(bytes);
   return i64_V(bytes_offset(V_P(self), bytes));
 }
-INLINE V part_of_view(V view, V start, V end) {
+INLINE V part_of_view(V view, i32 tag, V start, V end) {
   P bytes = contents_of(buffer_of(view));
   i64 from = relative(start, LEN(view), 0), count = i64_max(relative(end, LEN(view), LEN(view)) - from, 0);
-  return bytes ? view_over(SHORT_TAG(view), body_of(V_P(view))->proto, buffer_of(view), DATA(view) - DATA(bytes) + from * element_size(view), count) : 0;
+  if (!bytes) return 0;
+  u64 size = tag == BUFFER_TAG ? 1 : element_size(view);
+  P part = empty_view(tag, ((Body*)(view + 16))->proto, SLOT((Body*)(view + 16), 0));
+  return bytes_view(part, bytes, DATA(view) - DATA(bytes) + from * size, count, size) ? P_V(part) : 0;
 }
 SHORTCUT(typed_subarray) {
-  V view = is_plain_view(self) && is_position(a) && is_position(b) ? part_of_view(self, a, b) : 0;
+  V view = is_plain_view(self) && is_position(a) && is_position(b) ? part_of_view(self, SHORT_TAG(self), a, b) : 0;
   NEED(view);
   return view;
 }
 SHORTCUT(buffer_view) {
-  V view = has_bytes(self) && body_of(V_P(self))->proto == parts.buffer_prototype && is_position(a) && is_position(b) ? part_of_view(self, a, b) : 0;
+  V view = has_bytes(self) && LAYOUT(self + 16) == layout_of(shapes.view, parts.buffer_prototype) && is_position(a) && is_position(b) ? part_of_view(self, BUFFER_TAG, a, b) : 0;
   NEED(view);
   return view;
 }
 SHORTCUT(typed_slice) {
   NEED(is_plain_view(self) && is_position(a) && is_position(b));
   u64 from = relative(a, LEN(self), 0), count = i64_max(relative(b, LEN(self), LEN(self)) - from, 0);
-  NEED(count <= MAX_USUAL_VIEW);
+  NEED(is_usual_count(count));
   P out = dyn_view_like(V_P(self), count);
   return typed_move(out, 0, V_P(self), from, count, element_size(self)), P_V(out);
 }

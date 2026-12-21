@@ -182,6 +182,8 @@ SHORTCUT(describe_all) {
 }
 template<B is_reflected> static V define_property(SIX) {
   NEED(is_tagged(a, OBJECT_TAG, FUNCTION_TAG) && is_key(b) && (b < HEAP ? b != parts.last_index_key : !part_seq(b, parts.last_index_key)));
+  // No plan is kept for a descriptor without a prototype.
+  if (!is_reflected && is_tagged(c, OBJECT_TAG, OBJECT_TAG) && UNLIKELY(!BODY(c)->proto)) TAIL define_loosely(f, self, a, b, c, d);
   if (UNLIKELY(!dyn_define_plainly(V_P(a), b, c, R_P(parts.descriptor_fields)))) TAIL (is_reflected ? call_slowly : define_loosely)(f, self, a, b, c, d);
   PROPAGATE;
   return keep(a), is_reflected ? 3 : a;

@@ -469,7 +469,7 @@ export class Linker {
         ]);
         const slots = image.values(Array.from({ length: 8 }, (_, n) => [n, undefined, undefined]).flat());
         const all = Array.from({ length: 10 }, (_, n) => [2 + (n >> 1), n & 1]);
-        return nativeInfos("bound", all, shape, slots);
+        return nativeInfos(this.front.hasTimeLimits ? "stoppable_bound" : "bound", all, shape, slots);
       },
       q: text => {
         const [name, captures, constructs] = text.split(" ");

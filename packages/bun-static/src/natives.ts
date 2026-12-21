@@ -99,6 +99,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   text_add: native("is", T.LENGTH),
   text_replace: native("isiis", T.LENGTH),
   str_splice: native("siis", OPTIONAL_STRING),
+  str_add_up: native("ssss", OPTIONAL_STRING),
   re_expand: native("ssi", OPTIONAL_STRING),
   text_end: native("ii", OPTIONAL_STRING),
   re_compile: native("ppp", T.make(T.BOOL)),

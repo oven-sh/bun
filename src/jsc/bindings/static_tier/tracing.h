@@ -49,8 +49,16 @@ static B unmark(R cell) {
 // In a small program, each size keeps its first page. If it is seldom used, most of that is never touched.
 static u32 home_pages[ALL_BINS];
 static u16 home_extents[ALL_BINS];
+// A bulky cell may have taken the room that the last collection has counted on.
+RARE void collect_before_last_page(void) {
+  constexpr i64 enough = (1 << 20) / PAGE;
+  i64 left = 0;
+  for (u64 n = find_pages(1); n < PAGE_LIMIT - 1 && left < enough; n++) left += page_state[n] != USED;
+  if (left < enough) until_collection = i64_min(until_collection, left * PAGE / 2);
+}
 static Page* new_page(u32 bin) {
   u32 size = cell_size(bin);
+  if (UNLIKELY(page_top * PAGE + (1 << 20) > HEAP_END) && is_short_of(1 << 20)) collect_before_last_page();
   return &(*PAGE_OF(take_pages(PAGE, false)) = Page { .bin = bin, .size = size, .carved = PAGE / size * size });
 }
 // Out of 256: how far a program in parts collects more often for a smaller heap. See "choose_thrift".
@@ -125,7 +133,7 @@ OUTLINE void search_run(u32 bin) {
     while (at * 512 < end && !live_bits[at]) at++;
     clear_until[bin] = count < 64 ? 0 : std::min(at * 512, end);
   }
-  if (UNLIKELY(HAS_PARTS && zones)) zones->after_cell(state.runs[bin].first);
+  if (UNLIKELY(is_prebuilding)) if (wipe_run(state.runs[bin]); zones) zones->after_cell(state.runs[bin].first);
   if (census) count_allocation(R_P(state.runs[bin].first), state.runs[bin].size);
 }
 // Its frame is small, since the stale words in it would be roots of every collection.
@@ -148,6 +156,7 @@ static void end_runs(void) {
   for (u32 bin = 0; bin < ALL_BINS; bin++)
     if (Run run = std::exchange(state.runs[bin], {}); run.free) SWEPT(*state.current[bin]) = run.first % PAGE + __builtin_ctzl(run.free) * run.size;
 }
+RARE void recycle_wiped(P p) { recycle((P)memset(p, 0, PAGE_OF(p)->size)); }
 static void forget_storage(P p) {
   if (is_collecting || (u64)p < first_own()) return;
   if (INSPECTS(THE_REST) && !Fast::inspect_freeing(p)) return;
@@ -155,7 +164,7 @@ static void forget_storage(P p) {
   u32 cell = page->size ? P_R(p) : page->head << PAGE_BITS;
   B is_marked = (unfence(p), unmark(cell));
   if (STRESSING && page->size && !is_marked) memset(p, 0xdb, page->size);
-  if (page->size) return is_marked || census || (HAS_PARTS && zones) ? (void)0 : recycle(p);
+  if (page->size) return is_marked || census ? (void)0 : LIKELY(!is_prebuilding) ? recycle(p) : zones ? (void)0 : recycle_wiped(p);
   IS_BULK(*PAGE_OF(cell)) ? (is_marked ? marked_bulk : young_bulk) -= size_of_cell(cell) : until_collection += size_of_cell(cell);
   state.allocated -= size_of_cell(cell), free_pages(page->head, PAGE_OF(cell)->count);
 }
@@ -638,7 +647,7 @@ struct Marker {
   void search_stack(P from) {
     List<P> skipped;
     // A small heap has not leaked much yet.
-    if (reason & FULLY && (STRESSING || reason & ON_REQUEST || careful_switches || state.used_pages > (4 << 20) / PAGE)) work += each_stale_word([&](P at) { if (at >= from && is_inside(UNTYPED(R, at))) skipped.append(at); });
+    if (reason & FULLY && (STRESSING || reason & ON_REQUEST || careful_switches || state.used_pages > (1 << 20) / PAGE)) work += each_stale_word([&](P at) { if (at >= from && is_inside(UNTYPED(R, at))) skipped.append(at); });
     std::ranges::sort(skipped), skipped.append(first_frame);
     for (P to : skipped) each_pointee(std::exchange(from, to + 4), to, [&](R cell) { work += 32, pinned.append(cell), may_be_pinned[cell / 16 % 4096] = true; });
     if (STRESSING && stress.seed && reason & AMID_OBJECT && !stress.below(4)) invent_stale_words();
@@ -1169,12 +1178,34 @@ static void start_tracing(void) {
   until_collection = allowance = headroom = program.prebuilt == PREBUILDS ? 0 : least_heap();
 }
 static void rest_tracing(void) { advise((u64)mark_stack, (u64)mark_stack + mark_stack_size, MADV_DONTNEED); }
+// What the build has dropped must not get into the executable, so it only hands out cells that are wiped.
+// That leaves what a copy in chunks has put behind a string, and the elements that an array no longer has.
+static void wipe_spare_room(P p) {
+  auto wipe = [](P from, P to) { if (from < to) memset(from, 0, to - from); };
+  P end = p + size_of_cell(P_R(p));
+  if (!has_objects(*PAGE_OF(p))) {
+    if (TAG(p) == STRING_TAG && !(EXTRA(p) & VIEW) && ((Sequence*)p)->data == P_R(p + 16)) wipe(p + 16 + ((u64)LEN(p) << IS_WIDE(p)), end);
+  } else if (TAG(p) == ARRAY_TAG && (EXTRA(p) & OWNS_DATA || (DATA(p) > p && DATA(p) < end))) {
+    wipe(DATA(p) + 8ul * LEN(p), DATA(p) + 8ul * (EXTRA(p) >> 2));
+    if (EXTRA(p) & OWNS_DATA) wipe(DATA(p) - room_in_front(p), DATA(p));
+  }
+}
 // After the last collection of the build. Only a complete one looks at these objects again.
 static void end_tracing(void) {
   shapes_of_owned.length = 0;
   for (u32 at = IMAGE; at < (u64)NEW_SYMBOLS + symbol_bytes; at += CARD) if (was_written(at)) vector_push(&cards_of_build, at);
   std::ranges::fill(card_ages, 0);
   each_object(HEAP, [](P p, B is_live) { if (is_live) HEADER(p) |= IMMORTAL; });
+  // The bytes of a buffer may lie among the strings, and spell the header of one.
+  each_object(HEAP, [](P p, B is_live) { if (is_live && is_tagged(P_V(p), I8_TAG, BYTES_TAG)) unmark(Marker::storage_of(p)); });
+  for (u64 n = FIRST_PAGE; n < page_top && !FENCING; n++) {
+    Page& page = state.pages[n];
+    // A purge leaves those that share a page of the system with one in use.
+    if (page_state[n] == DIRTY) memset(PAGE_START(n), 0, PAGE);
+    if (page_state[n] != USED || has_storage(page)) continue;
+    if (page.size) each_cell(n, [](P p, B is_live) { if (is_live) wipe_spare_room(p); });
+    else if (page.head == n && page.is_string) wipe_spare_room(PAGE_START(n));
+  }
   for (Page& page : std::span(state.pages + FIRST_PAGE, state.pages + page_top)) SWEPT(page) = page.carved;
   std::swap(permanent_cells[0], permanent_cells[1]), std::swap(unique_bodies[0], unique_bodies[1]);
 }

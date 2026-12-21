@@ -106,6 +106,25 @@ describe.concurrent.skipIf(!hasTier).each([
     await compare(`${exe}.js`, exe, "__module", "__annotations", "__evalIn", "__later", "__parts");
   });
 
+  test("a text reads what the program does not spell of a match", async () => {
+    using directory = tempDir("bun-static-evaluator", {
+      "main.js": `for (const text of process.argv.slice(2)) console.log(Function(text)());`,
+    });
+    const exe = `${directory}/main`;
+    await build(`${exe}.js`, exe, ...flags);
+    const texts = [
+      "const R = RegExp; /(a)/.test('a'); return R.$1",
+      "/()(b)/.test('b'); const{$2}=RegExp; return $2",
+      "/c/.test('c'); return RegExp?.lastMatch",
+      "const { indices } = /(d)/d.exec('cd'); return String(indices)",
+      "const { indices } = new RegExp('e', 'd').exec('de'); return String(indices)",
+    ];
+    expect(await compare(`${exe}.js`, exe, ...texts)).toBe(true);
+    expect(await compare(`${exe}.js`, exe, "const { indices } = { indices: { $1: 'a' } }; return indices.$1")).toBe(
+      false,
+    );
+  });
+
   test("a program can have a global variable named __parts", async () => {
     using directory = tempDir("bun-static-evaluator", {
       "main.js": "globalThis.__parts = [process.argv.length]; console.log(__parts);",

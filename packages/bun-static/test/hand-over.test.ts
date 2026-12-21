@@ -158,6 +158,26 @@ describe.concurrent.skipIf(!hasTier)("once the engine has started", () => {
     expect(await run([output], { BUN_STATIC_STATS: "1" })).toMatchObject({ lines, stderr });
   });
 
+  test("the messages that a BroadcastChannel was waiting for keep their order", async () => {
+    using directory = tempDir("bun-static-turns", {
+      "main.js": `
+        const [from, to] = [new BroadcastChannel("name"), new BroadcastChannel("name")];
+        const [startsAt, got] = [+process.argv[2], []];
+        to.onmessage = ({ data }) => {
+          if (data === startsAt) new HTMLRewriter();
+          if (data === 2) from.postMessage(5);
+          if (got.push(data) === 6) (console.log(got.join("")), from.close(), to.close());
+        };
+        for (let n = 0; n < 5; n++) from.postMessage(n);
+        if (startsAt < 0) new HTMLRewriter();`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    await run([bunExe(), cli, `${output}.js`, "-o", output, "--without=inference"]);
+    const stderr = expect.stringContaining("starting the engine");
+    for (const at of ["-1", "0", "1", "2"])
+      expect(await run([output, at], { BUN_STATIC_STATS: "1" })).toMatchObject({ lines: ["012345"], stderr });
+  });
+
   test.each([
     "process.getBuiltinModule?.(process.argv[2])",
     "[process.argv[2]].map(process.getBuiltinModule)[0]",

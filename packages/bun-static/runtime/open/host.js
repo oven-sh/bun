@@ -382,7 +382,7 @@ function serveObject(request, o, values) {
     case Op.LEND:
       return lendGlobal(o, textOnly(name));
     case Op.JSON:
-      return __mentions.sendsJSON && JSON.stringify(o);
+      return __mentions.sendsJSON && originalStringify(o);
     case Op.FRAMES:
       return lacksStack(o) ? framesOf(o, 0) : "";
     case Op.COPY:
@@ -733,6 +733,39 @@ const stepsDirectly = source =>
     : !isExotic(toObject(source)) && !(Symbol.asyncIterator in toObject(source));
 function adoptContext(isDirect, promise) {
   if (isDirect && $is(promise, "object") && $hasOwn(promise, "$$settledIn")) enterContext(promise.$$settledIn);
+}
+let hasRejectionContexts = false;
+/** A listener of "unhandledRejection" runs in it. */
+function keepRejectionContext(promise) {
+  const context = currentContext();
+  if (context && promise.$$handled !== true) [promise.$$rejectedIn, hasRejectionContexts] = [context, true];
+}
+const attachRejectionContexts = () => {};
+/** A promise that has been dealt with must not keep the stores alive. */
+function takeRejectionContext(promise) {
+  if (!__inParts && (!__mentions.unhandled || !__mentions.context)) return;
+  attachRejectionContexts();
+  if (!hasRejectionContexts) return;
+  const context = promise.$$rejectedIn;
+  if (context) promise.$$rejectedIn = undefined;
+  return context;
+}
+function frameOfEngine() {
+  "use reserve";
+  const id = $c_host_context();
+  return id ? handleFor(id, false) : undefined;
+}
+const enterFrame = frame => $c_host_enter(frame ? frame.$$id | 0 : 0);
+/** The engine notes its own context when it rejects its copy. */
+function inRejectionContext(promise, tell) {
+  const context = takeRejectionContext(promise);
+  if (!context) return tell();
+  const outer = frameOfEngine();
+  try {
+    (enterFrame(context), tell());
+  } finally {
+    enterFrame(outer);
+  }
 }
 function inCurrentContext(job) {
   const id = __mentions.context && engineLeads ? $c_host_context() : 0;

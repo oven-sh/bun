@@ -44,6 +44,33 @@ for (const flags of ["--without parts --check", "--without inference"])
     async () => void (await agrees(pathOf("jobs.js"), flags.split(" "))),
     600_000,
   );
+for (const flags of [
+  "--without parts --check",
+  "--without inference --check",
+  "--without inference,system",
+  "--sealed",
+])
+  test.concurrent.skipIf(!hasTier)(
+    `the context of an unhandled rejection with ${flags}`,
+    async () => void (await agrees(pathOf("rejections.js"), flags.split(" "))),
+    600_000,
+  );
+test.concurrent.skipIf(!hasTier)(
+  "the exit after an unhandled rejection is not in its context",
+  async () => {
+    const file = join(directory, "exit.js");
+    await Bun.write(
+      file,
+      `import { AsyncLocalStorage } from "node:async_hooks";
+      const storage = new AsyncLocalStorage();
+      process.once("unhandledRejection", () => console.log(storage.getStore()));
+      process.on("exit", () => (console.log(storage.getStore()), process.exit(0)));
+      setTimeout(() => storage.run("own", () => [Promise.reject(1), Promise.reject(2)]));`,
+    );
+    await agrees(file, ["--without=inference"]);
+  },
+  600_000,
+);
 test.concurrent.skipIf(!hasTier)(
   "cloning a pattern leaves the layout of the others",
   async () => {

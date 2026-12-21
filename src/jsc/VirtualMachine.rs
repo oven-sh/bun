@@ -253,9 +253,6 @@ pub struct VirtualMachine {
     pub standalone_module_graph: Option<&'static bun_standalone_graph::Graph>,
     pub finds_entry_points_by_path: bool,
     pub smol: bool,
-    // LAYERING: real type is `bun_runtime::dns_jsc::Order` (forward
-    // dep); stored as its `u8` repr.
-    pub dns_result_order: Cell<u8>,
     pub cpu_profiler_config: Cell<Option<crate::bun_cpu_profiler::CPUProfilerConfig>>,
     pub heap_profiler_config: Cell<Option<crate::bun_heap_profiler::HeapProfilerConfig>>,
     /// Set by `BUN_JSC_samplingProfilerPath` or `bun:jsc`'s `startSamplingProfiler()`.
@@ -2835,7 +2832,6 @@ impl VirtualMachine {
                     .is_some_and(|program| !program.entry_points.is_empty())
             }),
             smol: opts.smol,
-            dns_result_order: Cell::new(0),
             cpu_profiler_config: Cell::new(None),
             heap_profiler_config: Cell::new(None),
             sampling_profiler_directory: Cell::new(None),
@@ -3450,9 +3446,6 @@ pub struct Options {
     // outlives the VM, so the inner lifetime is erased to `'static`.
     pub env_loader: Option<NonNull<bun_dotenv::Loader>>,
     pub smol: bool,
-    // LAYERING: real type is `bun_runtime::dns_jsc::Order` (forward
-    // dep); stored as its `u8` repr.
-    pub dns_result_order: u8,
     /// `--print` needs the result from evaluating the main module.
     pub eval: bool,
     // Note: debugger

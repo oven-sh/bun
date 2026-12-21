@@ -2576,13 +2576,8 @@ impl Resolver {
     }
 
     fn runtime_default_result_order() -> Order {
-        // `VirtualMachine.dns_result_order` is stored as a raw `u8` (the jsc
-        // crate cannot depend on this crate's `Order`); cast through Order's repr(u8).
-        match VirtualMachine::get().dns_result_order.get() {
-            4 => Order::Ipv4first,
-            6 => Order::Ipv6first,
-            _ => Order::Verbatim,
-        }
+        let options = VirtualMachine::get().transpiler.transform_options();
+        options.dns_result_order
     }
 
     pub(crate) fn get_runtime_default_result_order_option() -> bun::String {

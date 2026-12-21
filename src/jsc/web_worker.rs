@@ -375,6 +375,8 @@ impl WebWorker {
         // A compiled program that found no `.env` file at start doesn't load one later.
         transform_options.disable_default_env_files = parent.transpiler.skips_env_files();
         if let Some(exec_argv) = &plan.options.exec_argv {
+            // As in Node, a Worker with an `execArgv` does not inherit the order. A `--dns-result-order` in that list is not read.
+            transform_options.dns_result_order = bun_core::DnsResultOrder::Verbatim;
             let hooks = runtime_hooks();
             if let Some(flags) = (hooks.parse_worker_exec_argv_flags)(exec_argv) {
                 if let Some(arg) = flags.invalid {

@@ -4083,7 +4083,7 @@ enum Modifiers<'p> {
 }
 
 /// True if `c` is unassigned in Unicode 15, whose tables `ToUpperJS` and `ToLowerJS` use, but has a case mapping in
-/// `char`'s tables, which are Unicode 17's.
+/// `char`'s tables, which are Unicode 18's.
 fn is_cased_since_unicode_16(c: char) -> bool {
     matches!(
         c,
@@ -4091,11 +4091,14 @@ fn is_cased_since_unicode_16(c: char) -> bool {
             | '\u{A7CB}'..='\u{A7CF}'
             | '\u{A7D2}'
             | '\u{A7D4}'
-            | '\u{A7DA}'..='\u{A7DC}'
+            | '\u{A7DA}'..='\u{A7DD}'
+            | '\u{A7E2}'
+            | '\u{AB6C}'..='\u{AB6D}'
             | '\u{10D50}'..='\u{10D65}'
             | '\u{10D70}'..='\u{10D85}'
             | '\u{16EA0}'..='\u{16EB8}'
             | '\u{16EBB}'..='\u{16ED3}'
+            | '\u{1DF40}'..='\u{1DF95}'
     )
 }
 
@@ -4112,4 +4115,17 @@ fn to_uppercase_unicode_15(c: char) -> impl Iterator<Item = char> {
         is_cased_since_unicode_16(c) || c.to_uppercase().any(is_cased_since_unicode_16);
     let mapped = c.to_uppercase().filter(move |_| !is_unmapped);
     mapped.chain(is_unmapped.then_some(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{to_lowercase_unicode_15, to_uppercase_unicode_15};
+
+    /// Fails if `char`'s tables get the letters of another version of Unicode. They belong in `is_cased_since_unicode_16`.
+    #[test]
+    fn case_mappings_are_those_of_unicode_15() {
+        let is_mapped =
+            |&c: &char| !to_lowercase_unicode_15(c).eq([c]) || !to_uppercase_unicode_15(c).eq([c]);
+        assert_eq!(('\0'..=char::MAX).filter(is_mapped).count(), 2927);
+    }
 }

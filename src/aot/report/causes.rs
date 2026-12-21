@@ -1532,8 +1532,7 @@ fn advice_for(cause: &Cause, known: &KnownPlaces<'_>, names: Names<'_>) -> Advic
     let can_be_copied =
         worst.is_in_program() && comes_from_outside(topic) || is_passed_to_package(cause, names);
     let is_choice = topic == Topic::Origin(TypeOriginReason::ManyFunctions);
-    // A class with an unseen parent gets callbacks and methods from the parent, and a function that is given away
-    // gets its callbacks from whoever has it.
+    // A class with an unseen parent gets callbacks and methods from that parent.
     let may_call_function_of_others = calls_where(
         Outline::calls_parameter_of_function_given_away,
         cause,
@@ -2302,7 +2301,7 @@ fn write_next_step(
 ) {
     let Some(first) = listing.shown.first() else {
         let sentence: &[u8] = if listing.without_fix > 0 {
-            b"Nothing to fix. The slower code runs once, reads each value once, costs little or belongs to Bun."
+            b"Nothing to fix. The slower code runs once, reads each value once, costs little, or belongs to Bun or to a package."
         } else if totals.combined().access_costs.not_free() > 0 {
             b"The compiler recorded no reason for the slower accesses. This is a bug in Bun. Report it at https://github.com/oven-sh/bun/issues"
         } else {

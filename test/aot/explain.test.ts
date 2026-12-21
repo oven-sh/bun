@@ -1600,7 +1600,7 @@ function nextStep(causes: Cause[]) {
   if (warnings === 1) return "1 warning: it slows down a loop. Fix it, then run this again.";
   if (!causes.every(needsNoFix)) return "No warnings. Each note says when a fix is worth it.";
   if (causes.length > 0)
-    return "Nothing to fix. The slower code runs once, reads each value once, costs little or belongs to Bun.";
+    return "Nothing to fix. The slower code runs once, reads each value once, costs little, or belongs to Bun or to a package.";
   return "Nothing to fix. The compiler found no slow code.";
 }
 

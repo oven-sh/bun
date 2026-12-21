@@ -2517,7 +2517,7 @@ fn what_needs_no_fix_is_only_counted() {
     assert_eq!(
         closing_of(&alone),
         format!(
-            "{hidden}\nNothing to fix. The slower code runs once, reads each value once, costs little or belongs to Bun."
+            "{hidden}\nNothing to fix. The slower code runs once, reads each value once, costs little, or belongs to Bun or to a package."
         )
     );
     let records = [once, warned_of(PROGRAM, LINE_2_COLUMN_14)];

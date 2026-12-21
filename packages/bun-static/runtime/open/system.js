@@ -532,6 +532,16 @@ function runTask() {
 let standIns = 0;
 const runStandIn = () => (standIns--, runTask());
 const addStandIn = () => void (standIns++, newTimer(runStandIn, -1, false));
+/** What "postNextTurn" was given. A task would not do, since those run several times in a turn. */
+const yielded = [];
+const hasTasks = () => tasks.length + yielded.length > 0;
+function yieldToEngine(f) {
+  // A Bun.ModuleGraph stops the timers of its context.
+  const outer = $c_dyn_context();
+  $c_dyn_enter(undefined);
+  (standIns++, newTimer(() => (standIns--, f()), -1, false));
+  $c_dyn_enter(outer);
+}
 function runTasks() {
   "use shared";
   // As in Bun, a rejection counts as unhandled only after all that has finished with it, here or on a thread.
@@ -638,16 +648,16 @@ let quietUntil = 0;
 let hasPosted = false;
 function runTimers() {
   "use shared";
+  while (yielded.length) SYSTEM.post($shift(yielded));
   if (hasPosted) ((hasPosted = false), runTasks());
   runImmediates();
   runTasks();
   if (engineLeads || !isBusy()) return;
-  if (!immediates.length && !tasks.length) $c_sys_hurry(0);
+  if (!immediates.length && !hasTasks()) $c_sys_hurry(0);
   $c_sys_pause();
   const now = $c_sys_clock(1);
   SYSTEM_HOOKS.eachTurn?.(now);
-  let timeout =
-    immediates.length || tasks.length ? 0 : timeouts.length ? $max($at(timeouts, 0).$$due - now, 0) : 2 ** 30;
+  let timeout = immediates.length || hasTasks() ? 0 : timeouts.length ? $max($at(timeouts, 0).$$due - now, 0) : 2 ** 30;
   if (timeout && !(timeout = $min(timeout, $c_sys_until_rest(now)))) rest();
   if (timeout && SYSTEM_HOOKS.nextTurn) timeout = $min(timeout, SYSTEM_HOOKS.nextTurn - now);
   if (!SYSTEM_HOOKS.poll) timeout && $c_sys_sleep(timeout);
@@ -677,7 +687,7 @@ function endTopLevel() {
 }
 const isBusy = () =>
   (!endAsFailed || topLevels > 0) &&
-  (hasTimersToRun() || holds > 0 || tasks.length > 0 || (eventSources > 0 && waitsForAnything()));
+  (hasTimersToRun() || holds > 0 || hasTasks() || (eventSources > 0 && waitsForAnything()));
 /** Until then the entry of the engine must not end, since a top level may yet await. */
 let isInLoop = false;
 function drainJobs() {
@@ -802,6 +812,7 @@ let lostTime = 0;
 function afterHandOver(began) {
   beforeQuestion();
   for (let n = tasks.length; n > 0; n -= 3) addStandIn();
+  while (yielded.length) yieldToEngine($shift(yielded));
   if (tracksContexts) engine("trackContexts");
   // The next request announces the immediates.
   joinEngine();
@@ -1016,6 +1027,8 @@ const SYSTEM = {
   /** Calls back in a turn of its own, as finished input does. */
   /** As "soon", but before the immediates that are waiting. */
   post: f => ((hasPosted = true), SYSTEM.soon(f)),
+  /** Calls back after input and the timers have had their turn. */
+  postNextTurn: f => void (engineLeads ? yieldToEngine(f) : $push(yielded, f)),
   soon(f, value) {
     ($push(tasks, f), $push(tasks, value), $push(tasks, $c_dyn_context()));
     if (engineLeads) addStandIn();

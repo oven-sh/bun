@@ -71,7 +71,11 @@ class State {
   drainSoon() {
     if (this.#isDrainDue || !this.#canTake) return;
     this.#isDrainDue = true;
-    $prelude.post(() => (this.#dispatch(MESSAGES_PER_TURN), (this.#isDrainDue = false), this.drainSoon()));
+    $prelude.post(() => this.#drain());
+  }
+  #drain() {
+    this.#dispatch(MESSAGES_PER_TURN);
+    if ((this.#isDrainDue = this.#canTake)) $prelude.postNextTurn(() => this.#drain());
   }
   #fire(event) {
     const outer = $sys.context();

@@ -210,6 +210,7 @@ A few differences give no error in any build:
 
 - A variable has its value from the start, also for code that reads it too early.
 - `RegExp.$1` and the like start with the last match of the build.
+- The executable has all of a string whose slice is kept, and may have what a kept string or object has shared its memory with or held before. Keep secrets out of declarations.
 - A few changes take effect even if their module is never loaded: to the `name` or `length` of a function, to the prototype of a built-in
   iterator, by `setPrototypeOf` of an array or `compile` of a pattern, and to a top-level function that only the body of another passes on, as in `() => Object.assign(f, members)`.
 

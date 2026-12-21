@@ -304,7 +304,7 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
   for (u64 n = from; n < to; n++) {
     if (page_state[n] == DIRTY) {
       dirty_pages -= !!dirty_pages;
-      if (zeroed) memset(PAGE_START(n), 0, PAGE);
+      if (zeroed || is_prebuilding) memset(PAGE_START(n), 0, PAGE);
     }
     if (small_pages.to) blank_pages[n] = page_state[n] == CLEAN && to - from > (zeroed && !has_large_build() ? 1 : 32) && (zeroed || join_delays[n / PER_HUGE_PAGE]);
     page_state[n] = USED, page_contents[n] = UNSEARCHED;

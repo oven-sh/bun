@@ -496,7 +496,25 @@ impl WindowsNamedPipe {
         if let Some(w) = self.wrapper_ref() {
             let _ = w.shutdown(&mut &*self, false);
         }
+        if self.writer.submit_queued_early().is_err() {
+            return self.close_after_failed_write();
+        }
         self.writer.end(self);
+    }
+
+    fn submit_queued_early(&self) {
+        if let Err(err) = self.writer.submit_queued_early() {
+            let _keep_alive = self.keep_alive();
+            self.on_error(err);
+            self.close_after_failed_write();
+        }
+    }
+
+    /// For a write that failed as it was submitted early. No event follows for it.
+    fn close_after_failed_write(&self) {
+        let _keep_alive = self.keep_alive();
+        self.writer.close(self);
+        self.set_has_inflight_write(false);
     }
 
     /// `writer.end()` would close the read side too and drop the peer's reply.
@@ -599,13 +617,14 @@ impl Transport for WindowsNamedPipe {
     fn shutdown(&self) {
         if let Some(w) = self.wrapper_ref() {
             let _ = w.shutdown(&mut &*self, false);
-            return;
+            return self.submit_queued_early();
         }
         let flags = self.flags.get();
         if flags.contains(Flags::SHUTDOWN_REQUESTED) || flags.is_closed() {
             return;
         }
         self.update_flags(|f| f.insert(Flags::SHUTDOWN_REQUESTED));
+        self.submit_queued_early();
         self.send_shutdown_if_drained();
     }
 

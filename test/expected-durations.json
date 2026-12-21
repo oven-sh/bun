@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-program-that-has-built-another-goes-on-running.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
   "aot/an-import-call-below-a-refused-require-settles.test.ts": {
     "default": 3800,
     "asan": 49400

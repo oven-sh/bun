@@ -68,21 +68,25 @@ test.concurrent(
   },
 );
 
-test.concurrent("and when an ES module it loads with require() does not parse", async () => {
-  await expectToPass(
-    {
-      ...files,
-      "invalid.mjs": `export const pattern = /(/;`,
-      "plugins/plugin-b.js": `import "shared-lib"; import "../invalid.mjs";`,
-      "loader.cjs": files["loader.cjs"].replace(
-        `"./plugins/plugin-a.js", `,
-        `"./plugins/plugin-a.js", "./invalid.mjs", `,
-      ),
-    },
-    [
-      "__NOT_DEFINED__ is not defined",
-      "Invalid regular expression: missing )",
-      "Invalid regular expression: missing )",
-    ],
-  );
-});
+test.concurrent(
+  "and when the module that throws is an ES module, beside an ES module that does not parse",
+  async () => {
+    await expectToPass(
+      {
+        ...files,
+        "node_modules/shared-lib/setup.js": `
+        globalThis.evaluations.push("setup.js");
+        export {};
+        throw new Error("setup.js failed");
+      `,
+        "invalid.mjs": `export const pattern = /(/;`,
+        "plugins/plugin-b.js": `import "shared-lib"; import "../invalid.mjs";`,
+        "loader.cjs": files["loader.cjs"].replace(
+          `"./plugins/plugin-a.js", `,
+          `"./plugins/plugin-a.js", "./invalid.mjs", `,
+        ),
+      },
+      ["setup.js failed", "Invalid regular expression: missing )", "Invalid regular expression: missing )"],
+    );
+  },
+);

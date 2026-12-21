@@ -6668,6 +6668,53 @@ describe.concurrent("a module that failed to evaluate is not evaluated again bec
   });
 });
 
+test.concurrent(
+  "a module whose load failed while another load of it is pending loads again after vi.resetModules()",
+  async () => {
+    await expectFixturesToPass(
+      {
+        "k.js": `export const x = "file";`,
+        "user.js": `import { x } from "./k.js"; export const seen = x;`,
+        "broken.js": `import { nope } from "./empty.js";`,
+        "empty.js": `export {};`,
+        "resets.test.js": `
+        import { plugin } from "bun";
+        import { expect, test, vi } from "bun:test";
+        let calls = 0;
+        const firstGate = Promise.withResolvers(), secondCall = Promise.withResolvers();
+        plugin({
+          setup(build) {
+            build.onLoad({ filter: /[\\/]k\.js$/ }, async () => {
+              const call = ++calls;
+              if (call === 1) {
+                await firstGate.promise;
+                await import("./broken.js");
+              }
+              if (call === 2) {
+                secondCall.resolve();
+                await new Promise(() => {});
+              }
+              return { contents: "export const x = 'call " + call + "';", loader: "js" };
+            });
+          },
+        });
+        test("and asks onLoad again", async () => {
+          const first = import("./k.js");
+          import("./user.js");
+          await secondCall.promise;
+          firstGate.resolve();
+          await expect(first).rejects.toThrow("Export named 'nope' not found");
+          await expect(import("./k.js")).rejects.toThrow("Export named 'nope' not found");
+          vi.resetModules();
+          expect([(await import("./k.js")).x, calls]).toEqual(["call 3", 3]);
+        });
+      `,
+      },
+      1,
+    );
+  },
+);
+
 describe.concurrent("modules a preload loaded and a test file evicted are restored for the next file", () => {
   const files = {
     "preload.js": `

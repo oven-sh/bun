@@ -4451,6 +4451,66 @@ describe.concurrent("a module that failed", () => {
       });
     },
   );
+
+  it.each([["no virtual module"], ["a virtual module"]])(
+    "in one onLoad call keeps its error while a second call for it is pending, with %s",
+    async virtual => {
+      const files = {
+        "k.js": `export const x = "file";`,
+        "imports-k.js": `import { x } from "./k.js"; export const seen = x;`,
+        "broken.js": `import { missing } from "./empty.js";`,
+        "empty.js": `export {};`,
+        "main.mjs": `
+          let calls = 0;
+          const secondCall = Promise.withResolvers(), firstGate = Promise.withResolvers(), secondGate = Promise.withResolvers();
+          Bun.plugin({
+            setup(build) {
+              build.onLoad({ filter: /[\\\\/]k\\.js$/ }, async () => {
+                const call = ++calls;
+                if (call === 1) {
+                  await firstGate.promise;
+                  await import("./broken.js");
+                }
+                if (call === 2) {
+                  secondCall.resolve();
+                  await secondGate.promise;
+                }
+                return { contents: "export const x = 'call " + call + "';", loader: "js" };
+              });
+            },
+          });
+          if (process.argv[2] === "a virtual module") ${virtualModule}
+          const settled = promise => promise.then(JSON.stringify, error => error.message.split(" in module")[0]);
+          const first = settled(import("./k.js"));
+          const importer = settled(import("./imports-k.js"));
+          await secondCall.promise;
+          firstGate.resolve();
+          console.log("import(k), started first:", await first);
+          console.log("import(k), while call 2 is pending:", await settled(import("./k.js")));
+          const later = settled(import("./imports-k.js"));
+          secondGate.resolve();
+          console.log("import(imports-k), started first:", await importer);
+          console.log("import(imports-k), started while call 2 was pending:", await later);
+          console.log("import(k):", await settled(import("./k.js")));
+          console.log("import(imports-k):", await settled(import("./imports-k.js")));
+          console.log("calls:", calls);
+        `,
+      };
+      expect(await run(files, virtual)).toEqual({
+        stdout: [
+          "import(k), started first: Export named 'missing' not found",
+          "import(k), while call 2 is pending: Export named 'missing' not found",
+          'import(imports-k), started first: {"seen":"call 2"}',
+          'import(imports-k), started while call 2 was pending: {"seen":"call 2"}',
+          "import(k): Export named 'missing' not found",
+          'import(imports-k): {"seen":"call 2"}',
+          "calls: 2",
+        ],
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
 });
 
 describe.concurrent("onLoad is called once for a module that an import and a require() load", () => {

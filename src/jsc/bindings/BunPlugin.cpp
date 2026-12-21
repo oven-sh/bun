@@ -3859,7 +3859,8 @@ static bool isGivenToPendingLoad(Zig::GlobalObject* globalObject, const String& 
 }
 #endif
 
-// The make step of the module failed, or a top-level load of it failed while another load was fetching it. A load that waits for it gets no module.
+// The entry has an error and no record: making the module failed (a CommonJS file that threw, a module that does not parse), or a top-level load of
+// the key failed while another load's fetch of it was in flight. In the second case the entry gets its record when that fetch settles.
 static bool hasFailedWithoutRecord(JSC::ModuleRegistryEntry* entry)
 {
     return !entry->record() && entry->status() > JSC::ModuleRegistryEntry::Status::FetchFailed;
@@ -4173,7 +4174,7 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
     }
 #endif
 
-    // A load stuck behind an abandoned fetch never finishes, so the entries waiting on it don't have to stay.
+    // A load stuck behind an abandoned fetch never finishes, and an entry that failed while its fetch is in flight keeps its error. Neither stays, nor do the entries waiting on it.
     Vector<String> neverLoads;
     for (auto& key : evict.abandonedModules) {
         auto* entry = loader->registryEntry(JSC::Identifier::fromString(vm, key));

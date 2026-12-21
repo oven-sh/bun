@@ -195,6 +195,7 @@ impl Parser<'_> {
     ) -> BracketMatches {
         storage.clear();
         self.hidden.clear();
+        self.paren_title = (0, 0, 0);
         debug_assert!(content.len() <= OFF::MAX as usize);
 
         // Without a '[' and a ']' there is no link.
@@ -592,6 +593,14 @@ impl Parser<'_> {
                 let close_ch: u8 = if content[p] == b'(' { b')' } else { content[p] };
                 let title_open = p;
                 p += 1;
+                let title_start = p;
+                let can_be_in_another =
+                    close_ch == b')' && compat::parenthesis_can_be_in_a_title(&self.flags);
+                // A title that starts in the last one ends where that does. Without this, "[a](b (" repeated is quadratic.
+                let (len, first, last) = self.paren_title;
+                if can_be_in_another && len == content.len() && (first..=last).contains(&p) {
+                    p = last;
+                }
                 let mut title_valid = true;
                 while p < content.len() && content[p] != close_ch {
                     if content[p] == b'\\' && p + 1 < content.len() {
@@ -599,14 +608,14 @@ impl Parser<'_> {
                         continue;
                     }
                     // A ()-delimited title may not contain an unescaped '('
-                    if close_ch == b')'
-                        && content[p] == b'('
-                        && !compat::parenthesis_can_be_in_a_title(&self.flags)
-                    {
+                    if close_ch == b')' && content[p] == b'(' && !can_be_in_another {
                         title_valid = false;
                         break;
                     }
                     p += 1;
+                }
+                if can_be_in_another {
+                    self.paren_title = (content.len(), title_start, p);
                 }
                 if title_valid {
                     if p < content.len() {

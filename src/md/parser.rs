@@ -81,6 +81,10 @@ pub(crate) struct Parser<'a> {
     // Cell because find_html_tag is a &self query reached from both &self and
     // &mut self scanners.
     pub(crate) html_scan_memo: Cell<HtmlScanMemo>,
+    // Of the last title in parentheses that can have `(` in it, in the
+    // content that `bracket_pairs` is of: how long what it is in is, where it
+    // starts, and where it ends.
+    pub(crate) paren_title: (usize, usize, usize),
     // No thematic break starts between these two places. See `is_hr_line`.
     pub(crate) not_hr: Cell<(OFF, OFF)>,
 
@@ -285,6 +289,7 @@ impl<'a> Parser<'a> {
             bracket_pairs: Vec::new(),
             label_frames: Vec::new(),
             html_scan_memo: Cell::new(HtmlScanMemo::EMPTY),
+            paren_title: (0, 0, 0),
             not_hr: Cell::new((0, 0)),
             n_containers: 0,
             directives: Vec::new(),

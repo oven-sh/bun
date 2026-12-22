@@ -843,14 +843,16 @@ __attribute__((minsize)) static void findLoadedESModule(Zig::GlobalObject* globa
     auto specifierIdent = JSC::Identifier::fromString(vm, specifierString->value(globalObject));
     RETURN_IF_EXCEPTION(scope, );
     auto* loader = Bun::testFileModuleLoader(globalObject);
-    using Type = JSC::ScriptFetchParameters::Type;
-    // The loader keeps no entry for a compiled source file that has run. registryEntry() would answer with the entry of `import(file, { with: { type: "text" } })`, which is another module.
-    auto compiledFile = vm.hasCompiledCode() ? Bun::compiledModuleForPath(specifierIdent.string()) : std::nullopt;
-    auto* entry = compiledFile && !JSC::AOT::isDataFile(*compiledFile) ? loader->getRegisteredMayBeNull(specifierIdent, Type::JavaScript) : loader->registryEntry(specifierIdent);
+    auto* entry = loader->registryEntry(specifierIdent);
     if (!entry)
         return;
 
     loaded.staleESMEntry = true;
+    using Type = JSC::ScriptFetchParameters::Type;
+    // The loader keeps no entry for a compiled source file that has run, so registryEntry() answers with the module of an import of the file with attributes.
+    // That entry is stale, and its namespace is not the file's: the mock goes over the compiled file.
+    if (auto compiledFile = vm.hasCompiledCode() ? Bun::compiledModuleForPath(specifierIdent.string()) : std::nullopt; compiledFile && !JSC::AOT::isDataFile(*compiledFile) && entry != loader->getRegisteredMayBeNull(specifierIdent, Type::JavaScript))
+        return;
     // Registered under several import types (with and without `type: "json"`, say): a patch would only reach one, so treat it as stale.
     unsigned types = 0;
     for (Type type : { Type::JavaScript, Type::HostDefined, Type::JSON, Type::Text, Type::WebAssembly, Type::None })

@@ -296,6 +296,48 @@ describe.concurrent.skipIf(!hasTier).each(["parts", "closed,parts", "inference"]
     600_000,
   );
 
+  test.skipIf(isASAN)(
+    "a wait does not keep a variable that has only been near it",
+    async () => {
+      const source = `let total = 0;
+      function log(value) {
+        total += read.u8(ptr(Buffer.from(typeof value)));
+      }
+      async function serve(gate) {
+        const body = make(4e6);
+        log(body);
+        if (gate) return await gate;
+        return body[0];
+      }
+      function* steps() {
+        const body = make(4e6);
+        log(body[0] + body.length);
+        yield 1;
+      }
+      const queue = { last: null };
+      function advance() {
+        const node = { next: null, bytes: make(4e6) };
+        if (queue.last && !queue.last.next) queue.last.next = node;
+        return (queue.last = node);
+      }
+      async function main() {
+        const [all, generators, { promise, resolve }] = [[], [], Promise.withResolvers()];
+        const first = advance();
+        log(first.bytes[0] + first.bytes.length);
+        for (let n = 0; n < 100; n++) {
+          await new Promise(resolve => setImmediate(resolve));
+          (all.push(serve(promise)), generators.push(steps()), generators[n].next(), advance(), Bun.gc(true));
+        }
+        const size = process.memoryUsage.rss();
+        resolve();
+        console.log((await Promise.all(all)).length, generators.every(g => g.next().done), size < 3e8);
+      }
+      await main();`;
+      expect(await outputOf(source)).toBe("100 true true");
+    },
+    600_000,
+  );
+
   test("a new CString is a string", async () => {
     const source = `import { CString } from "bun:ffi";
       const text = new CString(ptr(make(2, 97)), 0, 2);

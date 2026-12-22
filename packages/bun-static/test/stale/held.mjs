@@ -24,6 +24,7 @@ async function wait() {
     reuse();
   }
 }
+const ignore = value => typeof value;
 const lost = [];
 function check(name, address) {
   reuse();
@@ -100,6 +101,7 @@ function helped() {
 function* yielded() {
   const bytes = make();
   yield locate(bytes);
+  ignore(bytes);
 }
 function captured() {
   const bytes = make();
@@ -113,9 +115,29 @@ async function awaited(fails) {
   await using _ = { async [Symbol.asyncDispose]() {} };
   if (fails) throw new Error();
   const bytes = make();
-  const address = locate(bytes);
+  const address = ptr(bytes);
   await wait();
   check("awaited", address);
+}
+async function mentioned() {
+  const bytes = make();
+  const address = locate(bytes);
+  try {
+    await wait();
+    check("mentioned", address);
+  } finally {
+    ignore(bytes);
+  }
+}
+async function collected() {
+  const [keep, addresses] = [[], []];
+  for (let n = 0; n < 3; n++) {
+    const bytes = make();
+    keep.push(bytes);
+    addresses.push(ptr(bytes));
+  }
+  await wait();
+  check("collected", addresses[0]);
 }
 /** No way leads to its return. */
 function last() {
@@ -141,4 +163,6 @@ for (const address of yielded()) check("yielded", address);
 await captured()();
 await awaited(true).catch(() => {});
 await awaited(false);
+await mentioned();
+await collected();
 last();

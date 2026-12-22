@@ -226,9 +226,20 @@ export function isHeld(v: Var, ends: number[]) {
   if (!hasAddressing(ends, mayHaveOlder ? start : Math.max(start, v.ready), end) || isScalar(v)) return false;
   return !isOrdinary(v) || isRelated(v, ends);
 }
+const collects = (n: Node) => /^(push|add|set)$/.test(n.parent?.property?.name);
 /** A wait may be long, so an ordinary variable only outlasts one if it is used beside an address, or collects values. */
 export const isHeldWhileWaiting = (v: Var, ends: number[]) =>
-  !isOrdinary(v) || isUsedBeside(v, ends) || v.refs.some(r => /^(push|add|set)$/.test(r.node.parent?.property?.name));
+  !isOrdinary(v) || isUsedBeside(v, ends) || v.refs.some(r => collects(r.node));
+const isGivenToPtr = (v?: Var) =>
+  v?.refs.some(({ node }) => {
+    const callee = node.parent?.callee?.expressions?.at(-1) ?? node.parent?.callee;
+    return callee && /^ptr\d*$/.test((callee.property ?? callee).name);
+  });
+/** As in the engine, an ordinary one must also be read after the wait. Not so if `ptr` itself gets it, or something that it collects. */
+export const needsLaterRead = (v: Var) =>
+  isOrdinary(v) &&
+  !isGivenToPtr(v) &&
+  !v.refs.some(({ node }) => collects(node) && isGivenToPtr(node.parent.parent.arguments?.at(-1)?.v));
 /** The transpiler puts the value of a variable in the place of its only use. */
 export const isHeldOperand = (n: Node, ends: number[]) =>
   /^(Call|New|Await|Array|Object)Expression$/.test(n.type) &&

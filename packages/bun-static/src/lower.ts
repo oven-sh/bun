@@ -1,6 +1,6 @@
 // Syntax tree to register code. Parameter 0 is the closure, 1 is `this`, and the arguments follow.
 
-import { isHeld, isHeldOperand, isHeldWhileWaiting, needsHolds } from "./addresses";
+import { isHeld, isHeldOperand, isHeldWhileWaiting, needsHolds, needsLaterRead } from "./addresses";
 import { isMostlyStatic } from "./library";
 import { placeAt, Placer, places, START } from "./places";
 import type { Fn, Node, PrivateName, Scope, Var } from "./scope";
@@ -335,7 +335,7 @@ export class Lowering {
     }
     if (coercesThis(fn)) this.coerceThis(given);
     if (fn.shared || needsHolds(fn, this.addressings))
-      this.#holds = { slots: new Map(), staying: new Map(), carried: new Map() };
+      this.#holds = { slots: new Map(), staying: new Map(), carried: new Map(), onlyIfRead: [] };
     if (fn.self) this.initialize(fn.self, this.self);
     this.bindThis();
     if (this.#holds && fn.free.values().some(v => !this.isGlobal(v) && isHeld(v, this.addressings)))
@@ -387,7 +387,7 @@ export class Lowering {
     this.#ifAwaited(() => this.end("ret", [this.promise]));
     this.end("ret", [n.async && !isCoroutine(fn) ? this.promise : this.const(undefined)]);
     this.placer.fixed = fn.prelude ? 0 : placeAt(n.start, START);
-    if (this.#holds?.carried.size) this.#dropUnsetHolds();
+    if (this.#holds?.carried.size) (this.#dropUnreadHolds(), this.#dropUnsetHolds());
     if (this.suspensions.length) this.splitCoroutine();
     if (this.#hasAwaitedEntry) {
       const instrs = this.entry.instrs.map(i => (i.dst === this.isAwaited ? { ...i, x: true } : i));
@@ -689,10 +689,13 @@ export class Lowering {
     staying: Map<Reg, Scope | undefined>;
     /** Their uses behind suspensions. */
     carried: Map<Reg, [RegBlock, Reg][]>;
+    /** Those that only outlast a suspension from which a read can be reached. */
+    onlyIfRead: Reg[];
   };
   #addHeld(r: Reg, v: Var) {
-    const { slots, staying } = this.#holds!;
+    const { slots, staying, onlyIfRead } = this.#holds!;
     slots.set(r, slots.size);
+    if (needsLaterRead(v)) onlyIfRead.push(r);
     if (isHeldWhileWaiting(v, this.addressings)) staying.set(r, v.kind === "this" ? undefined : v.scope);
   }
   protected holdValue(r: Reg, stays = false) {
@@ -714,6 +717,16 @@ export class Lowering {
     for (const [r, scope] of staying)
       if ((!scope || this.scopes.includes(scope)) && (carried.has(r) || carried.size < MAX_CARRIED))
         carried.getOrInsert(r, []).push([this.block, this.hold(r)!]);
+  }
+  #dropUnreadHolds() {
+    const { carried, onlyIfRead } = this.#holds!;
+    const uses = onlyIfRead.flatMap(r => carried.get(r) ?? []);
+    const holds = uses.flatMap(([b, use]) => b.instrs.filter(i => i.dst === use).map(i => ({ b, i, args: i.args })));
+    for (const { i } of holds) i.args = [];
+    const live = liveRegisters(this.entry);
+    for (const { b, i, args } of holds)
+      if (live.get(b)?.has(args[0])) i.args = args;
+      else b.instrs.splice(b.instrs.indexOf(i), 1);
   }
   /** A suspension can be reached before a variable is set, as when an error leads to a disposal. */
   #dropUnsetHolds() {

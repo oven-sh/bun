@@ -1193,7 +1193,7 @@ An address does not keep its buffer, and compiled code forgets a variable at its
 
 - `src/addresses.ts` starts at `ptr` and at the native functions that take a pointer. It follows aliases, callers, methods, getters and the parameters that get such a function. Variables go by their scope, and properties by their name. The nearest callers come first, and a budget ends the search.
 - Such a function holds its parameters, its closure, the operands beside such a call, and the variables that statements link to one. Each store to those also goes to a word of the stack, which the collector scans. So it needs no way to a return. The function is not inlined. Those of a module are global.
-- A coroutine stores them again behind each suspension, which puts them in its frame. Fewer qualify for that (`isHeldWhileWaiting`).
+- A coroutine stores them again behind each suspension, which puts them in its frame. Fewer qualify for that (`isHeldWhileWaiting`), and a local one has to be read later or be given to `ptr` itself (`needsLaterRead`).
 - A closure that may have an address also captures the variables of the closures beside it that take one (`shareHeld`).
 - Inference drops the stores of what cannot lead to bytes. A function that only makes such calls in tail position holds nothing, nor does a file with `owned` fields.
 

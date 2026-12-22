@@ -1,5 +1,5 @@
 import type { S3File, S3Options } from "bun";
-import { S3Client, s3 as defaultS3, file, randomUUIDv7 } from "bun";
+import { s3 as defaultS3, file, randomUUIDv7, S3Client } from "bun";
 import { afterAll, describe, expect, it } from "bun:test";
 import { createHash, createHmac, randomUUID } from "crypto";
 import { bunEnv, bunExe, MAX_PATH_BYTES, tempDir, tempDirWithFiles } from "harness";

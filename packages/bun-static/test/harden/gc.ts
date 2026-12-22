@@ -189,6 +189,8 @@ async function prepare(n: number) {
 
 const description = await run([process.execPath, "--static-tier", "--describe"], { cwd: "." });
 if (!description.stdout.includes("field inspects")) (cannotCheck("this Bun has no inspector"), finish());
+// Or the ballast would make a program reset its own connections.
+process.env.BUN_STATIC_KEEP_CLIENTS = "1";
 await Promise.all(await startCompilerIn((process.env.BUN_STATIC_COMPILER = directory("compiler"))));
 await inParallel(async n => {
   const start = left();

@@ -2965,7 +2965,7 @@ describe.concurrent("what script hands to the printer of snapshots", () => {
   );
 });
 
-test("the snapshots of a file are kept if a later file ends the process", async () => {
+test.concurrent("the snapshots of a file are kept if a later file ends the process", async () => {
   using dir = tempDir("test-snapshot-then-exit", {
     "a.test.js": `test("a", () => expect(1).toMatchSnapshot());`,
     "b.test.js": `test("b", () => process.exit(3));`,
@@ -2982,7 +2982,7 @@ test("the snapshots of a file are kept if a later file ends the process", async 
   expect(exitCode).toBe(3);
 });
 
-test("--bail -u writes inline snapshots, and keeps the snapshots of tests that have not run", async () => {
+test.concurrent("--bail -u writes inline snapshots, and keeps the snapshots of tests that have not run", async () => {
   const snap =
     "// Bun Snapshot v1, https://bun.sh/docs/test/snapshots\n\nexports[`a 1`] = `1`;\n\nexports[`c 1`] = `1`;\n";
   using dir = tempDir("test-snapshot-then-bail", {

@@ -1171,15 +1171,17 @@ pub(crate) fn scan_imports_and_exports(
                                     .insert(ImportRecordFlags::CROSS_CHUNK_REQUIRE_DEFAULT);
                             }
                             if is_external_dyn && meta.flags[other_id].default_export_is_namespace {
-                                let flag = match kind {
-                                    ImportKind::Require => {
-                                        ImportRecordFlags::CROSS_CHUNK_REQUIRE_DEFAULT
-                                    }
-                                    _ => ImportRecordFlags::CROSS_CHUNK_IMPORT_DEFAULT,
-                                };
-                                ast.import_records[id].as_mut_slice()[import_record_index as usize]
-                                    .flags
-                                    .insert(flag);
+                                let flags = &mut ast.import_records[id].as_mut_slice()
+                                    [import_record_index as usize]
+                                    .flags;
+                                if kind != ImportKind::Require {
+                                    flags.insert(ImportRecordFlags::CROSS_CHUNK_IMPORT_DEFAULT);
+                                } else if !meta.resolved_exports[other_id]
+                                    .contains(b"module.exports")
+                                {
+                                    flags.insert(ImportRecordFlags::WRAP_WITH_TO_COMMONJS);
+                                    to_common_js_uses += 1;
+                                }
                             }
 
                             // If this wasn't originally a "require()" call, then we may need
@@ -1405,7 +1407,9 @@ pub(crate) fn scan_imports_and_exports(
                     }
 
                     let mut happens_at_runtime = rec_source_index.is_invalid()
-                        && (flag.is_imported || !output_format.keep_es6_import_export_syntax());
+                        && (flag.is_imported
+                            || flag.default_export_is_namespace
+                            || !output_format.keep_es6_import_export_syntax());
                     if rec_source_index.is_valid() {
                         let other_source_index = rec_source_index.get();
                         let other_id = other_source_index as usize;

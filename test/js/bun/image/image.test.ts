@@ -220,6 +220,12 @@ describe("Bun.Image", () => {
       closeSync(fd);
     }
 
+    // Far more than there is memory for. Windows would reserve the space on the disk.
+    if (!isWindows) {
+      truncateSync(path, 2 ** 40);
+      expect(await outcome(Bun.file(path).image())).toBe("ERR_IMAGE_TOO_MANY_PIXELS");
+    }
+
     truncateSync(path, cornersPng.length);
     expect(await outcome(file.image())).toBe("png");
     expect(file.size).toBe(cornersPng.length);

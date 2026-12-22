@@ -8,8 +8,7 @@ use bun_core::StackCheck;
 use bun_jsc::bindgen::{JsBytes, JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{
-    JSGlobalObject, JSValue, JsResult, MarkedArgumentBuffer, PinnedArrayBuffer, RangeErrorOptions,
-    StringJsc as _,
+    JSGlobalObject, JSValue, JsResult, MarkedArgumentBuffer, RangeErrorOptions, StringJsc as _,
 };
 // Note: the `bun_md` crate's lib.rs is a
 // thin mod-decl shim, so alias the `root` module (which re-exports BlockType,
@@ -202,22 +201,6 @@ fn reject_oversized_buffer(global: &JSGlobalObject, input: JSValue) -> JsResult<
     }
 }
 
-/// Pins a buffer input for the render, which can re-enter JS; `None` for a string.
-fn pin(global: &JSGlobalObject, input: &StringOrBuffer) -> JsResult<Option<PinnedArrayBuffer>> {
-    let StringOrBuffer::Buffer(buffer) = input else {
-        return Ok(None);
-    };
-    let value = buffer.value;
-    // A view without an `ArrayBuffer` has nothing to pin.
-    if value.materialize_array_buffer_view_buffer()
-        && let Some(mut pinned) = PinnedArrayBuffer::pin(global, value)
-        && pinned.copy_for_call_if_freeable_while_pinned()
-    {
-        return Ok(Some(pinned));
-    }
-    Err(global.throw_out_of_memory())
-}
-
 /// `bun:internal-for-testing`'s `setMaxMarkdownBlockBytesForTesting(limit)`:
 /// shrink the parser's block-metadata cap so its `TooManyBlocks` error is
 /// testable without 4 GiB of input. Returns the previous limit.
@@ -234,9 +217,10 @@ pub(crate) fn ansi<'a>(
     theme: &AnsiTheme,
 ) -> JsResult<Box<[u8]>> {
     let theme = ansi_theme(theme);
-    let input = input.get(&cx.heap);
+    reject_oversized_buffer(cx.global(), input.to_js())?;
+    let input = input.get_or_copy_if_buffer(&cx.heap)?;
     let input_len = input.len();
-    match md::render_to_ansi(input, md::Options::TERMINAL, theme) {
+    match md::render_to_ansi(&input, md::Options::TERMINAL, theme) {
         Ok(Some(r)) => Ok(r),
         Ok(None) => {
             // The parser can only return null via JSError
@@ -265,9 +249,10 @@ pub(crate) fn html<'a>(
     input: JsBytes<'a>,
     options: Option<&MarkdownOptions>,
 ) -> JsResult<Box<[u8]>> {
-    let input = input.get(&cx.heap);
+    reject_oversized_buffer(cx.global(), input.to_js())?;
+    let input = input.get_or_copy_if_buffer(&cx.heap)?;
     let input_len = input.len();
-    md::render_to_html_with_options(input, parser_options!(options))
+    md::render_to_html_with_options(&input, parser_options!(options))
         .map_err(|err| parser_err_to_js(cx.global(), err, input_len))
 }
 
@@ -276,12 +261,13 @@ pub(crate) fn tokens<'a>(
     input: JsBytes<'a>,
     options: Option<&MarkdownOptions>,
 ) -> JsResult<JSValue> {
-    let text = input.get(&cx.heap);
+    reject_oversized_buffer(cx.global(), input.to_js())?;
+    let text = input.get_or_copy_if_buffer(&cx.heap)?;
     let (text_ptr, text_len) = (text.as_ptr(), text.len());
-    let tokens = bun_md::tokens::parse(text, token_options(options));
+    let tokens = bun_md::tokens::parse(&text, token_options(options));
     let global = cx.global();
     let tokens = tokens.map_err(|err| parser_err_to_js(global, err, text_len))?;
-    // SAFETY: no JavaScript has run since `get`, and the frame keeps `input` alive.
+    // SAFETY: `text` is a copy that lives until the return, or a string that the frame keeps alive.
     unsafe { tokens_to_js(global, &tokens, text_ptr, JSValue::ZERO) }
 }
 
@@ -351,11 +337,7 @@ pub(crate) fn render<'a>(
             .throw_invalid_arguments(format_args!("Expected a string or buffer to render")));
     };
 
-    let pinned = pin(global_this, &buffer)?;
-    let input: &[u8] = match &pinned {
-        Some(p) => p.slice(),
-        None => buffer.slice(),
-    };
+    let input = buffer.slice();
 
     let options = parser_options!(options);
 
@@ -435,11 +417,7 @@ fn render_ast(
             .throw_invalid_arguments(format_args!("Expected a string or buffer to render")));
     };
 
-    let pinned = pin(global_this, &buffer)?;
-    let input: &[u8] = match &pinned {
-        Some(p) => p.slice(),
-        None => buffer.slice(),
-    };
+    let input = buffer.slice();
 
     let mut renderer = match ParseRenderer::init(
         global_this,

@@ -2,8 +2,7 @@ import * as b from "../../codegen/bindgen-lib.ts";
 
 export default b.module({ rustPath: "crate::api::markdown_object" });
 
-/** The parser reads a byte more than once. */
-const input = b.bytes({ from: ["string", "buffer"], shared: "copied", held: "handle" });
+const input = b.bytes({ from: ["string", "buffer"], held: "handle" });
 const expected = { input: "Expected a string or buffer to render" } as const;
 
 /** What is not an object is ignored. */

@@ -1440,8 +1440,7 @@ declare module "bun" {
      * Incomplete trailing values (for example, from a partial chunk) are
      * silently ignored.
      *
-     * When a `TypedArray` is passed, the bytes are parsed directly without
-     * copying if the content is ASCII.
+     * When a `TypedArray` is passed, the bytes are decoded as UTF-8.
      *
      * @param input The JSONL string or typed array to parse
      * @returns An array of parsed values
@@ -1452,7 +1451,7 @@ declare module "bun" {
      * const items = Bun.JSONL.parse('{"a":1}\n{"b":2}\n');
      * // [{ a: 1 }, { b: 2 }]
      *
-     * // From a Uint8Array (zero-copy for ASCII):
+     * // From a Uint8Array:
      * const buf = new TextEncoder().encode('{"a":1}\n{"b":2}\n');
      * const items = Bun.JSONL.parse(buf);
      * // [{ a: 1 }, { b: 2 }]
@@ -1475,10 +1474,9 @@ declare module "bun" {
      * `SyntaxError` (or `null` on success). Use `read` to determine how
      * much input was consumed and `done` to check if all input was parsed.
      *
-     * When a `TypedArray` is passed, the bytes are parsed directly without
-     * copying if the content is ASCII. Optional `start` and `end` parameters
-     * select a window of the input without copying. For typed arrays these
-     * are byte offsets and `read` is a byte offset into the original
+     * When a `TypedArray` is passed, the bytes are decoded as UTF-8. Optional
+     * `start` and `end` parameters select a window of the input. For typed arrays
+     * these are byte offsets and `read` is a byte offset into the original
      * typed array. For strings these are character offsets and `read` is
      * a character offset into the original string.
      *
@@ -8088,6 +8086,7 @@ declare module "bun" {
      * Forcefully closes the socket connection immediately. This is an abrupt termination, unlike the graceful shutdown initiated by `end()`.
      * It uses `SO_LINGER` with `l_onoff=1` and `l_linger=0` before calling `close(2)`.
      * Consider using {@link close close()} or {@link end end()} for graceful shutdowns.
+     * After those, the connection can stay open for up to 10 seconds until the peer closes its side. `terminate()` ends that wait.
      *
      * In the `handshake` callback of a TLS 1.3 client, this refuses the server
      * before the client certificate is sent.

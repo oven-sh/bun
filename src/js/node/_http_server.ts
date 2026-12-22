@@ -78,6 +78,7 @@ const {
   kFinishesWithoutLastWrite,
   onDataIncomingMessage,
   RE_CONN_CLOSE,
+  replaceInvalidHeaderChars,
 } = require("internal/http");
 // The key that internal/timers exports as `kTimeout`.
 const kTimeout = Symbol.for("::buntimeout::");
@@ -110,6 +111,8 @@ const kClusterListeningId = Symbol("http.server.clusterListeningId");
 const kClusterPendingBind = Symbol("http.server.clusterPendingBind");
 // Under `bun --hot`, maps a reused native server to the http.Server it dispatches to, or to null once another http.Server stopped it.
 let nativeServerOwners: WeakMap<WeakKey, Server | null> | undefined;
+// How many times `bun --hot` has reloaded the program, -1 without --hot.
+const hotReloadGeneration: () => number = $bindgen("jsc_hooks.bind.ts", "hotReloadGeneration");
 // Set on the 'connect'/'upgrade' handoff; closeAll/closeIdleConnections() skip these, as in Node.
 const kHandedOff = Symbol("http.server.socketHandedOff");
 function closeHandle(handle) {
@@ -261,7 +264,7 @@ function strictContentLength(response, hadHeader, fromEnd) {
     !response.hasHeader("transfer-encoding")
   ) {
     if (typeof contentLength !== "number") {
-      contentLength = +contentLength;
+      contentLength = +($isObject(contentLength) ? String(contentLength) : contentLength);
       if (NumberIsNaN(contentLength)) {
         return;
       }
@@ -969,23 +972,7 @@ Server.prototype.listen = function () {
     }
 
     const listeningId = ++server[kClusterListeningId];
-    server.once("listening", () => {
-      // No channel (NODE_UNIQUE_ID inherited by a plain child, or already disconnected): nothing to notify.
-      if (!process.connected || listeningId !== server[kClusterListeningId]) return;
-      cluster.worker.state = "listening";
-      const address = server.address();
-      const isObjectAddress = address !== null && typeof address === "object";
-      const boundHost = host && isObjectAddress ? address : null;
-      const message = {
-        cmd: "NODE_CLUSTER",
-        act: "listening",
-        port: socketPath ? -1 : (isObjectAddress && address.port) || port,
-        data: null,
-        address: socketPath ?? (boundHost && boundHost.address) ?? null,
-        addressType: socketPath ? -1 : boundHost && boundHost.family === "IPv6" ? 6 : 4,
-      };
-      process.send!(message, undefined, kInternalSendOptions);
-    });
+    tellPrimaryOnceListening(server, listeningId, port, host, socketPath);
 
     if (exclusive) {
       announceListening(server, listenHere(server, tls, port, host, socketPath, true, ipv6Only, fd));
@@ -1011,6 +998,27 @@ Server.prototype.listen = function () {
   return this;
 };
 
+// For a listen() that does not ask the primary for its handle.
+function tellPrimaryOnceListening(server, listeningId, port, host, socketPath) {
+  server.once("listening", () => {
+    // No channel (NODE_UNIQUE_ID inherited by a plain child, or already disconnected): nothing to notify.
+    if (!process.connected || listeningId !== server[kClusterListeningId]) return;
+    cluster.worker.state = "listening";
+    const address = server.address();
+    const isObjectAddress = address !== null && typeof address === "object";
+    const boundHost = host && isObjectAddress ? address : null;
+    const message = {
+      cmd: "NODE_CLUSTER",
+      act: "listening",
+      port: socketPath ? -1 : (isObjectAddress && address.port) || port,
+      data: null,
+      address: socketPath ?? (boundHost && boundHost.address) ?? null,
+      addressType: socketPath ? -1 : boundHost && boundHost.family === "IPv6" ? 6 : 4,
+    };
+    process.send!(message, undefined, kInternalSendOptions);
+  });
+}
+
 // https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2127-L2139. libuv reports EADDRINUSE later, from listen().
 // Returns whether it listens on a wildcard address.
 function listenHere(server, tls, port, host, socketPath, reusePort, ipv6Only, fd) {
@@ -1027,12 +1035,40 @@ function listenHere(server, tls, port, host, socketPath, reusePort, ipv6Only, fd
   return true;
 }
 
+// The primary's handles that listen() got under `bun --hot`, which a reload leaves open.
+const handlesUnderHot: { key: string; generation: number; handle }[] = [];
+function findHandleOfEarlierLoad(key: string, generation: number) {
+  for (let i = 0; i < handlesUnderHot.length; i++) {
+    const kept = handlesUnderHot[i];
+    if (kept.generation < generation && kept.key === key && kept.handle[kClusterOwner]) return kept;
+  }
+}
+
+function keepHandleUnderHot(key: string, generation: number, handle) {
+  let open = 0;
+  for (let i = 0; i < handlesUnderHot.length; i++) {
+    const kept = handlesUnderHot[i];
+    if (kept.handle[kClusterOwner]) handlesUnderHot[open++] = kept;
+  }
+  handlesUnderHot.length = open;
+  $arrayPush(handlesUnderHot, { key, generation, handle });
+}
+
 // net.Server's listenInCluster, always `sharedOnly` like its TLS servers: Bun.serve can't take connections the primary accepted.
 function listenInCluster(server, tls, port, host, socketPath, ipv6Only, fd) {
   const listeningId = (server[kClusterPendingBind] = ++server[kClusterListeningId]);
   function query(address, queryPort, addressType) {
     const flags = ipv6Only ? 1 : 0;
     const serverQuery = { address, port: queryPort, addressType, fd, flags, sharedOnly: true, isHttp: true };
+    const generation = hotReloadGeneration();
+    const key = generation < 0 ? "" : `${address}:${queryPort}:${addressType}:${fd}`;
+    const kept = generation > 0 ? findHandleOfEarlierLoad(key, generation) : undefined;
+    if (kept) {
+      server[kClusterPendingBind] = undefined;
+      tellPrimaryOnceListening(server, listeningId, port, host, socketPath);
+      if (listenOn(kept.handle)) kept.generation = generation;
+      return;
+    }
     cluster._getServer(server, serverQuery, (errno, handle, reply) => {
       if (listeningId !== server[kClusterListeningId]) {
         handle?.close();
@@ -1046,19 +1082,32 @@ function listenInCluster(server, tls, port, host, socketPath, ipv6Only, fd) {
         server.emit("error", ex);
         return;
       }
-      server[kClusterHandle] = handle;
-      handle[kClusterOwner] = server;
-      try {
-        server[kRealListen](tls, port, host, socketPath, false, false, handle.sharedFd);
-        handle.adopted = true;
-        announceListening(server, false);
-      } catch (err) {
-        // Once Bun.serve() returned, the listener owns the descriptor and handle.close() must not close it again.
-        handle.adopted = !!server[serverSymbol];
-        server.close();
-        emitListenError(server, err, port, host, socketPath, fd);
-      }
+      if (listenOn(handle) && generation >= 0) keepHandleUnderHot(key, generation, handle);
     });
+  }
+
+  function listenOn(handle) {
+    const previousOwner = handle[kClusterOwner];
+    server[kClusterHandle] = handle;
+    handle[kClusterOwner] = server;
+    try {
+      server[kRealListen](tls, port, host, socketPath, false, false, handle.sharedFd);
+      handle.adopted = true;
+      announceListening(server, false);
+      return true;
+    } catch (err) {
+      // Once Bun.serve() returned, the listener owns the descriptor and handle.close() must not close it again.
+      handle.adopted ||= !!server[serverSymbol];
+      if (previousOwner && !server[serverSymbol]) {
+        // The server of the earlier load goes on listening.
+        server[kClusterHandle] = undefined;
+        handle[kClusterOwner] = previousOwner;
+      } else {
+        server.close();
+      }
+      emitListenError(server, err, port, host, socketPath, fd);
+      return false;
+    }
   }
 
   // The (address, port, addressType, fd) tuple keys the primary's handles, so it matches net.Server's.
@@ -2941,6 +2990,17 @@ function destroyNow(socket) {
   if (!http.closed) setImmediate(closeHandle, http);
 }
 
+// renderNativeHeaders() writes an object by its toString(). _storeHeader() uses `+`, which prefers valueOf().
+function isSentAsChunked(response, value) {
+  if (!$isObject(value) || response[kHandle]) return chunkExpression.test(String(value));
+  if (!$isArray(value)) return chunkExpression.test("" + value);
+  if (response[kUniqueHeaders]?.$has("transfer-encoding")) return chunkExpression.test("" + value.join("; "));
+  for (let i = 0; i < value.length; i++) {
+    if (chunkExpression.test("" + value[i])) return true;
+  }
+  return false;
+}
+
 // Node validates the `Trailer` header inside _storeHeader, after the body framing has
 // been decided, so `this.chunkedEncoding` is already set. Bun frames the body in uWS
 // and never sets `response.chunkedEncoding`, so reproduce Node's decision here.
@@ -2951,7 +3011,7 @@ function willBeChunked(response) {
   const outHeaders = response[kOutHeaders];
   const te = outHeaders !== null ? outHeaders["transfer-encoding"] : undefined;
   if (te !== undefined) {
-    return chunkExpression.test(String(te[1]));
+    return isSentAsChunked(response, te[1]);
   }
   if (outHeaders !== null && outHeaders["content-length"] !== undefined) return false;
   if (response._hasBody === false) return false;
@@ -2966,7 +3026,7 @@ function bodyEndsAtClose(response) {
   if (outHeaders !== null) {
     if (outHeaders["content-length"] !== undefined) return false;
     const te = outHeaders["transfer-encoding"];
-    if (te !== undefined) return !chunkExpression.test(String(te[1]));
+    if (te !== undefined) return !isSentAsChunked(response, te[1]);
     if (outHeaders["trailer"] !== undefined) return response._removedTE;
   }
   return response._removedTE && (response._removedContLen || typeof response._contentLength !== "number");
@@ -3224,14 +3284,14 @@ function renderNativeHeaders(res, fromEnd) {
             valueLength >= 2 &&
             (key === "cookie" || (res[kUniqueHeaders] != null && res[kUniqueHeaders].$has(key)))
           ) {
-            flat.push(name, String(value.join("; ")));
+            flat.push(name, checkedHeaderText(res, value.join("; ")));
           } else {
             for (let i = 0; i < valueLength; i++) {
-              flat.push(name, String(value[i]));
+              flat.push(name, checkedHeaderText(res, value[i]));
             }
           }
         } else {
-          flat.push(name, String(value));
+          flat.push(name, $isObject(value) ? checkedHeaderText(res, value) : String(value));
         }
       }
     }
@@ -3372,6 +3432,13 @@ function renderNativeHeaders(res, fromEnd) {
   renderedAutoHeaders = autoHeaders;
   renderedKeepAliveSecs = keepAliveSecs;
   return flat;
+}
+
+// An array or another object can have changed since setHeader() checked it.
+function checkedHeaderText(res, value) {
+  const text = String(value);
+  if (!checkInvalidHeaderChar(text)) return text;
+  return replaceInvalidHeaderChars(text, res._isLenientHeaderValidation(), false);
 }
 
 function stopServerResponsePerf(this: any) {
@@ -3682,6 +3749,7 @@ ServerResponse.prototype.writeEarlyHints = function (hints, cb) {
 
 function processInformationHeader(name, value) {
   validateHeaderName(name);
+  if ($isObject(value)) value = `${value}`;
   validateHeaderValue(name, value);
   return `${name}: ${value}\r\n`;
 }

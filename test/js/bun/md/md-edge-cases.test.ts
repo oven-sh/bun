@@ -1746,7 +1746,7 @@ describe("inputs the parser cannot address", () => {
     ["a WebAssembly.Memory", `new WebAssembly.Memory({ initial: 65536 }).buffer`],
     ["a shared WebAssembly.Memory", `new WebAssembly.Memory({ initial: 65536, maximum: 65536, shared: true }).buffer`],
     ["a resizable ArrayBuffer", `new ArrayBuffer(2 ** 32, { maxByteLength: 2 ** 32 })`],
-  ])("render and react reject %s past the limit without copying it", async (_, create) => {
+  ])("render, react and tokens reject %s past the limit without copying it", async (_, create) => {
     const script = `
       let buffer;
       try {
@@ -1756,7 +1756,7 @@ describe("inputs the parser cannot address", () => {
         process.exit(0);
       }
       const before = process.resourceUsage().maxRSS;
-      const codes = [Bun.markdown.render, Bun.markdown.react].map(run => {
+      const codes = [Bun.markdown.render, Bun.markdown.react, Bun.markdown.tokens].map(run => {
         try {
           run(buffer);
         } catch (e) {
@@ -1767,7 +1767,7 @@ describe("inputs the parser cannot address", () => {
     `;
     await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "inherit" });
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(["SKIP", { codes: ["ERR_OUT_OF_RANGE", "ERR_OUT_OF_RANGE"], grewByGiB: 0 }]).toContainEqual(
+    expect(["SKIP", { codes: Array(3).fill("ERR_OUT_OF_RANGE"), grewByGiB: 0 }]).toContainEqual(
       JSON.parse(stdout.trim() || '"NO_OUTPUT"'),
     );
     expect(exitCode).toBe(0);

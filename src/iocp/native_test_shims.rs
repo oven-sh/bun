@@ -28,7 +28,7 @@ not_called_by_tests! {
     highway_index_of_untidy_slash
     highway_last_index_of_slash
     simdutf__convert_utf16le_to_utf8_with_errors
-    simdutf__convert_utf8_to_utf16le_with_errors
+    simdutf__convert_utf8_prefix_to_utf16le
     simdutf__utf16_length_from_utf8
     simdutf__utf8_length_from_utf16le_with_replacement
     simdutf__validate_ascii

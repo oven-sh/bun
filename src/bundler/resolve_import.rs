@@ -20,6 +20,21 @@ pub(crate) fn stands_for_disabled_file(path: &fs::Path) -> bool {
     path.namespace == DISABLED_NAMESPACE || path.text == DISABLED_URL
 }
 
+/// `node:` or `bun:` with a name that is a builtin of neither Bun nor Node.js, so importing it throws.
+pub(crate) fn is_unknown_builtin(specifier: &[u8]) -> bool {
+    use bun_resolve_builtins::HardcodedModule::Alias;
+    (specifier.starts_with(b"node:") || specifier.starts_with(b"bun:"))
+        && !Alias::has(specifier, bun_ast::Target::Bun, Default::default())
+        && Alias::bun_prefixed_builtin(specifier).is_none()
+        && !bun_sema::resolve::is_node_core_module(specifier)
+}
+
+/// Unused named imports are still dropped: they may be of a builtin that is newer than Bun.
+pub(crate) fn is_bare_import_of_unknown_builtin(record: &ImportRecord) -> bool {
+    (record.flags).contains(bun_ast::ImportRecordFlags::WAS_ORIGINALLY_BARE_IMPORT)
+        && is_unknown_builtin(record.path.text)
+}
+
 pub(crate) fn resolve_import<'a>(
     transpiler: &mut Transpiler<'_>,
     arena: &'a bun_alloc::Arena,
@@ -32,11 +47,15 @@ pub(crate) fn resolve_import<'a>(
         match resolver.resolve_with_framework(source_dir, record.path.text, record.kind) {
             // The resolver does this itself for CSS, whose printer puts the suffix back on the URL.
             Err(Error::ModuleNotFound) if !record.kind.is_from_css() => {
-                resolve_without_suffix(transpiler, source_dir, record)
+                resolve_without_suffix(transpiler, arena, source_dir, record)
                     .ok_or(Error::ModuleNotFound)?
             }
             result => result?,
         };
+
+    if result.flags.is_external() && is_bare_import_of_unknown_builtin(record) {
+        result.primary_side_effects_data = SideEffects::HasSideEffects;
+    }
 
     // Force disabled modules to be empty. The rest is left to the printer: code calls the stub
     // that `require()` returns, and falls back when `import()` fails.
@@ -116,6 +135,21 @@ fn is_binary_file(path: &[u8]) -> bool {
         .is_ok_and(|_| strings::contains_char(&start, 0))
 }
 
+/// For a "file://" URL, what `bun run` takes it for: the path, and the query with its `?`.
+pub(crate) fn split_file_url(specifier: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+    if !specifier.starts_with(b"file://") {
+        return None;
+    }
+    let path = bun_url::path_from_file_url(&bun_core::StringView::borrow_utf8(specifier));
+    if path.is_dead() || path.is_empty() {
+        return None;
+    }
+    let end = strings::index_of_char_usize(specifier, b'#').unwrap_or(specifier.len());
+    let url = &specifier[..end];
+    let query = strings::index_of_char_usize(url, b'?').map_or(&b""[..], |start| &url[start..]);
+    Some((path.to_owned_slice(), query))
+}
+
 pub(crate) fn split_suffix(specifier: &[u8]) -> Option<(&[u8], &[u8])> {
     // "/a.js" in a page was joined to the project's directory, whose name can have these characters.
     let project = bun_core::top_level_dir();
@@ -132,17 +166,24 @@ pub(crate) fn can_ignore_suffix(options: &BundleOptions, path: &fs::Path, suffix
     ImportSuffix::find(suffix, path.loader(&options.loaders)).is_none()
 }
 
-/// Tries again with the URL query and/or hash removed.
+/// Tries again with the URL query and/or hash removed, and with the path of a "file://" URL.
 fn resolve_without_suffix<'a>(
     transpiler: &mut Transpiler<'_>,
+    arena: &'a bun_alloc::Arena,
     source_dir: &[u8],
     record: &ImportRecord<'a>,
 ) -> Option<ResolveResult<'a>> {
-    let (import_path, suffix) = split_suffix(record.path.text)?;
+    let (import_path, suffix) = match split_file_url(record.path.text) {
+        Some((path, query)) => (&*arena.alloc_slice_copy(&path), query),
+        None => split_suffix(record.path.text)?,
+    };
     let mut result = (transpiler
         .resolver
         .resolve(source_dir, import_path, record.kind))
     .ok()?;
+    if suffix.is_empty() {
+        return Some(result);
+    }
     let path = &mut result.path_pair.primary;
     let options = &transpiler.options;
     if result.flags.is_external()

@@ -183,7 +183,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 T::OpenBrace | T::OpenBracket => true,
                 // acorn's `isLet`
                 T::In | T::InstanceOf if is_ecmascript => false,
-                token if is_ecmascript => token.is_identifier_or_keyword(),
+                token if is_ecmascript && !p.options.compiles => token.is_identifier_or_keyword(),
                 _ => p.is_binding_identifier(),
             }
         })
@@ -386,7 +386,13 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                         return true;
                     }
                 }
-                T::Static => self.next(),
+                T::Static => {
+                    self.next();
+                    // In JavaScript that runs, a `static` at the end of a line is a name.
+                    if self.options.compiles && self.is_ecmascript && self.newline_before() {
+                        return false;
+                    }
+                }
                 _ => return self.is_flow() && self.flow_is_at_declaration_word(),
             }
         }

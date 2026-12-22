@@ -51,7 +51,6 @@ const seenCodeEntries = [
   ...nativeCodeOfLoaders,
   "%NodeVMBinding%.createContext",
   "%NodeVMBinding%.isContext",
-  "%NodeVMBinding%.isModuleNamespaceObject",
   "%PrivateGlobals%.createFIFO",
   "Bun.Transpiler",
   "Worker",
@@ -83,6 +82,7 @@ const seenCodeEntries = [
   "node:module._resolveLookupPaths",
   "node:module.constants",
   "node:module.globalPaths",
+  "node:module.syncBuiltinESMExports",
   "process.binding",
 ];
 

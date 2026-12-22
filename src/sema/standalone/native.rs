@@ -154,6 +154,18 @@ unsafe extern "C" fn highway_xxhash64_digest(state: *const XxHash64State) -> u64
     hash ^ (hash >> 32)
 }
 
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+unsafe extern "C" fn highway_xxhash64(input: *const u8, len: usize, seed: u64) -> u64 {
+    let mut state = core::mem::MaybeUninit::uninit();
+    // SAFETY: the first call writes the state that the other two read, and the caller passes a slice as a pointer and a length.
+    unsafe {
+        highway_xxhash64_reset(state.as_mut_ptr(), seed);
+        highway_xxhash64_update(state.as_mut_ptr(), input, len);
+        highway_xxhash64_digest(state.as_ptr())
+    }
+}
+
 // Weak linkage, so the real kernels win wherever they're linked.
 #[unsafe(no_mangle)]
 #[linkage = "weak"]
@@ -675,6 +687,12 @@ struct SimdutfResult {
     count: usize,
 }
 
+#[repr(C)]
+struct SimdutfProgress {
+    read: usize,
+    written: usize,
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn simdutf__validate_utf8(p: *const u8, len: usize) -> bool {
     // SAFETY: the caller passes a slice, as a pointer and a length.
@@ -696,32 +714,26 @@ unsafe extern "C" fn simdutf__validate_utf8_with_errors(p: *const u8, len: usize
     }
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn simdutf__convert_utf8_to_utf16le_with_errors(
+unsafe extern "C" fn simdutf__convert_utf8_prefix_to_utf16le(
     p: *const u8,
     len: usize,
     out: *mut u16,
-) -> SimdutfResult {
+    capacity: usize,
+) -> SimdutfProgress {
     // SAFETY: the caller passes a slice, as a pointer and a length.
-    let text = match core::str::from_utf8(unsafe { bytes(p, len) }) {
-        Ok(text) => text,
-        // simdutf's HEADER_BITS
-        Err(error) => {
-            return SimdutfResult {
-                status: 1,
-                count: error.valid_up_to(),
-            };
-        }
-    };
+    let text = core::str::from_utf8(unsafe { bytes(p, len) })
+        .ok()
+        .filter(|text| text.encode_utf16().count() <= capacity)
+        .unwrap_or_default();
     let mut written = 0;
     for unit in text.encode_utf16() {
-        // SAFETY: the caller has reserved room for the longest possible result, as simdutf
-        // requires.
+        // SAFETY: `out` has room for `capacity` units.
         unsafe { out.add(written).write(unit) };
         written += 1;
     }
-    SimdutfResult {
-        status: 0,
-        count: written,
+    SimdutfProgress {
+        read: text.len(),
+        written,
     }
 }
 #[unsafe(no_mangle)]

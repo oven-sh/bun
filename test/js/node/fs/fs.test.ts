@@ -4097,24 +4097,39 @@ describe("rm", () => {
   });
 
   it.skipIf(isWindows)("reports EACCES of lstat below a directory that it cannot search", async () => {
-    using dir = tempDir("rm-no-search", { "locked/child": "x", "locked/sub/keep": "x" });
-    const locked = join(String(dir), "locked");
-    // Root can search every directory, so the child is not root.
+    using dir = tempDir("rm-no-search", { "locked/child": "x", "locked/sub/keep": "x", "read-only/file": "x" });
+    const [locked, readOnly] = [join(String(dir), "locked"), join(String(dir), "read-only")];
+    // Root can search and change every directory, so the child is not root.
     using unprivileged = unprivilegedSpawnOptions(String(dir));
     fs.chmodSync(locked, 0o000);
+    fs.chmodSync(readOnly, 0o555);
     try {
-      const paths = ["locked/child", "locked/missing", "locked/sub"];
+      const paths = ["locked/child", "locked/missing", "locked/sub", "read-only/file"];
       const results = await rmResultsOfChild([bunExe(), rmResultsFixture, ...paths], {
         cwd: String(dir),
         uid: unprivileged.uid,
         gid: unprivileged.gid,
       });
       const denied = unreachable("EACCES", "EACCES rm");
-      expect(results).toEqual({ "locked/child": denied, "locked/missing": denied, "locked/sub": denied });
+      expect(results).toEqual({
+        "locked/child": denied,
+        "locked/missing": denied,
+        "locked/sub": denied,
+        // lstat finds the file. The removal is what fails. Node names it `unlink` in promises.rm and fs.rm.
+        "read-only/file": {
+          "{}": every("EACCES rm"),
+          "{force}": every("EACCES rm"),
+          "{recursive}": every("EACCES rm"),
+          "{recursive,force}": every("EACCES rm"),
+        },
+      });
     } finally {
       fs.chmodSync(locked, 0o755);
+      fs.chmodSync(readOnly, 0o755);
     }
-    expect(readdirSync(locked, { recursive: true }).sort()).toEqual(["child", "sub", join("sub", "keep")]);
+    expect(readdirSync(String(dir), { recursive: true }).sort()).toEqual(
+      ["locked", "locked/child", "locked/sub", "locked/sub/keep", "read-only", "read-only/file"].sort(),
+    );
   });
 
   // Linux checks that the mount is writable before it looks for the name to remove.

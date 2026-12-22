@@ -1852,6 +1852,66 @@ describe("HTMLRewriter", () => {
     expect(await res.text()).toBe("<i></i>");
   });
 
+  // lol-html compiles the selectors when `transform()` builds its rewriter. A
+  // chain of combinators is one node deep per compound, and a compiler that
+  // recurses per level overflows the native stack: at about 17,000 compounds
+  // on an 8 MB stack, and under 300 at the deepest JS frame of a Worker.
+  it.concurrent.each(
+    [" ", " > "].flatMap(combinator => ["main", "worker", "worker-deepest-frame"].map(where => [combinator, where])),
+  )("a chain of 100000 %j combinators compiles (%s)", async (combinator, where) => {
+    using dir = tempDir("html-rewriter-combinator-chain", {
+      "combinator-chain-fixture.js": `
+        import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
+
+        const [combinator, where] = isMainThread ? process.argv.slice(2) : workerData;
+
+        function transform() {
+          const compound = "p" + combinator;
+          const selector = Buffer.alloc(compound.length * 100_000, compound).toString() + "p";
+          const rewriter = new HTMLRewriter().on(selector, {
+            element(element) {
+              element.setAttribute("hit", "");
+            },
+          });
+          if (where !== "worker-deepest-frame") return rewriter.transform("<i>x</i>");
+          return (function deepest() {
+            try {
+              return deepest();
+            } catch {
+              return rewriter.transform("<i>x</i>");
+            }
+          })();
+        }
+
+        if (!isMainThread) parentPort.postMessage(transform());
+        else if (where === "main") console.log(transform());
+        else new Worker(new URL(import.meta.url), { workerData: [combinator, where] }).on("message", output => console.log(output));
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "combinator-chain-fixture.js", combinator, where],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "<i>x</i>\n", stderr: "", exitCode: 0 });
+  });
+
+  it("a chain of child combinators matches the one element at its depth", () => {
+    const depth = 1000;
+    const selector = Buffer.alloc(6 * (depth - 1), "div > ").toString() + "div";
+    const matched = [];
+    new HTMLRewriter()
+      .on(selector, { element: element => void matched.push(element.getAttribute("id")) })
+      .transform(
+        Buffer.alloc(5 * (depth - 1), "<div>").toString() +
+          '<div id="innermost">' +
+          Buffer.alloc(6 * depth, "</div>").toString(),
+      );
+    expect(matched).toEqual(["innermost"]);
+  });
+
   it("selector tests", async () => {
     const checkSelector = async (selector, input, expected) => {
       const res = new HTMLRewriter()

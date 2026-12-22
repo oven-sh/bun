@@ -152,6 +152,9 @@ export function spoilsEngine(snapshot: Snapshot): string | false {
   return (
     (/\bnew Worker\(|"(node:)?worker_threads"/.test(snapshot.source) && "starts a worker") ||
     (/\btransfer: \[|"byob"|postMessage\(.*, \[/.test(snapshot.source) && "transfers a buffer") ||
+    (/"(node:)?vm"/.test(snapshot.source) &&
+      /\b(runInThisContext|compileFunction)\b/.test(snapshot.source) &&
+      "shares its global variables with a script") ||
     (realm.__mentions.matchesPrivately && "compares objects with private fields") ||
     (/"bun:test"|\bBun\.jest\b/.test(snapshot.source) && "uses the test runner") ||
     (/getBuiltinModule\([^"]/.test(snapshot.source) && "computes the name of a module") ||

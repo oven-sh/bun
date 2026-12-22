@@ -177,6 +177,12 @@ describe.skipIf(!hasTier)("found in modules and scopes", () => {
     "--without",
     "bundler",
   );
+  for (const code of [
+    'globalThis.f = () => 1; console.log(vm.runInThisContext("f()"));',
+    'globalThis.n = 2; console.log(vm.compileFunction("return n")());',
+    'new vm.Script("var declared = 3").runInThisContext(); console.log(globalThis.declared);',
+  ])
+    agrees(`a script shares the global variables: ${code}`, { "main.mjs": `import vm from "node:vm"; ${code}` });
   let finalizers = "if (n === 99) throw 0;";
   for (let depth = 0; depth < 30; depth++)
     finalizers = `for (const k of [1, 2]) { try { if (n === ${depth}) return [n]; if (n % 2) break; } finally { steps++; ${finalizers} } break; }`;

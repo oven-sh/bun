@@ -585,14 +585,15 @@ pub(crate) fn verify<'a>(
 pub(crate) fn verify_sync<'a>(
     heap: &JsHeap<'a>,
     password: &[u8],
-    hash: &[u8],
+    hash: bindgen::JsBytes<'a>,
     algorithm: Option<&'a [u8]>,
 ) -> bindgen::Result<'a, bool> {
     let algorithm = verify_algorithm(heap, algorithm)?;
+    let hash = hash.get_or_copy_if_buffer(heap)?;
     if hash.is_empty() || password.is_empty() {
         return Ok(false);
     }
-    bun_jsc::js_threads::blocking_on([password, hash], |[password, hash]| {
+    bun_jsc::js_threads::blocking_on([password, &hash], |[password, hash]| {
         PasswordObject::verify(password, hash, algorithm)
     })
     .map_err(|err| password_error(heap, &err, VerifyOp::ERR_VERB))

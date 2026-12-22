@@ -78,6 +78,7 @@ const {
   kFinishesWithoutLastWrite,
   onDataIncomingMessage,
   RE_CONN_CLOSE,
+  replaceInvalidHeaderChars,
 } = require("internal/http");
 // The key that internal/timers exports as `kTimeout`.
 const kTimeout = Symbol.for("::buntimeout::");
@@ -263,7 +264,7 @@ function strictContentLength(response, hadHeader, fromEnd) {
     !response.hasHeader("transfer-encoding")
   ) {
     if (typeof contentLength !== "number") {
-      contentLength = +contentLength;
+      contentLength = +($isObject(contentLength) ? String(contentLength) : contentLength);
       if (NumberIsNaN(contentLength)) {
         return;
       }
@@ -3054,6 +3055,17 @@ function destroyNow(socket) {
   if (!http.closed) setImmediate(closeHandle, http);
 }
 
+// renderNativeHeaders() writes an object by its toString(). _storeHeader() uses `+`, which prefers valueOf().
+function isSentAsChunked(response, value) {
+  if (!$isObject(value) || response[kHandle]) return chunkExpression.test(String(value));
+  if (!$isArray(value)) return chunkExpression.test("" + value);
+  if (response[kUniqueHeaders]?.$has("transfer-encoding")) return chunkExpression.test("" + value.join("; "));
+  for (let i = 0; i < value.length; i++) {
+    if (chunkExpression.test("" + value[i])) return true;
+  }
+  return false;
+}
+
 // Node validates the `Trailer` header inside _storeHeader, after the body framing has
 // been decided, so `this.chunkedEncoding` is already set. Bun frames the body in uWS
 // and never sets `response.chunkedEncoding`, so reproduce Node's decision here.
@@ -3064,7 +3076,7 @@ function willBeChunked(response) {
   const outHeaders = response[kOutHeaders];
   const te = outHeaders !== null ? outHeaders["transfer-encoding"] : undefined;
   if (te !== undefined) {
-    return chunkExpression.test(String(te[1]));
+    return isSentAsChunked(response, te[1]);
   }
   if (outHeaders !== null && outHeaders["content-length"] !== undefined) return false;
   if (response._hasBody === false) return false;
@@ -3079,7 +3091,7 @@ function bodyEndsAtClose(response) {
   if (outHeaders !== null) {
     if (outHeaders["content-length"] !== undefined) return false;
     const te = outHeaders["transfer-encoding"];
-    if (te !== undefined) return !chunkExpression.test(String(te[1]));
+    if (te !== undefined) return !isSentAsChunked(response, te[1]);
     if (outHeaders["trailer"] !== undefined) return response._removedTE;
   }
   return response._removedTE && (response._removedContLen || typeof response._contentLength !== "number");
@@ -3348,14 +3360,14 @@ function renderNativeHeaders(res, fromEnd) {
             valueLength >= 2 &&
             (key === "cookie" || (res[kUniqueHeaders] != null && res[kUniqueHeaders].$has(key)))
           ) {
-            flat.push(name, String(value.join("; ")));
+            flat.push(name, checkedHeaderText(res, value.join("; ")));
           } else {
             for (let i = 0; i < valueLength; i++) {
-              flat.push(name, String(value[i]));
+              flat.push(name, checkedHeaderText(res, value[i]));
             }
           }
         } else {
-          flat.push(name, String(value));
+          flat.push(name, $isObject(value) ? checkedHeaderText(res, value) : String(value));
         }
       }
     }
@@ -3499,6 +3511,13 @@ function renderNativeHeaders(res, fromEnd) {
     renderedKeepAliveSecs = keepAliveSecs;
   }
   return flat;
+}
+
+// An array or another object can have changed since setHeader() checked it.
+function checkedHeaderText(res, value) {
+  const text = String(value);
+  if (!checkInvalidHeaderChar(text)) return text;
+  return replaceInvalidHeaderChars(text, res._isLenientHeaderValidation(), false);
 }
 
 function stopServerResponsePerf(this: any) {
@@ -3809,6 +3828,7 @@ ServerResponse.prototype.writeEarlyHints = function (hints, cb) {
 
 function processInformationHeader(name, value) {
   validateHeaderName(name);
+  if ($isObject(value)) value = `${value}`;
   validateHeaderValue(name, value);
   return `${name}: ${value}\r\n`;
 }

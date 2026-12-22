@@ -40,9 +40,8 @@ public:
     const WTF::String& identifier() const { return m_identifier; }
     // The vm.Module that this is the native module of.
     JSValue moduleWrapper() const { return m_moduleWrapper.get(); }
-    // The context's own module loader (its global object's), or `globalObject`'s without a context: the
-    // loader this module's record is created against.
-    JSC::JSModuleLoader* moduleLoader(JSC::JSGlobalObject*);
+    // The context's global object, or `globalObject` without a context. This module's record is created against its loader.
+    JSC::JSGlobalObject* moduleRealm(JSC::JSGlobalObject*);
 
     Status status() const { return m_status; }
     void status(Status value) { m_status = value; }

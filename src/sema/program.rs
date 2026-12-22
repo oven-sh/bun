@@ -1511,7 +1511,7 @@ pub struct Run<'u> {
     provided: FxHashSet<Vec<u8>>,
     /// Only declaration files are shared. Every other file is parsed for each program and freed with it.
     only_declaration_files: bool,
-    only_folder: Option<&'static [u8]>,
+    only_folder: Option<&'u [u8]>,
     parses: AtomicUsize,
     bytes: AtomicUsize,
     /// The first `Host::origin` number that isn't taken.
@@ -1541,11 +1541,7 @@ impl<'u> Run<'u> {
         }
     }
 
-    pub fn of_libraries(
-        session: &'u Session,
-        atoms: Interner<'u>,
-        folder: &'static [u8],
-    ) -> Run<'u> {
+    pub fn of_libraries(session: &'u Session, atoms: Interner<'u>, folder: &'u [u8]) -> Run<'u> {
         Run {
             session,
             atoms,

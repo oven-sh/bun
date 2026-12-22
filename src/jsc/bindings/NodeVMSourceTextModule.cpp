@@ -119,8 +119,11 @@ NodeVMSourceTextModule* NodeVMSourceTextModule::create(VM& vm, JSGlobalObject* g
         return ptr;
     }
 
+    JSGlobalObject* realm = ptr->moduleRealm(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+
     // A syntax error wins over rejected cachedData, as in Node.
-    ModuleProgramExecutable* executable = ModuleProgramExecutable::tryCreate(globalObject, ptr->sourceCode());
+    ModuleProgramExecutable* executable = ModuleProgramExecutable::tryCreate(realm, ptr->sourceCode());
     RETURN_IF_EXCEPTION(scope, {});
     if (!executable) {
         throwSyntaxError(globalObject, scope, "Failed to create cached executable"_s);
@@ -150,6 +153,9 @@ JSModuleRecord* NodeVMSourceTextModule::analyzeSourceText(JSGlobalObject* global
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
+    JSGlobalObject* realm = moduleRealm(globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+
     ParserError parserError;
 
     node = parseRootNode<ModuleProgramNode>(vm, m_sourceCode,
@@ -161,13 +167,11 @@ JSModuleRecord* NodeVMSourceTextModule::analyzeSourceText(JSGlobalObject* global
         parserError);
 
     if (parserError.isValid()) {
-        throwException(globalObject, scope, parserError.toErrorObject(globalObject, m_sourceCode));
+        throwException(globalObject, scope, parserError.toErrorObject(realm, m_sourceCode));
         return nullptr;
     }
 
-    JSModuleLoader* loader = moduleLoader(globalObject);
-    RETURN_IF_EXCEPTION(scope, nullptr);
-    ModuleAnalyzer analyzer(globalObject, loader, Identifier::fromString(vm, m_identifier), m_sourceCode, AllFeatures);
+    ModuleAnalyzer analyzer(globalObject, realm->moduleLoader(), Identifier::fromString(vm, m_identifier), m_sourceCode, AllFeatures);
 
     RETURN_IF_EXCEPTION(scope, nullptr);
     ASSERT(node != nullptr);

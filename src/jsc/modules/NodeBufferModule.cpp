@@ -1,6 +1,7 @@
 #include "root.h"
 
 #include "BunClientData.h"
+#include "ConvertUTF8.h"
 #include "ErrorCode.h"
 #include "helpers.h"
 #include "JSBufferEncodingType.h"
@@ -78,8 +79,8 @@ static bool transcodeDecodeToUtf16(std::span<const uint8_t> input, TranscodeEnco
             return false;
         if (decoded.is8Bit())
             (void)simdutf::convert_latin1_to_utf16le(reinterpret_cast<const char*>(decoded.span8().data()), decoded.length(), units.begin());
-        else
-            memcpy(units.begin(), decoded.span16().data(), decoded.length() * 2);
+        else // Bytes that change while they are decoded can come out as lone surrogates.
+            simdutf::to_well_formed_utf16le(decoded.span16().data(), decoded.length(), units.begin());
         break;
     }
     case TranscodeEncoding::Ucs2: {
@@ -218,8 +219,7 @@ BUN_DEFINE_HOST_FUNCTION(jsBufferTranscode,
         const size_t expected = simdutf::utf16_length_from_utf8(data, length);
         result = WebCore::createUninitializedBuffer(globalObject, expected * 2);
         RETURN_IF_EXCEPTION(scope, {});
-        const size_t actual = simdutf::convert_utf8_to_utf16le(data, length, reinterpret_cast<char16_t*>(result->typedVector()));
-        if (actual == 0 || actual != expected) {
+        if (!Bun::convertUTF8Exactly(input, std::span { reinterpret_cast<char16_t*>(result->typedVector()), expected })) {
             errorCode = U_INVALID_CHAR_FOUND_ERRNO;
             errorName = "U_INVALID_CHAR_FOUND"_s;
         }

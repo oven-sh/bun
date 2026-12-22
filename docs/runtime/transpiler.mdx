@@ -222,6 +222,8 @@ interface TranspilerOptions {
 
   // Minify the output. `true` enables `whitespace`, `syntax` and `identifiers`.
   // `restructure` also rewrites branches, loops and calls, and implies `syntax`.
+  // It has no effect with `deadCodeElimination: false` or `replMode: true`.
+  // With `target: "bun"`, `syntax` is always on.
   // Default: false
   minify?: boolean | {
       whitespace?: boolean;

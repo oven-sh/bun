@@ -3168,6 +3168,8 @@ declare module "bun" {
      * `true` enables `whitespace`, `syntax` and `identifiers`. Pass an object to choose. A boolean,
      * or a `whitespace` key, replaces the value of {@link minifyWhitespace}.
      *
+     * With `target: "bun"`, `syntax` is always on. `false` does not turn it off.
+     *
      * @default false
      */
     minify?:
@@ -3178,6 +3180,8 @@ declare module "bun" {
           identifiers?: boolean;
           /**
            * Also rewrite branches, loops and calls. Implies `syntax`. `minify: true` does not enable it.
+           *
+           * Has no effect with `deadCodeElimination: false` or `replMode: true`.
            *
            * @default false
            */

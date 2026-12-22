@@ -151,7 +151,7 @@ class Link {
     [this.key, this.isUnix] = [key, !!options.path];
     const pass = name => value =>
       this.user
-        ? this.user.hear(name, value)
+        ? ($prelude.noteTask(), this.user.hear(name, value))
         : this.missed
           ? (this.missed.push([name, value]), this.dozer?.deref()?.wake())
           : (name === "data" && isLastChunk(value, 0)) || this.close();

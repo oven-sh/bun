@@ -417,7 +417,11 @@ function awaitEngine() {
   "use shared";
   for (;;) {
     beforeSwitch();
-    $c_host_switch(jobs.length - announcedJobs, ticks.length - announcedTicks, +(rejections.length > 0));
+    $c_host_switch(
+      jobs.length - announcedJobs,
+      ticks.length - announcedTicks,
+      +(rejections.length > 0 && !holdsRejections()),
+    );
     announcedJobs = jobs.length;
     announcedTicks = ticks.length;
     const request = takeInteger();
@@ -720,6 +724,7 @@ function callMethod(collection, name, a, b) {
   return collection.size;
 }
 const beforeRejection = () => {};
+const holdsRejections = () => false;
 const serveTick = isLast => runAnnouncedTick();
 const beforeServing = request => {};
 function serve(request, values) {
@@ -740,7 +745,7 @@ function serve(request, values) {
       return __open && (o ? collectsMuch() : usedPages());
     case Op.REJECTIONS:
       // The first tick of all does not wait for the jobs. The engine asks again.
-      if ($c_host_microtasks() > 0) return;
+      if ($c_host_microtasks() > 0 || holdsRejections()) return;
       for (const promise of rejections.splice(0)) {
         if (__open && promise.$$handled) takeRejectionContext(promise);
         if (promise.$$handled) continue;

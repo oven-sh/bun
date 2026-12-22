@@ -8,12 +8,12 @@ const queues = [own, sent, yielded];
 
 /** The engine begins with its tasks, though timers come next if it has started among the immediates. */
 let awaitsTimers = false;
-const passImmediates = () => void (awaitsTimers = false);
+const passImmediates = () => $prelude.holdRejections((awaitsTimers = false));
 
 let isNoted = false;
 const note = isThere => isThere === isNoted || $prelude.noteMail((isNoted = isThere));
 function post(kind, f) {
-  if (awaitsTimers) kind = YIELDED;
+  if (awaitsTimers) ((kind = YIELDED), $prelude.holdRejections(true));
   queues[kind].push(f);
   if (!$prelude.engineLeads() || !$sys.postToEngine(kind)) note(true);
 }
@@ -29,13 +29,14 @@ $prelude.hooks.mail = {
   refill: () => admit(sent),
   endYield: () => admit(yielded),
   next: () => own.shift(),
+  hasOwn: () => own.length > 0,
   passImmediates,
   take: kind => queues[kind].shift(),
   handOver(isAmongImmediates) {
     note(false);
     if ((awaitsTimers = isAmongImmediates)) {
       (own.unshift(passImmediates), move(yielded, own), move(sent, own));
-      move(own, yielded);
+      (move(own, yielded), $prelude.holdRejections(yielded.length > 1));
     }
     queues.forEach((queue, kind) => queue.forEach(() => $sys.postToEngine(kind)));
   },

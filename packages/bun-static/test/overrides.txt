@@ -88,6 +88,7 @@ hasStep collections.js open/parts.js
 hasTag open/utilities.js spelled/types.js
 hasWaiters open/library.js open/parts.js
 hashOf host.js open/library.js
+holdsRejections host.js open/system.js
 idOf host.js open/host.js
 importModule open/host.js open/system.js
 inCurrentContext loop.js open/host.js open/system.js

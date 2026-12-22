@@ -589,6 +589,13 @@ let hasEarlyMail = false;
 const hasTasks = () => tasks.length > 0 || hasMail;
 /** A message may still handle them. Bun only reports them after its tasks, and also after each turn while the entry is waiting. */
 let rejectionsAwaitMail = false;
+/** Whether this is a task in Bun, and all that has been sent is for the next batch. The reports come in between. */
+let isMailLater = false;
+/** Whether the entry has stopped waiting in this turn, other than in a task. */
+let hasJustEnded = false;
+/** The engine reports what it knows of as it starts, which is before the early mail. */
+let hasHeldRejections = false;
+const holdsRejections = () => hasHeldRejections;
 /** As EventLoop::tick. */
 function runMail() {
   "use shared";
@@ -632,10 +639,11 @@ function runTasks() {
   // As in Bun, a rejection counts as unhandled only after all that has finished with it, here or on a thread.
   for (let batches = 2; batches > 0 && tasks.length; batches--) {
     for (let n = tasks.length; n > 0 && !engineLeads; n -= 3) (runTask(), finishTurn(true));
+    hasJustEnded = false;
     if (!rejections.length || !SYSTEM_HOOKS.takeJobs?.()) break;
   }
   finishTurn();
-  if (hasMail && !hadMail) runMail();
+  if (hasMail && !hadMail) (runMail(), (hasJustEnded = false));
   if (openTaskBegan >= 0 && !engineLeads) noteEndOfTask();
 }
 /** A program often shows a key in an immediate. Those do not wait for whatever else has arrived. */
@@ -657,15 +665,21 @@ function runImmediates() {
 function finishEvent() {
   "use shared";
   finishTurn(false, !waitsForAnything());
+  if (isMailLater) finishAsTask();
   if (!hasKeys || engineLeads) return;
   // They do wait for a timeout that is due, as in Bun.
   if (timeouts.length && $at(timeouts, 0).$$due <= $c_sys_clock(1)) return;
   (runImmediates(), finishTurn(false, !waitsForAnything()));
 }
+function finishAsTask() {
+  isMailLater = hasJustEnded = false;
+  if (rejectionsAwaitMail && !engineLeads && !SYSTEM_HOOKS.mail.hasOwn()) ((rejectionsAwaitMail = false), finishTurn());
+}
 let pollRound = 0;
 function pollOnce(onlyOfBatch) {
   "use shared";
   let hasEvent = true;
+  isMailLater = false;
   runReporting(() => (hasEvent = !!SYSTEM_HOOKS.poll?.(0, pollRound, immediates.length > standIns, onlyOfBatch)));
   return hasEvent;
 }
@@ -744,6 +758,7 @@ function runTimers() {
   "use shared";
   if (hasMail) runMail();
   if (hasPosted) ((hasPosted = false), runTasks());
+  hasJustEnded = false;
   runImmediates();
   if (hasMail) SYSTEM_HOOKS.mail.endYield();
   if (hasMail && rejections.length && !waitsForAnything()) rejectionsAwaitMail = true;
@@ -757,14 +772,17 @@ function runTimers() {
   if (timeout && !(timeout = $min(timeout, $c_sys_until_rest(now)))) return true;
   if (timeout && SYSTEM_HOOKS.nextTurn) timeout = $min(timeout, SYSTEM_HOOKS.nextTurn - now);
   if (!SYSTEM_HOOKS.poll) timeout && $c_sys_sleep(timeout);
-  else if (timeout || now >= quietUntil)
+  else if (timeout || now >= quietUntil) {
+    isMailLater = false;
     (runReporting(() => (quietUntil = SYSTEM_HOOKS.poll(Math.ceil(timeout)) ? 0 : now + 0.25)), finishEvent());
+  }
   if (engineLeads || !isBusy()) return;
   dueUntil = $c_sys_clock(1);
   if (hasDueTimeout() || (immediates.length && !quietUntil)) catchUp(false);
   const letsMailPass = !waitsForAnything();
   for (; !engineLeads && mayFireTimeout(); finishTurn(hasDueTimeout(), letsMailPass)) $at(timeouts, 0).$$fire();
-  finishTurn(false, letsMailPass);
+  if (hasJustEnded) ((rejectionsAwaitMail = false), finishTurn());
+  else finishTurn(false, letsMailPass);
   // The engine would begin with the immediates.
   if (engineLeads && hasDueTimeout())
     for (finishEngineTurn(tookLeadInJob); mayFireTimeout(); finishEngineTurn()) $at(timeouts, 0).$$fire();
@@ -778,6 +796,7 @@ const waitsForAnything = () => topLevels > 0 && !hasBeenIdle;
 let endAsFailed;
 function endTopLevel() {
   if (--topLevels) return;
+  hasJustEnded = true;
   // The engine has not heard of that error.
   if (endAsFailed && engineLeads) SYSTEM.post(endAsFailed);
   if (engineAwaits) engine("endTopLevel");
@@ -1151,6 +1170,9 @@ const SYSTEM = {
   /** As "soon", but before the immediates that are waiting. */
   post: f => ((hasPosted = true), SYSTEM.soon(f)),
   noteMail: isThere => void (hasMail = !!isThere),
+  /** The present event is a task in Bun, where another thread has the socket. */
+  noteTask: () => void (isMailLater = !hasMail),
+  holdRejections: isHeld => void (hasHeldRejections = !!isHeld && !waitsForAnything() && !hasJustEnded),
   /** Calls back in a turn of its own, as finished input does. */
   soon(f, value) {
     ($push(tasks, f), $push(tasks, value), $push(tasks, $c_dyn_context()));

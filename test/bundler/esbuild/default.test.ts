@@ -2528,8 +2528,6 @@ describe.concurrent("bundler", () => {
     },
   });
   itBundled("default/AutoExternalNode", {
-    todo: true,
-    // notImplemented: true,
     files: {
       "/entry.js": /* js */ `
         // These URLs should be external automatically
@@ -2557,7 +2555,6 @@ describe.concurrent("bundler", () => {
   });
   itBundled("default/AutoExternalBun", {
     skipOnEsbuild: true,
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         // These URLs should be external automatically
@@ -2581,7 +2578,7 @@ describe.concurrent("bundler", () => {
       const imports = new Bun.Transpiler().scanImports(file);
       expect(imports).toStrictEqual([
         // bun is transformed in destructuring the bun global
-        { kind: "import-statement", path: "node:fs/promises" },
+        { kind: "import-statement", path: "fs/promises" },
         { kind: "import-statement", path: "node:what-is-this" },
         { kind: "import-statement", path: "bun:what-is-this" },
       ]);
@@ -6091,6 +6088,18 @@ describe.concurrent("bundler", () => {
     },
     run: { stdout: "1 2 3 4,5" },
   });
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    itBundled(`default/CommonJSExportReadInESMKeepsMissingImportError_${format}`, {
+      files: {
+        "/entry.js": `import { missing } from 'reads'; console.log(missing)`,
+        "/node_modules/reads/index.js": `export const es = 1; if (es) console.log(exports.es)`,
+      },
+      format,
+      bundleErrors: {
+        "/entry.js": ['No matching export in "node_modules/reads/index.js" for import "missing"'],
+      },
+    });
+  }
   itBundled("default/NoWarningForCheckedCommonJSExportsInESM", {
     files: {
       "/entry.js": `export let a = 1; if (typeof module !== 'undefined') module.exports = { a }; console.log(a)`,

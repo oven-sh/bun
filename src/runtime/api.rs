@@ -161,6 +161,19 @@ fn with_text_format_source<R>(
     let recycle = Recycle(Some(slot.take().unwrap_or_default()), slot);
     let backing_arena = recycle.0.as_ref().expect("set above");
 
+    check_text_format_len(global, bytes)?;
+
+    let mut log = bun_ast::Log::init();
+    let source = bun_ast::Source::init_path_string(path, bytes);
+
+    f(
+        &bun_alloc::AstArena::new_in(backing_arena),
+        &mut log,
+        &source,
+    )
+}
+
+fn check_text_format_len(global: &bun_jsc::JSGlobalObject, bytes: &[u8]) -> bun_jsc::JsResult<()> {
     // Every parser reached from here records source positions as an `i32`
     // (`ast::Loc` via `usize2loc` for JSONC/TOML, JSON5's token locs, YAML's
     // `Pos`), so an input those offsets cannot represent panics inside the
@@ -175,15 +188,17 @@ fn with_text_format_source<R>(
             },
         ));
     }
+    Ok(())
+}
 
-    let mut log = bun_ast::Log::init();
-    let source = bun_ast::Source::init_path_string(path, bytes);
-
-    f(
-        &bun_alloc::AstArena::new_in(backing_arena),
-        &mut log,
-        &source,
-    )
+/// The bytes to parse. A buffer that is too long is rejected before it is copied.
+fn text_format_bytes<'heap, 'a>(
+    global: &bun_jsc::JSGlobalObject,
+    heap: &'heap bun_jsc::bindgen::JsHeap<'a>,
+    input: bun_jsc::bindgen::JsBytes<'a>,
+) -> bun_jsc::JsResult<std::borrow::Cow<'heap, [u8]>> {
+    check_text_format_len(global, input.get(heap))?;
+    input.get_or_copy_if_buffer(heap)
 }
 
 // ─── shared Expr → JS conversion for the text-format parsers ─────────────────

@@ -1,9 +1,40 @@
 #include "wtf/SIMDUTF.h"
+#include "ConvertUTF8.h"
+#include <algorithm>
+#include <cstring>
 
 typedef struct SIMDUTFResult {
     int error;
     size_t count;
 } SIMDUTFResult;
+
+// simdutf takes no capacity, so each piece goes where there is room for a unit per byte.
+// `convert` is never a `_with_errors` variant: those read bytes again, and their count is only right if the bytes are the same.
+template<typename Unit, size_t (*convert)(const char*, size_t, Unit*)>
+static SIMDUTFProgress convertUTF8Prefix(const uint8_t* input, size_t length, Unit* output, size_t capacity)
+{
+    constexpr size_t minPieceLength = 2 * 1024;
+    // `convert` goes on to the end of a piece that is invalid.
+    constexpr size_t maxPieceLength = 16 * 1024;
+    Unit scratch[minPieceLength];
+    size_t read = 0;
+    size_t written = 0;
+    while (read < length) {
+        const char* piece = reinterpret_cast<const char*>(input + read);
+        size_t room = capacity - written;
+        size_t limit = std::clamp(room, minPieceLength, maxPieceLength);
+        size_t pieceLength = length - read <= limit ? length - read : simdutf::trim_partial_utf8(piece, limit);
+        bool isInPlace = pieceLength <= room;
+        size_t units = convert(piece, pieceLength, isInPlace ? output + written : scratch);
+        if (!units || units > room)
+            break;
+        if (!isInPlace)
+            memcpy(output + written, scratch, units * sizeof(Unit));
+        read += pieceLength;
+        written += units;
+    }
+    return { read, written };
+}
 
 extern "C" {
 
@@ -34,18 +65,14 @@ bool simdutf__validate_utf16le(const char16_t* buf, size_t len)
     return simdutf::validate_utf16le(buf, len);
 }
 
-SIMDUTFResult
-simdutf__convert_utf8_to_utf16le_with_errors(const char* buf, size_t len,
-    char16_t* utf16_output)
+SIMDUTFProgress simdutf__convert_utf8_prefix_to_utf16le(const uint8_t* input, size_t length, char16_t* output, size_t capacity)
 {
-    auto res = simdutf::convert_utf8_to_utf16le_with_errors(buf, len, utf16_output);
-    return { res.error, res.count };
+    return convertUTF8Prefix<char16_t, simdutf::convert_utf8_to_utf16le>(input, length, output, capacity);
 }
 
-SIMDUTFResult simdutf__convert_utf8_to_latin1_with_errors(const char* buf, size_t len, char* latin1_output)
+SIMDUTFProgress simdutf__convert_utf8_prefix_to_latin1(const uint8_t* input, size_t length, char* output, size_t capacity)
 {
-    auto res = simdutf::convert_utf8_to_latin1_with_errors(buf, len, latin1_output);
-    return { res.error, res.count };
+    return convertUTF8Prefix<char, simdutf::convert_utf8_to_latin1>(input, length, output, capacity);
 }
 
 SIMDUTFResult simdutf__convert_utf16le_to_utf8_with_errors(const char16_t* buf,

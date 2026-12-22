@@ -28,6 +28,7 @@ use bun_sema::util::SharedSort;
 use bun_sema::util::{FxHashMap, FxHashSet, ShardedMap};
 use bun_sys::{EntryKind, ExistsAtType, Fd};
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// TypeScript's `lib.*.d.ts` files embedded in the executable, by name.
@@ -303,14 +304,14 @@ pub(crate) fn file_from_argument(host: &dyn Host, cwd: &[u8], path: &[u8]) -> Ve
     named.unwrap_or_else(|| from_argument(cwd, path))
 }
 
-#[derive(Copy, Clone)]
 struct Entry {
     /// Offset of its name in `Listing::names`.
     start: u32,
     len: u32,
     /// `case_insensitive_hash` of its name.
     hash: u32,
-    kind: ExistsAtType,
+    /// Unset for a link that nothing has asked about. `None` if it's dangling, or leads to neither a file nor a directory.
+    kind: OnceLock<Option<ExistsAtType>>,
     is_link: bool,
 }
 
@@ -318,11 +319,25 @@ impl Entry {
     fn name_in<'a>(&self, names: &'a [u8]) -> &'a [u8] {
         &names[self.start as usize..][..self.len as usize]
     }
+
+    /// Follows a link the first time. A `node_modules` can have thousands of links, of which a program needs a few.
+    fn kind_in(&self, directory: &[u8], names: &[u8]) -> Option<ExistsAtType> {
+        *self.kind.get_or_init(|| {
+            let name = self.name_in(names);
+            kind_at(Fd::cwd(), &Path::from_parts(&[directory, name])).or_else(|| {
+                // The whole path can be too long, or have too many links.
+                let directory = bun_sys::Dir::from_fd(bun_sys::open_dir_absolute(directory).ok()?);
+                kind_at(directory.fd(), name)
+            })
+        })
+    }
 }
 
 /// The entries of a directory.
 #[derive(Default)]
 struct Listing {
+    /// The native path of the directory, if it has links to follow.
+    path: Box<[u8]>,
     /// The names, concatenated.
     names: Box<[u8]>,
     /// Sorted by `hash`, so names that differ only in case are adjacent, then by name.
@@ -332,6 +347,7 @@ struct Listing {
 /// A [`Listing`] under construction.
 #[derive(Default)]
 struct Entries {
+    path: Box<[u8]>,
     names: Vec<u8>,
     entries: Vec<Entry>,
 }
@@ -345,7 +361,8 @@ enum Found<'a> {
 }
 
 impl Entries {
-    fn push(&mut self, name: &[u8], kind: ExistsAtType, is_link: bool) {
+    /// `kind`: `None` for a link that hasn't been followed.
+    fn push(&mut self, name: &[u8], kind: Option<ExistsAtType>, is_link: bool) {
         let (Ok(start), Ok(len)) = (self.names.len().try_into(), name.len().try_into()) else {
             return;
         };
@@ -354,26 +371,32 @@ impl Entries {
             start,
             len,
             hash: case_insensitive_hash(name) as u32,
-            kind,
+            kind: kind.map_or_else(OnceLock::new, |kind| Some(kind).into()),
             is_link,
         });
     }
 
     fn finish(self) -> Listing {
-        let Entries { names, mut entries } = self;
+        let Entries {
+            path,
+            names,
+            mut entries,
+        } = self;
+        let kind = |it: &Entry| it.kind_in(&path, &names).map(|kind| kind as u8);
         let name = |it: &Entry| it.name_in(&names);
         entries.shared_sort_unstable_by(|a, b| {
             (a.hash.cmp(&b.hash))
                 .then_with(|| name(a).cmp(name(b)))
-                .then((a.kind as u8).cmp(&(b.kind as u8)))
+                .then_with(|| kind(a).cmp(&kind(b)))
         });
         // An in-memory entry can have the same name as a link on disk.
         entries.dedup_by(|dropped, kept| {
-            let is_same = name(dropped) == name(kept) && dropped.kind == kept.kind;
+            let is_same = name(dropped) == name(kept) && kind(dropped) == kind(kept);
             kept.is_link |= is_same && dropped.is_link;
             is_same
         });
         Listing {
+            path,
             names: names.into_boxed_slice(),
             entries: entries.into_boxed_slice(),
         }
@@ -390,6 +413,7 @@ enum Directory {
 impl Listing {
     fn with(self, more: &InMemory) -> Self {
         let mut all = Entries {
+            path: self.path,
             names: self.names.into_vec(),
             entries: self.entries.into_vec(),
         };
@@ -398,7 +422,7 @@ impl Listing {
             (&more.directories, ExistsAtType::Directory),
         ] {
             for name in names {
-                all.push(name, kind, false);
+                all.push(name, Some(kind), false);
             }
         }
         all.finish()
@@ -408,15 +432,21 @@ impl Listing {
         entry.name_in(&self.names)
     }
 
+    fn kind(&self, entry: &Entry) -> Option<ExistsAtType> {
+        entry.kind_in(&self.path, &self.names)
+    }
+
     fn look_up(&self, name: &[u8]) -> Found<'_> {
         let hash = case_insensitive_hash(name) as u32;
         let from = self.entries.partition_point(|it| it.hash < hash);
         let with_hash = || self.entries[from..].iter().take_while(|it| it.hash == hash);
-        if let Some(exact) = with_hash().find(|it| self.name(it) == name) {
+        let exists = |entry: &Entry| self.kind(entry).is_some();
+        if let Some(exact) = with_hash().find(|it| self.name(it) == name && exists(it)) {
             return Found::Exact(exact);
         }
-        let different_case =
-            with_hash().find(|it| is_same_path(self.name(it), name, CaseSensitivity::Insensitive));
+        let different_case = with_hash().find(|it| {
+            is_same_path(self.name(it), name, CaseSensitivity::Insensitive) && exists(it)
+        });
         different_case.map_or(Found::Nothing, Found::DifferentCase)
     }
 
@@ -431,7 +461,7 @@ impl Listing {
     /// Returns the files and the directories, each sorted by name.
     fn sorted(&self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
         let names_of_kind = |kind: ExistsAtType| {
-            let entries = self.entries.iter().filter(|it| it.kind == kind);
+            let entries = self.entries.iter().filter(|it| self.kind(it) == Some(kind));
             let mut names: Vec<Vec<u8>> = entries.map(|it| self.name(it).to_vec()).collect();
             names.shared_sort_unstable();
             names
@@ -469,9 +499,8 @@ pub struct Disk {
     reader_limit: Option<bun_threading::Semaphore>,
     /// `Host::io_pool`
     io_pool: Option<&'static bun_threading::ThreadPool>,
-    /// Readers that aren't in use, least recently used first.
-    idle_readers: bun_threading::Guarded<Vec<Reader>>,
-    idle_buffers: bun_threading::Guarded<Vec<Vec<u8>>>,
+    /// Readers that aren't in use.
+    idle_readers: Box<[IdleReader; MAX_IDLE_READERS]>,
     /// See `Host::take_unreadable`.
     unreadable: bun_threading::Guarded<Vec<Vec<u8>>>,
     /// See `AlreadyRead`. Keyed by `tspath.Path`, so such a file is found however its name is spelled, like a file on
@@ -596,10 +625,17 @@ struct Reader {
     directory: Vec<u8>,
     /// Opened when a second file is read from `directory`.
     handle: Option<bun_sys::Dir>,
+    /// For `read_file`.
+    buffer: Vec<u8>,
 }
 
+/// Has a cache line to itself.
+#[derive(Default)]
+#[repr(align(128))]
+struct IdleReader(bun_threading::Guarded<Option<Box<Reader>>>);
+
 /// The maximum number of idle readers, and so of open directories, that are retained.
-const MAX_IDLE_READERS: usize = 16;
+const MAX_IDLE_READERS: usize = 32;
 
 /// The number of threads that read concurrently on macOS, where opening a file takes locks that all threads contend on.
 /// With 16 threads and 45,000 files, 4 to 10 perform equally when the system opens files quickly. When it's slow, which
@@ -808,8 +844,7 @@ impl Disk {
             // The bundler's condition, plus the same threshold for this check's own threads.
             io_pool: (threads > 3 && bun_threading::io_thread_pool::uses_io_pool())
                 .then(bun_threading::io_thread_pool::get),
-            idle_readers: bun_threading::Guarded::new(Vec::new()),
-            idle_buffers: bun_threading::Guarded::new(Vec::new()),
+            idle_readers: Box::default(),
             unreadable: bun_threading::Guarded::new(Vec::new()),
             bundled_libs: None,
             script_kinds: Vec::new(),
@@ -843,30 +878,13 @@ impl Disk {
             .map(|libs| (libs, name))
     }
 
-    /// Returns an idle reader whose last read was from `directory`. Otherwise returns a new one, or the least recently
-    /// used one once enough are retained.
-    fn take_reader(&self, directory: &[u8]) -> Reader {
-        let mut idle = self.idle_readers.lock();
-        match idle.iter().position(|r| r.directory == directory) {
-            Some(i) => idle.remove(i),
-            None if idle.len() >= MAX_IDLE_READERS => idle.remove(0),
-            None => Reader::default(),
+    /// Returns the place of the calling thread's reader. A thread tends to read the files of one directory in a row.
+    fn own_reader(&self) -> &bun_threading::Guarded<Option<Box<Reader>>> {
+        static THREADS: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static NUMBER: usize = THREADS.fetch_add(1, Ordering::Relaxed);
         }
-    }
-
-    fn return_reader(&self, reader: Reader) {
-        let mut idle = self.idle_readers.lock();
-        if idle.len() >= MAX_IDLE_READERS {
-            idle.remove(0);
-        }
-        idle.push(reader);
-    }
-
-    fn return_buffer(&self, buffer: Vec<u8>) {
-        let mut idle = self.idle_buffers.lock();
-        if idle.len() < MAX_IDLE_READERS {
-            idle.push(buffer);
-        }
+        &self.idle_readers[NUMBER.with(|&number| number) % MAX_IDLE_READERS].0
     }
 
     /// True if the entries of `path` are queried from the system every time. That's the case for the roots, which
@@ -971,11 +989,27 @@ impl Disk {
         if name.is_empty() || Self::is_never_listed(parent) {
             return None;
         }
-        match self.directory_for_lookup(parent)? {
+        let directory = match self.directories.get_ref(parent).map(OnceLock::get) {
+            Some(Some(known)) => known,
+            // Another thread is reading it, which can take a thousand times as long as a query.
+            Some(None) if self.query_agrees_with_listing(path) => return None,
+            _ => self.directory_for_lookup(parent)?,
+        };
+        match directory {
             Directory::Missing => Some(None),
             Directory::Unreadable => None,
             Directory::Listed(listing) => self.find_in(listing, name),
         }
+    }
+
+    /// True if the system says the same about `path` as the listing of its directory would. A listing can also match
+    /// another spelling, and has entries that the system refuses to answer for.
+    fn query_agrees_with_listing(&self, path: &[u8]) -> bool {
+        self.case_sensitivity == CaseSensitivity::Sensitive
+            && to_syscall_path(path).is_some_and(|path| {
+                let error = bun_sys::stat(&Path::from(path)).err();
+                error.is_none_or(|error| error.get_errno() == bun_sys::E::ENOENT)
+            })
     }
 
     /// `Listing::find`. Returns `None` if the system has to be queried, which happens in three cases. The name is
@@ -991,7 +1025,7 @@ impl Disk {
         match listing.look_up(name) {
             Found::DifferentCase(_) if self.case_sensitivity == CaseSensitivity::Sensitive => None,
             Found::Exact(entry) | Found::DifferentCase(entry) => {
-                Some(Some((listing.name(entry), entry.kind)))
+                Some(listing.kind(entry).map(|kind| (listing.name(entry), kind)))
             }
             Found::Nothing if !name.is_ascii() || looks_like_short_name(name) => None,
             Found::Nothing => Some(None),
@@ -1131,16 +1165,15 @@ fn list(path: &[u8]) -> Directory {
             _ => false,
         };
         let kind = match entry.kind() {
-            EntryKind::Directory => ExistsAtType::Directory,
-            // A symlink has to be followed, unless the listing already tells what it points to. It may be dangling.
+            EntryKind::Directory => Some(ExistsAtType::Directory),
+            // `Entry::kind_in` follows a symlink, unless the listing already tells what it points to. It may be dangling.
             EntryKind::SymLink | EntryKind::Unknown => {
-                let known = entry.kind_behind_link();
-                match known.or_else(|| kind_at(directory.fd(), name)) {
-                    Some(kind) => kind,
-                    None => continue,
+                if listing.path.is_empty() {
+                    listing.path = native.into();
                 }
+                entry.kind_behind_link()
             }
-            EntryKind::File => ExistsAtType::File,
+            EntryKind::File => Some(ExistsAtType::File),
             // A FIFO, socket or device.
             _ => continue,
         };
@@ -1170,7 +1203,8 @@ fn file_system_case_sensitivity(path: &[u8]) -> CaseSensitivity {
     // A directory's entries are on its file system. Its own name isn't if it's that file system's mount point, like
     // `/app` in a container.
     if let Directory::Listed(listing) = list(path) {
-        let mut names = listing.entries.iter().map(|it| listing.name(it));
+        let existing = (listing.entries.iter()).filter(|it| listing.kind(it).is_some());
+        let mut names = existing.map(|it| listing.name(it));
         if let Some(other) = names.find_map(swapped) {
             return if bun_sys::exists(to_native(&inside(path, &other))) {
                 CaseSensitivity::Insensitive
@@ -1776,8 +1810,8 @@ impl Host for Disk {
             return read_at(path, keeps_mark).inspect(|text| self.did_read(text.len()));
         }
         let _turn = self.reader_limit.as_ref().map(ReadSlot::wait_for);
-        let mut reader = self.take_reader(parent);
-        let mut buffer = self.idle_buffers.lock().pop().unwrap_or_default();
+        let idle = self.own_reader();
+        let mut reader = idle.lock().take().unwrap_or_default();
         // The second and later files read from a directory are opened relative to the directory. An absolute path makes
         // the kernel look up every directory on the way again, and all threads contend on the ones near the root. For a
         // single file, opening the directory costs that walk and more. On macOS it always does: opens wait for one lock.
@@ -1793,14 +1827,13 @@ impl Host for Disk {
                     .map(bun_sys::Dir::from_fd);
             }
             let handle = reader.handle.as_ref();
-            handle.map(|directory| read_file(directory.fd(), name, &mut buffer))
+            handle.map(|directory| read_file(directory.fd(), name, &mut reader.buffer))
         };
         let read = read.unwrap_or_else(|| {
             let path = to_native(without_trailing_slash(path));
-            read_file(Fd::cwd(), path, &mut buffer)
+            read_file(Fd::cwd(), path, &mut reader.buffer)
         });
-        self.return_reader(reader);
-        self.return_buffer(buffer);
+        *idle.lock() = Some(reader);
         read.map(|bytes| {
             self.did_read(bytes.len());
             decoded(bytes, keeps_mark)

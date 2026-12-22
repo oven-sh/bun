@@ -1215,7 +1215,7 @@ function isOfProcess({ name, parent }: Node) {
 /** Polyfills give Reflect more members at run time, and decorators quietly do without those that they do not find. */
 function maySeePolyfill(reflect: Node) {
   const p = reflect.parent ?? {};
-  const isStandard = ({ computed, property, key = property }: Node) => !computed && key?.name in Reflect;
+  const isStandard = ({ computed, property, key = property }: Node) => !computed && Object.hasOwn(Reflect, key?.name);
   if (p.object === reflect) return !isStandard(p);
   return p.operator !== "typeof" && !(p.init === reflect && p.id?.properties?.every(isStandard));
 }

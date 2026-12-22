@@ -450,7 +450,8 @@ check("a declaration sees what a polyfill has added to Reflect", {
     const optional = globalThis.Reflect.metadata?.();
     const computed = typeof Reflect["meta".concat("data")];
     const isIn = "metadata" in Reflect;
+    const isOwn = Reflect.hasOwnProperty("metadata");
     const passed = (o => typeof o.metadata)(Reflect);
     const { ownKeys, metadata } = Reflect;
-    console.log(isAdded, tested, optional, computed, isIn, passed, typeof metadata);`,
+    console.log(isAdded, tested, optional, computed, isIn, isOwn, passed, typeof metadata);`,
 });

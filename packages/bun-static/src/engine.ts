@@ -152,9 +152,6 @@ export function spoilsEngine(snapshot: Snapshot): string | false {
   return (
     (/\bnew Worker\(|"(node:)?worker_threads"/.test(snapshot.source) && "starts a worker") ||
     (/\btransfer: \[|"byob"|postMessage\(.*, \[/.test(snapshot.source) && "transfers a buffer") ||
-    (/"(node:)?vm"/.test(snapshot.source) &&
-      /\b(runInThisContext|compileFunction)\b/.test(snapshot.source) &&
-      "shares its global variables with a script") ||
     (realm.__mentions.matchesPrivately && "compares objects with private fields") ||
     (/"bun:test"|\bBun\.jest\b/.test(snapshot.source) && "uses the test runner") ||
     (/getBuiltinModule\([^"]/.test(snapshot.source) && "computes the name of a module") ||
@@ -171,6 +168,17 @@ export const keepsObjectOfEngine = (i: Instr) =>
   i.x.v.postponed &&
   rootOf(i.node.right)?.type === "NewExpression" &&
   i.args[0].type.cls.some(c => c.host);
+
+/** A call of such a method only counts if it can be reached. Any other mention may give it a new name. */
+function sharesGlobals({ inference: { snapshot }, owner }: Plan) {
+  if (!/"(node:)?vm"/.test(snapshot.source)) return false;
+  const uses = snapshot.source.match(/\.?\b(runInThisContext|compileFunction)\b\(?/g) ?? [];
+  return (
+    uses.some(use => !/^\..*\($/.test(use)) ||
+    (uses.length > 0 &&
+      owner.keys().some(i => /^(runInThisContext|compileFunction)$/.test(i.node?.callee?.property?.name)))
+  );
+}
 
 /** What the two tiers together would get wrong without stopping. */
 function unfaithful(plan: Plan): [Instr, string][] {
@@ -239,6 +247,7 @@ function unfaithful(plan: Plan): [Instr, string][] {
   const everywhere =
     (hidesGlobals && "computes the name of a global variable") ||
     spoilsEngine(snapshot) ||
+    (sharesGlobals(plan) && "shares its global variables with a script") ||
     (exposes && NAMES_VM.test(snapshot.source) && "makes other realms") ||
     (changesEnvironment && "changes process.env") ||
     (isExtended && "adds to built-in objects") ||

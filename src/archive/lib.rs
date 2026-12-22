@@ -385,7 +385,7 @@ pub mod archiver {
     pub struct Plucker {
         pub contents: MutableString,
         pub(crate) filename_hash: u64,
-        /// The file `contents` would have been written to.
+        /// The file `contents` has been written to.
         pub file: Option<File>,
     }
 
@@ -710,6 +710,7 @@ impl Archiver {
                                         }
                                         return Err(err.into());
                                     }
+                                    output.write_all(&plucker_.contents.list)?;
                                     plucker_.file =
                                         (!plucker_.contents.list.is_empty()).then_some(output);
                                     continue 'loop_;

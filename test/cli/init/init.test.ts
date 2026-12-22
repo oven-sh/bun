@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import fs, { readdirSync } from "fs";
 import { bunEnv, bunExe, isWindows, normalizeBunSnapshot, tempDir, unprivilegedSpawnOptions } from "harness";
+import { mkfifo } from "mkfifo";
 import path from "path";
 import { installEnv, TestRegistry } from "registry";
 import reactTemplate from "../../../src/runtime/cli/init/react-shadcn/package.json";
@@ -880,6 +881,16 @@ afterAll(() => {
     expect(stdout).toContain(" + package.json");
     expect(await Bun.file(path.join(String(temp), "package.json")).json()).toHaveProperty("scripts.dev");
     expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(isWindows)("bun init --react does not wait for a package.json that is a FIFO", async () => {
+    using temp = tempDir("bun-init-react-fifo", {});
+    mkfifo(path.join(String(temp), "package.json"));
+    const { stderr, exitCode } = await init(String(temp), ["--react"]);
+
+    expect(stderr).toBe("error: package.json is not a file");
+    expect(fs.readdirSync(String(temp))).toEqual(["package.json"]);
+    expect(exitCode).toBe(1);
   });
 
   test("bun init --react keeps a README.md, and a package.json that it cannot write to", async () => {

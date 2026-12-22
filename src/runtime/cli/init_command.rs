@@ -1542,9 +1542,15 @@ impl Template {
     }
 
     fn write_files_and_run_bun_dev(self) -> Result<(), Error> {
+        let package_json = bun_core::zstr!("package.json");
+        // Reading a FIFO never ends, here or in `bun install`.
+        if bun_sys::stat(package_json).is_ok_and(|it| !bun_sys::is_regular_file(it.st_mode as _)) {
+            bun_core::pretty_errorln!("<r><red>error<r><d>:<r> package.json is not a file");
+            Global::exit(1);
+        }
+
         Self::create_agent_rule();
 
-        let package_json = bun_core::zstr!("package.json");
         if bun_sys::File::read_from(Fd::cwd(), package_json)
             .is_ok_and(|contents| without_bom(contents).trim_ascii().is_empty())
             && let Err(err) = bun_sys::unlink(package_json)

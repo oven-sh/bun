@@ -755,6 +755,29 @@ describe.concurrent("local template into an existing directory", () => {
     },
   );
 
+  it("updates the package.json of a read-only template", async () => {
+    using dir = tempDir("create-local-read-only", { "bun-create/tpl/package.json": `{"name":"tpl"}`, "proj": {} });
+    chmodSync(join(String(dir), "bun-create", "tpl", "package.json"), 0o444);
+    const { err, exitCode } = await createInProj(String(dir));
+
+    expect(err).not.toContain("error");
+    expect(await Bun.file(join(String(dir), "proj", "package.json")).json()).toEqual({ name: "proj" });
+    expect(exitCode).toBe(0);
+  });
+
+  it.skipIf(!isPosix)("keeps a package.json where the template has a link, which is not copied", async () => {
+    using dir = tempDir("create-local-package-json-link", {
+      "bun-create/tpl/real.json": "{}",
+      "proj/package.json": `{"name":"mine"}`,
+    });
+    symlinkSync("real.json", join(String(dir), "bun-create", "tpl", "package.json"));
+    const { err, exitCode } = await createInProj(String(dir));
+
+    expect(err).not.toContain("error");
+    expect(await tree(join(String(dir), "proj"))).toEqual({ "package.json": `{"name":"mine"}`, "real.json": "{}" });
+    expect(exitCode).toBe(0);
+  });
+
   it("does not copy a template's .git file", async () => {
     using dir = tempDir("create-local-git-file", {
       "bun-create/tpl/.git": "gitdir: /somewhere/else/.git/worktrees/tpl",
@@ -1293,6 +1316,25 @@ describe.concurrent.each(["local", "GitHub"])("what is in the destination of a %
     expect(readdirSync(join(String(dir), "proj")).sort()).toEqual([".env", "README.md", "new.txt", "sub"]);
   });
 
+  it.skipIf(!isPosix || isRoot).each([
+    ["a file is to be made", [], {}],
+    ["a file is to be removed", ["--force"], { "nested.ts": "mine" }],
+  ])("writes nothing if %s in a read-only folder", async (_, args, sub) => {
+    using dir = tempDir("create-read-only-folder", { "bun-create/tpl": template, "proj": { sub } });
+    const proj = join(String(dir), "proj");
+    for (const name in sub) chmodSync(join(proj, "sub", name), 0o444);
+    chmodSync(join(proj, "sub"), 0o555);
+    try {
+      expect(await createInProj(String(dir), template, ...args)).toEqual({
+        listed: [`error: could not write into ${join(proj, "sub")}: EACCES`],
+        exitCode: 1,
+      });
+      expect(readdirSync(proj)).toEqual(["sub"]);
+    } finally {
+      chmodSync(join(proj, "sub"), 0o755);
+    }
+  });
+
   // To open it for writing waits for a reader.
   it.skipIf(!isPosix)("lists a FIFO, and --force replaces it", async () => {
     using dir = tempDir("create-over-fifo", { "bun-create/tpl": template, "proj": {} });
@@ -1375,10 +1417,7 @@ describe.concurrent("a link in a GitHub template", () => {
   });
 });
 
-it.skipIf(!isPosix).concurrent.each([
-  ["a.txt", /^error: could not write the template into .*dest: EFBIG$/m],
-  ["package.json", /^error: could not write package.json: EFBIG$/m],
-])("fails if %s of a GitHub template cannot be written", async (name, message) => {
+it.skipIf(!isPosix).concurrent.each(["a.txt", "package.json"])("fails if %s cannot be extracted", async name => {
   using github = await serveGithub({ [name]: "{}" });
   using dir = tempDir("create-write-fails", {});
   await using proc = spawn({
@@ -1391,8 +1430,20 @@ it.skipIf(!isPosix).concurrent.each([
   });
   const [out, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
-  expect(err).toMatch(message);
+  expect(err).toMatch(/^error: could not write the template into .*dest: EFBIG$/m);
   expect(out).not.toContain("Success!");
+  expect(exitCode).toBe(1);
+});
+
+it.concurrent("package.json is written if the extraction fails behind it", async () => {
+  const tooShort = tarEntry("pkg/a.txt", Buffer.alloc(1024)).subarray(0, 1024);
+  using github = await serveGithub(
+    gzipSync(Buffer.concat([tarEntry("pkg/package.json", Buffer.from("{}")), tooShort])),
+  );
+  using dir = tempDir("create-extraction-fails", {});
+  const { exitCode } = await create(String(dir), ["a/b", "dest", "--no-git", "--no-install"], github.env);
+
+  expect(await Bun.file(join(String(dir), "dest", "package.json")).text()).toBe("{}");
   expect(exitCode).toBe(1);
 });
 

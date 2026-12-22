@@ -14,6 +14,7 @@
 #include "AOTSchemaEnums.h"
 #include "AOTShapeTest.h"
 #include "AOTSlotRepresentation.h"
+#include "AOTThreads.h"
 #include "AOTTypeIDs.h"
 #include "AOTVector.h"
 #include "JSExportMacros.h"
@@ -346,9 +347,9 @@ struct PlacedAllocation {
 };
 
 struct MentionedKeys {
-    bool isSpelled(PropertyKeyID key) const { return key.index() >= isMentioned.size() || isMentioned[key.index()] || isSpelledAsText.get(key.index()); }
+    bool isSpelled(PropertyKeyID key) const { return key.index() >= isMentioned.size() || isMentioned.at(key.index()) || isSpelledAsText.get(key.index()); }
 
-    Vector<uint8_t> isMentioned;
+    BytesSharedByThreads isMentioned;
     BitVector isSpelledAsText;
 };
 
@@ -447,6 +448,12 @@ public:
         if (!id || !key)
             return std::nullopt;
         return findFieldOfPlannedLayout(program, layout(id), id, key);
+    }
+    // An appended name for which the extension has no room is a field without a slot. Objects hold it as an extra property.
+    std::optional<FieldIndex> findFieldWithSlot(const Program& program, LayoutID id, PropertyKeyID key) const
+    {
+        std::optional<FieldIndex> field = findField(program, id, key);
+        return field && slot(id, *field).hasStorage() ? field : std::nullopt;
     }
     JS_EXPORT_PRIVATE PropertyKeyID keyOf(const Program&, FieldReference) const;
     const PlacedSlot& extensionWord(LayoutID id) const { return slot(id, layout(id).extensionWordIndex()); }

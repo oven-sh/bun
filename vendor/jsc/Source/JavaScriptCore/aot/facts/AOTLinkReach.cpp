@@ -1162,7 +1162,8 @@ Vector<ModuleID> StateOfLinkReach::findBundleModulesByFunction() const
 void StateOfLinkReach::findVariablesStoredFirst(LinkFlow& flow, std::span<const ModuleID> modulesOfBundles, BitVector& found) const
 {
     bool isOfBundles = !modulesOfBundles.empty();
-    auto moduleOf = [&](FunctionID function) { return isOfBundles ? modulesOfBundles[function.index()] : m_program.at(function).module; };
+    Vector<ModuleID> filesOfFunctions(isOfBundles ? 0 : m_program.functions.size(), [&](size_t index) { return m_program.functions[index].module; });
+    auto moduleOf = [&](FunctionID function) { return isOfBundles ? modulesOfBundles[function.index()] : filesOfFunctions[function.index()]; };
     Vector<LinkedVariableStoredFirst>& firstReaders = flow.firstReadersOfVariablesStoredFirst;
     Vector<SummaryClassInVariable>& classesInVariables = flow.classesInVariables;
     Vector<SummaryUnitInVariable>& unitsInVariables = flow.unitsInVariables;
@@ -1294,6 +1295,28 @@ void StateOfLinkReach::findVariablesStoredFirst(LinkFlow& flow, std::span<const 
         return isOfBundles && namerOfVariable[variable] != nobody && namerOfVariable[variable] != module.index();
     };
 
+    // findFirstReaders() runs up to three times, on one thread. What it needs of the summaries is the same each time.
+    Vector<ThinSummaries::NamesInBodies> namedByRanges(numberOfRangesOfIndices(m_program.functions.size()));
+    forEachRangeOfIndicesInParallel(m_flow.loops.ofCurrentThread(), m_program.functions.size(), [&](size_t first, size_t end) {
+        ThinSummaries::NamesInBodies named;
+        for (size_t index = first; index < end; ++index) {
+            FunctionID function(static_cast<uint32_t>(index));
+            ModuleID module = moduleOf(function);
+            if (!module || m_moduleWithBody[index] == module || bodies[module.index()] == function) {
+                named.appendEmpty();
+                continue;
+            }
+            named.append(m_flow.summaries.at(function), [&](VariableID variable, Vector<VariableID>& variables, Vector<FunctionID>& functions) {
+                ModuleID moduleOfVariable = m_program.at(variable).module;
+                bool isOfOtherModule = isOfBundles && moduleOfVariable && moduleOfVariable != module && isModuleOfBundle(m_program, moduleOfVariable);
+                if (!isOfOtherModule)
+                    variables.append(variable);
+                forEachFunctionHeld(variable, [&](FunctionID held) { functions.append(held); });
+            });
+        }
+        namedByRanges[first / indicesInRangeOfLoop] = WTF::move(named);
+    });
+
     Vector<uint32_t> placeOfFirstReader;
     Vector<uint32_t> placeOfFirstRun;
     Vector<FunctionID> functionWhoseUseCounts;
@@ -1335,24 +1358,14 @@ void StateOfLinkReach::findVariablesStoredFirst(LinkFlow& flow, std::span<const 
                 placeOfFirstRun[function.index()] = start.position;
                 for (const SummaryMethodOfClass& defined : std::ranges::equal_range(methods, function, { }, &SummaryMethodOfClass::constructor))
                     toVisit.append(defined.method);
-                const ThinSummary& summary = m_flow.summaries.at(function);
-                for (const SummaryNode& node : summary.nodes) {
-                    if (node.kind == SummaryNode::Kind::Closure)
-                        toVisit.append(FunctionID(node.first));
-                    if (node.kind != SummaryNode::Kind::Variable)
-                        continue;
-                    ModuleID moduleOfVariable = m_program.variables[node.first].module;
-                    bool isOfOtherModule = isOfBundles && moduleOfVariable && moduleOfVariable != module && isModuleOfBundle(m_program, moduleOfVariable);
-                    if (!isOfOtherModule && start.position < placeOfFirstReader[node.first]) {
-                        placeOfFirstReader[node.first] = start.position;
-                        functionWhoseUseCounts[node.first] = start.function;
+                auto [variables, functions] = namedByRanges[function.index() / indicesInRangeOfLoop].at(function.index() % indicesInRangeOfLoop);
+                for (VariableID variable : variables) {
+                    if (start.position < placeOfFirstReader[variable.index()]) {
+                        placeOfFirstReader[variable.index()] = start.position;
+                        functionWhoseUseCounts[variable.index()] = start.function;
                     }
-                    forEachFunctionHeld(VariableID(node.first), [&](FunctionID held) { toVisit.append(held); });
                 }
-                for (const SummaryCall& call : summary.calls) {
-                    if (call.callee == SummaryCall::Callee::Binding && call.function)
-                        toVisit.append(call.function);
-                }
+                toVisit.append(functions);
             }
         }
     };

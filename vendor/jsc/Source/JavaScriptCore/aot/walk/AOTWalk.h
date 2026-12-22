@@ -440,6 +440,7 @@ inline constexpr OpcodeSet opcodesThatReadBehindTestsOfShapeTakes { Opcode::Prop
 AOT_LINK_OF_WALK(readBehindTestsOfShape, opcodesThatReadBehindTestsOfShapeTakes)
 GuessOpened testNameAfterShapeTests(Walker&, const BodyValue& question);
 bool areReceiversFilledAtAllReads(Walker&, TypeID receivers, PropertyKeyID);
+bool areReceiversFilledForBodyBeingRead(Walker&, TypeID receivers, ValueID object, PropertyKeyID);
 bool askGuardsAboutDeclaredMember(Walker&, const BodyValue&);
 BuiltinID findMethodThatSomeClassGivesUnderKey(Walker&, TypeID receiver, PropertyKeyID, unsigned numberOfArguments);
 bool askWhetherMemberOfBuiltinIsAsBuilt(Walker&, const BodyValue&);

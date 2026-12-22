@@ -164,7 +164,7 @@ static FieldIndex fieldOfDataMember(const TableInputs& inputs, FormOfDataObject 
 {
     if (form != FormOfDataObject::Compiled || sawNamedMemberOutsideFields)
         return noFieldOfDataMember;
-    FieldIndex field = inputs.plan.slots().findField(inputs.program, object.layout, member.key).value_or(noFieldOfDataMember);
+    FieldIndex field = inputs.plan.slots().findFieldWithSlot(inputs.program, object.layout, member.key).value_or(noFieldOfDataMember);
     sawNamedMemberOutsideFields = field == noFieldOfDataMember && inputs.program.nameClassOf(member.key) != Typed::NameClass::Index;
     return field;
 }
@@ -270,8 +270,7 @@ static void nameWhatDataTreeNames(const TableInputs& inputs, const Typed::DataNo
                     names.keys.set(member.key.index());
                 else
                     fields.append(field);
-                if (field == noFieldOfDataMember || inputs.plan.slot(object.layout, field).hasStorage())
-                    nodesToVisit.append(&member.value);
+                nodesToVisit.append(&member.value);
             }
             if (form == FormOfDataObject::Compiled)
                 rows.rowFor(object.layout, fields.span());
@@ -387,13 +386,8 @@ private:
                 m_words.append(bitsOfDoubleElement(*value));
                 return;
             }
-        } else {
-            auto& object = parent.node->as<Typed::DataNode::Object>();
-            FieldIndex field = m_fields[parent.firstField + index];
-            if (field != noFieldOfDataMember && !m_encoder.plan.slot(object.layout, field).hasStorage())
-                return;
-            value = &object.members[index].value;
-        }
+        } else
+            value = &parent.node->as<Typed::DataNode::Object>().members[index].value;
         if (isLeafOfDataTree(*value))
             m_words.append(encodeLeaf(*value));
         else
@@ -524,8 +518,6 @@ private:
             }
             fields.append(field);
             const Typed::PlacedSlot& slot = m_encoder.plan.slot(layout, field);
-            if (!slot.hasStorage())
-                continue;
             if (!slot.indexInLayoutRecord) {
                 fail("a field of constant data has storage and no record in the layout"_s, layout);
                 return 0;
@@ -614,8 +606,6 @@ private:
         for (size_t index = 0; index < fieldOfEachMember.size(); ++index) {
             FieldIndex field = fieldOfEachMember[index];
             const Typed::PlacedSlot& slot = layout.slots[field];
-            if (!slot.hasStorage())
-                continue;
             const Typed::DataNode& value = object.members[index].value;
             bool setsMarkOfCell = (value.is<Typed::DataNode::Undefined>() || value.is<Typed::DataNode::Null>()) && layout.holdsRawValueFromBirth(field);
             if (slot.isOutOfLine() || setsMarkOfCell || !tryWriteDataInSlot(slot, bytesOf(slot), value, contents[nextWord++]))

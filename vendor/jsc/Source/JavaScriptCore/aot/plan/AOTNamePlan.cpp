@@ -17,8 +17,6 @@
 #include "AOTThreads.h"
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <wtf/Atomics.h>
 
 namespace JSC { namespace AOT { namespace Typed {
 
@@ -29,7 +27,7 @@ MentionedKeys findMentionedKeys(const Program& program, const Facts& facts, cons
 {
     unsigned numberOfKeys = program.types.numberOfPropertyKeys();
     MentionedKeys mentioned;
-    mentioned.isMentioned.fill(0, numberOfKeys);
+    mentioned.isMentioned = BytesSharedByThreads(numberOfKeys);
     const LinkTables& link = facts.linked();
     forEachRangeOfIndicesInParallel(loops, program.functions.size(), [&](size_t first, size_t end) {
         for (size_t index = first; index < end; ++index) {
@@ -40,14 +38,14 @@ MentionedKeys findMentionedKeys(const Program& program, const Facts& facts, cons
             for (std::span<const PropertyKeyID> names : { summary.namesRead.span(), summary.namesCalled.span(), summary.namesStored.span() }) {
                 for (PropertyKeyID key : names) {
                     if (key.index() < numberOfKeys)
-                        AtomicRef(mentioned.isMentioned[key.index()]).store(1, std::memory_order_relaxed);
+                        mentioned.isMentioned.add(key.index(), 1);
                 }
             }
         }
     });
     for (const LinkedAccess& access : link.accessesUnderOneKey) {
         if (access.key.index() < numberOfKeys)
-            mentioned.isMentioned[access.key.index()] = 1;
+            mentioned.isMentioned.set(access.key.index(), 1);
     }
     for (size_t text : facts.summaries().textsSpelledThatNameFieldsNeverWritten()) {
         std::optional<PropertyKeyID> key = program.types.find(PropertyKey { .kind = PropertyKeyKind::Text, .text = StringID(static_cast<uint32_t>(text)) });
@@ -65,7 +63,7 @@ static BitVector chooseKeysWithColumnForNamePlan(const Program& program, const M
 
     Vector<uint32_t> mentionedKeys;
     for (uint32_t key = 0; key < numberOfKeys; ++key) {
-        if (mentioned.isMentioned[key] && program.types.hasStableNumber(PropertyKeyID(key)))
+        if (mentioned.isMentioned.at(key) && program.types.hasStableNumber(PropertyKeyID(key)))
             mentionedKeys.append(key);
     }
     if (mentionedKeys.size() > numberOfColumns)
@@ -76,7 +74,7 @@ static BitVector chooseKeysWithColumnForNamePlan(const Program& program, const M
     size_t columnsLeft = numberOfColumns - mentionedKeys.size();
     for (uint32_t key = 0; key < numberOfKeys && columnsLeft; ++key) {
         PropertyKeyID id(key);
-        if (mentioned.isMentioned[key] || !program.types.hasStableNumber(id) || !program.builtinNameOf(id))
+        if (mentioned.isMentioned.at(key) || !program.types.hasStableNumber(id) || !program.builtinNameOf(id))
             continue;
         keysWithColumn.quickSet(key);
         --columnsLeft;

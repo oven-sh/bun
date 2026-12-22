@@ -17,7 +17,7 @@ void LinkFlow::noteBirthsOf(FunctionID id)
     if (!summary.halvesOfAccessorsNotLaid.isEmpty()) {
         LockerOfWhatIsShared locker(*this);
         for (const HalfOfAccessorInSummary& half : summary.halvesOfAccessorsNotLaid)
-            (half.isGetter ? gettersThatMayBeAbsent : settersThatMayBeAbsent).set(m_firstFieldOfLayout[half.field.layout.index()] + half.field.field);
+            (half.isGetter ? gettersThatMayBeAbsentOrReplaced : settersThatMayBeAbsentOrReplaced).set(m_firstFieldOfLayout[half.field.layout.index()] + half.field.field);
     }
     for (FieldReference field : summary.fieldsEmptyAtEndAlone)
         cells.append(m_firstFieldOfLayout[field.layout.index()] + field.field);

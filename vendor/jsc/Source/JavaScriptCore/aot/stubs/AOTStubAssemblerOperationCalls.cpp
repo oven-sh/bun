@@ -349,8 +349,10 @@ void StubAssembler::emitOperationCallSavingRegisters(const CalledOperation& oper
     }
     const int32_t sizeOfPushedRegisters = numberOfSlots * sizeof(CPURegister);
     forEachFPRSavedAroundOperation(operationCall.saves, [&](FPRReg fpr, unsigned i) {
-        if (restored.contains(fpr, IgnoreVectors))
-            indexOfFPR[i] = numberOfSlots++;
+        if (restored.contains(fpr, IgnoreVectors)) {
+            numberOfSlots = WTF::roundUpToMultipleOf<wordsOfSavedFPR>(numberOfSlots) + wordsOfSavedFPR;
+            indexOfFPR[i] = numberOfSlots - 1;
+        }
     });
     const int32_t sizeOfFrame = alignedSizeOfRegisters(numberOfSpillSlots + numberOfSlots);
     if (sizeOfFrame != sizeOfPushedRegisters)
@@ -366,7 +368,7 @@ void StubAssembler::emitOperationCallSavingRegisters(const CalledOperation& oper
     else {
         forEachFPRSavedAroundOperation(operationCall.saves, [&](FPRReg fpr, unsigned i) {
             if (restored.contains(fpr, IgnoreVectors))
-                storeDouble(fpr, slotOfFPR(i));
+                storeVector(fpr, slotOfFPR(i));
         });
     }
     withSavedRegisters(restored, [&] {
@@ -404,7 +406,7 @@ void StubAssembler::emitOperationCallSavingRegisters(const CalledOperation& oper
     else {
         forEachFPRSavedAroundOperation(operationCall.saves, [&](FPRReg fpr, unsigned i) {
             if (restored.contains(fpr, IgnoreVectors))
-                loadDouble(slotOfFPR(i), fpr);
+                loadVector(slotOfFPR(i), fpr);
         });
     }
     if (valueDestination)

@@ -50,6 +50,7 @@
 #include "JSAsyncFunctionGenerator.h"
 #include "JSAsyncGenerator.h"
 #include "JSAsyncGeneratorInlines.h"
+#include "JSBoundFunction.h"
 #include "JSFunction.h"
 #include "JSGenerator.h"
 #include "JSGlobalObject.h"
@@ -71,6 +72,7 @@
 #include "ModuleLoadingContext.h"
 #include "ModuleRegistryEntry.h"
 #include "ObjectConstructor.h"
+#include "ProxyObject.h"
 #include "ScriptFetcher.h"
 #include "ThrowScope.h"
 #include "TopExceptionScope.h"
@@ -363,6 +365,44 @@ static void promiseResolveThenableJob(JSGlobalObject* globalObject, JSValue prom
     });
     call(globalObject, reject, jsUndefined(), ArgList { arguments.data(), arguments.size() }, "|reject| is not a function"_s);
     EXCEPTION_ASSERT(scope.exception() || true);
+}
+
+// https://tc39.es/ecma262/#sec-newpromiseresolvethenablejob runs in GetFunctionRealm(then), which only looks at a Proxy's target. Its trap
+// gets the arguments too, so here a live Proxy counts: the job stays in its realm if any part of |then| is of it, and else takes the innermost's.
+static ALWAYS_INLINE JSGlobalObject* realmForThenableJob(JSGlobalObject* jobRealm, JSValue then)
+{
+    JSGlobalObject* realm = jobRealm;
+    JSObject* function = asObject(then);
+    while (true) {
+        if (auto* bound = dynamicDowncast<JSBoundFunction>(function)) [[unlikely]] {
+            function = bound->targetFunction();
+            continue;
+        }
+        auto* proxy = dynamicDowncast<ProxyObject>(function);
+        if (!proxy) [[likely]]
+            return function->realm();
+        if (proxy->isRevoked())
+            return realm;
+        realm = proxy->realm();
+        if (realm == jobRealm)
+            return realm;
+        function = proxy->target();
+    }
+}
+
+// An internal microtask's resolving functions queue it in their own realm. When that is not |globalObject|, a promise in between keeps it there.
+template<typename... Contexts>
+static ALWAYS_INLINE void promiseResolveThenableJobWithInternalMicrotask(JSGlobalObject* globalObject, VM& vm, JSValue thenable, JSValue then, MicrotaskCallCache* microtaskCallCache, InternalMicrotask task, Contexts... contexts)
+{
+    JSGlobalObject* thenRealm = realmForThenableJob(globalObject, then);
+    auto [resolve, reject] = [&] ALWAYS_INLINE_LAMBDA {
+        if (thenRealm == globalObject) [[likely]]
+            return JSPromise::createResolvingFunctionsWithInternalMicrotask(vm, globalObject, task, contexts...);
+        auto* promise = JSPromise::create(vm, globalObject->promiseStructure());
+        promise->performPromiseThenWithInternalMicrotask(vm, task, nullptr, contexts...);
+        return promise->createResolvingFunctions(vm, thenRealm);
+    }();
+    promiseResolveThenableJob(thenRealm, thenable, then, resolve, reject, microtaskCallCache);
 }
 
 #if USE(BUN_JSC_ADDITIONS)
@@ -1151,9 +1191,8 @@ static void runPromiseFinallyReactionJob(JSGlobalObject* jobGlobalObject, VM& vm
         return;
     }
 
-    auto [resolve, reject] = JSPromise::createResolvingFunctionsWithInternalMicrotask(vm, globalObject, InternalMicrotask::PromiseFinallyAwaitJob, context);
     scope.release();
-    promiseResolveThenableJob(globalObject, resolutionObject, then, resolve, reject, microtaskCallCache);
+    promiseResolveThenableJobWithInternalMicrotask(globalObject, vm, resolutionObject, then, microtaskCallCache, InternalMicrotask::PromiseFinallyAwaitJob, context);
 }
 
 static void runAsyncModuleExecutionDone(JSGlobalObject*, VM&, InternalMicrotask, uint8_t payload, JSValue, JSValue argument1, JSValue argument2, JSValue, MicrotaskCallCache*)
@@ -2364,6 +2403,7 @@ static void runPromiseResolveThenableJob(JSGlobalObject* globalObject, VM& vm, I
     AsyncContextSwapScope asyncContextScope(vm, globalObject, argument3);
 #endif
 
+    globalObject = realmForThenableJob(globalObject, then);
     auto [resolve, reject] = promiseToResolve->createResolvingFunctions(vm, globalObject);
     promiseResolveThenableJob(globalObject, promise, then, resolve, reject, microtaskCallCache);
 }
@@ -2378,11 +2418,10 @@ static void runPromiseResolveThenableJobWithInternalMicrotask(JSGlobalObject* gl
 #if USE(BUN_JSC_ADDITIONS)
     // argument3 is the async context captured for `task`, if any.
     AsyncContextSwapScope asyncContextScope(vm, globalObject, argument3);
-    auto [resolve, reject] = JSPromise::createResolvingFunctionsWithInternalMicrotask(vm, globalObject, task, context, argument3);
+    promiseResolveThenableJobWithInternalMicrotask(globalObject, vm, promise, then, microtaskCallCache, task, context, argument3);
 #else
-    auto [resolve, reject] = JSPromise::createResolvingFunctionsWithInternalMicrotask(vm, globalObject, task, context);
+    promiseResolveThenableJobWithInternalMicrotask(globalObject, vm, promise, then, microtaskCallCache, task, context);
 #endif
-    promiseResolveThenableJob(globalObject, promise, then, resolve, reject, microtaskCallCache);
 }
 
 static void runPromiseFulfillWithoutHandlerJob(JSGlobalObject*, VM& vm, InternalMicrotask, uint8_t payload, JSValue argument0, JSValue argument1, JSValue, JSValue, MicrotaskCallCache*)

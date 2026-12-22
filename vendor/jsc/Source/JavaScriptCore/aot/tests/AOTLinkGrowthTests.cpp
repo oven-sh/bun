@@ -212,6 +212,88 @@ static void testTellingNameOfFunctionAgainDoesNothing()
     });
 }
 
+// `const copied = { ...record }` in each function, where `record` is one of two literals of that function alone: Link lists the two layouts for the copy, as a type that nothing made before.
+// `warm` returns such a pair, so the types of the functions are not the first that Link turns. `Subject.prototype.hello = Mixin.prototype.hello` makes Link unite two sets of layouts once the copies are listed.
+static String copiesOfRecordsInManyFunctionsForLinkGrowthTests(unsigned numberOfCopies)
+{
+    auto layoutOfLiteral = [](unsigned literal) {
+        return literal + 2;
+    };
+    StringBuilder text;
+    text.append("module m0 path=\"main.js\" displayPath=\"main.js\" body=f0\nentry module=m0\n"_s);
+    text.append("layout L0 kind=Instance name=\"Mixin\" module=m0 constructor=f1 fields=[{key=\"name\" declared={type=anything} flags=[IsRequired]}]\n"_s);
+    text.append("layout L1 kind=Instance name=\"Subject\" module=m0 constructor=f3 fields=[{key=\"name\" declared={type=anything} flags=[IsRequired]}, {key=\"size\" declared={type=anything} flags=[IsRequired]}]\n"_s);
+    unsigned numberOfLiterals = 2 * numberOfCopies + 2;
+    for (unsigned literal = 0; literal < numberOfLiterals; ++literal)
+        text.append("layout L"_s, layoutOfLiteral(literal), " module=m0 fields=[{key=\"k"_s, literal, "\" declared={type=anything} flags=[IsRequired]}]\n"_s);
+    for (unsigned literal = 0; literal < numberOfLiterals; ++literal)
+        text.append("data d"_s, literal, " root=Object{layout=L"_s, layoutOfLiteral(literal), " members=[{key=\"k"_s, literal, "\" value=Number{value=1}}]} module=m0\n"_s);
+
+    text.append("function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {\n  b0():\n"_s);
+    text.append("    v0 = NewClosure function=f1\n    v1 = NewClass v0 layout=L0\n    v2 = NewClosure function=f2\n    DefineMethod v1, v2 layout=L0 key=\"hello\"\n    v4 = FinishClass v1 layout=L0\n"_s);
+    text.append("    v5 = NewClosure function=f3\n    v6 = NewClass v5 layout=L1\n    v7 = FinishClass v6 layout=L1\n"_s);
+    text.append("    v8 = PropGet v7 key=\"prototype\"\n    v9 = PropGet v4 key=\"prototype\"\n    v10 = PropGet v9 key=\"hello\"\n    PropSet v8, v10 key=\"hello\"\n"_s);
+    text.append("    v12 = Construct v4 calleeName=\"Mixin\"\n    v13 = PropGet v12 key=\"hello\"\n    v14 = Call v13, v12 calleeKey=\"hello\" calleeName=\"hello\"\n"_s);
+    text.append("    v15 = Construct v7 calleeName=\"Subject\"\n    v16 = PropGet v15 key=\"hello\"\n    v17 = Call v16, v15 calleeKey=\"hello\" calleeName=\"hello\"\n"_s);
+    text.append("    v18 = Builtin builtin=GlobalThis\n    v19 = PropGet v18 key=\"flag\" [isFreeName]\n"_s);
+    unsigned value = 20;
+    for (unsigned function = 0; function <= numberOfCopies; ++function, value += 2)
+        text.append("    v"_s, value, " = NewClosure function=f"_s, function + 4, "\n    v"_s, value + 1, " = Call v"_s, value, ", -, v19\n"_s);
+    text.append("    Return v19\n}\n"_s);
+
+    text.append("function f1 name=\"Mixin\" module=m0 kind=BaseConstructor flags=[HasNewTarget, HasExplicitName] thisType={type=anything} results=[{type=object flags=[IsFromCompiler]}] constructedClass=L0 {\n  b0(v0: anything):\n"_s);
+    text.append("    v1 = GetConstructPrototype v0 layout=L0\n    v2 = NewObject v1 layout=L0\n    v3 = Convert v2 declared={type=L0}\n    v4 = String string=\"mixin\"\n    PropSet v3, v4 key=\"name\"\n    Return v3\n}\n"_s);
+    text.append("function f2 name=\"hello\" module=m0 kind=Method flags=[HasThis, HasExplicitName] thisType={type=L0 flags=[IsExpected]} results=[{type=anything}] {\n  b0(v0: L0):\n    v1 = PropGet v0 key=\"name\"\n    Return v1\n}\n"_s);
+    text.append("function f3 name=\"Subject\" module=m0 kind=BaseConstructor flags=[HasNewTarget, HasExplicitName] thisType={type=anything} results=[{type=object flags=[IsFromCompiler]}] constructedClass=L1 {\n  b0(v0: anything):\n"_s);
+    text.append("    v1 = GetConstructPrototype v0 layout=L1\n    v2 = NewObject v1 layout=L1\n    v3 = Convert v2 declared={type=L1}\n    v4 = String string=\"subject\"\n    PropSet v3, v4 key=\"name\"\n    v6 = Integer integer=1\n    PropSet v3, v6 key=\"size\"\n    Return v3\n}\n"_s);
+    for (unsigned function = 0; function <= numberOfCopies; ++function) {
+        bool copies = function < numberOfCopies;
+        text.append("function f"_s, function + 4, " name=\""_s, copies ? "copy"_s : "warm"_s, "\" module=m0 length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {\n  b0(v0: anything):\n"_s);
+        text.append("    v1 = ToBoolean v0\n    Branch v1 -> taken b1(), notTaken b2()\n  b1():\n    v2 = Data data=d"_s, 2 * function, "\n    Jump -> next b3(v2)\n  b2():\n    v3 = Data data=d"_s, 2 * function + 1, "\n    Jump -> next b3(v3)\n  b3(v4):\n"_s);
+        text.append(copies ? "    v5 = CopyObject v4\n    v6 = Integer integer=1\n    Return v6\n}\n"_s : "    Return v4\n}\n"_s);
+    }
+    return text.toString();
+}
+
+// The loops of Link hand 256 functions at a time to a thread. Link once turned the type of each copy on the thread that found it, and all of them made types in the one arena of the reading.
+static void testCopiesOfRecordsAreListedAlikeOnOneThreadAndOnMany()
+{
+    constexpr unsigned numberOfCopies = 2048;
+    struct Copy {
+        FunctionID function;
+        ValueID site;
+        TypeID records;
+        bool operator==(const Copy&) const = default;
+    };
+    String text = copiesOfRecordsInManyFunctionsForLinkGrowthTests(numberOfCopies);
+    auto copiesListedOn = [&](unsigned numberOfThreads) {
+        Vector<Copy> copies;
+        runOnBuildThread([&] {
+            Wire::CompileOptions options = makeOptionsOfTestedProgram();
+            options.threadCount = numberOfThreads;
+            BuildContext build(options);
+            std::unique_ptr<Program> parsed = parseProgram(withStandInLibrary(text), build);
+            AOT_TEST_CHECK(parsed);
+            StagedBuild stages(WTF::move(parsed), build);
+            const Facts* facts = stages.facts();
+            AOT_TEST_CHECK(facts);
+            TypeReader types(stages.program());
+            std::span<const LinkedCopyOfRecord> listed = facts->linked().copiesOfRecords.span();
+            AOT_TEST_CHECK(listed.size() == numberOfCopies);
+            for (unsigned copy = 0; copy < numberOfCopies; ++copy) {
+                AOT_TEST_CHECK(listed[copy].function == FunctionID(copy + 4) && listed[copy].records && !holdsOnlyPrimitives(listed[copy].records));
+                std::array<LayoutID, 2> layoutsOfLiterals { LayoutID(2 * copy + 2), LayoutID(2 * copy + 3) };
+                AOT_TEST_CHECK(std::ranges::equal(membersOf(types, types.at(listed[copy].records)), layoutsOfLiterals));
+                copies.append(Copy { listed[copy].function, listed[copy].site, listed[copy].records });
+            }
+        });
+        return copies;
+    };
+    Vector<Copy> onOneThread = copiesListedOn(1);
+    for (unsigned numberOfThreads : { 4u, 8u, 16u })
+        AOT_TEST_CHECK(copiesListedOn(numberOfThreads) == onOneThread);
+}
+
 std::span<const NativeTest> linkGrowthTests()
 {
     static constexpr NativeTest tests[] {
@@ -219,6 +301,7 @@ std::span<const NativeTest> linkGrowthTests()
         { "link-growth/callees-of-a-call-stay-as-listed-in-the-record-and-beyond-it"_s, testCalleesOfCallStayAsListedInRecordAndBeyondIt },
         { "link-growth/the-rehearsal-of-regexp-texts-opens-as-many-regions-as-a-number-says"_s, testRehearsalOpensAsManyRegionsAsNumberSays },
         { "link-growth/telling-the-name-of-a-function-again-does-nothing"_s, testTellingNameOfFunctionAgainDoesNothing },
+        { "link-growth/copies-of-records-are-listed-alike-on-one-thread-and-on-many"_s, testCopiesOfRecordsAreListedAlikeOnOneThreadAndOnMany },
     };
     return tests;
 }

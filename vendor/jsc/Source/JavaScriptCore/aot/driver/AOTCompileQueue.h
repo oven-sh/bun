@@ -47,6 +47,8 @@ public:
     void didMentionUnitsBehindSelector(uint32_t selector) { m_selectorsWhoseUnitsAreMentioned[selector].store(true, std::memory_order_release); }
     const Vector<Typed::CodeUnit>* unitsThatAskAmongMentionedUnitsOfClass(LayoutID classLayout) const { return m_unitsThatAskAmongMentionedUnitsOfClasses[classLayout.index()].load(std::memory_order_acquire); }
     JS_EXPORT_PRIVATE void didMentionUnitsOfClass(LayoutID, Vector<Typed::CodeUnit>&& thoseThatAskWhoMentions);
+    // In front of addSeeds(). A unit that a long chain of others waits for is taken first, so that the chain is not left to one thread at the end.
+    JS_EXPORT_PRIVATE void putLongChainsFirst(std::span<const uint32_t> weightOfFunction);
     JS_EXPORT_PRIVATE void addSeeds(std::span<const Typed::CodeUnit> lightestFirst, const ParallelLoops&);
 
     static constexpr size_t mostUnitsTakenAtOnce = 32;
@@ -93,6 +95,8 @@ private:
     bool isSeedThatWaitsForNobody(Typed::CodeUnit) const;
     void checkMentionByTakenUnit(unsigned thread, Typed::CodeUnit) const;
     void push(unsigned thread, uint32_t unitIndex, Cycle*);
+    bool pushIfUrgent(uint32_t unitIndex);
+    std::optional<uint32_t> takeMostUrgentUnit();
     std::optional<uint32_t> takeNewestUnitOf(UnitsOfThread&);
     bool takeRunOfSharedUnits(unsigned thread);
     bool takeOlderHalfOfAnotherThread(unsigned thread);
@@ -124,7 +128,14 @@ private:
     Vector<std::atomic<const Vector<Typed::CodeUnit>*>> m_unitsThatAskAmongMentionedUnitsOfClasses;
     Vector<uint32_t> m_isSeed;
     Vector<UnitsOfThread> m_unitsOfThreads;
+    // The weight of the heaviest chain that begins with the function. 0 where that is too light to matter.
+    Vector<uint32_t> m_urgencyOfFunction;
     bool m_isTakingSeeds { false };
+    Lock m_lockOfUrgentUnits;
+    // A heap of urgency << 32 | unit.
+    Vector<uint64_t> m_urgentUnits WTF_GUARDED_BY_LOCK(m_lockOfUrgentUnits);
+    // m_urgentUnits.size(), for whoever looks without the lock.
+    std::atomic<size_t> m_numberOfUrgentUnits { 0 };
     Lock m_lock;
     Condition m_didChange;
     Vector<uint32_t> m_sharedUnits WTF_GUARDED_BY_LOCK(m_lock);

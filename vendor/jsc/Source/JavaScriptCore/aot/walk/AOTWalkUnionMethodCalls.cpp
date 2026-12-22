@@ -341,7 +341,7 @@ GuessOpened testNameAfterShapeTests(Walker& walker, const BodyValue& question)
         narrowed.setIsOnTakenEdge(isOnTakenEdge);
         return walker.build(WTF::move(narrowed));
     };
-    bool shapeDecides = !someLayoutIsLeft && !haveName.isEmpty() && !lackName.isEmpty() && areReceiversFilledAtAllReads(walker, types.forLayouts(haveName.span()), asked.key()) && isAnsweredBy(types.forLayouts(lackName.span()));
+    bool shapeDecides = !someLayoutIsLeft && !haveName.isEmpty() && !lackName.isEmpty() && areReceiversFilledForBodyBeingRead(walker, types.forLayouts(haveName.span()), asked.objectOperand(), asked.key()) && isAnsweredBy(types.forLayouts(lackName.span()));
     if (shapeDecides) {
         walker.count(StatisticID::PropertyReadsDispatchedByShape);
         Reference object = receiver;

@@ -619,6 +619,9 @@ static bool linkSawClassNamedInWalkBuiltins(Walker& walker, TypeID seen, TypeID 
         return builtinClass == BuiltinClasses::Uint8Array || builtinClass == BuiltinClasses::Buffer;
     };
     BuiltinClassID tested = classThatHasTestOfObjectAsMadeInWalkBuiltins(walker, types.withoutNullish(named));
+    // Views of several kinds are tested as a Uint8Array is, by a mark that no Buffer bears.
+    if (standsAboveClassesOfViews(walker.program().builtins(), tested) && types.overlap(named, types.builtinClass(BuiltinClasses::Buffer)))
+        tested = BuiltinClasses::Uint8Array;
     if (isOfBytes(tested)) {
         TypeID objects = types.withOnlyObjects(seen);
         if (!types.at(objects).hasOnlyClassObjects())
@@ -1028,7 +1031,8 @@ static bool receiverStaysAsMadeByLinkInWalkBuiltins(Walker& walker, const BodyVa
     FunctionID function = walker.currentFunction();
     ValueID receiverInBody = operation.opcode() == Opcode::Call ? operation.as<Opcode::Call>().thisValueOperand() : operation.objectOperand();
     const bool linkSawClassNamed = linkSawClassNamedInWalkBuiltins(walker, typeThatLinkSawInWalkBuiltins(walker, index, receiverInBody), proven);
-    if (linkSawClassNamed && linked.receiverStaysAsMadeAt(function, operation.id()))
+    BuiltinClassID named = singleBuiltinClassOf(walker.types(), walker.types().at(proven))->builtinClass;
+    if (linkSawClassNamed && linked.receiverStaysAsMadeAt(function, operation.id(), named))
         return true;
     if (wordOfBody == WordOfBodyOnAsMade::IsTaken && !walker.program().admitsReplacedBuiltins && bodyMayMakeReceiver && linksWordCanBeHeldAgainst(walker, receiver) && isMadeInFrontOfLoopThatHoldsOperationInWalkBuiltins(index, operation) && receiverIsMadeHereAndLeavesByReturnAloneInWalkBuiltins(walker, operation, receiver))
         return true;
@@ -1041,7 +1045,7 @@ static bool receiverStaysAsMadeByLinkInWalkBuiltins(Walker& walker, const BodyVa
         return false;
     auto call = index.value(user).as<Opcode::Call>();
     return call.calleeKey() == operation.key() && call.thisValueOperand() && index.stripCasts(call.calleeOperand()) == operation.id()
-        && index.stripCasts(call.thisValueOperand()) == index.stripCasts(operation.objectOperand()) && linked.receiverStaysAsMadeAt(function, user);
+        && index.stripCasts(call.thisValueOperand()) == index.stripCasts(operation.objectOperand()) && linked.receiverStaysAsMadeAt(function, user, named);
 }
 
 bool receiverStaysAsMadeByLink(Walker& walker, const BodyValue& operation, WordOfBodyOnAsMade wordOfBody)

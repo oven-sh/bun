@@ -924,6 +924,7 @@ private:
     COLD NEVER_INLINE void failAtNumberOrNothingReadForItsBits(ValueID);
     COLD NEVER_INLINE void reportBoxedNumberUse(ValueID);
     Operand makeInWantedForm(ValueID, const Operation&, Representation wanted);
+    static constexpr OpcodeSet constantsWithoutCode { Opcode::Undefined, Opcode::Null, Opcode::Absent, Opcode::Boolean, Opcode::Integer, Opcode::Double };
     Operand makeConstant(ValueID, const Operation&);
     ALWAYS_INLINE void defineValue(ValueID id, Representation representation, Operand operand)
     {

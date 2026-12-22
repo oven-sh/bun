@@ -459,8 +459,6 @@ static bool dataFitsTypeOfSlotInChoices(Walker& walker, TypeID slotType, const D
 static bool tableOfImageTakesMemberInChoices(Walker& walker, FieldReference field, const DataNode& value)
 {
     const PlacedSlot& slot = walker.plan().slot(field.layout, field.field);
-    if (!slot.hasStorage())
-        return true;
     if (!slot.indexInLayoutRecord || !fieldIsPlainPropertyInChoices(walker, field))
         return false;
     FieldFacts facts = walker.facts().field(field);
@@ -470,7 +468,7 @@ static bool tableOfImageTakesMemberInChoices(Walker& walker, FieldReference fiel
     return dataFitsTypeOfSlotInChoices(walker, slot.type, value) && (isMarkerThatSlotHolds || !slot.type || dataFitsTypeOfSlotInChoices(walker, facts.slotType, value));
 }
 
-static bool tableOfImageHoldsObjectInChoices(Walker& walker, const DataNode::Object& object, Vector<FieldIndex, 16>& fields)
+static bool tableOfImageHoldsObjectInChoices(Walker& walker, const DataNode::Object& object)
 {
     const Program& program = walker.program();
     const Plan& plan = walker.plan();
@@ -492,12 +490,12 @@ static bool tableOfImageHoldsObjectInChoices(Walker& walker, const DataNode::Obj
         }
     }
 
-    fields.shrink(0);
+    Vector<FieldIndex, 16> fields;
     bool hasNamedMemberOutsideFields = false;
     for (const DataMember& member : object.members) {
         if (member.value.is<DataNode::Hole>())
             return false;
-        std::optional<FieldIndex> field = isCompiledObject && !hasNamedMemberOutsideFields ? plan.slots().findField(program, layout, member.key) : std::nullopt;
+        std::optional<FieldIndex> field = isCompiledObject && !hasNamedMemberOutsideFields ? plan.slots().findFieldWithSlot(program, layout, member.key) : std::nullopt;
         if (!field) {
             NameClass nameClass = program.nameClassOf(member.key);
             if (program.at(member.key).kind != PropertyKeyKind::Text || nameClass == NameClass::Proto)
@@ -516,7 +514,6 @@ static Walker::SurveyOfConstant surveyNodesOfDataInChoices(Walker& walker, const
 {
     Walker::SurveyOfConstant survey;
     Vector<const DataNode*, 16> aggregates;
-    Vector<FieldIndex, 16> fields;
     auto add = [&](const DataNode& node) {
         ++survey.numberOfNodes;
         if (isAggregateOfDataInChoices(node))
@@ -531,12 +528,15 @@ static Walker::SurveyOfConstant surveyNodesOfDataInChoices(Walker& walker, const
             continue;
         }
         const auto& object = aggregate.as<DataNode::Object>();
-        if (!tableOfImageHoldsObjectInChoices(walker, object, fields)) {
+        if (!tableOfImageHoldsObjectInChoices(walker, object)) {
             survey.tableOfImageHoldsIt = false;
             return survey;
         }
         bool isCellOfLayout = object.layout && walker.plan().layout(object.layout).holdsCompiledObjects();
-        survey.allocationsAloneMakeIt &= isCellOfLayout ? fields.size() == object.members.size() : object.members.isEmpty();
+        // A field without a slot counts: defining it behind the allocation is much faster than the table.
+        survey.allocationsAloneMakeIt &= std::ranges::all_of(object.members, [&](const DataMember& member) {
+            return isCellOfLayout && walker.plan().slots().findField(walker.program(), object.layout, member.key);
+        });
         for (const DataMember& member : object.members)
             add(member.value);
     }

@@ -360,6 +360,20 @@ void StubAssembler::loadPreservedRegisters(std::span<const GPRReg> saved)
 
 static constexpr unsigned firstWordOfSavedRegisters = isX86_64();
 
+// With registers.size() for the index, the first word behind them all.
+static unsigned wordOfSavedRegister(std::span<const Reg> registers, size_t index)
+{
+    unsigned word = firstWordOfSavedRegisters;
+    for (size_t i = 0; i < registers.size(); ++i) {
+        const unsigned words = registers[i].isFPR() ? wordsOfSavedFPR : 1;
+        word = WTF::roundUpToMultipleOf(words, word);
+        if (i == index)
+            break;
+        word += words;
+    }
+    return word;
+}
+
 StubAssembler::SavedRegisterArea StubAssembler::storeRegistersClobberedBy(StubCallee callee, bool hasResult, const RegisterSet& lostAnyway, std::span<const std::optional<GPRReg>> cellsToKeep, unsigned bytesLeftFreeAbove)
 {
     Vector<Reg, 48> registers;
@@ -375,14 +389,14 @@ StubAssembler::SavedRegisterArea StubAssembler::storeRegistersClobberedBy(StubCa
             registers.append(*cell);
     }
 #if CPU(X86_64)
-    unsigned bytes = alignedSizeOfRegisters(registers.size() + 2) - sizeof(CPURegister);
+    unsigned bytes = alignedSizeOfRegisters(wordOfSavedRegister(registers, registers.size()) + 1) - sizeof(CPURegister);
     subPtr(TrustedImm32(bytes + bytesLeftFreeAbove), stackPointerRegister);
 #else
     unsigned bytes = alignedSizeOfRegisters(registers.size());
     subPtr(TrustedImm32(bytes + bytesLeftFreeAbove), stackPointerRegister);
 #endif
     for (unsigned i = 0; i < registers.size(); ++i) {
-        Address address(stackPointerRegister, (i + firstWordOfSavedRegisters) * sizeof(CPURegister));
+        Address address(stackPointerRegister, wordOfSavedRegister(registers, i) * sizeof(CPURegister));
 #if CPU(ARM64)
         if (i + 1 < registers.size() && registers[i].isGPR() == registers[i + 1].isGPR()) {
             if (registers[i].isGPR())
@@ -395,6 +409,8 @@ StubAssembler::SavedRegisterArea StubAssembler::storeRegistersClobberedBy(StubCa
 #endif
         if (registers[i].isGPR())
             storePtr(registers[i].gpr(), address);
+        else if (isX86_64())
+            storeVector(registers[i].fpr(), address);
         else
             storeDouble(registers[i].fpr(), address);
     }
@@ -406,7 +422,7 @@ void StubAssembler::loadSavedRegisters(const SavedRegisterArea& area, StackPoint
 {
     auto& registers = area.registers;
     for (unsigned i = 0; i < registers.size(); ++i) {
-        Address address(stackPointerRegister, (i + firstWordOfSavedRegisters) * sizeof(CPURegister));
+        Address address(stackPointerRegister, wordOfSavedRegister(registers, i) * sizeof(CPURegister));
 #if CPU(ARM64)
         if (i + 1 < registers.size() && registers[i].isGPR() == registers[i + 1].isGPR()) {
             if (registers[i].isGPR())
@@ -419,6 +435,8 @@ void StubAssembler::loadSavedRegisters(const SavedRegisterArea& area, StackPoint
 #endif
         if (registers[i].isGPR())
             loadPtr(address, registers[i].gpr());
+        else if (isX86_64())
+            loadVector(address, registers[i].fpr());
         else
             loadDouble(address, registers[i].fpr());
     }

@@ -445,6 +445,11 @@ std::optional<CodeGenerator::LanePlan> LaneFinder::find()
             m_values.append(value);
         }
     }
+    auto mayBeMadeByCall = [&](ValueID value) {
+        return m_code.isConstant(value) && !CodeGenerator::constantsWithoutCode.contains(at(value).opcode);
+    };
+    if (isARM64() && std::ranges::any_of(m_passedOn, mayBeMadeByCall))
+        return std::nullopt;
     auto isCarriedByArithmetic = [&](size_t index) {
         static constexpr OpcodeSet arithmetic { Opcode::Add, Opcode::Sub, Opcode::Mul, Opcode::Div };
         ValueID parameter = m_parameters[index];

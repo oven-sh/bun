@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <wtf/DataLog.h>
 #include <wtf/HashSet.h>
+#include <wtf/MathExtras.h>
 #include <wtf/MonotonicTime.h>
 #include <wtf/simde/simde.h>
 #include <wtf/text/StringBuilder.h>
@@ -194,6 +195,49 @@ void UnitQueue::orderCycles()
     AOT::stableSort(m_unitsBehindRoles, { }, &UnitBehindRoles::function);
 }
 
+void UnitQueue::putLongChainsFirst(std::span<const uint32_t> weightOfFunction)
+{
+    RELEASE_ASSERT(m_link && weightOfFunction.size() == m_cycleOfFunction.size());
+    Vector<uint64_t> chainOfCycle;
+    chainOfCycle.fill(0, m_cycles.size());
+    m_urgencyOfFunction.fill(0, weightOfFunction.size());
+    for (uint32_t cycle = static_cast<uint32_t>(m_cycles.size()); cycle--;) {
+        uint64_t chainBehind = 0;
+        for (uint32_t named : cyclesNamedBy(cycle)) {
+            ASSERT(named > cycle);
+            chainBehind = std::max(chainBehind, chainOfCycle[named]);
+        }
+        std::span<const FunctionID> members = m_membersOfCycles.subspan(m_firstMemberOfCycle[cycle], m_firstMemberOfCycle[cycle + 1] - m_firstMemberOfCycle[cycle]);
+        chainOfCycle[cycle] = chainBehind;
+        for (FunctionID member : members)
+            chainOfCycle[cycle] = std::max(chainOfCycle[cycle], chainBehind + weightOfFunction[member.index()]);
+        // In a small cycle any member may be the only one that mentions the heaviest.
+        constexpr size_t mostMembersOfSmallCycle = 16;
+        for (FunctionID member : members) {
+            uint64_t chain = members.size() <= mostMembersOfSmallCycle ? chainOfCycle[cycle] : chainBehind + weightOfFunction[member.index()];
+            m_urgencyOfFunction[member.index()] = clampTo<uint32_t>(chain);
+        }
+    }
+
+    // Urgent units share one lock, so most have to stay in the lists of the threads, also where all chains end in the same heavy functions.
+    uint64_t weightOfAll = 0;
+    Vector<uint32_t> chains;
+    for (size_t function = 0; function < weightOfFunction.size(); ++function) {
+        weightOfAll += weightOfFunction[function];
+        if (weightOfFunction[function])
+            chains.append(m_urgencyOfFunction[function]);
+    }
+    if (chains.isEmpty())
+        return;
+    std::ranges::nth_element(chains, chains.begin() + chains.size() / 2);
+    constexpr uint64_t partsOfShareOfThread = 32;
+    uint64_t heaviestOrdinaryChain = chains[chains.size() / 2] + weightOfAll / (m_unitsOfThreads.size() * partsOfShareOfThread);
+    for (uint32_t& urgency : m_urgencyOfFunction) {
+        if (urgency <= heaviestOrdinaryChain)
+            urgency = 0;
+    }
+}
+
 std::span<const uint32_t> UnitQueue::cyclesNamedBy(uint32_t cycle) const
 {
     return m_link ? m_link->cyclesNamedBy(cycle) : std::span<const uint32_t>();
@@ -243,11 +287,31 @@ Vector<Typed::CodeUnit> UnitQueue::mentionedFusedCallEntries() const
     return entries;
 }
 
+bool UnitQueue::pushIfUrgent(uint32_t unitIndex)
+{
+    if (m_urgencyOfFunction.isEmpty())
+        return false;
+    Typed::CodeUnit unit = m_conventions.unitAt(unitIndex);
+    uint64_t urgency = m_urgencyOfFunction[unit.function.index()];
+    if (!urgency || standsOutsideCycles(unit))
+        return false;
+    Locker locker { m_lockOfUrgentUnits };
+    m_urgentUnits.append(urgency << 32 | unitIndex);
+    std::ranges::push_heap(m_urgentUnits);
+    m_numberOfUrgentUnits.store(m_urgentUnits.size(), std::memory_order_seq_cst);
+    return true;
+}
+
 void UnitQueue::push(unsigned thread, uint32_t unitIndex, Cycle* cycle)
 {
     if (cycle)
         cycle->numberOfOpenUnits.fetch_add(1, std::memory_order_relaxed);
     m_numberOfOpenUnits.fetch_add(1, std::memory_order_relaxed);
+
+    if (!m_isTakingSeeds && pushIfUrgent(unitIndex)) {
+        wakeThreadUnlessOneIsLooking();
+        return;
+    }
 
     UnitsOfThread& unitsOfThread = m_unitsOfThreads[thread];
     size_t numberOfUnits;
@@ -508,6 +572,11 @@ void UnitQueue::addSeeds(std::span<const Typed::CodeUnit> lightestFirst, const P
         sharedUnits = std::exchange(unitsOfThread.units, { });
         unitsOfThread.numberOfUnits.store(0, std::memory_order_relaxed);
     }
+    auto movesToUrgentUnits = [&](uint32_t unit) {
+        return pushIfUrgent(unit);
+    };
+    sharedUnits.removeAllMatching(movesToUrgentUnits);
+    queued.removeAllMatching(movesToUrgentUnits);
     sharedUnits.appendVector(inRunsOfUnitQueue(queued.span()));
 
     Locker locker { m_lock };
@@ -523,6 +592,19 @@ std::optional<uint32_t> UnitQueue::takeNewestUnitOf(UnitsOfThread& unitsOfThread
         return std::nullopt;
     uint32_t unit = unitsOfThread.units.takeLast();
     unitsOfThread.numberOfUnits.store(static_cast<uint32_t>(unitsOfThread.units.size()), std::memory_order_relaxed);
+    return unit;
+}
+
+std::optional<uint32_t> UnitQueue::takeMostUrgentUnit()
+{
+    if (!m_numberOfUrgentUnits.load(std::memory_order_seq_cst))
+        return std::nullopt;
+    Locker locker { m_lockOfUrgentUnits };
+    if (m_urgentUnits.isEmpty())
+        return std::nullopt;
+    std::ranges::pop_heap(m_urgentUnits);
+    uint32_t unit = static_cast<uint32_t>(m_urgentUnits.takeLast());
+    m_numberOfUrgentUnits.store(m_urgentUnits.size(), std::memory_order_seq_cst);
     return unit;
 }
 
@@ -572,7 +654,7 @@ bool UnitQueue::takeOlderHalfOfAnotherThread(unsigned thread)
 
 bool UnitQueue::someThreadHoldsUnits() const
 {
-    if (m_numberOfSharedUnits.load(std::memory_order_seq_cst))
+    if (m_numberOfUrgentUnits.load(std::memory_order_seq_cst) || m_numberOfSharedUnits.load(std::memory_order_seq_cst))
         return true;
     return std::ranges::any_of(m_unitsOfThreads, [](const UnitsOfThread& unitsOfThread) {
         return unitsOfThread.numberOfUnits.load(std::memory_order_seq_cst);
@@ -594,7 +676,7 @@ bool UnitQueue::waitForUnits(unsigned thread)
     m_numberOfThreadsLooking.fetch_add(1, std::memory_order_seq_cst);
     MonotonicTime endOfLook = MonotonicTime::now() + timeThreadOfUnitQueueLooksBeforeSleep;
     for (;;) {
-        if (takeRunOfSharedUnits(thread) || takeOlderHalfOfAnotherThread(thread)) {
+        if (m_numberOfUrgentUnits.load(std::memory_order_seq_cst) || takeRunOfSharedUnits(thread) || takeOlderHalfOfAnotherThread(thread)) {
             m_numberOfThreadsLooking.fetch_sub(1, std::memory_order_seq_cst);
             if (m_unitsOfThreads[thread].numberOfUnits.load(std::memory_order_relaxed) > 1)
                 wakeThreadUnlessOneIsLooking();
@@ -624,11 +706,20 @@ bool UnitQueue::waitForUnits(unsigned thread)
 std::optional<Typed::CodeUnit> UnitQueue::take(unsigned thread)
 {
     UnitsOfThread& unitsOfThread = m_unitsOfThreads[thread];
-    std::optional<uint32_t> taken = takeNewestUnitOf(unitsOfThread);
+    auto takeNext = [&] {
+        std::optional<uint32_t> urgent = takeMostUrgentUnit();
+        if (!urgent)
+            return takeNewestUnitOf(unitsOfThread);
+        // push() may have woken nobody because it counted on this thread.
+        if (m_numberOfThreadsAsleep.load(std::memory_order_seq_cst) && someThreadHoldsUnits())
+            wakeThreadUnlessOneIsLooking();
+        return urgent;
+    };
+    std::optional<uint32_t> taken = takeNext();
     while (!taken) {
         if (!waitForUnits(thread))
             return std::nullopt;
-        taken = takeNewestUnitOf(unitsOfThread);
+        taken = takeNext();
     }
 
     unitsOfThread.takenUnit = *taken;

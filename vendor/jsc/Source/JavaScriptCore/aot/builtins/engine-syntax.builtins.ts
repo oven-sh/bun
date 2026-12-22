@@ -56,7 +56,6 @@ export default b.declarations(
     "createInspectorInjectedScript",
     "createObjectWithoutPrototype",
   ),
-  b.excluded("ArrayIteratorPrototype", "arrayIteratorNextHelper"),
   b.excluded("GeneratorPrototype", "generatorResume"),
   b.excluded("ShadowRealmPrototype", "crossRealmThrow", "evaluate", "importValue", "wrapRemoteValue"),
   b.handwritten(

@@ -66,22 +66,22 @@ StubSignature signatureOfRestoreFPRs(StubKey)
 }
 
 #if CPU(X86_64)
-static Address wordOfFPR(unsigned index)
+static Address slotOfSavedFPR(unsigned index)
 {
-    return Address(CCallHelpers::stackPointerRegister, (1 + index) * sizeof(CPURegister));
+    return Address(CCallHelpers::stackPointerRegister, (1 + index * wordsOfSavedFPR) * sizeof(CPURegister));
 }
 
 void generateSaveFPRs(StubAssembler& jit)
 {
     for (unsigned i = 0; i < 16; ++i)
-        jit.storeDouble(static_cast<FPRReg>(X86Registers::xmm0 + i), wordOfFPR(i));
+        jit.storeVector(static_cast<FPRReg>(X86Registers::xmm0 + i), slotOfSavedFPR(i));
     jit.returnToCaller();
 }
 
 void generateRestoreFPRs(StubAssembler& jit)
 {
     for (unsigned i = 0; i < 16; ++i)
-        jit.loadDouble(wordOfFPR(i), static_cast<FPRReg>(X86Registers::xmm0 + i));
+        jit.loadVector(slotOfSavedFPR(i), static_cast<FPRReg>(X86Registers::xmm0 + i));
     jit.returnToCaller();
 }
 #else

@@ -10560,6 +10560,7 @@ bool ScanOfBody::nameMembersDefinedFrom(const DefinitionFromInScan& definition)
         change.valueInSight = value;
         change.descriptorIsInSight = true;
         change.descriptorLaysNoAccessor = !!member.value;
+        change.descriptorRemovesMissingHalf = true;
         SummaryAccess& access = m_summary.accesses[placeOfAccess];
         access.formCreated = member.value ? OptionSet<FieldForm> { } : OptionSet<FieldForm> { FieldForm::IsAccessor };
         access.key = member.key;

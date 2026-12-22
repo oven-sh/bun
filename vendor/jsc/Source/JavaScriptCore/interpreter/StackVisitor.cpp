@@ -773,9 +773,8 @@ ClonedArguments* StackVisitor::Frame::createArguments(VM& vm)
     ASSERT(m_callFrame);
     ASSERT(!isCompiledFrame());
     CallFrame* physicalFrame = m_callFrame;
-    // FIXME: Revisit JSGlobalObject.
-    // https://bugs.webkit.org/show_bug.cgi?id=203204
-    JSGlobalObject* globalObject = physicalFrame->lexicalGlobalObject(vm);
+    // A function can be inlined into one of another realm.
+    JSGlobalObject* globalObject = isInlinedDFGFrame() ? codeBlock()->globalObject() : physicalFrame->lexicalGlobalObject(vm);
     ClonedArguments* arguments;
     ArgumentsMode mode;
     if (Options::useFunctionDotArguments())

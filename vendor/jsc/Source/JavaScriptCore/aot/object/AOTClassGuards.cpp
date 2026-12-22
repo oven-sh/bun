@@ -2416,6 +2416,11 @@ bool ClassTable::takesObjectsLaidBelowPrototype(VM& vm, const LayoutData& instan
     }
     if (hidesMember)
         return false;
+    // Ending the guards of a name only updates an assigned member, and an empty field may be filled at any time.
+    for (const AssignedMemberData& member : assignedMembersOf(m_tables, layout, ClassSide::Prototype)) {
+        if (namesOfFieldsBetween.contains(member.name))
+            return false;
+    }
     for (uint32_t key : namesOfFieldsBetween) {
         for (const LayoutData* current = &layout; current; current = assumedBaseOf(*current))
             endClassGuardsOfName(m_state, *current, ClassSide::Prototype, key, GuardsOfNameToEnd::StoresStillPass);

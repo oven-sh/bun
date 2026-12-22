@@ -418,6 +418,8 @@ struct LinkedNameWithoutCallees {
 struct LinkedReceiverAsMade {
     FunctionID function;
     ValueID site;
+    // A Buffer and a Uint8Array pass the same type test, but neither is as the other's class makes it.
+    bool isBuffer { false };
 
     friend constexpr auto operator<=>(const LinkedReceiverAsMade&, const LinkedReceiverAsMade&) = default;
 };
@@ -1155,12 +1157,12 @@ struct LinkTables : LinkedFirstStores {
         return found && found->isOnlyReadForCallsWithoutCallee;
     }
     bool callsByNameEnterNoBuiltin(FunctionID function, PropertyKeyID name) const { return findNameWithoutCallees(function, name); }
-    bool receiverStaysAsMadeAt(FunctionID function, ValueID site) const
+    bool receiverStaysAsMadeAt(FunctionID function, ValueID site, BuiltinClassID named) const
     {
         auto placeOf = [](const LinkedReceiverAsMade& listed) {
-            return static_cast<uint64_t>(listed.function.index()) << 32 | listed.site.index();
+            return std::pair(static_cast<uint64_t>(listed.function.index()) << 32 | listed.site.index(), listed.isBuffer);
         };
-        return std::ranges::binary_search(receiversThatStayAsMade, placeOf({ function, site }), { }, placeOf);
+        return std::ranges::binary_search(receiversThatStayAsMade, placeOf({ function, site, named == BuiltinClasses::Buffer }), { }, placeOf);
     }
     bool nobodyChangesReceiverAt(FunctionID function, ValueID site) const { return std::ranges::binary_search(receiversThatNobodyChanges, LinkedReceiverAsMade { function, site }); }
     uint32_t leastLengthOfViewsReadAt(FunctionID function, ValueID site) const

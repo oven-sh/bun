@@ -26,6 +26,7 @@
 #include <span>
 #include <wtf/BitVector.h>
 #include <wtf/Deque.h>
+#include <wtf/MathExtras.h>
 #include <wtf/MonotonicTime.h>
 
 namespace JSC { namespace AOT {
@@ -362,13 +363,36 @@ static UseOfCompileThreads describeUseOfCompileThreads(std::span<const OutputOfC
     return use;
 }
 
+static uint32_t estimateWorkOfCompileStage(const Typed::Facts& facts, FunctionID function)
+{
+    const Typed::Summary* summary = facts.summaryOf(function);
+    if (!summary || !facts.linked().function(function).isReached)
+        return 0;
+    // The walk visits a loop several times in each visit of the loop around it.
+    constexpr uint32_t deepestLoopThatCounts = 6;
+    uint32_t depth = 0;
+    if (const Typed::BodyIndex* body = summary->hasNoLoops ? nullptr : facts.bodies().find(function)) {
+        for (uint32_t loop = 0; loop < body->numberOfLoops(); ++loop)
+            depth = std::max(depth, body->loop(Typed::LoopID(loop)).depth);
+    }
+    uint64_t levels = 1 + std::min(depth, deepestLoopThatCounts);
+    return clampTo<uint32_t>(summary->sizeOfBody * levels * levels);
+}
+
 static void makeQueueOfCompileStage(std::optional<UnitQueue>& queue, const Typed::WalkInputs& inputs, unsigned numberOfThreads)
 {
     const Typed::CallingConventions& conventions = inputs.plan.conventions();
-    if (inputs.options.mechanisms.contains(Typed::Mechanism::Arrivals))
-        queue.emplace(inputs.program, conventions, inputs.facts.linked(), inputs.arrivals, numberOfThreads);
-    else
+    if (!inputs.options.mechanisms.contains(Typed::Mechanism::Arrivals)) {
         queue.emplace(inputs.program, conventions, numberOfThreads);
+        return;
+    }
+    queue.emplace(inputs.program, conventions, inputs.facts.linked(), inputs.arrivals, numberOfThreads);
+    if (numberOfThreads == 1)
+        return;
+    Vector<uint32_t> weights(conventions.numberOfFunctions(), [&](size_t index) {
+        return estimateWorkOfCompileStage(inputs.facts, FunctionID(static_cast<uint32_t>(index)));
+    });
+    queue->putLongChainsFirst(weights.span());
 }
 
 CompiledProgram compileQueuedUnits(const Typed::CompileInputs& inputs, Typed::TypeTable& types, BuildContext& build)

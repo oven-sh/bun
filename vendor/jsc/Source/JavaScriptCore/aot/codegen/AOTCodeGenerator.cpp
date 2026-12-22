@@ -8429,8 +8429,6 @@ Operand CodeGenerator::makeInWantedForm(ValueID id, const Operation& operation, 
 
 ALWAYS_INLINE_INTO_OTHER_FILES Operand CodeGenerator::makeConstant(ValueID id, const Operation& constant)
 {
-    static constexpr OpcodeSet constantsWithoutCode { Opcode::Undefined, Opcode::Null, Opcode::Absent, Opcode::Boolean, Opcode::Integer, Opcode::Double };
-
     RELEASE_ASSERT(m_operation);
     bool isKeptForLaterUses = !m_notesForms && !constant.block() && constantsWithoutCode.contains(constant.opcode);
     if (isKeptForLaterUses) {

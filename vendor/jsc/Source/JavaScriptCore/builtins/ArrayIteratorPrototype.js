@@ -24,6 +24,14 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+// Every path ends at the one `return { value, done }`. With a second place that makes the result object, the result of
+// an inlined next() is a Phi of two objects, and object allocation sinking keeps an object that flows into a Phi: each
+// step of a for-of then allocates its result. That is so once the second place has run, and before that in a loop that
+// optimized code enters by OSR, where the DFG does not prune a place that has not run.
+//
+// This is one function so that the FTL inlines a step at one level. Its bytecode cost is 168, and the FTL inlines a
+// call up to maximumFunctionForCallInlineCandidateBytecodeCostForFTL, 170. Without the inlining,
+// JSTests/stress/array-iterator-next-result-is-not-allocated-in-ftl.js fails.
 function next()
 {
     "use strict";
@@ -31,41 +39,29 @@ function next()
     if (!@isArrayIterator(this))
         @throwTypeError("%ArrayIteratorPrototype%.next requires that |this| be an Array Iterator instance");
 
-    var index = @getArrayIteratorInternalField(this, @arrayIteratorFieldIndex);
-    if (index === -1)
-        return { value: @undefined, done: true };
-
-    var array = @getArrayIteratorInternalField(this, @arrayIteratorFieldIteratedObject);
-    if (@isTypedArrayView(array) && @isDetached(array))
-        @throwTypeError("Underlying ArrayBuffer has been detached from the view or out-of-bounds");
-
-    var kind = @getArrayIteratorInternalField(this, @arrayIteratorFieldKind);
-    return @arrayIteratorNextHelper.@call(this, array, kind, index);
-}
-
-// FIXME: We have to have this because we can't implement this all as one function and meet our inlining heuristics.
-// Collectively, next and this have ~130 bytes of bytecodes but our limit is 120.
-@linkTimeConstant
-function arrayIteratorNextHelper(array, kind, index)
-{
-    "use strict";
     var done = true;
     var value;
 
-    var length = @isTypedArrayView(array) ? @typedArrayLength(array) : @toLength(array.length);
-    if (index < length) {
-        if (@getArrayIteratorInternalField(this, @arrayIteratorFieldIndex) !== -1)
-            @putArrayIteratorInternalField(this, @arrayIteratorFieldIndex, index + 1);
-        done = false;
-        if (kind === @iterationKindKey)
-            value = index;
-        else {
-            value = array[index];
-            if (kind === @iterationKindEntries)
-                value = [index, value];
-        }
-    } else
-        @putArrayIteratorInternalField(this, @arrayIteratorFieldIndex, -1);
+    var index = @getArrayIteratorInternalField(this, @arrayIteratorFieldIndex);
+    if (index !== -1) {
+        var array = @getArrayIteratorInternalField(this, @arrayIteratorFieldIteratedObject);
+        // @typedArrayLength throws a TypeError for a typed array that is detached or out of bounds.
+        var length = @isTypedArrayView(array) ? @typedArrayLength(array) : @toLength(array.length);
+        if (index < length) {
+            if (@getArrayIteratorInternalField(this, @arrayIteratorFieldIndex) !== -1)
+                @putArrayIteratorInternalField(this, @arrayIteratorFieldIndex, index + 1);
+            done = false;
+            var kind = @getArrayIteratorInternalField(this, @arrayIteratorFieldKind);
+            if (kind === @iterationKindKey)
+                value = index;
+            else {
+                value = array[index];
+                if (kind === @iterationKindEntries)
+                    value = [index, value];
+            }
+        } else
+            @putArrayIteratorInternalField(this, @arrayIteratorFieldIndex, -1);
+    }
 
     return { value, done };
 }

@@ -25,6 +25,10 @@
 #include <wtf/Threading.h>
 #include <wtf/simde/simde.h>
 
+#if OS(LINUX)
+#include <sched.h>
+#endif
+
 namespace JSC { namespace AOT {
 
 static thread_local bool t_isInsideLoop = false;
@@ -167,6 +171,10 @@ private:
                 if (canJoin(m_state.load()))
                     return true;
             }
+#if OS(LINUX)
+            // A thread with work to do may be waiting for this processor. Thread::yield() sleeps for as long as the whole spin.
+            sched_yield();
+#endif
         } while (MonotonicTime::now() < deadline);
         return false;
     }

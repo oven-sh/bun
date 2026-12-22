@@ -2112,6 +2112,19 @@ static NEVER_INLINE Vector<LinkedGetterAtRead> findGettersReadOffTablesWhileWays
         uint32_t target;
         uint32_t table;
     };
+    struct SourceOfField {
+        std::pair<uint32_t, uint32_t> field;
+        uint32_t node;
+    };
+    auto listSourcesOfFields = [](const ThinSummary& summary) {
+        Vector<SourceOfField> sources;
+        for (const SummaryEdge& edge : summary.edges) {
+            if (const SummaryNode& to = summary.nodes[edge.to]; to.kind == SummaryNode::Kind::Field)
+                sources.append({ { static_cast<uint32_t>(to.first), static_cast<uint32_t>(to.second) }, edge.from });
+        }
+        AOT::sort(sources, { }, &SourceOfField::field);
+        return sources;
+    };
     Vector<Helper> helpers;
     for (size_t index : flow.reached) {
         FunctionID function(static_cast<uint32_t>(index));
@@ -2132,6 +2145,7 @@ static NEVER_INLINE Vector<LinkedGetterAtRead> findGettersReadOffTablesWhileWays
         }
         if (summary.inspections.isEmpty() || !std::ranges::contains(summary.inspections, ThinSummary::Inspection::Kind::ListsKeys, &ThinSummary::Inspection::kind))
             continue;
+        std::optional<Vector<SourceOfField>> sourcesOfFields;
         for (const SummaryCall& call : summary.calls) {
             if (call.isConstruction || call.passesList || call.numberOfArguments < 3 || (call.callee != SummaryCall::Callee::Value && call.callee != SummaryCall::Callee::Builtin))
                 continue;
@@ -2146,18 +2160,16 @@ static NEVER_INLINE Vector<LinkedGetterAtRead> findGettersReadOffTablesWhileWays
             std::optional<uint32_t> fieldOfGetter = program.at(LayoutID(descriptor.first)).findField(get);
             if (!fieldOfGetter)
                 continue;
+            if (!sourcesOfFields)
+                sourcesOfFields = listSourcesOfFields(summary);
+            auto sources = std::ranges::equal_range(*sourcesOfFields, std::pair<uint32_t, uint32_t>(descriptor.first, *fieldOfGetter), { }, &SourceOfField::field);
+            if (sources.size() != 1)
+                continue;
             uint32_t table = noSummaryNode;
-            unsigned numberOfSources = 0;
-            for (const SummaryEdge& edge : summary.edges) {
-                const SummaryNode& to = summary.nodes[edge.to];
-                if (to.kind != SummaryNode::Kind::Field || to.first != descriptor.first || to.second != *fieldOfGetter)
-                    continue;
-                ++numberOfSources;
-                const SummaryNode& from = summary.nodes[edge.from];
-                if (from.kind == SummaryNode::Kind::ResultOfAccess && summary.accesses[from.first].kind == SummaryAccess::Kind::Read && !summary.accesses[from.first].key && summary.accesses[from.first].keyNode != noSummaryNode)
-                    table = summary.accesses[from.first].subject;
-            }
-            if (numberOfSources != 1 || table == noSummaryNode)
+            const SummaryNode& from = summary.nodes[sources.front().node];
+            if (from.kind == SummaryNode::Kind::ResultOfAccess && summary.accesses[from.first].kind == SummaryAccess::Kind::Read && !summary.accesses[from.first].key && summary.accesses[from.first].keyNode != noSummaryNode)
+                table = summary.accesses[from.first].subject;
+            if (table == noSummaryNode)
                 continue;
             bool listsKeysOfTable = std::ranges::any_of(summary.inspections, [&](const ThinSummary::Inspection& inspection) {
                 return inspection.kind == ThinSummary::Inspection::Kind::ListsKeys && inspection.subject == table;
@@ -3260,10 +3272,10 @@ void WriterOfLink::writeReceiversThatStayAsMade()
         return { type, isPlain, isPlain && holdsNothingUnder(type, SlotOfContents::mayHaveNumberNames()) };
     };
     auto isView = [&](const Receiver& receiver) {
-        return m_program.builtins().typedArrayTypeOf(m_flow.classOf(receiver.type.site)) != NotTypedArray;
+        return m_program.builtins().typedArrayTypeOf(receiver.type.builtinClass) != NotTypedArray;
     };
     auto isPlainList = [&](const Receiver& receiver) {
-        return receiver.isPlain && m_flow.classOf(receiver.type.site) == BuiltinClasses::Array;
+        return receiver.isPlain && receiver.type.builtinClass == BuiltinClasses::Array;
     };
     PropertyKeyID keyOfIterators = m_program.keyOf(m_program.builtins().nameOf(WellKnownSymbol::Iterator));
     PropertyKeyID keyOfApply = m_program.keyOf(m_program.builtins().nameOf(byteCast<uint8_t>("apply"_span)));
@@ -3275,10 +3287,10 @@ void WriterOfLink::writeReceiversThatStayAsMade()
     Vector<Vector<LinkedReceiverAsMade>> listsWithoutHolesOfChunks(division.size());
     Vector<Vector<LinkedReceiverAsMade>> iterablesWithoutHolesOfChunks(division.size());
     auto isChangedByNobody = [&](const Receiver& receiver) {
-        return m_flow.classOf(receiver.type.site) == BuiltinClasses::Array && holdsNothingUnder(receiver.type, SlotOfContents::isChanged());
+        return receiver.type.builtinClass == BuiltinClasses::Array && holdsNothingUnder(receiver.type, SlotOfContents::isChanged());
     };
     auto isListWithoutHoles = [&](const Receiver& receiver) {
-        return m_flow.classOf(receiver.type.site) == BuiltinClasses::Array && m_flow.hasNoHoles(receiver.type);
+        return receiver.type.builtinClass == BuiltinClasses::Array && m_flow.hasNoHoles(receiver.type);
     };
     forEachIndexInParallel(loops(), division.size(), [&](unsigned chunk) {
         Vector<LinkedReceiverAsMade>& receivers = receiversOfChunks[chunk];
@@ -3308,7 +3320,7 @@ void WriterOfLink::writeReceiversThatStayAsMade()
             sitesOfIterablesWithHoles.shrink(0);
             auto note = [&](ValueID site, const Receiver& receiver, bool isCall = false) {
                 if (receiver.staysAsMade && (isCall || !isView(receiver))) {
-                    receivers.append(LinkedReceiverAsMade { function, site });
+                    receivers.append(LinkedReceiverAsMade { function, site, receiver.type.builtinClass == BuiltinClasses::Buffer });
                     if (!isCall && isListWithoutHoles(receiver))
                         listsRead.append(LinkedReceiverAsMade { function, site });
                     else if (!isCall)
@@ -3716,10 +3728,10 @@ void WriterOfLink::writeNativeCallResults()
                 continue;
             ValueID site = summary.calls[result.first].site;
             const LinkType& given = m_flow.typeAt(m_flow.nodeOf(caller, node));
-            bool holdsObjects = given.objects != LinkType::Objects::None || given.functions != LinkType::Functions::None || given.classes != LinkType::Classes::None || given.builtin || given.hasUnknownObjects || given.holdsLostBuiltins;
-            if (given.isNever() || holdsObjects || std::ranges::equal_range(sites, site).size() != 1)
+            if (given.isNever() || !given.holdsPrimitivesAlone() || given.holdsLostBuiltins || std::ranges::equal_range(sites, site).size() != 1)
                 continue;
-            if (TypeID proven = typeIDOf(given); proven && holdsOnlyPrimitives(proven))
+            // What typeIDOf gives for primitives alone. Not typeIDOf: it reads the types of the reading, which the threads of this loop share.
+            if (TypeID proven = given.primitivesWithoutLiteralsAsType(); proven && holdsOnlyPrimitives(proven))
                 calls.append(LinkedNativeCallResult { caller, site, proven });
         }
         std::ranges::sort(calls.mutableSpan().subspan(first), { }, &LinkedNativeCallResult::site);
@@ -3732,17 +3744,32 @@ void WriterOfLink::writeCopiesOfRecords()
 {
     if (writesWhatIsExpected())
         return;
-    m_tables.copiesOfRecords = collectInParallel<LinkedCopyOfRecord>(loops(), m_numberOfFunctions, [&](unsigned index, Vector<LinkedCopyOfRecord>& copies) {
+    struct Copy {
+        FunctionID function;
+        ValueID site;
+        FlowNodeID subject;
+    };
+    Vector<Copy> found = collectInParallel<Copy>(loops(), m_numberOfFunctions, [&](unsigned index, Vector<Copy>& copiesOfChunk) {
         if (!m_flow.reached.get(index))
             return;
         FunctionID function(index);
-        size_t first = copies.size();
         for (const SummaryChange& change : m_flow.summaries.at(function).changes) {
             if (m_flow.copyKeepsLayouts(function, change))
-                copies.append(LinkedCopyOfRecord { function, change.site, typeIDOf(m_flow.typeAt(m_flow.nodeOf(function, change.subject))) });
+                copiesOfChunk.append(Copy { function, change.site, m_flow.nodeOf(function, change.subject) });
         }
-        std::ranges::sort(copies.mutableSpan().subspan(first), { }, &LinkedCopyOfRecord::site);
     });
+
+    // typeIDOf makes types of the reading, so it runs here and not on the threads of the loop above.
+    Vector<LinkedCopyOfRecord> copies;
+    copies.reserveInitialCapacity(found.size());
+    size_t endOfFunction = 0;
+    for (size_t firstOfFunction = 0; firstOfFunction < found.size(); firstOfFunction = endOfFunction) {
+        FunctionID function = found[firstOfFunction].function;
+        for (; endOfFunction < found.size() && found[endOfFunction].function == function; ++endOfFunction)
+            copies.append(LinkedCopyOfRecord { function, found[endOfFunction].site, typeIDOf(m_flow.typeAt(found[endOfFunction].subject)) });
+        std::ranges::sort(copies.mutableSpan().subspan(firstOfFunction), { }, &LinkedCopyOfRecord::site);
+    }
+    m_tables.copiesOfRecords = WTF::move(copies);
 }
 
 void WriterOfLink::writeContentsAtOperations()
@@ -4859,7 +4886,9 @@ void WriterOfLink::forEachArmMethod(const ThinSummary& caller, const SummaryCall
     Vector<FunctionID, maxMethods> methods;
     auto append = [&](std::span<const FunctionID> listed) {
         for (FunctionID method : listed) {
-            if (methods.size() <= maxMethods && !methods.contains(method))
+            if (methods.size() > maxMethods)
+                return;
+            if (!methods.contains(method))
                 methods.append(method);
         }
     };

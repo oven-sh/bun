@@ -32,10 +32,12 @@
 #include "DebuggerCallFrame.h"
 #include "ExecutableAllocator.h"
 #include "InlineCallFrame.h"
+#include "JSBoundFunction.h"
 #include "JSCInlines.h"
 #include "JSWebAssemblyInstance.h"
 #include "JSWebAssemblyModule.h"
 #include "LLIntPCRanges.h"
+#include "MicrotaskRealmScope.h"
 #include "NativeCallee.h"
 #include "VMEntryRecord.h"
 #include "VMEntryScopeInlines.h"
@@ -265,8 +267,11 @@ JSGlobalObject* CallFrame::globalObjectOfClosestCodeBlock(VM& vm, CallFrame* cal
 {
     // FIXME: We need to handle JSONP interpretation case in ProgramExecutable since it does not have vm.topCallFrame.
     // rdar://83691438
-    JSGlobalObject* globalObject = nullptr;
+    auto* job = MicrotaskRealmScope::current(vm);
+    JSGlobalObject* globalObject = job ? job->realm() : nullptr;
     StackVisitor::visit(callFrame, vm, [&](auto& visitor) {
+        if (job && visitor->entryFrame() == job->outerEntryFrame())
+            return IterationStatus::Done;
 #if ENABLE(AOT)
         if constexpr (std::remove_reference_t<decltype(visitor)>::visitsCompiledFrames) {
             if (visitor->isCompiledFrame()) {
@@ -281,13 +286,19 @@ JSGlobalObject* CallFrame::globalObjectOfClosestCodeBlock(VM& vm, CallFrame* cal
             return IterationStatus::Done;
         }
         if (auto* codeBlock = visitor->codeBlock()) {
-            if (codeBlock->codeType() == CodeType::FunctionCode && static_cast<FunctionExecutable*>(codeBlock->ownerExecutable())->isBuiltinFunction())
+            bool isBuiltin = codeBlock->codeType() == CodeType::FunctionCode && static_cast<FunctionExecutable*>(codeBlock->ownerExecutable())->isBuiltinFunction();
+            if (isBuiltin && codeBlock->ownerExecutable()->implementationVisibility() != ImplementationVisibility::Public)
                 return IterationStatus::Continue;
             globalObject = codeBlock->globalObject();
             return IterationStatus::Done;
         }
         ASSERT(visitor->codeType() == StackVisitor::Frame::CodeType::Native);
-        return IterationStatus::Continue;
+        // A native caller has an execution context too. A Proxy and a bound function do not.
+        JSCell* callee = visitor->callee().asCell();
+        if (visitor->callFrame() == callFrame || !callee || callee->type() == ProxyObjectType || callee->inherits<JSBoundFunction>())
+            return IterationStatus::Continue;
+        globalObject = visitor->callFrame()->lexicalGlobalObject(vm);
+        return IterationStatus::Done;
     });
     if (globalObject)
         return globalObject;

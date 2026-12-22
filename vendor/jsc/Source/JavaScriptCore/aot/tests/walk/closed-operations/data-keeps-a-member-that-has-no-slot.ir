@@ -1,0 +1,41 @@
+# Sixty-four fields that no maker gives fill the extension, so the appended name `extra` gets no slot. The table of constant data holds such a member outside the fields, as it holds an index.
+# A small literal is still written out, and straight code still takes both from the table
+# function indexed() { return { id: 1, extra: "a", 404: 3 }; }   function small() { return { id: 2, extra: "b" }; }
+# RUN(PLAN): plan layouts mechanisms=all
+# PLAN: "extra" appended JSValue None
+# RUN(INDEXED): walk f1 mechanisms=all
+# INDEXED: = Data {{*}}ReadOnlyTree
+# RUN(SMALL): walk f2 mechanisms=all
+# SMALL: = NewObject {{*}}fields=[0]
+# SMALL: PropDefine {{*}}key="extra"
+# RUN(COUNT): compile StraightUnitsCompiled mechanisms=all testing=ForceStraightCompilation
+# COUNT: statistic StraightUnitsCompiled 3
+# RUN: run-in-shell mechanisms=all globalThis.sink = (indexed, small) => print(JSON.stringify([indexed(), small()]));
+# CHECK: [{"404":3,"id":1,"extra":"a"},{"id":2,"extra":"b"}]
+# RUN(STRAIGHT): run-in-shell mechanisms=all testing=ForceStraightCompilation globalThis.sink = (indexed, small) => print(JSON.stringify([indexed(), small()]));
+# STRAIGHT: [{"404":3,"id":1,"extra":"a"},{"id":2,"extra":"b"}]
+
+layout L0 name="Wide" module=m0 fields=[{key="id"}, {key="m00"}, {key="m01"}, {key="m02"}, {key="m03"}, {key="m04"}, {key="m05"}, {key="m06"}, {key="m07"}, {key="m08"}, {key="m09"}, {key="m10"}, {key="m11"}, {key="m12"}, {key="m13"}, {key="m14"}, {key="m15"}, {key="m16"}, {key="m17"}, {key="m18"}, {key="m19"}, {key="m20"}, {key="m21"}, {key="m22"}, {key="m23"}, {key="m24"}, {key="m25"}, {key="m26"}, {key="m27"}, {key="m28"}, {key="m29"}, {key="m30"}, {key="m31"}, {key="m32"}, {key="m33"}, {key="m34"}, {key="m35"}, {key="m36"}, {key="m37"}, {key="m38"}, {key="m39"}, {key="m40"}, {key="m41"}, {key="m42"}, {key="m43"}, {key="m44"}, {key="m45"}, {key="m46"}, {key="m47"}, {key="m48"}, {key="m49"}, {key="m50"}, {key="m51"}, {key="m52"}, {key="m53"}, {key="m54"}, {key="m55"}, {key="m56"}, {key="m57"}, {key="m58"}, {key="m59"}, {key="m60"}, {key="m61"}, {key="m62"}, {key="m63"}] ownFieldCount=65
+data d0 root=Object{layout=L0 members=[{key="id" value=Number{value=1}}, {key="extra" value=String{value="a"}}, {key="404" value=Number{value=3}}]} module=m0
+data d1 root=Object{layout=L0 members=[{key="id" value=Number{value=2}}, {key="extra" value=String{value="b"}}]} module=m0
+module m0 path="main.ts" displayPath="main.ts" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="sink" [isFreeName]
+    v2 = NewClosure function=f1
+    v3 = NewClosure function=f2
+    v4 = Call v1, -, v2, v3
+    Return v4
+}
+function f1 name="indexed" module=m0 thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Data data=d0
+    Return v0
+}
+function f2 name="small" module=m0 thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Data data=d1
+    Return v0
+}

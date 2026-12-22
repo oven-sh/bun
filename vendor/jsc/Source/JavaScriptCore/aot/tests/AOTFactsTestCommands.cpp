@@ -1154,7 +1154,7 @@ static void printLinkedAccesses(IRPrinter& printer, const LinkTables& tables)
         printer.print(receiver.function);
         printer.out().print(" "_s);
         printer.print(receiver.site);
-        printer.out().println();
+        printer.out().println(receiver.isBuffer ? " buffer"_s : ""_s);
     }
     for (const LinkedReceiverAsMade& read : tables.plainListsRead) {
         printer.out().print("plain-list "_s);

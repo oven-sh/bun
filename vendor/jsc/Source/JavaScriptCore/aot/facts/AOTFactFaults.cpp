@@ -1091,9 +1091,12 @@ void FactMisstater::misstateLinkTables(TypeArena& types, const ThinSummaries& su
                 if (!linked.functions[index].isReached)
                     continue;
                 auto addSite = [&](ValueID site) {
-                    LinkedReceiverAsMade entry { function, site };
-                    if (site && !std::ranges::binary_search(proven.span().first(size), entry) && isDrawn(PlaceKind::Functions, function.index()))
-                        proven.append(entry);
+                    auto placeOf = [](const LinkedReceiverAsMade& listed) { return std::pair(listed.function, listed.site); };
+                    if (!site || std::ranges::binary_search(proven.span().first(size), std::pair(function, site), { }, placeOf) || !isDrawn(PlaceKind::Functions, function.index()))
+                        return;
+                    proven.append({ function, site });
+                    if (fact == Fact::ReceiverUnchanged)
+                        proven.append({ .function = function, .site = site, .isBuffer = true });
                 };
                 for (const SummaryCall& call : summaries.at(function).calls) {
                     if (call.callee != SummaryCall::Callee::Binding)

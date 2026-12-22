@@ -3622,6 +3622,8 @@ void ArrayAllocationLoopEmitter::emit(LValue first, LBasicBlock written, LValue 
         m_out.jump(normalEdge(written));
     };
     auto valueOf = [&](ValueID value) {
+        ValueContext context = m_generator.contextOf(m_code.blockOf(m_loop.allocation), m_loop.allocation);
+        SetForScope<const OperationContext*> whileReading(m_generator.m_operation, &context);
         LValue lowered = m_generator.get(value).value;
         m_out.clearDeclaredAccesses();
         return lowered;

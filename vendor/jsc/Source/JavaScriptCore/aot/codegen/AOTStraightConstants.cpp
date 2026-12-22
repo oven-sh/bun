@@ -89,8 +89,6 @@ static bool dataFitsTypeOfSlotInStraightForm(StraightEmitter& emitter, TypeID sl
 static bool tableOfImageTakesMemberInStraightForm(StraightEmitter& emitter, FieldReference field, const DataNode& value)
 {
     const PlacedSlot& slot = emitter.plan().slot(field.layout, field.field);
-    if (!slot.hasStorage())
-        return true;
     if (!slot.indexInLayoutRecord || !fieldOfDataIsPlainPropertyInStraightForm(emitter, field))
         return false;
     FieldFacts facts = emitter.facts().field(field);
@@ -127,7 +125,7 @@ static bool tableOfImageHoldsObjectInStraightForm(StraightEmitter& emitter, cons
     for (const DataMember& member : object.members) {
         if (member.value.is<DataNode::Hole>())
             return false;
-        std::optional<FieldIndex> field = isCompiledObject ? plan.slots().findField(program, layout, member.key) : std::nullopt;
+        std::optional<FieldIndex> field = isCompiledObject ? plan.slots().findFieldWithSlot(program, layout, member.key) : std::nullopt;
         if (!field) {
             NameClass nameClass = program.nameClassOf(member.key);
             if (program.at(member.key).kind != PropertyKeyKind::Text || nameClass == NameClass::Proto)

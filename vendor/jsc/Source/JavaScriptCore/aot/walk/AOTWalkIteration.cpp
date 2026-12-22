@@ -4830,8 +4830,10 @@ static void reserveTablesFilledByIteration(Walker& walker, const BodyIndex& inde
     for (uint32_t number : additionsToTables(walker)) {
         ValueID call(number);
         BlockID block = index.blockOf(call);
+        if (index.loopOf(block) != loop)
+            continue;
         ValueID receiver = index.stripCasts(index.value(call).as<Opcode::Call>().thisValueOperand());
-        if (index.loopOf(block) != loop || receiver.index() >= firstValueOfLoop)
+        if (receiver.index() >= firstValueOfLoop)
             continue;
         Reference table = walker.referenceOf(receiver);
         auto isNew = [&] {

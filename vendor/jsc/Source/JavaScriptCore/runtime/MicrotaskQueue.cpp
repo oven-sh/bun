@@ -36,6 +36,7 @@
 #include "JSObject.h"
 #include "MicrotaskCallInlines.h"
 #include "MicrotaskQueueInlines.h"
+#include "MicrotaskRealmScope.h"
 #include "ScriptProfilingScope.h"
 #include "SlotVisitorInlines.h"
 #include <wtf/TZoneMallocInlines.h>
@@ -216,6 +217,7 @@ ALWAYS_INLINE std::pair<JSGlobalObject*, bool> MicrotaskQueue::drainImpl(JSGloba
     // conservative scanning keeps them alive, and code is detached only outside a VM entry scope. A cache
     // that outlives a drain needs clear() and reconcileWeakReferencesAtGCEnd, as VM's own cache does.
     MicrotaskCallCache microtaskCallCache { MicrotaskCallCache::Owner::JobLoop };
+    MicrotaskRealmScope realmScope(vm, currentGlobalObject);
 
     while (!m_queue.isEmpty()) {
         auto& front = m_queue.front();

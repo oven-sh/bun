@@ -1484,6 +1484,7 @@ public:
     void note(Note, uint32_t number, uint32_t more = 0);
     void noteFieldGivenAccessorByDescriptorInSight(FieldReference);
     void noteFieldWithUnseenAccessor(FieldReference);
+    void noteHalvesThatDefinitionMayReplace(FieldReference, const SummaryChange&);
     void noteDeletion(LayoutID, PropertyKeyID);
     void takeOverCallsWhoseRowsLinkTells();
     static constexpr uint32_t byCode = 1;
@@ -2133,8 +2134,8 @@ public:
     BitVector fieldsThatMayBeEmpty;
     BitVector fieldsFilledAfterConstructions;
     BitVector fieldsNotOfBirth;
-    BitVector gettersThatMayBeAbsent;
-    BitVector settersThatMayBeAbsent;
+    BitVector gettersThatMayBeAbsentOrReplaced;
+    BitVector settersThatMayBeAbsentOrReplaced;
     void noteBirthsOf(FunctionID);
     HashMap<uint32_t, Vector<uint32_t>, DefaultHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> m_fieldsOfBirthSoFar;
     Vector<uint32_t>& fieldsThatLaneAtWorkHasNotNotedEmpty(LayoutID) LIFETIME_BOUND;

@@ -673,8 +673,8 @@ LinkFlow::LinkFlow(Program& program, const ThinSummaries& summaries, const Famil
         if (const Layout& layout = program.layouts[index]; layout.kind != LayoutKind::Instance || !isFoundByShapeTest(layout))
             noteLockableInstances(LayoutID(index));
     }
-    gettersThatMayBeAbsent.ensureSize(m_firstFieldOfLayout.last());
-    settersThatMayBeAbsent.ensureSize(m_firstFieldOfLayout.last());
+    gettersThatMayBeAbsentOrReplaced.ensureSize(m_firstFieldOfLayout.last());
+    settersThatMayBeAbsentOrReplaced.ensureSize(m_firstFieldOfLayout.last());
 
     for (uint32_t index : layoutsThatListComputedKeys) {
         forEachFieldListedInLinkFlow(program, LayoutID(index), [&](FieldReference reference) {

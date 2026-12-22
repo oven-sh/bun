@@ -176,7 +176,7 @@ static bool listHasNoHolesByLink(const AccessOfTypedElements& access)
 {
     Walker& walker = access.walker;
     return access.value.opcode() == Opcode::ElemGet && walker.facts().linked().listHasNoHolesAt(walker.currentFunction(), access.value.id())
-        && walker.facts().linked().receiverStaysAsMadeAt(walker.currentFunction(), access.value.id()) && readsOffListThatStaysAsMadeByLink(walker, access.value);
+        && walker.facts().linked().receiverStaysAsMadeAt(walker.currentFunction(), access.value.id(), BuiltinClasses::Array) && readsOffListThatStaysAsMadeByLink(walker, access.value);
 }
 
 static ArrayStorage storageDeclaredForTypedElements(const AccessOfTypedElements& access)

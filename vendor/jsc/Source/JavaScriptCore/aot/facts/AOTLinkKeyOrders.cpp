@@ -43,8 +43,8 @@ void writeAccessorsExpectedInFields(const LinkFlow& flow, LinkTables& tables)
             expected.setter = { };
         uint32_t cell = tables.firstFieldOfLayout[expected.field.layout.index()] + expected.field.field;
         bool holdsAccessorFromBirth = cell < tables.firstFieldOfLayout[expected.field.layout.index() + 1] && tables.fields[cell].holdsAccessorFromBirth;
-        expected.getterIsProven = expected.getter && holdsAccessorFromBirth && !flow.gettersThatMayBeAbsent.get(cell);
-        expected.setterIsProven = expected.setter && holdsAccessorFromBirth && !flow.settersThatMayBeAbsent.get(cell);
+        expected.getterIsProven = expected.getter && holdsAccessorFromBirth && !flow.gettersThatMayBeAbsentOrReplaced.get(cell);
+        expected.setterIsProven = expected.setter && holdsAccessorFromBirth && !flow.settersThatMayBeAbsentOrReplaced.get(cell);
         const LinkedCell* held = tables.findCellOfField(expected.field);
         if (expected.getter && !expected.setter && !hasSeveralSetters && held && held->keepsAccessorOnceLaid) {
             expected.getterIsProven = true;

@@ -1,4 +1,4 @@
-const { test, expect } = require("bun:test");
+const { describe, test, expect } = require("bun:test");
 const { SourceMap } = require("node:module");
 const { bunEnv, bunExe, tempDir } = require("harness");
 
@@ -247,8 +247,31 @@ test("error.stack of // @bun code with a truncated VLQ in sourceMappingURL warns
   expect(exitCode).toBe(1);
 });
 
-test("a sourceMappingURL that is not a data: URL is not reported as an inline map that failed to decode", async () => {
-  const run = async url => {
+describe("a sourceMappingURL of // @bun code with no .map file", () => {
+  // 'g' is a truncated VLQ, so this map never decodes.
+  const corrupt = Buffer.from(
+    JSON.stringify({ version: 3, sources: ["a.ts"], sourcesContent: ["x"], names: [], mappings: "g" }),
+  ).toString("base64");
+
+  // Not a data: URL, so there is no map to decode.
+  const missing = { stdout: "", decodeWarning: false, missingNote: true, unmappedTrace: true, exitCode: 1 };
+  // A data: URL is an inline map. One that Bun cannot read is still reported.
+  const undecodable = { stdout: "", decodeWarning: true, missingNote: false, unmappedTrace: true, exitCode: 1 };
+
+  test.concurrent.each([
+    // What `--sourcemap=linked` writes.
+    ["a relative path", "entry.js.map", missing],
+    // What `--sourcemap=linked` writes for an output file named data.js.
+    ["a relative path that starts with 'data'", "data.js.map", missing],
+    // What `--sourcemap=linked --public-path=...` writes.
+    ["an https: URL", "https://cdn.example.com/entry.js.map", missing],
+    ["a file: URL", "file:///nonexistent/entry.js.map", missing],
+    ["an empty value", "", missing],
+    // The scheme of a URL is case-insensitive.
+    ["a data: URL with an upper-case scheme", `DATA:application/json;base64,${corrupt}`, undecodable],
+    ["a data: URL with no media type", "data:", undecodable],
+    ["a data: URL that is not JSON", "data:text/plain,x", undecodable],
+  ])("%s", async (_, url, expected) => {
     using dir = tempDir("sourcemap-not-inline", {
       "entry.js": `// @bun\nthrow new Error("boom");\n//# sourceMappingURL=${url}\n`,
     });
@@ -260,7 +283,7 @@ test("a sourceMappingURL that is not a data: URL is not reported as an inline ma
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    return {
+    expect({
       stdout,
       decodeWarning: stderr.includes("Could not decode sourcemap"),
       missingNote:
@@ -268,42 +291,7 @@ test("a sourceMappingURL that is not a data: URL is not reported as an inline ma
         stderr.includes("note: consider bundling with '--sourcemap' to get unminified traces"),
       unmappedTrace: stderr.includes("error: boom") && stderr.includes("entry.js:2:"),
       exitCode,
-    };
-  };
-
-  // 'g' is a truncated VLQ, so this map never decodes.
-  const corrupt = Buffer.from(
-    JSON.stringify({ version: 3, sources: ["a.ts"], sourcesContent: ["x"], names: [], mappings: "g" }),
-  ).toString("base64");
-
-  // The .map file does not exist: there is no map to decode.
-  const notInline = {
-    // What `--sourcemap=linked` writes.
-    relative: "entry.js.map",
-    // What `--sourcemap=linked` writes for an output file named data.js.
-    startsWithData: "data.js.map",
-    // What `--sourcemap=linked --public-path=...` writes.
-    https: "https://cdn.example.com/entry.js.map",
-    fileUrl: "file:///nonexistent/entry.js.map",
-    empty: "",
-  };
-  // A data: URL is an inline map. One that Bun cannot read is still reported.
-  const inline = {
-    // The scheme of a URL is case-insensitive.
-    upperCaseScheme: `DATA:application/json;base64,${corrupt}`,
-    noMediaType: "data:",
-    notJson: "data:text/plain,x",
-  };
-
-  const urls = { ...notInline, ...inline };
-  const names = Object.keys(urls);
-  const results = await Promise.all(names.map(name => run(urls[name])));
-
-  const missing = { stdout: "", decodeWarning: false, missingNote: true, unmappedTrace: true, exitCode: 1 };
-  const undecodable = { stdout: "", decodeWarning: true, missingNote: false, unmappedTrace: true, exitCode: 1 };
-  expect(Object.fromEntries(names.map((name, i) => [name, results[i]]))).toEqual({
-    ...Object.fromEntries(Object.keys(notInline).map(name => [name, missing])),
-    ...Object.fromEntries(Object.keys(inline).map(name => [name, undecodable])),
+    }).toEqual(expected);
   });
 });
 

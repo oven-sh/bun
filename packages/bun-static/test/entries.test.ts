@@ -223,3 +223,12 @@ describe.skipIf(!hasTier).each(Object.entries(MODES))("%s", (mode, flags) => {
     await program.agrees([flag], { stdout: flag + "\n" });
   });
 });
+
+describe.skipIf(!hasTier)("strict", () => {
+  check("a primary may spell cluster.worker", async () => {
+    const source = `import cluster from "node:cluster";
+      console.log(cluster.isWorker ? cluster.worker.id : 0, cluster.worker?.id);`;
+    using program = await build({ "main.mjs": source }, ["--strict"]);
+    await program.agrees([], { stdout: "0 undefined\n", stderr: "", exitCode: 0 });
+  });
+});

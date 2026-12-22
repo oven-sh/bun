@@ -690,6 +690,7 @@ Known bugs:
 - A `URL`, `URLSearchParams`, `TextDecoder` or `TextEncoder` cannot be made for a `new.target` whose prototype does not inherit from theirs. The getters of such a `DataView` throw, and `ArrayBuffer.isView` may be false for it.
 - In a closed program, a computed read of `arguments` may find a method of arrays. At the top of a CommonJS file, `arguments` is not what Bun passes. `RegExp.$1` may show a match of the library to a script of `node:vm`.
 - `copy` of `Buffer` accepts another typed array that was given its prototype, and so does `setFromHex` of `Uint8Array`.
+- With `--strict`, `cluster.worker` is `undefined` in a worker too.
 - In a closed program, `Object.assign` does not wrap a target that only may be a primitive, or any with `--strict`, and `arguments.length` only takes what an array's does.
 - In a closed program, an error inherits its `stack` until one is stored, so `Object.hasOwn`, descriptors and lists of own names may miss it.
 - An error has a `stack` for `in` even after `delete`, and lists one that `Reflect.set` gives it as only the receiver. In an open program, a `join` that its own separator enters again overflows the stack.

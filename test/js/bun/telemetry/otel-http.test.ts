@@ -956,43 +956,45 @@ describe("node:http", () => {
     expect(seen[3].traceparent).not.toBe("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01");
   });
 
-  test("node:http client span ends with the response body, and reports a body cut short as an error", async () => {
-    const { promise: release, resolve } = Promise.withResolvers<void>();
-    using server = Bun.serve({
+  test("node:http client span ends with the response body", async () => {
+    using server = Bun.serve({ port: 0, fetch: () => new Response("whole") });
+    await new Promise<void>(r => http.get(server.url, res => res.resume().on("end", r)));
+    const got = byName(await collect(), "bun.http.client");
+    expect(got.map(s => [s.attributes["http.response.status_code"], s.status.code])).toEqual([[200, 0]]);
+  });
+
+  type Cut = (res: http.IncomingMessage, req: http.ClientRequest, peer: Bun.Socket) => unknown;
+  const mine = () => Object.assign(new Error("mine"), { code: "MINE" });
+  test.each<[string, Cut, number, string | undefined]>([
+    ["res.destroy()", res => res.destroy(), 0, undefined],
+    ["req.destroy()", (_, req) => req.destroy(), 0, undefined],
+    ["res.destroy(error)", res => res.destroy(mine()), 2, "MINE"],
+    ["req.destroy(error)", (_, req) => req.destroy(mine()), 2, "MINE"],
+    ["res.destroy(error) behind a closed socket", res => [res.socket.destroy(), res.destroy(mine())], 2, "MINE"],
+    ["the peer closing", (_, __, peer) => peer.end(), 2, "ECONNRESET"],
+    ["the peer resetting", (_, __, peer) => peer.terminate(), 2, "ECONNRESET"],
+  ])("node:http: a body cut short by %s", async (_, cut, code, type) => {
+    let peer!: Bun.Socket;
+    using server = Bun.listen({
+      hostname: "127.0.0.1",
       port: 0,
-      async fetch(req) {
-        if (new URL(req.url).pathname === "/slow") {
-          return new Response(
-            new ReadableStream({
-              async start(c) {
-                c.enqueue(new TextEncoder().encode("part"));
-                await release;
-                c.enqueue(new TextEncoder().encode("rest"));
-                c.close();
-              },
-            }),
-          );
-        }
-        return new Response("whole");
+      socket: {
+        data(socket) {
+          peer = socket;
+          socket.write("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart");
+        },
       },
     });
-    // complete body: span ends at 'end', OK
-    await new Promise<void>(r => http.get(`http://127.0.0.1:${server.port}/ok`, res => res.resume().on("end", r)));
-    // headers arrive, then the client destroys mid-body: span ends with an error
-    await new Promise<void>(r =>
-      http.get(`http://127.0.0.1:${server.port}/slow`, res => {
-        res.once("data", () => {
-          res.destroy();
-          setTimeout(r, 10);
-        });
-      }),
-    );
-    resolve();
+    const { promise: closed, resolve } = Promise.withResolvers<void>();
+    const req = http.get(`http://127.0.0.1:${server.port}/`, res => {
+      res.on("error", () => {}).once("data", () => cut(res, req, peer));
+    });
+    req.on("error", () => {}).on("close", resolve);
+    await closed;
     const got = byName(await collect(), "bun.http.client");
-    expect(got.map(s => [s.attributes["http.response.status_code"], s.status.code])).toEqual([
-      [200, 0],
-      [200, 2],
-    ]);
+    expect(
+      got.map(s => [s.attributes["http.response.status_code"], s.status.code, s.attributes["error.type"]]),
+    ).toEqual([[200, code, type]]);
   });
 
   test("node:http: a complete response whose socket is closed later is not an error; no 'error' listener semantics change", async () => {

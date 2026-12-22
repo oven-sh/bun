@@ -620,7 +620,7 @@ function socketCloseListenerInner() {
     // Socket closed before we emitted 'end' below.
     if (!res.complete) {
       const error = new ConnResetException("aborted");
-      if (hasClientSpans) req[kClientSpan]?.end(res, error);
+      if (hasClientSpans) req[kClientSpan]?.end(res, res.destroyed ? res.errored : error);
       res.destroy(error);
     }
     if (hasClientSpans) req[kClientSpan]?.end(res);

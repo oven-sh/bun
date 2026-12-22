@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 bacad7bb8271f404e046ce096b4a8eb43cb4109bdae1332769dcffb088bebc99.
+// Written against that file with the SHA-256 ae7327a28e5b6a5def27ba4f68d02e500ada4ec03fe1ed84e3bb9303634c55b1.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -739,7 +739,7 @@ function socketCloseListenerInner(this: $Node.HttpClientSocket) {
     // Socket closed before we emitted 'end' below.
     if (!res.complete) {
       const error = new ConnResetException("aborted");
-      if (hasClientSpans) req[kClientSpan]?.end(res, error);
+      if (hasClientSpans) req[kClientSpan]?.end(res, res.destroyed ? res.errored : error);
       res.destroy(error);
     }
     if (hasClientSpans) req[kClientSpan]?.end(res);

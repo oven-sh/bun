@@ -65,9 +65,12 @@ test/js/third_party/wpt-streams/streams
 # the output of tsc, Babel, bundlers and minifiers, as they print it
 test/aot/parallel-test-runs/files-under-the-mark-of-a-build
 test/aot/parallel/a-getter-onto-the-default-of-a-required-file/*/barrel.cjs
+test/aot/parallel/a-getter-onto-the-default-of-a-required-file/*/inner.cjs
 test/aot/parallel/a-getter-onto-the-default-of-a-required-file/*/outer.cjs
 test/aot/parallel/a-star-over-a-file-whose-names-are-known/*/add.cjs
+test/aot/parallel/a-star-over-a-file-whose-names-are-known/*/index.cjs
 test/aot/parallel/a-star-over-a-file-whose-names-are-known/*/lib.cjs
+test/aot/parallel/a-star-over-a-file-whose-names-are-known/*/mid.cjs
 test/aot/parallel/a-star-that-babel-writes-in-line/*/barrel.cjs
 test/aot/parallel/a-star-that-babel-writes-in-line/*/leaf.cjs
 test/aot/parallel/a-star-that-babel-writes-in-line/*/outer.cjs

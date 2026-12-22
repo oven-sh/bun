@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, MAX_PATH_BYTES, tempDir, withoutAsanQuarantine } from "harness";
+import { bunEnv, bunExe, isWindows, MAX_PATH_BYTES, tempDir, withoutAsanQuarantine } from "harness";
+import { mkfifo } from "mkfifo";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -159,33 +160,36 @@ test("prints the stack trace when a `sources` entry is longer than a path buffer
 });
 
 // A `// @bun` file names its map in a `//# sourceMappingURL=` comment. The map is that file, resolved from the directory
-// of the `// @bun` file. `<file>.map` is the map only when the comment names no file that is a map.
+// of the `// @bun` file, and `<file>.map` if that file is missing or is not a map. `bun build` writes a URL that ends
+// with the name of the file and `.map`, after a `publicPath` that is not relative to the file: for such a URL
+// `<file>.map` goes first.
 describe("the map that the sourceMappingURL comment names", () => {
-  // The frame of show() is on the third line. Each generated line maps to the same line of sources[0].
+  // Each generated line maps to the same line of sources[0].
   const mapOf = (source: string, more: object = {}) =>
     JSON.stringify({
       version: 3,
       sources: [source],
       sourcesContent: [`${source} 1\n${source} 2\n${source} 3\n${source} 4\n`],
       names: [],
-      mappings: "AAAA;AACA;AACA;AACA;AACA;AACA",
+      mappings: "AAAA" + ";AACA".repeat(8),
       ...more,
     });
-  const codeWith = (...comments: string[]) =>
-    `// @bun\nexport function show() {\n  return new Error("x").stack;\n}\n${comments.map(it => it + "\n").join("")}`;
-  const linkedTo = (url: string) => codeWith(`//# sourceMappingURL=${url}`);
+  // The frame of show() is on the third line.
+  const show = `// @bun\nexport function show() {\n  return new Error("x").stack;\n}\n`;
+  const linkedTo = (url: string) => `${show}//# sourceMappingURL=${url}\n`;
   const run = /* js */ `
     const { show } = await import(process.argv[2]);
     console.log(show().split("\\n")[1].trim().replaceAll(process.cwd(), "<dir>").replaceAll("\\\\", "/"));
   `;
-  const fileId = "A81135DCE63EB12A64756E2164756E21";
+  const right = "at show (<dir>/right.ts:3:1)";
+  const unmapped = "at show (<dir>/file.mjs:3:19)";
 
-  type Files = Record<string, string | ((dir: string) => string)>;
+  type Files = Record<string, string | ((dir: string) => string | void)>;
   const cases: [name: string, files: Files, frame: string, stderr?: string][] = [
     [
       "a copy of a built file reads the map of the original",
       { "file.mjs": linkedTo("index.mjs.map"), "index.mjs.map": mapOf("right.ts") },
-      "at show (<dir>/right.ts:3:1)",
+      right,
     ],
     [
       "a map in another directory, whose sources are relative to the map",
@@ -207,6 +211,15 @@ describe("the map that the sourceMappingURL comment names", () => {
       "at show (<dir>/maps/right.ts:3:1)",
     ],
     [
+      "a file with CRLF line ends",
+      {
+        "file.mjs": linkedTo("./maps/x.map").replaceAll("\n", "\r\n"),
+        "maps/x.map": mapOf("right.ts"),
+        "file.mjs.map": mapOf("wrong.ts"),
+      },
+      "at show (<dir>/maps/right.ts:3:1)",
+    ],
+    [
       "an absolute path",
       { "file.mjs": dir => linkedTo(join(dir, "maps", "x.map")), "maps/x.map": mapOf("right.ts") },
       "at show (<dir>/maps/right.ts:3:1)",
@@ -218,8 +231,8 @@ describe("the map that the sourceMappingURL comment names", () => {
     ],
     [
       "a URL with percent escapes, a query and a fragment",
-      { "file.mjs": linkedTo("my%20maps/x%20y.map?v=1#top"), "my maps/x y.map": mapOf("right.ts") },
-      "at show (<dir>/my maps/right.ts:3:1)",
+      { "file.mjs": linkedTo("my%20maps%23/x%20y.map?v=1#top"), "my maps#/x y.map": mapOf("right.ts") },
+      "at show (<dir>/my maps#/right.ts:3:1)",
     ],
     [
       "a name that is not ASCII",
@@ -227,56 +240,111 @@ describe("the map that the sourceMappingURL comment names", () => {
       "at show (<dir>/地図/right.ts:3:1)",
     ],
     [
-      "the same debug id in another spelling",
-      {
-        "file.mjs": codeWith(`//# debugId=${fileId}`, "//# sourceMappingURL=maps/x.map"),
-        "maps/x.map": mapOf("right.ts", { debugId: "a81135dc-e63e-b12a-6475-6e2164756e21" }),
-        "file.mjs.map": mapOf("wrong.ts"),
-      },
+      "a URL that ends with the name of the file, when there is no <file>.map",
+      { "file.mjs": linkedTo("maps/file.mjs.map"), "maps/file.mjs.map": mapOf("right.ts") },
       "at show (<dir>/maps/right.ts:3:1)",
     ],
-    // `publicPath: "./"` writes `./sub/a.js.map` into `sub/a.js`. From `sub/`, that names the map of `sub/sub/a.js`.
+    // What `publicPath: "./"` writes into `sub/file.mjs`. From `sub/`, that names the map of `sub/sub/file.mjs`.
     [
-      "a map with the debug id of another file is not the map",
+      "<file>.map when the URL ends with the name of the file",
       {
-        "file.mjs": codeWith(`//# debugId=${fileId}`, "//# sourceMappingURL=maps/x.map"),
-        "maps/x.map": mapOf("wrong.ts", { debugId: "37636DA4E63EB12A64756E2164756E21" }),
-        "file.mjs.map": mapOf("right.ts", { debugId: fileId }),
+        "file.mjs": linkedTo("./sub/file.mjs.map"),
+        "sub/file.mjs.map": mapOf("wrong.ts"),
+        "file.mjs.map": mapOf("right.ts"),
       },
-      "at show (<dir>/right.ts:3:1)",
+      right,
+    ],
+    // What `publicPath: "pre-"` writes.
+    [
+      "<file>.map when the URL ends with the name of the file after a prefix",
+      {
+        "file.mjs": linkedTo("pre-file.mjs.map"),
+        "pre-file.mjs.map": mapOf("wrong.ts"),
+        "file.mjs.map": mapOf("right.ts"),
+      },
+      right,
     ],
     [
       "<file>.map when the comment has an https: URL",
-      { "file.mjs": linkedTo("https://cdn.example.com/file.mjs.map"), "file.mjs.map": mapOf("right.ts") },
-      "at show (<dir>/right.ts:3:1)",
+      { "file.mjs": linkedTo("https://cdn.example.com/x.map"), "file.mjs.map": mapOf("right.ts") },
+      right,
     ],
     [
       "<file>.map when the file that the comment names does not exist",
-      { "file.mjs": linkedTo("/assets/file.mjs.map"), "file.mjs.map": mapOf("right.ts") },
-      "at show (<dir>/right.ts:3:1)",
+      { "file.mjs": linkedTo("/assets/x.map"), "file.mjs.map": mapOf("right.ts") },
+      right,
     ],
     [
       "<file>.map when the comment names a file that is not a map",
       { "file.mjs": linkedTo("notes.txt"), "notes.txt": "not a map", "file.mjs.map": mapOf("right.ts") },
-      "at show (<dir>/right.ts:3:1)",
+      right,
     ],
     [
       "<file>.map when the comment names a directory",
       { "file.mjs": linkedTo("./maps/"), "maps/x.map": mapOf("wrong.ts"), "file.mjs.map": mapOf("right.ts") },
-      "at show (<dir>/right.ts:3:1)",
+      right,
     ],
     [
-      "<file>.map when there is no comment",
-      { "file.mjs": codeWith(), "file.mjs.map": mapOf("right.ts") },
-      "at show (<dir>/right.ts:3:1)",
+      "<file>.map when the URL has a NUL after the name of a map",
+      { "file.mjs": linkedTo("maps/x.map%00"), "maps/x.map": mapOf("wrong.ts"), "file.mjs.map": mapOf("right.ts") },
+      right,
     ],
-    ["no map at all", { "file.mjs": linkedTo("maps/x.map") }, "at show (<dir>/file.mjs:3:19)"],
+    ["<file>.map when there is no comment", { "file.mjs": show, "file.mjs.map": mapOf("right.ts") }, right],
+    // A line that looks like the comment is text here, and names no file.
+    ...[
+      ["a template literal", "export const text = `\n//# sourceMappingURL=maps/x.map\n`;\n"],
+      [
+        "a template literal that ends with a line of //",
+        "export const text = `\n//# sourceMappingURL=maps/x.map\n//`;\n",
+      ],
+      ["a block comment", "/*\n//# sourceMappingURL=maps/x.map\n*/\n"],
+      ["a string that a backslash continues", 'export const text = "\\\n//# sourceMappingURL=maps/x.map\\\n//";\n'],
+    ].map(([where, text]): (typeof cases)[number] => [
+      `<file>.map when the line is in ${where}`,
+      { "file.mjs": show + text, "maps/x.map": mapOf("wrong.ts"), "file.mjs.map": mapOf("right.ts") },
+      right,
+    ]),
+    // `bun build` writes its comment last. A `banner` can hold one that is for another file.
+    [
+      "<file>.map when code follows the comment",
+      {
+        "file.mjs": show.replace("\n", "\n//# sourceMappingURL=maps/x.map\n"),
+        "maps/x.map": mapOf("wrong.ts"),
+        "file.mjs.map": mapOf("right.ts"),
+      },
+      "at show (<dir>/right.ts:4:1)",
+    ],
+    ["no map at all", { "file.mjs": linkedTo("maps/x.map") }, unmapped],
     [
       "a warning when the only map there is cannot be parsed",
       { "file.mjs": linkedTo("maps/x.map"), "maps/x.map": "not a map" },
-      "at show (<dir>/file.mjs:3:19)",
+      unmapped,
       "warn: Could not decode sourcemap in '<dir>/file.mjs': InvalidJSON\n",
     ],
+    // To open a named pipe waits for a writer, and to read a device does not end.
+    ...(isWindows
+      ? []
+      : ([
+          [
+            "<file>.map when the comment names a named pipe",
+            {
+              "file.mjs": linkedTo("pipe"),
+              "pipe": dir => mkfifo(join(dir, "pipe")),
+              "file.mjs.map": mapOf("right.ts"),
+            },
+            right,
+          ],
+          [
+            "<file>.map when the comment names a device",
+            { "file.mjs": linkedTo("/dev/zero"), "file.mjs.map": mapOf("right.ts") },
+            right,
+          ],
+          [
+            "no map when <file>.map is a named pipe",
+            { "file.mjs": show, "file.mjs.map": dir => mkfifo(join(dir, "file.mjs.map")) },
+            unmapped,
+          ],
+        ] satisfies typeof cases)),
   ];
 
   test.concurrent.each(cases)("%s", async (_, files, frame, expectedStderr = "") => {
@@ -284,7 +352,8 @@ describe("the map that the sourceMappingURL comment names", () => {
     const cwd = realpathSync(String(dir));
     for (const [name, contents] of Object.entries(files)) {
       mkdirSync(dirname(join(cwd, name)), { recursive: true });
-      writeFileSync(join(cwd, name), typeof contents === "string" ? contents : contents(cwd));
+      const text = typeof contents === "string" ? contents : contents(cwd);
+      if (text !== undefined) writeFileSync(join(cwd, name), text);
     }
     await using proc = Bun.spawn({
       cmd: [bunExe(), "run.mjs", "./file.mjs"],
@@ -301,16 +370,21 @@ describe("the map that the sourceMappingURL comment names", () => {
     }).toEqual({ stdout: frame, stderr: expectedStderr, exitCode: 0 });
   });
 
-  // The preview of an uncaught error reads the map a second time, for the text of the source.
+  // The source preview of an error needs the text of the source. `throw` asks for it with the position. After
+  // `.stack`, the map is known, and the preview reads the map file a second time for the text.
+  const fail = `// @bun\nfunction fail() {\n  return new Error("x");\n}\n`;
   test.concurrent.each([
-    ["sourcesContent of the map", mapOf("right.ts"), "right.ts 3"],
-    ["the file that the map names", mapOf("right.ts", { sourcesContent: [""] }), "on disk 3"],
-  ])("the source preview is from %s", async (_, map, line) => {
+    ["sourcesContent of the map", "throw fail();\n", mapOf("right.ts"), "right.ts 3"],
+    ["sourcesContent of the map, read again", "fail().stack;\nthrow fail();\n", mapOf("right.ts"), "right.ts 3"],
+    ["the file that the map names", "throw fail();\n", mapOf("right.ts", { sourcesContent: [""] }), "on disk 3"],
+  ])("the source preview is from %s", async (name, code, map, line) => {
     using dir = tempDir("sourcemap-linked-preview", {
-      "file.mjs": `// @bun\nfunction fail() {\n  throw new Error("x");\n}\nfail();\n//# sourceMappingURL=./maps/x.map\n`,
+      "file.mjs": `${fail}${code}//# sourceMappingURL=./maps/x.map\n`,
       "file.mjs.map": mapOf("wrong.ts"),
       "maps/x.map": map,
-      "maps/right.ts": "on disk 1\non disk 2\non disk 3\non disk 4\n",
+      ...(name === "the file that the map names" && {
+        "maps/right.ts": "on disk 1\non disk 2\non disk 3\non disk 4\n",
+      }),
     });
     await using proc = Bun.spawn({
       cmd: [bunExe(), "file.mjs"],
@@ -322,6 +396,28 @@ describe("the map that the sourceMappingURL comment names", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stdout).toBe("");
     expect(stderr).toContain(`3 | ${line}\n`);
+    expect(stderr).not.toContain("wrong.ts");
+    expect(stderr).toContain(`${join("maps", "right.ts")}:3:1`);
+    expect(exitCode).toBe(1);
+  });
+
+  // After `.stack`, the map is known to be the file that the comment names. If that file is gone, the preview has no
+  // text: `<file>.map` is another map.
+  test("the source preview is not from <file>.map when the map that was read is gone", async () => {
+    using dir = tempDir("sourcemap-linked-gone", {
+      "file.mjs": `${fail}fail().stack;\n(await import("node:fs")).rmSync(import.meta.dir + "/maps/x.map");\nthrow fail();\n//# sourceMappingURL=./maps/x.map\n`,
+      "file.mjs.map": mapOf("wrong.ts"),
+      "maps/x.map": mapOf("right.ts"),
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "file.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout).toBe("");
     expect(stderr).not.toContain("wrong.ts");
     expect(stderr).toContain(`${join("maps", "right.ts")}:3:1`);
     expect(exitCode).toBe(1);
@@ -364,6 +460,44 @@ describe("the map that the sourceMappingURL comment names", () => {
       "at show (<dir>/src/sub/a.ts:3)",
       "at show (<dir>/src/sub/sub/a.ts:4)",
     ]);
+  });
+
+  // A bundle can hold a built file as text. The comment of that file is in a string of the bundle.
+  test("a bundle that holds a built file as text keeps its own map", async () => {
+    using dir = tempDir("sourcemap-linked-embedded", {
+      "worker.ts": `export function handle(text: string) {\n  return text.toUpperCase();\n}\n`,
+      "a.ts": `export function show() {\n  return new Error("x").stack;\n}\n`,
+      "entry.ts": `import worker from "./dist/worker.js" with { type: "text" };\nexport { show } from "./a";\nexport const text = worker;\n`,
+      "run.mjs": run,
+    });
+    const cwd = realpathSync(String(dir));
+    for (const [entry, sourcemap] of [
+      ["worker.ts", "linked"],
+      ["entry.ts", "external"],
+    ] as const) {
+      const built = await Bun.build({
+        entrypoints: [join(cwd, entry)],
+        outdir: join(cwd, "dist"),
+        target: "bun",
+        sourcemap,
+      });
+      expect(built.success).toBe(true);
+    }
+    expect(readFileSync(join(cwd, "dist/entry.js"), "utf8")).toContain("\n//# sourceMappingURL=worker.js.map\n");
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "run.mjs", "./dist/entry.js"],
+      env: bunEnv,
+      cwd,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim().replace(/:\d+\)$/, ")"), stderr, exitCode }).toEqual({
+      stdout: "at show (<dir>/a.ts:2)",
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   // Code that a plugin returns has no directory, so a path in its comment names no file.

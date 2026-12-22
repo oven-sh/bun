@@ -478,7 +478,7 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
 
     let (new_load_hint, mut parsed): (SourceMapLoadHint, ParseUrl) = 'parsed: {
         let mut inline_err: Option<crate::Error> = None;
-        let mut link: Option<map_file::Link<'_>> = None;
+        let mut link: Option<bun_core::Utf8Bytes<'_>> = None;
 
         // try to get an inline source map
         if let Some(source) = &source {
@@ -487,8 +487,9 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
 
                 let maybe_found = if source.is_8bit() {
                     find_source_mapping_url_u8(source.latin1())
+                        .map(|(line_break, url)| (Some(line_break), url))
                 } else {
-                    find_source_mapping_url_u16(source.utf16())
+                    find_source_mapping_url_u16(source.utf16()).map(|url| (None, url))
                 };
 
                 let Some((line_break, url)) = maybe_found else {
@@ -498,11 +499,12 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
                 match parse_url(&arena, url.slice(), result) {
                     Ok(Some(parsed)) => break 'parsed (SourceMapLoadHint::IsInlineMap, parsed),
                     Ok(None) => {
-                        link = Some(map_file::Link {
-                            source,
-                            line_break,
-                            url,
-                        });
+                        // The text of a `// @bun` file on disk is 8-bit: the loader does not decode it.
+                        if let Some(line_break) = line_break
+                            && map_file::is_last_comment(source.latin1(), line_break)
+                        {
+                            link = Some(url);
+                        }
                     }
                     Err(err) => inline_err = Some(err),
                 }
@@ -558,7 +560,7 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
                 }
 
                 // A provider with a table of its own maps does not open a file that its text names.
-                let link = link.as_ref().filter(|_| !P::HAS_EXTERNAL_DATA);
+                let link = link.as_deref().filter(|_| !P::HAS_EXTERNAL_DATA);
                 match map_file::load(source_filename, link, load_hint, result) {
                     Ok(Some(loaded)) => break 'parsed loaded,
                     Ok(None) => break 'try_external,
@@ -886,16 +888,6 @@ pub(crate) fn parse_url(
 /// `source` must be in UTF-8 and can be freed after this call.
 /// The mappings are owned by the global allocator.
 pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Result<ParseUrl> {
-    parse_json_of(source, hint, None)
-}
-
-/// [`parse_json`] for a map that may belong to another file: `Error::DebugIdMismatch` if the map
-/// has a `debugId` and it is not `file_debug_id`.
-pub(crate) fn parse_json_of(
-    source: &[u8],
-    hint: ParseUrlResultHint,
-    file_debug_id: Option<&[u8]>,
-) -> crate::Result<ParseUrl> {
     use crate::mapping::SourceMap as SourceMapLog;
     use bun_ast::StoreResetGuard as DataStoreScope;
     use std::sync::Arc;
@@ -916,15 +908,6 @@ pub(crate) fn parse_json_of(
         Err(_) => return Err(crate::Error::InvalidJSON),
     };
     let json = parsed.root;
-
-    if let Some(file_id) = file_debug_id
-        && let Some(map_id) = json.get(b"debugId")
-        && let Some(map_id) = map_id.as_utf8_string_literal()
-        && !map_id.is_empty()
-        && !map_file::is_same_debug_id(file_id, map_id)
-    {
-        return Err(crate::Error::DebugIdMismatch);
-    }
 
     if let Some(version) = json.get(b"version") {
         match version.data.as_e_number() {
@@ -1168,7 +1151,7 @@ pub fn append_null_mapping(
     j.push_owned(mapping.into_boxed_slice());
 }
 
-/// The index of the line break before the last `sourceMappingURL` comment, and the URL of the comment.
+/// The index of the line break before the last `sourceMappingURL` line, and the URL on that line. Always returns UTF-8.
 fn find_source_mapping_url_u8(source: &[u8]) -> Option<(usize, bun_core::Utf8Bytes<'_>)> {
     const NEEDLE: &[u8] = b"\n//# sourceMappingURL=";
     let found = bun_core::strings::last_index_of(source, NEEDLE)?;
@@ -1178,8 +1161,7 @@ fn find_source_mapping_url_u8(source: &[u8]) -> Option<(usize, bun_core::Utf8Byt
     Some((found, bun_core::Utf8Bytes::Borrowed(url)))
 }
 
-/// [`find_source_mapping_url_u8`], with the URL in UTF-8.
-fn find_source_mapping_url_u16(source: &[u16]) -> Option<(usize, bun_core::Utf8Bytes<'static>)> {
+fn find_source_mapping_url_u16(source: &[u16]) -> Option<bun_core::Utf8Bytes<'static>> {
     let needle: &[u16] = bun_core::w!("\n//# sourceMappingURL=");
     let found = bun_core::strings::last_index_of_utf16(source, needle)?;
     let start = found + needle.len();
@@ -1194,8 +1176,7 @@ fn find_source_mapping_url_u16(source: &[u16]) -> Option<(usize, bun_core::Utf8B
             break;
         }
     }
-    Some((
-        found,
-        bun_core::Utf8Bytes::Owned(bun_core::strings::to_utf8_alloc(url)),
+    Some(bun_core::Utf8Bytes::Owned(
+        bun_core::strings::to_utf8_alloc(url),
     ))
 }

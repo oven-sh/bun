@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, MAX_PATH_BYTES, normalizeBunSnapshot, tempDir } from "harness";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "path";
 
 test("coverage crash", () => {
@@ -1447,6 +1447,65 @@ test.concurrent.each(["// @bun", "// @bun with a source map", "coverageIgnoreSou
     expect(exitCode).toBe(0);
   },
 );
+
+// The report of a `// @bun` file has the lines of the map of that file. The map is the file that its comment names.
+test("a // @bun file is reported by the map that its sourceMappingURL comment names", async () => {
+  using dir = tempDir("cov-linked-map", {
+    "src/lib.js": `// one\n// two\nexport function ran() {\n  return 1;\n}\nexport function notRun() {\n  return 2;\n}\n`,
+    "lib.test.ts": `
+      import { expect, test } from "bun:test";
+      import * as lib from "./out/lib.js";
+      import * as copy from "./out/copy.js";
+      import * as moved from "./out/moved.js";
+      test("ran", () => { expect([lib.ran(), copy.ran(), moved.ran()]).toEqual([1, 1, 1]); });
+    `,
+  });
+  const out = path.join(String(dir), "out");
+  await using build = Bun.spawn({
+    cmd: [bunExe(), "build", "./src/lib.js", "--target=bun", "--sourcemap=linked", "--outdir=out"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "inherit",
+  });
+  expect(await build.exited).toBe(0);
+  const built = readFileSync(path.join(out, "lib.js"), "utf-8");
+  expect(built).toEndWith("//# sourceMappingURL=lib.js.map\n");
+  // A copy under another name, and a file whose map is in another directory beside a `<file>.map` that is not its map.
+  writeFileSync(path.join(out, "copy.js"), built);
+  writeFileSync(path.join(out, "moved.js"), built.replace("=lib.js.map", "=./maps/x.map"));
+  mkdirSync(path.join(out, "maps"));
+  writeFileSync(path.join(out, "maps", "x.map"), readFileSync(path.join(out, "lib.js.map")));
+  writeFileSync(
+    path.join(out, "moved.js.map"),
+    JSON.stringify({ version: 3, sources: ["other.js"], sourcesContent: [""], names: [], mappings: "AAAA" }),
+  );
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--coverage", "--coverage-reporter=lcov"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).not.toContain("Could not decode sourcemap");
+
+  const lcov = readFileSync(path.join(String(dir), "coverage", "lcov.info"), "utf-8");
+  const linesOf = (file: string) =>
+    lcov
+      .split("end_of_record")
+      .find(record => record.includes(`${file}\n`))
+      ?.match(/^DA:.*$/gm);
+  // The lines of src/lib.js: the body of ran() ran, the body of notRun() did not.
+  expect(linesOf("lib.js")).toContain("DA:4,1");
+  expect(linesOf("lib.js")).toContain("DA:7,0");
+  expect({ copy: linesOf("copy.js"), moved: linesOf("moved.js") }).toEqual({
+    copy: linesOf("lib.js"),
+    moved: linesOf("lib.js"),
+  });
+  expect(exitCode).toBe(0);
+});
 
 test("the braces of an object are listed when the file comes from the transpiler cache", async () => {
   using dir = tempDir("cov-transpiler-cache", {

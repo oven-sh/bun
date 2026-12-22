@@ -30,6 +30,10 @@ class NodeHTTPServerSocket {
   /** Its responses, until the module has heard of the close. */
   #closing;
   #isHeld = false;
+  #isParked = false;
+  /** Whether a write to the socket has had to wait during this body. An exit with unread input would lose its end. */
+  #hasLongWrite = false;
+  #nextLook;
 
   #pauses = 0;
   /** The response whose request is getting its body. */
@@ -236,7 +240,7 @@ class NodeHTTPServerSocket {
   }
   #noteMessageEnd() {
     this.#since = 0;
-    this.#hasHead = this.#hasTimedOut = this.#hasPartialBody = false;
+    this.#hasHead = this.#hasTimedOut = this.#hasPartialBody = this.#hasLongWrite = false;
     if (!this.#leavesAfterBody && this.#owesNothing) this.#isIdle = true;
   }
   #onMessageEnd(trailers) {
@@ -391,9 +395,17 @@ class NodeHTTPServerSocket {
   /** An unanswered request keeps the process alive. A body that nothing reads behind its answer does not. */
   updateHold() {
     const isBusy = !!this.#waiting.length || this.#current?.finished === false;
-    const isParked = this.#reader && this.#pauses && !this.unsent;
-    const isHeld = !this.closed && (isBusy || (!isParked && (!!this.#reader || this.#server.isHeld)));
+    this.#isParked = !!this.#pauses && (!!this.#reader || this.#isParked) && !isBusy && !this.unsent;
+    const isDone = this.#isParked && !this.#isDelivering();
+    const isHeld = !this.closed && (isBusy || (!isDone && (!!this.#reader || this.#server.isHeld)));
     if (isHeld !== this.#isHeld) ((this.#isHeld = isHeld), $prelude.hold(isHeld ? 1 : -1));
+  }
+  /** Whether the kernel still has some of a long write. No event tells when that is over. */
+  #isDelivering() {
+    this.#hasLongWrite &&= !this.closed && $sys.socketHasOutput(this.#channel.fd);
+    if (this.#hasLongWrite)
+      this.#nextLook ??= setTimeout(() => ((this.#nextLook = undefined), this.updateHold()), 50).unref();
+    return this.#hasLongWrite;
   }
 
   // For the handle
@@ -410,6 +422,7 @@ class NodeHTTPServerSocket {
   write(bytes) {
     if (this.closed || (this.#isShutDown && bytes.length)) return this.closed ? EBADF : EPIPE;
     if (!this.#hasEnded) (this.uncork(), this.#transmit(bytes, true));
+    this.#hasLongWrite ||= !!this.#hasPartialBody && bytes.length > 0 && this.unsent > 0;
     return !this.unsent;
   }
   end() {
@@ -426,7 +439,7 @@ class NodeHTTPServerSocket {
   closeForHandle(resets) {
     if (resets) this.#finish(0, true);
     else if (!this.#shutsDownAfterDrain || this.unsent || this.#isShutDown) this.close();
-    else [this.#shutsDownAfterDrain, this.#closesAfterDrain] = [false, true];
+    else (([this.#shutsDownAfterDrain, this.#closesAfterDrain] = [false, true]), this.setCut(false));
   }
 
   // For the responses
@@ -452,6 +465,12 @@ class NodeHTTPServerSocket {
   }
   setReader(response, reads) {
     if (reads || this.#reader === response) this.#reader = reads ? response : undefined;
+  }
+  setCut(isCut) {
+    if (this.#channel?.below) this.#channel.isCut = isCut;
+  }
+  get hasQueue() {
+    return this.#waiting.length > 0;
   }
   /** Whether too many responses wait for each to have a copy of its output. */
   get isCrowded() {
@@ -555,4 +574,21 @@ class NodeHTTPServerSocket {
   }
 }
 
-module.exports = { NodeHTTPServerSocket, corkable };
+const isolated = callback => error => {
+  try {
+    callback(error);
+  } catch (thrown) {
+    $prelude.report(thrown);
+  }
+};
+/** Over TLS the writes of one tick make a batch, in which a callback that throws would keep the others from being called. */
+function isolateCallbacks(socket) {
+  const { _writev } = socket;
+  if (!_writev) return;
+  socket._writev = function (entries, done) {
+    if (!this._writableState.allNoop) for (const entry of entries) entry.callback = isolated(entry.callback);
+    return _writev.call(this, entries, done);
+  };
+}
+
+module.exports = { NodeHTTPServerSocket, corkable, isolateCallbacks };

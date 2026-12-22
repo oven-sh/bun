@@ -26,7 +26,13 @@ const standsFor = (module: string, names: string) =>
   atEnd(names.replace(/\w+/g, name => `$standsFor(${name}, "node:${module}.${name}");`));
 /** Bun's own ws and IPC are the engine's, and look for these. */
 const forEngine = (name: string, key: string, value: string) =>
-  atEnd(`Object.defineProperty(${name}.prototype, Symbol.for("::bunStatic${key}::"), { value: ${value} });`);
+  atEnd(
+    `Object.defineProperty(${name}.prototype, Symbol.for("::bunStatic${key}::"), { __proto__: null, value: ${value} });`,
+  );
+/** The like for a member that the program does not see, and that a trap of its proxies therefore does not find. */
+const onlyForEngine = (name: string, key: string, value: string) =>
+  atEnd(`$prelude.showToEngine(${name}.prototype, Symbol.for("::bunStatic${key}::"), ${value});`);
+const LEAVE_HTTP = `function (socket, request) { this[kLeaveHttp]?.(socket, request); if (this[kLeaveHttp] && socket.encrypted && socket._handle) require("./connections").isolateCallbacks(socket); }`;
 /** The engine's node:http2 and ws connect through these, and a program may replace them to restrict that. */
 const mirrors = (module: string, ...keys: string[]) =>
   atEnd(`$prelude.mirror(module.exports, "node:${module}", ${JSON.stringify(keys)});`);
@@ -55,7 +61,7 @@ export const patches: Area["patches"] = {
     [/\$bindgen\("SocketAddress.*\)/, `$inEngine("node:net.SocketAddress")`],
     standsFor("net", "Socket Server"),
     forEngine("Socket", "Send", `function (keepsOpen) { return require("./handles").sendSocket(this, keepsOpen); }`),
-    forEngine("Server", "Send", `function () { return require("./handles").sendServer(this); }`),
+    onlyForEngine("Server", "Send", `function () { return require("./handles").sendServer(this); }`),
     mirrors("net", "connect"),
   ],
   "node:tls": [
@@ -78,6 +84,8 @@ export const patches: Area["patches"] = {
   ],
   "node:http": [
     [`require("node:_http_server")`, "{}"],
+    // For its warning, which the prelude's only gives with the first line of the log.
+    [`require("node:util").debuglog(`, `$inEngine("node:util.debuglog")(`],
     ownParts,
     ["new Server(", `new (require("./servers").serverClass(options))(`],
     forEngine("Agent", "Agents", `() => [Agent, require("node:https").Agent]`),
@@ -117,7 +125,8 @@ export const patches: Area["patches"] = {
     [/\$newArrayWithSize\(/g, "new Array("],
     [/\$putByValDirect\((\w+), (\w+), /g, "($1[$2] = "],
     [/defineProperty\(server, "\w+", \{|function assignablePeerMember.*\s*return \{/g, "$& __proto__: null,"],
-    forEngine("Server", "LeaveHttp", "Server.prototype[kLeaveHttp]"),
+    // An https.Server is no http.Server.
+    onlyForEngine(`require("node:events")`, "LeaveHttp", LEAVE_HTTP),
   ],
   "node/http2": [
     ownParts,

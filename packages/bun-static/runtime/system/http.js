@@ -44,8 +44,11 @@ class HTTPParser {
   #id = 0;
   #token;
   #input;
+  /** Whether some fields have been passed on apart from a head. All later ones then go the same way. */
+  #hasFlushed = false;
   initialize(type, resource, limit, lenientFlags, list) {
     this.remove();
+    this.#hasFlushed = false;
     this.#isOfServer = type === CONSTANTS.REQUEST;
     (this.#list = list)?.set(this, { since: performance.now() });
     this.#id = $sys.responseParser(lenientFlags, Math.min(limit || maxHeaderSize(), 2 ** 28), this.#isOfServer);
@@ -85,15 +88,16 @@ class HTTPParser {
         if (event === "head" && this.#list) this.#list.get(this).hasHead = true;
         if (event === "end") this.#list?.set(this, { since: NaN });
         if (event === "begin") this[kOnMessageBegin]?.();
-        if (event === "fields" || (event === "end" && facts.length > 1)) this[kOnHeaders](facts.slice(1), "");
+        if (event === "fields" || (event === "end" && facts.length > 1))
+          ((this.#hasFlushed = true), this[kOnHeaders](facts.slice(1), ""));
         if (event === "end") this[kOnMessageComplete]();
         if (event === "body" || event === "rest") this[kOnBody]($copyOfRange(input, facts[1], facts[2]));
         if (event === "rest") break;
         if (event !== "head") continue;
         const [, major, minor, status, isUpgrade, keepsAlive, text] = facts;
-        this[kOnHeaders](facts.slice(7), "");
+        const fields = this.#hasFlushed ? void this[kOnHeaders](facts.slice(7), "") : facts.slice(7);
         const line = this.#isOfServer ? [status, text, undefined, undefined] : [undefined, undefined, status, text];
-        operation = this[kOnHeadersComplete](major, minor, undefined, ...line, !!isUpgrade, !!keepsAlive) >>> 0;
+        operation = this[kOnHeadersComplete](major, minor, fields, ...line, !!isUpgrade, !!keepsAlive) >>> 0;
         if (operation > UPGRADE) operation = ABORT;
       }
       return input.length;

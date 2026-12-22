@@ -70,10 +70,12 @@ class Handle {
 
   writeBuffered(chunk, encoding) {
     const bytes = bytesOf(chunk, encoding);
+    // A stream below may destroy the socket, which then takes the count.
+    this.bytesWritten += bytes.length;
     const status = this.channel?.write(bytes) ?? EBADF;
     if (status === false && typeof chunk !== "string" && this.channel)
       channels().copyLast(this.channel, require("./copies").withOrigin(bytes, chunk));
-    if (status !== EBADF) this.bytesWritten += bytes.length;
+    if (status === EBADF) this.bytesWritten -= bytes.length;
     return this.above ? status || true : ((this.isWriting = !status), status);
   }
   shutdown() {
@@ -188,7 +190,11 @@ class StreamChannel {
     if (typeof method === "function") method.call(this.stream);
   }
   close() {
-    this.stream.destroySoon && !this.stream.destroyed ? this.stream.destroySoon() : this.end();
+    try {
+      this.stream.destroySoon && !this.stream.destroyed ? this.stream.destroySoon() : this.end();
+    } catch (error) {
+      $prelude.report(error);
+    }
   }
 }
 function secure(below, { data, socket, tls, isServer }) {
@@ -206,7 +212,8 @@ function takeOver(raw, options) {
   return [raw, raw.above];
 }
 function openSoon(handle) {
-  const open = () => handle.channel && handle.onOpen();
+  const { channel } = handle;
+  const open = () => channel && handle.channel === channel && handle.onOpen();
   // A tick would then come in the middle of that other handshake.
   require("./tls").SecureHandle.answers ? $prelude.soon(open) : process.nextTick(open);
 }
@@ -230,7 +237,7 @@ $provide("socket_body.bind.ts:getBytesRead", handle => handle.bytesRead ?? 0);
 $provide("socket_body.bind.ts:hasPendingRead", handle => $sys.socketHasInput(handle?.fd ?? -1));
 $provide("socket_body.bind.ts:checkServerIdentityInHandshake", (handle, checks) => (handle.checksName = checks));
 const nothing = () => {};
-$provide("socket_body.bind.ts:releaseHeldFlight", nothing);
+$provide("socket_body.bind.ts:releaseHeldFlight", handle => (handle.above ?? handle).onDestroy?.());
 $provide("socket_body.bind.ts:firstFlightBeforeFin", nothing);
 $provide("node_http_binding.bind.ts:httpConnectionOf", handle =>
   handle?.channel?.isHttp ? handle.channel : undefined,
@@ -247,14 +254,15 @@ function adopt(fd) {
 }
 const STARTED = { catch: nothing };
 $provide("node_net_binding.bind.ts:doConnect", (handle, given) => {
-  if (handle.channel && !handle.abandon()) return;
+  if (!(handle instanceof Handle) || (handle.channel && !handle.abandon())) return;
   const options = $optionsIn(given);
   [handle.data, handle.handlers] = [options.data, options.socket];
   const isNew = options.fd === undefined;
+  // What is only written to keeps its mode. If it blocks, nothing is left to lose at an exit.
   const fd = isNew
     ? $sys.socketConnect(options.hostname, options.unix ? -1 : options.port, options.localAddress, options.localPort)
     : options.fdIsWriteOnly
-      ? $sys.socketAdopt(options.fd)
+      ? options.fd
       : adopt(options.fd);
   if (fd < 0) return (handle.onClose(fd === ENAMETOOLONG ? EINVAL : fd), STARTED);
   const channel = handle.attach(fd, isNew);

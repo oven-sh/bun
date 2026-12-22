@@ -180,12 +180,14 @@ class SecureHandle extends Handle {
   #isDeciding = false;
   #isDecided = false;
   #pausesWhenDecided = false;
+  /** Over a stream that it is given, only the session of its options counts. */
+  #ignoresSession = false;
   /** How many handshakes are asking the program something. */
   static answers = 0;
   /** What waits while the handshake asks something. */
   #afterAnswer;
   wrap(below, options, pauses) {
-    [this.#isDecided, this.#pausesWhenDecided] = [false, !!pauses];
+    [this.#isDecided, this.#pausesWhenDecided, this.#ignoresSession] = [false, !!pauses, this.isOpen];
     [this.#options, this.#name, this.#rejects] = [options, options.serverName, !!options.rejectUnauthorized];
     this.channel = this.#tls = new (require("./channels").SecureChannel)(below, this);
   }
@@ -209,6 +211,7 @@ class SecureHandle extends Handle {
     if (this.#usesPresharedKey) this.usePresharedKey("");
   }
   onOpen() {
+    this.#ignoresSession = false;
     try {
       super.onOpen();
       if (this.channel && !this.#isServer) this.#connect();
@@ -288,7 +291,7 @@ class SecureHandle extends Handle {
     }
   }
   /** One read may have several events, and each is followed by its jobs. */
-  #finishEvent() {
+  finishEvent() {
     if (this.#tls.isInEvent) $prelude.runJobs();
   }
   onRecords(size) {
@@ -298,6 +301,7 @@ class SecureHandle extends Handle {
     const { raw } = this;
     if (this.#afterAnswer || !super.abandon()) return false;
     if (raw) raw.channel = raw.above = this.raw = undefined;
+    if (raw) $prelude.soon(() => raw.channel || raw.onClose(0));
     return true;
   }
   onHandshake(isComplete, error) {
@@ -306,10 +310,19 @@ class SecureHandle extends Handle {
     [this.#isDeciding, this.#isDecided] = [!isRefused, true];
     if (this.#pausesWhenDecided) this.pause();
     this.handlers.handshake(this, isComplete, error && Object.assign(error, { errno: 0 }));
-    if (!this.#isServer || isRefused) this.#finishEvent();
+    if (!this.#isServer || isRefused) this.finishEvent();
     this.#isDeciding = false;
     // node:net has not accepted the server if checkServerIdentity has thrown.
     if (tls === this.#tls && (isRefused || this.data.secureConnecting)) this.close();
+  }
+  onRenegotiated(error) {
+    this.handlers.handshake(this, true, error && Object.assign(error, { errno: 0 }));
+    this.finishEvent();
+  }
+  /** Its socket, or the one below that, is being destroyed. The close may come a turn later. */
+  onDestroy() {
+    if (this.#isDeciding) this.#tls.dropLastMessage();
+    if (this.fd >= 0) this.#tls.isCut = true;
   }
   onEstablished() {
     // Any other stream is in the middle of an event.
@@ -318,14 +331,14 @@ class SecureHandle extends Handle {
   onEvent(isSession, x) {
     if (isSession) ((this.#session = x), this.#isServer || this.handlers.session(this, Buffer.from(x)));
     else this.handlers.keylog(this, Buffer.from(`${x}\n`));
-    if (isSession && !this.#isServer) this.#finishEvent();
+    if (isSession && !this.#isServer) this.finishEvent();
   }
   onFailure(error) {
     this.handlers.error(this, error);
   }
   #owesFailure(errno) {
-    // The program has ended the socket below, and the peer has only answered that.
-    const hasLeft = this.raw && !errno && this.#tls.below.wantsEnd && !this.#tls.wantsEnd;
+    // The program has ended this socket or the one below, and the peer has only answered that.
+    const hasLeft = this.raw && !errno && this.#tls.below.wantsEnd;
     return this.#isServer && !this.#isDecided && !hasLeft;
   }
   #failAsDisconnected() {
@@ -372,7 +385,7 @@ class SecureHandle extends Handle {
     return this.#session ? Buffer.from(this.#session) : this.#ask("session");
   }
   setSession(session) {
-    if (!this.channel?.id) this.#session = ownBytes(session);
+    if (!this.channel?.id && !this.#ignoresSession) this.#session = ownBytes(session);
   }
   isSessionReused() {
     return !!this.#ask("reused");

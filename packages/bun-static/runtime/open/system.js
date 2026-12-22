@@ -156,6 +156,13 @@ function mirror(o, module, keys) {
   for (const key of keys) o.$$mirrored[key] = o[key];
   $c_dyn_watch(objectOnly(o));
 }
+/** The last of the members of prototypes that only the engine finds. Each has the one before. */
+let engineMembers;
+function memberForEngine(o, key) {
+  for (let member = engineMembers; member; member = member.earlier)
+    for (let above = member.key === key && o; above; above = $prototypeOf(objectOnly(above)))
+      if (above === member.holder) return member.value;
+}
 function changeMirrored(o, key, d) {
   if (!$hasOwn(o, "$$mirrored")) return false;
   const first = o.$$mirrored[key];
@@ -975,6 +982,7 @@ const SYSTEM = {
   crossesAs: (o, make) => makeSlot(o, make),
   /** That result, if there is one yet. */
   crossed: o => o.$$real,
+  showToEngine: (holder, key, value) => void (engineMembers = { holder, key, value, earlier: engineMembers }),
   tellOfMask,
   trackContexts: () => void (tracksContexts ||= (engineLeads && engine("trackContexts"), true)),
   isInGraph: () => __mentions.moduleGraphs && !!engineFrameIn($c_dyn_context()) && engine("isInGraph"),

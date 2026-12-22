@@ -77,6 +77,7 @@ function dataOf(chunk, encoding, borrows) {
     else if (isAnyArrayBuffer(chunk)) chunk = new Uint8Array(chunk);
     else throw $ERR_INVALID_ARG_TYPE("chunk", ["string", "Buffer", "Uint8Array"], chunk);
   }
+  if (typeof encoding === "object" && encoding instanceof String) encoding = `${encoding}`;
   if (!encoding || encoding === "buffer") encoding = "utf8";
   else if (!Buffer.isEncoding(encoding)) throw $ERR_UNKNOWN_ENCODING(encoding);
   const isText = typeof chunk === "string";
@@ -104,6 +105,7 @@ class NodeHTTPResponse {
   #onabort;
   #awaitsDrain = false;
   #isAwaited = false;
+  #isInFirstJobs = false;
 
   #hasHead = false;
   /** The head, until the body decides its last lines. */
@@ -137,7 +139,7 @@ class NodeHTTPResponse {
     ($sys.setContext(outer), (this.#flags &= ~IN_LISTENER));
     if (hasThrown) this.#afterThrow();
     if (!this.#isAwaited) this.#stopUnreadBody();
-    $prelude.runJobs();
+    ((this.#isInFirstJobs = true), $prelude.runJobs(), (this.#isInFirstJobs = false));
   }
   #afterThrow() {
     if (!(this.#flags & CURRENT)) return void (this.#flags |= THREW);
@@ -154,16 +156,21 @@ class NodeHTTPResponse {
     }
     this.#complete(ENDED);
   }
-  /** The response has emitted "close". */
+  /** The response has emitted "close". That ends it, except in the jobs that follow the listener. */
   settle() {
-    if ((this.#stopUnreadBody(), this.flags & (CLOSED | COMPLETED))) return;
+    if ((this.#stopUnreadBody(), this.flags & (CLOSED | COMPLETED) || this.#isInFirstJobs)) return;
     queueMicrotask(() => {
       if (this.flags & (CLOSED | COMPLETED)) return;
+      const wasReading = this.#body === BODY_PENDING;
       if (this.#flags & CURRENT) this.#leaveBody(BODY_DONE);
       if ((this.#flags & (CURRENT | ENDED)) === CURRENT) {
-        if (!this.#hasHead) this.#put(`HTTP/1.1 200 OK\r\n${currentDateLine()}\r\n`, "", "");
-        // Unlike in Bun, no other response follows one without an end.
-        this.#connection.finishResponse(true);
+        const connection = this.#connection;
+        // No other response follows one without an end. Nor would the module start one that waits, or finds the socket taken.
+        const closes = this.#hasHead || wasReading || connection.hasQueue || !!connection.duplex?._httpMessage;
+        const fields = `${currentDateLine()}${closes || this.#isLast ? "Connection: close\r\n" : ""}`;
+        if (!this.#hasHead) this.#put(`HTTP/1.1 200 OK\r\n${fields}Content-Length: 0\r\n\r\n`, "", "");
+        if (!closes) connection.pauseBody(false);
+        connection.finishResponse(closes);
       }
       this.#complete(0);
     });
@@ -409,7 +416,7 @@ class NodeHTTPResponse {
     const connection = this.#connection;
     if (this.#flags & DONE || !(this.#flags & CURRENT)) return;
     if (connection.closeAfterMessage(this.#flags & IN_LISTENER) || !this.#hasHead) return;
-    connection.dropCorked();
+    (connection.dropCorked(), connection.setCut(true));
     (connection.pauseBody(false), this.onClosed(), connection.finishResponse(true), this.#complete(0));
   }
 }

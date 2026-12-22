@@ -207,7 +207,9 @@ class Channel {
   }
 }
 
+const MAX_HELD = 512 * 1024;
 const codedError = (code, message) => Object.assign(new Error(message), { code });
+const errorOf = outcome => (outcome[1] ? codedError(outcome[1], outcome[2]) : null);
 const releaser = id => () => $sys.tlsFree(id);
 
 /** The owner also has onHandshake(isComplete, error), onFailure(error), and onEvent(isSession, bytes). It closes this to refuse the peer. */
@@ -233,6 +235,12 @@ class SecureChannel {
   owesDrain = false;
   /** What is written between a bad record and the report of it only waits. */
   hasFailed = false;
+  /** A write has failed, and the report of that waits for the input. */
+  failsSoon = false;
+  /** Whether it says no goodbye, which would tell the peer that the stream is whole. */
+  isCut = false;
+  /** Whether the end of the handshake was kept from the peer, which can then read nothing more. */
+  isMute = false;
   hasReadGoodbye = false;
   hasWrittenAfterEnd = false;
   staysHalfOpen = true;
@@ -270,6 +278,7 @@ class SecureChannel {
   }
   #send() {
     const { below } = this;
+    if (this.isMute) return $sys.tlsOutput(this.id, -1) ? EPROTO : true;
     const isReady = below instanceof Channel && below.isReady;
     const left = $sys.tlsOutput(this.id, isReady && !$sys.isWithout("pieces") ? below.fd : -1, below.posts);
     if (typeof left === "number") return (noteSent(), left > 0 || left);
@@ -278,11 +287,14 @@ class SecureChannel {
   #flush() {
     if (!this.isEstablished || this.hasFailed) return !this.waiting;
     // A slow peer does not make all of a large write exist twice. But a stream may end before it asks for more.
-    while (this.waiting && (!this.below.unsent || this.below.stream)) {
+    for (let held = 0; this.waiting && (!this.below.unsent || this.below.stream);) {
       if (!this.offset && this.queue.length > 1) joinFirst(this.queue);
       const first = this.queue[0];
       const count = first instanceof Backlog ? first.encrypt(this.id) : $sys.tlsWrite(this.id, first, this.offset);
       if (count > 0) ((this.waiting -= count), advance(this, count));
+      // Each write to a stream is much work for it.
+      if (count > 0 && this.waiting && this.below.stream && (held += count) < MAX_HELD) continue;
+      held = 0;
       const status = count < 0 ? count : this.#send();
       if (status < 0) return (dropQueue(this), (this.waiting = 0), status);
       if (!count) break;
@@ -290,7 +302,14 @@ class SecureChannel {
     if (this.wantsEnd && !this.waiting) (this.#sayGoodbye(), this.below.end());
     return !this.unsent;
   }
+  /** For an owner that gives up in onHandshake. There is no such message if the peer's came last, or after a write. */
+  dropLastMessage() {
+    if (this.isEstablished || this.isClosed || !$sys.tlsOutput(this.id, -1)) return;
+    this.isMute = this.isCut = true;
+    $prelude.soon(() => this.onClose(0));
+  }
   #sayGoodbye() {
+    if (this.isCut) return;
     $sys.tlsShutDown(this.id);
     // Nobody would read it, and the stream may fail for it.
     if (this.below.stream?._readableState?.ended && !this.hasWrittenAfterEnd) $sys.tlsOutput(this.id, -1);
@@ -310,7 +329,7 @@ class SecureChannel {
     let isAccepted = false;
     try {
       this.hasOutcome = true;
-      this.owner.onHandshake(outcome[0], outcome[1] ? codedError(outcome[1], outcome[2]) : null);
+      this.owner.onHandshake(outcome[0], errorOf(outcome));
       isAccepted = outcome[0];
     } finally {
       isAccepted ? (this.isEstablished = !this.isClosed) : this.onClose(0);
@@ -337,13 +356,14 @@ class SecureChannel {
     const [isFirst, context] = [!this.isEstablished, $sys.context()];
     if (isFirst && (this.#shakeHands(), !this.isEstablished)) return;
     if (isFirst && (this.owner.onEstablished?.(), this.isClosed)) return;
-    const [bytes, end] = $sys.tlsRead(this.id);
+    const [bytes, end, renegotiation] = $sys.tlsRead(this.id);
     this.hasFailed = end !== undefined && end !== true;
     this.hasReadGoodbye ||= end === true;
     // The end of the handshake leaves in one segment with what has been written before.
     const sendsLater = isFirst && this.waiting && end === undefined && this.below.isReady;
     // A connection of node:http stops reading while there is any output, even if that is not its own.
     if (!sendsLater && !this.#send() && this.owner.isHttp) this.owesDrain = true;
+    if (renegotiation && !this.isClosed) this.owner.onRenegotiated?.(errorOf(renegotiation));
     this.#report();
     // What comes with the end of a renegotiation is delivered before the writes that have waited for that.
     const retriesLater = !isFirst && this.waiting;
@@ -352,17 +372,25 @@ class SecureChannel {
     // Each of these is an event of its own, whatever context an earlier one has entered.
     if (bytes.length && !this.isClosed) ($sys.setContext(context), this.owner.onData(bytes));
     if (retriesLater) this.onDrain(0);
-    if (end !== undefined) $sys.setContext(context);
+    if (end === undefined) return;
+    if (bytes.length) this.owner.finishEvent?.();
+    $sys.setContext(context);
     // Whoever awaits the handshake still finds the connection.
     if (end === true) isFirst ? queueMicrotask(() => process.nextTick(() => this.#onGoodbye())) : this.#onGoodbye();
-    else if (end !== undefined && !this.isClosed) (this.owner.onFailure(codedError("EPROTO", end)), this.onClose(0));
+    else if (!this.isClosed) (this.owner.onFailure(codedError("EPROTO", end)), this.onClose(0));
   }
   #onGoodbye() {
     this.below.stopWaiting?.();
     this.staysHalfOpen ? this.onEnd() : this.onClose(0);
   }
   onDrain(errno) {
-    const status = !this.isClosed && (errno || this.#flush());
+    if (this.isClosed || this.failsSoon) return;
+    const status = errno || this.#flush();
+    if (status < 0 && this.#failsAfterInput(status)) return;
+    // Any later poll would have found the reset first.
+    errno === ECONNRESET && this.below.drainsOnReset ? this.onClose(errno) : this.#finishWrite(status);
+  }
+  #finishWrite(status) {
     if (status && this.owesDrain) ((this.owesDrain = false), this.owner.onDrain(status === true ? 0 : status));
   }
   onEnd() {
@@ -388,21 +416,26 @@ class SecureChannel {
         (this.hasWrittenAfterEnd = this.hasEnded || this.hasReadGoodbye));
     let status = this.#flush();
     if (this.waiting) relieveHeap(this);
-    if (status < 0 && status !== EPROTO && this.fd >= 0 && (this.feeds || this.#hasInput))
-      (this.#failAfterInput(status), (status = false));
+    if (status < 0 && this.#failsAfterInput(status)) status = false;
     return ((this.owesDrain = !status), status);
   }
   get #hasInput() {
     return this.below instanceof Channel && !this.below.isPaused && !this.hasEnded && $sys.socketHasData(this.fd);
   }
   /** What the peer sent before it closed is not lost to a write that fails. */
-  #failAfterInput(errno) {
-    $prelude.soon(() => (this.#hasInput ? this.#failAfterInput(errno) : this.onDrain(errno)));
+  #failsAfterInput(errno) {
+    if (errno === EPROTO || this.fd < 0 || !(this.feeds || this.#hasInput)) return false;
+    $prelude.soon(() => {
+      this.failsSoon = false;
+      if (!this.isClosed && !this.#failsAfterInput(errno)) this.#finishWrite(errno);
+    });
+    return (this.failsSoon = true);
   }
   end() {
     if (this.wantsEnd || this.isClosed) return;
     this.wantsEnd = true;
-    this.isEstablished ? this.#flush() : this.id && !this.waiting && !this.hasOutcome && this.below.end();
+    if (this.isEstablished) this.#flush();
+    else if (this.id && !this.waiting && !this.hasOutcome) ((this.isCut = true), this.below.end());
   }
   pause(isPaused) {
     this.below.pause(isPaused);
@@ -414,7 +447,7 @@ class SecureChannel {
     if (this.isClosed) return;
     this.isClosed = true;
     if (this.isEstablished && !resets && this.below instanceof Channel) $sys.socketDeliverOnClose(this.fd);
-    if (this.isEstablished && !resets) this.#sayGoodbye();
+    if (this.isEstablished && !resets && !this.waiting) this.#sayGoodbye();
     $sys.tlsFree(this.id);
     if (this.token) this.token.release = undefined;
     (dropQueue(this), (this.waiting = 0));

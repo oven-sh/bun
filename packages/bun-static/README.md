@@ -112,7 +112,7 @@ bun cli.ts app.ts -o app --profile app.profile
 - The `BigIntStats` of a synchronous call has another constructor than that of an asynchronous one.
 - A getter of a class that is read on its `prototype` before the program's first call sees top-level constants that are not yet declared.
 - The error for a private method of the wrong object is worded as for a field.
-- What a function that runs once has in its captured variables is not freed, unless that function gives one of them to a `WeakRef` or a `FinalizationRegistry`.
+- What a function that runs once has in its captured variables is not freed, unless that function gives one of them to a `WeakRef` or a `FinalizationRegistry`. What a block at the top level has in them is not freed either.
 - The members of the namespace of a built-in module are accessors until they are read.
 - A named import of a built-in accessor is read at its first use, so it sees a store through a computed key. `syncBuiltinESMExports` needs the system library, and a call that spells it.
 - Outside of parts, `Error.prepareStackTrace` is undefined until the program sets it. A hook that static code sets is not called for the engine's errors, such as those of `node:vm`. `markAsUncloneable` may miss an array, a `Map`, a `Set` or a `Date`.
@@ -146,8 +146,12 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 - Most asynchronous calls on local files block. `fetch` makes no progress while the program is busy, and resumes no TLS session. A thread sends the short requests of a program that keeps making many at once.
 - With an `agent`, in a program that uses no module for TLS, `node-fetch` is the engine's, and its response is no instance of the imported `Response`.
 - A change to `http.STATUS_CODES` or to the prototype of `Request`, `Response`, `Headers` or `ReadableStream` does not reach the engine's servers. One to that of `IncomingMessage` does not reach a client.
-- In a `cluster` worker, classes such as `http.IncomingMessage` are the engine's, so a change to them does not reach a client.
-  A response that emits `close` before its end closes the connection, where Bun goes on to the next request.
+- `_http_common` is the engine's, so neither it nor a replaced `HTTPParser` has to do with the parsers of `node:http`. The `_handle` of a socket has only what Bun's modules use, and one of `Bun.connect` in its place fails with `EISCONN`.
+  A socket of `node:net` reads at most 64 KB at a time, as in Node. One that static code makes inside the `run` of a `Bun.ModuleGraph` is not the graph's, and stays open when that is disposed.
+- In a `cluster` worker, classes such as `http.IncomingMessage` are the engine's, so a change to them does not reach a client. The module lists the members of the primary's, but `"worker" in cluster` is true there too.
+  A response that emits `close` before its end closes the connection if it still has the socket or has a head, its request is incomplete, or another one waits.
+  What a method of `cluster.Worker` stores when it is called on the prototype itself is not seen.
+  A server behind a `Proxy` with a `get` trap cannot be sent to a child, and as a socket's `server` it breaks a `handleUpgrade` of the engine's `ws` in a `request` listener.
   Once the engine runs, a client in the same process may see a connection close before the server's listeners do.
 - A response copies what it cannot send at once, where Bun keeps a large buffer from being detached. `fetch` keeps the connection of a complete body that it cannot decompress.
 - A static `Bun.serve` leaves a `Response` its headers once it is sent. Its error page has no lines of source. Its `error` handler and the source of a body see the `AsyncLocalStorage` stores that the handler of the request has entered. After 4096 tiny chunks, the stream of a request joins those that arrive together.

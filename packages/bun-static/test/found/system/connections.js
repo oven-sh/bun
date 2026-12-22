@@ -1,0 +1,411 @@
+// How connections end, fail and shake hands again.
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import { Duplex, PassThrough, Readable } from "node:stream";
+import tls from "node:tls";
+import constrained from "../../system/peers/constrained.json";
+import { key, leaf, middle } from "../../system/peers/network.json";
+import { renegotiating } from "../../system/peers/renegotiating.js";
+
+const log = (...values) => console.log(JSON.stringify(values));
+const nothing = () => {};
+const host = "127.0.0.1";
+const identity = { key, cert: leaf + middle };
+const lax = { host, rejectUnauthorized: false };
+const listen = async server => (await once(server.listen(0, host).unref(), "listening"), server.address().port);
+const closing = socket => new Promise(resolve => socket.once("close", resolve));
+const turn = () => new Promise(setImmediate);
+const again = name => [process.execPath, [...(Bun.main.startsWith("/$bunfs") ? [] : [Bun.main]), name, "child"]];
+const isChild = () => process.argv[3] === "child";
+const duplexOver = (raw, onWrite = nothing) => {
+  const duplex = new Duplex({
+    read() {},
+    write: (chunk, _, done) => void (onWrite(chunk), raw.write(chunk, done)),
+    final: done => void raw.end(done),
+  });
+  raw.on("data", chunk => duplex.push(chunk)).on("end", () => duplex.push(null));
+  return duplex.on("close", () => raw.destroy());
+};
+const TRANSPORTS = [port => ({ port }), port => ({ socket: duplexOver(net.connect(port, host)) })];
+function record(socket, ...names) {
+  const events = [];
+  for (const name of names) socket.on(name, x => events.push(name + " " + (x?.code ?? x ?? "")));
+  return closing(socket).then(() => events);
+}
+
+const CASES = {
+  async renegotiation() {
+    const answer = async peer => (await peer.renegotiate(), peer.write("done"));
+    const port = await listen(
+      net.createServer({ allowHalfOpen: true }, socket => renegotiating(socket, identity, answer)),
+    );
+    for (const transport of TRANSPORTS)
+      for (const method of ["write", "end"]) {
+        const socket = tls.connect({ ...lax, ...transport(port) });
+        socket.once("secureConnect", () => socket[method]("go")).on("data", () => socket.write("go"));
+        log(await record(socket, "secureConnect", "data", "error", "close"));
+      }
+  },
+  async renegotiationAfterEarlyEnd() {
+    const answer = async peer => (await peer.renegotiate(), peer.write("done"));
+    const port = await listen(net.createServer(socket => renegotiating(socket, identity, nothing, answer)));
+    const transport = duplexOver(net.connect(port, host), () => process.nextTick(() => socket.end()));
+    transport.end = nothing;
+    const socket = tls.connect({ ...lax, socket: transport }).on("data", () => socket.destroy());
+    log(await record(socket, "secureConnect", "data"));
+  },
+  async constrainedName() {
+    const { ca, ...tls } = constrained;
+    using server = Bun.serve({ hostname: host, port: 0, tls, fetch: () => new Response() });
+    log(await fetch(server.url, { tls: { ca, serverName: "localhost" } }).catch(error => error.code));
+  },
+  async wrappedWhileConnecting() {
+    const port = await listen(tls.createServer(identity, socket => socket.on("error", nothing)));
+    for (const target of [port, 1]) {
+      const raw = net.connect(port, host);
+      await once(raw, "connect");
+      const socket = new tls.TLSSocket().on("secureConnect", () => socket.destroy());
+      socket.once("connectionAttempt", () => socket.connect({ ...lax, socket: raw }));
+      const [events, closed] = [record(socket, "secureConnect", "error"), closing(raw)];
+      socket.connect({ ...lax, port: target });
+      (log(await events), await closed, log("closed"));
+    }
+  },
+  async foreignHandle() {
+    const port = await listen(net.createServer(socket => socket.on("error", nothing)));
+    const socket = new net.Socket();
+    socket._handle = await Bun.connect({ hostname: host, port, socket: { data() {} } });
+    await once(socket.connect(port, host), "connect").catch(nothing);
+    (log("settled"), process.exit());
+  },
+  async refusedBelow() {
+    const server = tls.createServer(identity);
+    const raw = net.connect(await listen(server), host);
+    await once(raw, "connect");
+    const socket = tls.connect({ ...lax, socket: raw }, () => raw.destroy());
+    const heard = new Promise(resolve =>
+      server.on("secureConnection", () => resolve("secure")).on("tlsClientError", () => resolve("refused")),
+    );
+    log(await record(socket, "end", "error", "close"), await heard);
+  },
+  async destroyedBelow() {
+    for (const maxVersion of ["TLSv1.2", "TLSv1.3"])
+      for (const writes of [false, true]) {
+        const server = net.createServer();
+        const client = tls.connect({ ...lax, port: await listen(server), maxVersion }).on("error", nothing);
+        let text = "";
+        const closed = closing(client.on("data", chunk => (text += chunk)));
+        const [raw] = await once(server, "connection");
+        const socket = new tls.TLSSocket(raw, { isServer: true, ...identity }).resume();
+        socket.on("secure", () => (writes && (socket.write("go "), socket.write("away")), raw.destroy()));
+        log(await record(socket, "end", "finish", "error"), (await closed, text));
+      }
+  },
+  async sessionOverStream() {
+    const server = tls.createServer({ ...identity, maxVersion: "TLSv1.2" }, socket => socket.on("error", nothing));
+    const port = await listen(server);
+    const first = tls.connect({ ...lax, port });
+    const [session] = await once(first, "session");
+    first.destroy();
+    for (const below of ["nothing", "socket", "connecting", "stream"])
+      for (const isOption of [false, true]) {
+        const raw = below === "nothing" ? undefined : net.connect(port, host).on("error", nothing);
+        if (raw && below !== "connecting") await once(raw, "connect");
+        const options = { ...lax, port, socket: below === "stream" ? duplexOver(raw) : raw };
+        const socket = tls.connect(isOption ? { ...options, session } : options);
+        if (!isOption) socket.setSession(session);
+        await once(socket, "secureConnect");
+        (log(below, isOption, socket.isSessionReused()), socket.destroy(), raw?.destroy());
+      }
+  },
+  async goodbyes() {
+    const ends = {
+      end: socket => socket.end(),
+      destroySoon: socket => socket.destroySoon(),
+      destroy: socket => socket.destroy(),
+      large: socket => socket.writable && (socket.write(Buffer.alloc(1 << 23)), socket.destroySoon()),
+      largeResponse: (_, response) => response.end(Buffer.alloc(1 << 23)),
+      response: (_, response) => response.destroy(),
+      all: (_, __, server) => server.closeAllConnections(),
+      whole: (_, response) => response.end(),
+      idle: (_, response, server) => response.end(() => setImmediate(() => server.closeIdleConnections())),
+    };
+    for (const kind of ["client", "tls", "https"])
+      for (const [name, end] of Object.entries(ends).slice(0, kind === "https" ? undefined : 4)) {
+        // A record of TLS 1.2 shows its type.
+        const options = { ...identity, maxVersion: "TLSv1.2" };
+        const server =
+          kind === "https"
+            ? https.createServer(options, ({ socket }, response) =>
+                response.write("part", () => setTimeout(end, 5, socket, response, server)),
+              )
+            : tls.createServer(options, socket =>
+                socket
+                  .on("error", nothing)
+                  .once("data", () => socket.write("part", () => kind === "tls" && end(socket))),
+              );
+        const [port, { promise, resolve }] = [await listen(server), Promise.withResolvers()];
+        const relay = net.createServer(near => {
+          const [far, chunks] = [net.connect(port, host), []];
+          near.on("error", nothing).pipe(far).on("error", nothing).pipe(near);
+          (kind === "client" ? near : far)
+            .on("data", chunk => chunks.push(chunk))
+            .on("close", () => resolve(Buffer.concat(chunks)));
+        });
+        const client = tls.connect({ ...lax, port: await listen(relay) }).on("error", nothing);
+        client.on("data", () => kind === "client" && end(client));
+        client.write("GET / HTTP/1." + +(name === "idle") + "\r\nHost: a\r\n\r\n");
+        let [bytes, type] = [await promise];
+        for (let at = 0; at < bytes.length; at += 5 + bytes.readUInt16BE(at + 3)) type = bytes[at];
+        (log(kind, name, type === 21 ? "says goodbye" : "is cut"), client.destroy());
+      }
+  },
+  async writeAfterReset() {
+    for (const answer of ["", "refused"])
+      for (const size of [1, 1 << 16, 1 << 22]) {
+        const server = net.createServer();
+        const socket = tls.connect({ ...lax, port: await listen(server) });
+        const [raw] = await once(server, "connection");
+        const peer = new tls.TLSSocket(raw, { isServer: true, ...identity }).on("error", nothing);
+        socket.write("first");
+        await once(peer, "data");
+        await Bun.sleep(5);
+        const events = record(socket, "data", "close");
+        socket.on("error", error => log("error", error.syscall, error.code));
+        if (answer) peer.write(answer);
+        raw.resetAndDestroy();
+        socket.write(Buffer.alloc(size), error => log("written", error?.code));
+        log(size, await events);
+      }
+  },
+  async queuedBeforeReset() {
+    const server = net.createServer();
+    const socket = tls.connect({ ...lax, port: await listen(server), maxVersion: "TLSv1.2" });
+    socket.on("error", nothing).write(Buffer.alloc(1 << 22), error => log("written", !error));
+    const [raw] = await once(server, "connection");
+    const peer = new tls.TLSSocket(raw, { isServer: true, ...identity }).on("error", nothing);
+    socket.on("secureConnect", () => (peer.write("refused"), raw.resetAndDestroy()));
+    log(await record(socket, "data"));
+  },
+  async resetDuringWrites() {
+    const server = tls.createServer(identity, async socket => {
+      const pump = () => socket.write(Buffer.alloc(1 << 16), error => (error ? log(error.code) : pump()));
+      socket.on("error", error => log(error.syscall, error.code)).once("data", pump);
+    });
+    const client = tls.connect({ ...lax, port: await listen(server) });
+    client.on("data", () => client.bytesRead > 3e5 && client.destroy()).write("go");
+  },
+  async endBeforeHandshake() {
+    const own = tls.createServer(identity).on("tlsClientError", error => log("tlsClientError", error.code));
+    const server = net.createServer(async raw => {
+      const socket = new tls.TLSSocket(raw, { isServer: true, ...identity });
+      setImmediate(() => socket.end());
+      log(await record(socket, "finish", "end", "error", "close"));
+    });
+    await closing(net.connect(await listen(server), host).resume());
+    own.on("connection", socket => setImmediate(() => socket.end()));
+    await closing(net.connect(await listen(own), host).resume());
+  },
+  async responseWithGoodbye() {
+    const port = await listen(
+      https.createServer({ ...identity, maxVersion: "TLSv1.2" }, (_, response) => response.end("ok")),
+    );
+    const agent = new https.Agent();
+    for (let n = 0; n < 2; n++) {
+      const request = https.get({ ...lax, port, agent });
+      const closed = closing(request);
+      const [response] = await once(request, "response");
+      log(
+        response.socket.isSessionReused(),
+        response.socket.getProtocol(),
+        response.socket.getPeerCertificate()?.subject,
+      );
+      (response.resume(), await closed);
+    }
+  },
+  async transports() {
+    const port = await listen(tls.createServer(identity, socket => socket.on("error", nothing).resume()));
+    let onWrite = nothing;
+    const socket = tls.connect({ ...lax, socket: duplexOver(net.connect(port, host), () => onWrite()) });
+    (await once(socket, "secureConnect"), await turn());
+    let count = 0;
+    onWrite = () => count++;
+    await new Promise(resolve => socket.write(Buffer.alloc(1 << 20), resolve));
+    onWrite = () => socket.destroy();
+    socket.write("hello");
+    (await closing(socket), log(count <= 3, socket.bytesWritten));
+
+    process.on("uncaughtException", error => log("uncaught", error.message));
+    const transport = new PassThrough();
+    transport.destroy = nothing;
+    transport.end = () => {
+      throw new Error("no end");
+    };
+    log(await record(tls.connect({ socket: transport }).destroy(), "error", "close"));
+  },
+  async closedResponse() {
+    const server = http.createServer(({ url, socket }, response) =>
+      url === "/first"
+        ? (response.detachSocket(socket), setImmediate(() => response.emit("close")))
+        : response.end("second"),
+    );
+    const socket = net.connect(await listen(server), host);
+    for (const path of ["/first", "/second"]) {
+      socket.write("GET " + path + " HTTP/1.1\r\nHost: a\r\n\r\n");
+      log(String(await once(socket, "data")).replace(/\r[^]*\n/, " "));
+    }
+    socket.destroy();
+  },
+  async closedWithItsSocket() {
+    const server = http.createServer(async ({ url }, response) => {
+      if (url === "/next") return response.end(url);
+      await (url === "/late" && turn());
+      (response.emit("close"), url === "/soon" && setImmediate(() => response.end(url)));
+    });
+    const [port, agent] = [await listen(server), new http.Agent({ keepAlive: true })];
+    for (const path of ["/soon", "/next"]) {
+      const [response] = await once(http.get({ host, port, path, agent }), "response");
+      log((await response.toArray()).join(""));
+    }
+    if (Bun.main.startsWith("/$bunfs")) {
+      // See "Limits" in README.md.
+      const socket = net.connect(port, host).resume();
+      (socket.write("GET /late HTTP/1.1\r\nHost: a\r\n\r\n"), await closing(socket));
+    }
+    agent.destroy();
+  },
+  async exitAfterLongWrite() {
+    const size = 1 << 24;
+    const server = http.createServer({ keepAliveTimeout: 0 }, (request, response) => {
+      request.once("data", () => request.pause());
+      (request.socket.write(Buffer.alloc(size)), response.end(), server.close());
+    });
+    const socket = net.connect(await listen(server), host).on("error", nothing);
+    socket.write("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9999999\r\n\r\n" + "x".repeat(1 << 20));
+    while (socket.bytesRead < size) await once(socket, "data");
+    (socket.unref(), log("read"));
+  },
+  async pausedUpload() {
+    const size = 1 << 24;
+    if (isChild()) {
+      const server = http.createServer(async (request, response) => {
+        await once(
+          request.once("data", () => request.pause()),
+          "data",
+        );
+        response.end();
+        while (request.readableLength < request.readableHighWaterMark) await turn();
+        request.socket.write(Buffer.alloc(size));
+      });
+      server.listen(0, host, () => log(server.address().port)).on("request", () => server.unref());
+      return;
+    }
+    const child = spawn(...again("pausedUpload"));
+    const socket = net.connect(JSON.parse(await once(child.stdout, "data"))[0], host).on("error", nothing);
+    socket.write("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9999999\r\n\r\n" + "x".repeat(1 << 20));
+    let count;
+    socket.on("data", chunk => {
+      count = (count ?? -chunk.indexOf("\r\n\r\n") - 4) + chunk.length;
+      count === size ? socket.destroy() : Bun.sleepSync(1);
+    });
+    (await closing(socket), child.kill(), log(count === size));
+  },
+  async destroyedUpload() {
+    const server = http.createServer(async (request, response) => {
+      await once(
+        request.once("data", () => request.pause()),
+        "data",
+      );
+      response.end();
+      while (request.readableLength < request.readableHighWaterMark) await turn();
+      // As a pipeline does, which leaves the connection.
+      ((request.socket = null), request.destroy(), await turn());
+      server.close(() => log("closed"));
+      (socket.unref(), setTimeout(() => socket.destroy(), 2000).unref(), log("closing"));
+    });
+    const socket = net.connect(await listen(server), host).on("error", nothing);
+    server.ref();
+    socket.write("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9999999\r\n\r\nx");
+    socket.once("data", () => socket.write(Buffer.alloc(1 << 16)));
+  },
+  async headAfterLongHints() {
+    const fields = count => Array.from({ length: count }, (_, n) => "x" + n + ": a\r\n").join("");
+    const text = "HTTP/1.1 103 A\r\n" + fields(32) + "\r\nHTTP/1.1 204 B\r\n" + fields(30) + "\r\n";
+    const port = await listen(net.createServer(socket => socket.once("data", () => socket.end(text))));
+    const request = Object.assign(http.get({ host, port, agent: false }), { maxHeadersCount: 5 });
+    log((await once(request, "response"))[0].resume().rawHeaders.length);
+  },
+  async boxedEncoding() {
+    const port = await listen(http.createServer((_, response) => response.end("6f6b", new String("hex"))));
+    log(await (await fetch("http://" + host + ":" + port)).text());
+  },
+  async warningOfLog() {
+    if (isChild()) return void http.globalAgent;
+    const { stderr } = Bun.spawn(again("warningOfLog").flat(), {
+      env: { ...process.env, NODE_DEBUG: "http" },
+      stderr: "pipe",
+    });
+    log((await stderr.text()).includes("can expose sensitive data"));
+  },
+  async writeBeforeExit() {
+    if (isChild())
+      (new net.Socket({ fd: 1, readable: false, writable: true }).write(Buffer.alloc(1e6)), process.exit());
+    log((await Bun.spawn(again("writeBeforeExit").flat()).stdout.bytes()).length);
+  },
+  async pipelinedJobs() {
+    const server = http.createServer(
+      ({ url }, response) => (log(url), process.nextTick(log, "tick", url), response.end()),
+    );
+    const port = await listen(net.createServer(socket => server.emit("connection", socket)));
+    for (const count of [0, 40]) {
+      const socket = net.connect(port, host).resume();
+      socket.write("GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.0\r\n" + "a: b\r\n".repeat(count) + "\r\n");
+      await closing(socket);
+    }
+  },
+  async replacedOutput() {
+    const descriptor = Object.getOwnPropertyDescriptor(process, "stderr");
+    const [source, sink] = [Readable.from(["a"]), new PassThrough().resume()];
+    Object.defineProperty(process, "stderr", { value: sink });
+    (source.pipe(sink), await once(source, "end"));
+    (Object.defineProperty(process, "stderr", descriptor), log(sink.writableEnded));
+  },
+  async connectDuringChoice() {
+    const { promise, resolve } = Promise.withResolvers();
+    function ALPNCallback() {
+      this.on("error", resolve)._handle.terminate();
+      return (this.connect({ ...lax, port }), "a");
+    }
+    const port = await listen(tls.createServer({ ...identity, ALPNCallback }));
+    tls.connect({ ...lax, port, ALPNProtocols: ["a"] }).on("error", nothing);
+    log((await promise).code);
+  },
+  async sentServers() {
+    if (isChild()) return void process.on("message", (_, server) => (process.send(!!server), server?.close()));
+    const child = spawn(...again("sentServers"), { stdio: ["ignore", "inherit", "inherit", "ipc"] });
+    for (const module of [net, tls, http, https])
+      for (const listens of [false, true]) {
+        const server = module.createServer(identity);
+        if (listens) await listen(server);
+        try {
+          (child.send("server", server), log((await once(child, "message"))[0]));
+        } catch (error) {
+          log(error.code);
+        }
+      }
+    child.disconnect();
+  },
+  membersOfServers() {
+    for (const { Server } of [net, http, https]) log(Reflect.ownKeys(Server.prototype).map(String));
+    log(Reflect.ownKeys(http.Server.prototype).filter(key => !Object.hasOwn(https.Server.prototype, key)).length);
+    log(
+      Reflect.ownKeys(net.Server.prototype)
+        .filter(key => !Object.hasOwn(https.Server.prototype, key))
+        .map(String),
+    );
+  },
+};
+process.argv[2] ? CASES[process.argv[2]]() : console.log(Object.keys(CASES).join());

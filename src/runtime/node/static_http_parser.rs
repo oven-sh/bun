@@ -247,3 +247,11 @@ unsafe extern "C" fn Bun__StaticHTTP__readForServer(
     ];
     recorder.event(RequestEvent::Done, &numbers, &[]);
 }
+
+/// The code that `fetch` gives an `X509_V_ERR_*`. It knows more of them than `node:tls` does.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticHTTP__nameOfCertificateError(error: i32, length: &mut usize) -> *const u8 {
+    let name = bun_http::get_cert_error_from_no(error).name();
+    *length = name.len();
+    name.as_ptr()
+}

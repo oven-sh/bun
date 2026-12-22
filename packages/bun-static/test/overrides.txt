@@ -144,6 +144,7 @@ loadArrivals host.js open/signals.js
 local open/library.js prelude.js
 makeSlot open/node.js text.js
 mappedSteps collections.js open/parts.js
+memberForEngine open/host.js open/system.js
 monitorError node.js open/events.js
 namesInText evaluator/entry.js open/host.js
 namesOf open/objects.js prelude.js

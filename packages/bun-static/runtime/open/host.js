@@ -487,7 +487,7 @@ function serveKey(request, count, given, name, value, last) {
       // The engine's Object.prototype.toString has no other way to tell.
       if (key === Symbol.toStringTag && $is(o, "list") && !$is(o, "array") && !(key in o)) return "Arguments";
       const holder = holderOf(o, key);
-      return isOurs(holder) ? $c_dyn_get_for(holder, key, value) : inherit(holder);
+      return isOurs(holder) ? $c_dyn_get_for(holder, key, value) : (memberForEngine(o, key) ?? inherit(holder));
     }
     case Op.STORE: {
       const holder = holderOf(o, key);
@@ -576,6 +576,7 @@ const isLocked = (o, key) => $is(o, "object") && isBuiltin(o) && textOnly(o.$$fo
 /** Those above the stand-ins for the engine's kinds of streams. */
 const TWIN_STAND_INS = __twinStandIns;
 const changeMirrored = (o, key, d) => false;
+const memberForEngine = (o, key) => {};
 const refuseIfSealed = (o, key, d) => {};
 const isSealedHolder = o => false;
 const sealRejected = promise => {};

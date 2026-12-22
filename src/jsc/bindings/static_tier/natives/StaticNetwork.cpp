@@ -17,6 +17,7 @@
 #include <netdb.h>
 #include <openssl/pool.h>
 #include <openssl/rand.h>
+#include <sys/ioctl.h>
 #include <sys/sendfile.h>
 #include <wtf/CryptographicallyRandomNumber.h>
 #include <wtf/Deque.h>
@@ -141,6 +142,12 @@ static bool socketHasData(int fd)
     char byte;
     return checked([&] { return recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT); }) > 0;
 }
+// Whether the peer has yet to acknowledge something.
+static bool socketHasOutput(int fd)
+{
+    int size;
+    return Loop::awaitOutbox(fd), !ioctl(fd, TIOCOUTQ, &size) && size;
+}
 static void socketUnlink(std::string path) { unlink(path.c_str()); }
 static int socketShutDown(int fd) { return Loop::awaitOutbox(fd), shutdown(fd, SHUT_WR) ? -errno : 0; }
 static void socketShutDownInput(int fd) { shutdown(fd, SHUT_RD); }
@@ -209,6 +216,7 @@ struct Session {
     std::optional<std::string> protocols {};
     // JavaScript may be asked during a handshake, and may then neither drive nor free the session.
     bool mayAsk { false }, isAsking { false }, isFreed { false };
+    bool isRenegotiating { false };
     // Where its answer about a pre-shared key goes.
     Bytes key {}, identity {};
 };
@@ -382,10 +390,10 @@ static String failureReason()
     us_ssl_take_error_reason(reason, sizeof reason);
     return decode(reason);
 }
+static List outcome(bool isComplete, us_bun_verify_error_t error) { return List { isComplete, textOrNothing(error.code), textOrNothing(error.reason) }; }
 // Undefined while it goes on. Then whether it was completed, and the code and the reason of what is wrong.
 static Value tlsHandshake(uint64_t id, bool mayAsk)
 {
-    auto outcome = [](bool isComplete, us_bun_verify_error_t error) { return List { isComplete, textOrNothing(error.code), textOrNothing(error.reason) }; };
     SSL* ssl = sslToDrive(id);
     int error = SSL_ERROR_ZERO_RETURN;
     if (ssl) {
@@ -406,22 +414,31 @@ static Value tlsHandshake(uint64_t id, bool mayAsk)
     return error ? List { false, decode("EPROTO"), failureReason() } : outcome(true, us_ssl_socket_verify_error_from_ssl(ssl));
 }
 static bool tlsHasName(uint64_t id, std::string name) { return sslOf(id) && hasName(sslOf(id), name); }
-// The bytes, then true at their end or the reason of a failure.
+// The bytes, then true at their end or the reason of a failure, then the outcome of a renegotiation that has finished.
 static Value tlsRead(uint64_t id)
 {
     Buffer out;
-    Value end;
+    Value end, renegotiation;
     SSL* ssl = sslToDrive(id);
     while (ssl) {
+        auto* session = sessionOf(ssl);
         auto chunk = roomForInput().first(16384);
         int count = SSL_read(ssl, chunk.data(), chunk.size()), error = SSL_get_error(ssl, count);
+        if (session->isRenegotiating && SSL_is_init_finished(ssl))
+            session->isRenegotiating = false, renegotiation = outcome(true, us_ssl_socket_verify_error_from_ssl(ssl));
         if (count > 0 && out.isEmpty())
             out.reserveCapacity(count + BIO_pending(SSL_get_rbio(ssl)));
         if (count > 0) {
             out.append(std::span<const uint8_t>(chunk.first(count)));
             if (!SSL_has_pending(ssl) && !BIO_pending(SSL_get_rbio(ssl)))
                 break;
-        } else if (error != SSL_ERROR_WANT_RENEGOTIATE || !us_ssl_renegotiate(ssl)) {
+        } else if (error == SSL_ERROR_WANT_RENEGOTIATE && SSL_get_shutdown(ssl) & SSL_SENT_SHUTDOWN) {
+            // There can be no answer, so nothing more will come.
+            end = Value(true);
+            break;
+        } else if (error == SSL_ERROR_WANT_RENEGOTIATE && us_ssl_renegotiate(ssl))
+            session->isRenegotiating = true;
+        else {
             if (error != SSL_ERROR_WANT_READ)
                 end = error == SSL_ERROR_ZERO_RETURN ? Value(true) : Value(failureReason());
             break;
@@ -430,8 +447,8 @@ static Value tlsRead(uint64_t id)
     // A server has many connections, and most of them are idle.
     if (ssl && SSL_is_server(ssl) && sessionOf(ssl)->input.capacity() > 1024 && !BIO_pending(SSL_get_rbio(ssl)))
         SSL_set0_rbio(ssl, BIO_new(BIO_s_mem())), sessionOf(ssl)->input.clear();
-    List result(2);
-    result[0] = std::move(out), result[1] = std::move(end);
+    List result(3);
+    result[0] = std::move(out), result[1] = std::move(end), result[2] = std::move(renegotiation);
     return result;
 }
 static Value tlsEvents(uint64_t id)
@@ -488,6 +505,7 @@ static List tlsChain(uint64_t id, bool isWhole)
         found.reset(last = issuer), out.push_back(encoded(i2d_X509, last));
     return out;
 }
+extern "C" const char* Bun__StaticHTTP__nameOfCertificateError(int error, size_t* length);
 static Value tlsAsk(uint64_t id, std::string what, int number, std::string label, Argument extra)
 {
     ncrypto::ClearErrorOnReturn clears;
@@ -502,6 +520,10 @@ static Value tlsAsk(uint64_t id, std::string what, int number, std::string label
     }
     if (what == "version")
         return decode(SSL_get_version(ssl));
+    if (size_t size = 0; what == "refusal") {
+        const char* name = Bun__StaticHTTP__nameOfCertificateError(us_ssl_socket_verify_error_from_ssl(ssl).error, &size);
+        return decode({ name, size });
+    }
     if (what == "reused")
         return !!SSL_session_reused(ssl);
     if (what == "group")
@@ -618,6 +640,7 @@ std::span<const Native> all()
         STATIC_NATIVE(socketName),
         STATIC_NATIVE(socketHasInput),
         STATIC_NATIVE(socketHasData),
+        STATIC_NATIVE(socketHasOutput),
         STATIC_NATIVE(responseParser),
         STATIC_NATIVE(responseParserFree),
         STATIC_NATIVE(responseParserStep),

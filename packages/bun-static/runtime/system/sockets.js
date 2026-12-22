@@ -137,6 +137,7 @@ class Connection {
   }
 
   onHandshake(isComplete, error) {
+    if (error?.code === "UNSPECIFIED") error.code = $sys.tlsAsk(this.channel.id, "refusal");
     const refusal = isComplete ? this.#tls.rejectUnauthorized !== false && (error ?? this.#refusal()) : error;
     if (refusal) this.onFailure(refusal);
     else if (isComplete && !this.#isClosed) this.onOpen();

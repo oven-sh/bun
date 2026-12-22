@@ -151,7 +151,12 @@ static JSValue call_part(JSObject* f, std::initializer_list<JSValue> values) {
   for (JSValue value : values) args.append(value);
   return call_part(f, args);
 }
-static void expect_realms(void) { if (!BRIDGE.has_realms) call_part(PART(ExpectRealms), {}); }
+// Whether the program's code has the checks at which a timeout of node:vm stops it.
+static B allows_timeouts;
+static void host_allow_timeouts(void) { allows_timeouts = true; }
+static void expect_realms(B has_timeout) {
+  if (B refuses = has_timeout && !allows_timeouts; refuses || !BRIDGE.has_realms) call_part(PART(ExpectRealms), { JSC::jsBoolean(refuses) });
+}
 
 // Tables
 

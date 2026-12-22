@@ -18,6 +18,7 @@ import {
   HOST_DATA,
   mayEvaluate,
   MOSTLY_STATIC,
+  NAMES_VM,
   OPEN_PRELUDE,
   postsMessages,
   PRELUDE,
@@ -222,7 +223,7 @@ const SPELLINGS = {
   namesCache: /(?<!this\.)\b_cache\b/,
   addsLoader: /\.extensions\[[^\]]+\] = /,
   abortController: /["'\x60]abort-controller["'\x60]/,
-  vm: (text: ProgramText) => text.own.has(/["'\x60](node:)?vm["'\x60]/),
+  vm: (text: ProgramText) => text.own.has(NAMES_VM),
   sharesHashes: (text: ProgramText) => text.own.has(SHARES_HASHES),
 };
 export const SHARES_HASHES = /\bpipe(line)?\(|\.end\(|\.copy\(/;
@@ -241,7 +242,7 @@ export const SMALL_SOURCE = 1.5e6;
 export const LINKED_GLOBAL = /^__(module|later|annotations|evalIn|parts)$/;
 /** Only a small program with dynamic objects and without the system library has these. A large one spells too much. */
 export const SMALL_SPELLINGS = {
-  timeLimits: /^(?=[^]*"(node:)?vm")[^]*\b(timeout|breakOnSigint)\b/,
+  timeLimits: new RegExp(`^(?=[^]*(${NAMES_VM.source}))[^]*\\b(timeout|breakOnSigint)\\b`),
   entersContext: /\.enterWith\(/,
   fakeTime: /^(?=[^]*("bun:test"|\bBun\.jest\b))[^]*(useFakeTimers|setSystemTime)/,
 };

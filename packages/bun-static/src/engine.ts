@@ -4,7 +4,7 @@ import { types } from "node:util";
 import type { Bridge } from "./engines";
 import { keyOf, type Arm, type Class, type Instance } from "./infer";
 import { admits, keysOf, type Keys } from "./keys";
-import { COMPUTES_MODULES, giversOfBun, isProvided, NAMES_MODULE } from "./library";
+import { COMPUTES_MODULES, giversOfBun, isProvided, NAMES_MODULE, NAMES_VM } from "./library";
 import { targets, type Plan } from "./plan";
 import { locate } from "./report";
 import { children, HIDDEN, isClass, isFunction, type Fn, type Node, type Var } from "./scope";
@@ -236,7 +236,7 @@ function unfaithful(plan: Plan): [Instr, string][] {
   const everywhere =
     (hidesGlobals && "computes the name of a global variable") ||
     spoilsEngine(snapshot) ||
-    (exposes && /"(node:)?vm"/.test(snapshot.source) && "makes other realms") ||
+    (exposes && NAMES_VM.test(snapshot.source) && "makes other realms") ||
     (changesEnvironment && "changes process.env") ||
     (isExtended && "adds to built-in objects") ||
     (losesProperties && "adds to a date, a promise, a pattern or a buffer");

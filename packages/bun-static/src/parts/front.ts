@@ -1,5 +1,6 @@
 // Takes a large program to lowered parts and a compiled prelude, on all cores. link.ts does the rest.
 
+import { NAMES_VM } from "../library";
 import { statementsOf } from "../parse";
 import { PART_LINKS, SHORTCUTS } from "../runtime";
 import { originalNames } from "../scope";
@@ -204,7 +205,7 @@ export class Front {
     // Later the helpers would wait for these searches.
     const [hasSloppy, showsPrivate] = [source.includes('"use sloppy"'), source.includes("deepMatch")];
     const seesDeaths = ["WeakRef", "FinalizationRegistry"].some(name => source.includes(name, system.length));
-    this.hasTimeLimits = /["'`](node:)?vm["'`]/.test(source.slice(system.length));
+    this.hasTimeLimits = NAMES_VM.test(source.slice(system.length));
     this.outline = (await scanning) ?? (await this.#scan(withSystem([0, ...parsed()])))!;
     const { variables, treatments, ends, graph, modules, members, ...rest } = this.outline;
     progress(`found ${variables.size} top-level variables in ${ends.length} parts`);

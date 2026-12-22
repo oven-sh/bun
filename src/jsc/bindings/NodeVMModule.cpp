@@ -96,7 +96,7 @@ JSValue NodeVMModule::evaluate(JSGlobalObject* globalObject, uint32_t timeout, b
     }
 
     if (timeout || breakOnSigint) {
-        Bun__StaticTier__expectRealms();
+        Bun__StaticTier__expectRealms(!!timeout);
         RETURN_IF_EXCEPTION(scope, {});
     }
 

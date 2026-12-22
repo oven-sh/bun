@@ -22,6 +22,7 @@ export const OPEN_PRELUDE = files(
 /** Bun also has its own versions of a few packages. */
 const PACKAGES = "abort-controller|node-fetch|isomorphic-fetch|@vercel/fetch|vercel_fetch|utf-8-validate";
 export const isProvided = (name: string) => isBuiltin(name) || PACKAGES.split("|").includes(name);
+export const NAMES_VM = /["'\x60](node:)?vm["'\x60]|\.runIn(New|This)Context\(/;
 /** A loader that is given something other than a literal, or is passed on. */
 export const COMPUTES_MODULES =
   /\b(import|\w*[rR]equire\d*)\((?!"[^"]*"[,)])|\bgetBuiltinModule\b(?!(\?\.)?\("[^"]*"[,)])|(?<!require = )import\.meta\.require\b(?!\()|[(,=:] ?_*require[,;)]|\beval\b/;

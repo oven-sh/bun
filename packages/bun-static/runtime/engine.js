@@ -185,7 +185,9 @@ function bridge(roots, units, open) {
     else if (!d || "value" in d || "get" in d || "set" in d) hasRealms ? refuseTaming() : tamed.add(o);
   }
   /** Native code calls this before it makes a context or sets a time limit, however the program has come by node:vm. */
-  function expectRealms() {
+  function expectRealms(refusesTimeout) {
+    if (refusesTimeout)
+      throw new TypeError('A statically compiled program can only set a timeout if it spells "node:vm" and "timeout"');
     if (hasRealms) return;
     if (tamed.size) refuseTaming();
     // It must not stop halfway.

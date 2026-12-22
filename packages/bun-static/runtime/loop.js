@@ -151,6 +151,7 @@ function handOver() {
   "use shared";
   "use rare";
   engineLeads = true;
+  if (__open && !__inParts ? __mentions.timeLimits : __mentions.vm) $c_host_allow_timeouts();
   beforeHandOver();
   const now = $c_sys_clock(1);
   while (hasDueTimeout() && !keepsTimeouts()) nextTimeout().$$moveToEngine(-1);

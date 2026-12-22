@@ -321,6 +321,11 @@ static JSC::EncodedJSValue runInContext(NodeVMGlobalObject* globalObject, NodeVM
         }
     }
 
+    if (options.timeout) {
+        Bun__StaticTier__expectRealms(true);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+
     NakedPtr<JSC::Exception> exception;
     JSValue result {};
     {
@@ -375,7 +380,7 @@ JSC_DEFINE_HOST_FUNCTION(scriptRunInThisContext, (JSGlobalObject * globalObject,
     }
 
     if (options.timeout || options.breakOnSigint) {
-        Bun__StaticTier__expectRealms();
+        Bun__StaticTier__expectRealms(!!options.timeout);
         RETURN_IF_EXCEPTION(scope, {});
     }
 

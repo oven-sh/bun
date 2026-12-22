@@ -452,10 +452,10 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__likenessOf(JSC::JSGlobalObject*,
     return likenessOf ? JSC::JSValue::encode(likenessOf(JSC::asObject(JSC::JSValue::decode(value)))) : value;
 }
 
-extern "C" void Bun__StaticTier__expectRealms()
+extern "C" void Bun__StaticTier__expectRealms(bool hasTimeout)
 {
     if (likenessOf)
-        OF_RUNTIME(expect_realms)();
+        OF_RUNTIME(expect_realms)(hasTimeout);
 }
 
 extern "C" JSC::EncodedJSValue Bun__StaticTier__peek(JSC::JSObject* wrapper, JSC::EncodedJSValue key)
@@ -707,7 +707,7 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__likenessOf(JSC::JSGlobalObject*,
 extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject*, JSC::EncodedJSValue, JSC::EncodedJSValue) { return {}; }
 extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue) { return false; }
 extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue) { return false; }
-extern "C" void Bun__StaticTier__expectRealms() {}
+extern "C" void Bun__StaticTier__expectRealms(bool) {}
 extern "C" void Bun__StaticTier__noteSource(const WTF::String*, const WTF::String*) {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__peek(JSC::JSObject*, JSC::EncodedJSValue) { return 0; }
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue) {}

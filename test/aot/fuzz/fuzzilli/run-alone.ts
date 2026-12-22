@@ -282,7 +282,7 @@ if (Number(options.kin) > 0) {
     // The folder may be laid anew while it is read.
     const { mtimeMs = 0, size = Infinity } = statSync(join(stored, name), { throwIfNoEntry: false }) ?? {};
     const isForAnotherProcessor = /^(x64|arm64)-alone\//.test(name) && !name.startsWith(process.arch);
-    if (size < 16_000 && !name.endsWith(".d.ts") && !name.includes(".test.") && !isForAnotherProcessor)
+    if (size < 24_000 && !name.endsWith(".d.ts") && !name.includes(".test.") && !isForAnotherProcessor)
       changed.set(name, mtimeMs);
   }
   const newest = Math.max(...changed.values());

@@ -611,7 +611,7 @@ function mutation(root: string, rejected: Set<string>): Source | undefined {
     const key = `${path} ${typed}`;
     if (printed.has(key)) return printed.get(key);
     let text: string | undefined = textOf(path);
-    if (text.length > 12_000 || differsByDesign.test(text)) text = undefined;
+    if (text.length > 18_000 || differsByDesign.test(text)) text = undefined;
     try {
       if (text !== undefined && !typed) text = erased(text, path.endsWith(".ts") ? "ts" : "js");
       // The transpiler lowers some syntax to helpers from Bun's own runtime module, which no program imports by hand.
@@ -663,7 +663,7 @@ export function storedPrograms(
     for (let draw = 0; draw < files.length; draw++) {
       const path = files[pick(seed + draw * 1_000_003, files.length)];
       const stored = textOf(path);
-      if (stored.length > 60_000 || differsByDesign.test(stored)) continue;
+      if (stored.length > 90_000 || differsByDesign.test(stored)) continue;
       const extension = path.endsWith(".ts") ? "ts" : "js";
       const text = rewrite(stored, extension);
       if (text === undefined) continue;

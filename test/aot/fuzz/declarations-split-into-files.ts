@@ -147,7 +147,7 @@ export function splitDeclarationsIntoFiles(
 ): { text: string; files: Record<string, string> } | undefined {
   const isTyped = extension.includes("ts");
   if (
-    text.length > 100_000 ||
+    text.length > 150_000 ||
     !/^m?[jt]sx?$/.test(extension) ||
     /\brequire\b|\bmodule\.|\bexports\b|\bwith\s*\(|\barguments\.callee\b|\beval\b|\bimport\.meta\b|^#!/m.test(text)
   )

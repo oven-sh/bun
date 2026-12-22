@@ -12,6 +12,8 @@ import { basename, extname, join } from "node:path";
 const names =
   /\b(__defProp|__defNormalProp|__publicField|__export|__copyProps|__toESM|__toCommonJS|__commonJS|__esm|__reExport|__createBinding|__exportStar|__importStar|__importDefault|__setModuleDefault|_defineProperties|_createClass|_toPropertyKey|_toPrimitive|_typeof|_defineProperty|__classPrivateField\w+|__require|__markAsModule)\b/;
 const defines = new RegExp(`^\\s*(?:var|let|const|function)\\s+${names.source}`);
+// `}) : (function (o, m) {` closes one part of a helper and opens the next.
+const goesOn = /^\s*[)\]}].*[([{]$/;
 const dependsOnWhereItLies = /from "\.|require\("\.|import\("\.|import\.meta|__dirname|__filename/;
 
 const changes: [found: RegExp, into: string][] = [
@@ -26,7 +28,7 @@ const changes: [found: RegExp, into: string][] = [
   [/ && /g, " || "],
   [/ \|\| /g, " && "],
   [/ \|\| /g, " ?? "],
-  [/ in /g, " == "],
+  [/(?<!\bfor ?\((?:(?:var|let|const) )?[\w$]+) in /g, " == "],
   [/"default"/g, '"defaulted"'],
   [/"__esModule"/g, '"__esmodule"'],
   [/"symbol"/g, '"string"'],
@@ -46,7 +48,7 @@ const changes: [found: RegExp, into: string][] = [
   [/\bthis\b/g, "globalThis"],
 ];
 
-const inWords: Record<string, string> = { "&&": "and", "||": "or", "??": "nullish", "===": "is", "!==": "is-not", "==": "equals", "!=": "differs", "!0": "not-0", "!1": "not-1" }; // prettier-ignore
+const inWords = new Map(Object.entries({ "&&": "and", "||": "or", "??": "nullish", "===": "is", "!==": "is-not", "==": "equals", "!=": "differs", "!0": "not-0", "!1": "not-1" })); // prettier-ignore
 
 function storedPrograms(root: string) {
   const found: string[] = [];
@@ -63,18 +65,23 @@ function storedPrograms(root: string) {
 
 const programs: { name: string; text: string }[] = [];
 for (const file of storedPrograms(join(import.meta.dir, "..", "..", "parallel"))) {
-  if (statSync(file).size > 40_000) continue;
+  if (statSync(file).size > 60_000) continue;
   const text = readFileSync(file, "utf8");
   if (!names.test(text) || dependsOnWhereItLies.test(text)) continue;
   const lines = text.split("\n");
   const [extension, stem] = [extname(file), basename(file, extname(file))];
   const changed: typeof programs = [];
+  let indentOfHelper = Infinity;
   lines.forEach((line, at) => {
-    if (!defines.test(line)) return;
+    const indent = line.search(/\S/);
+    if (indent >= 0 && indent <= indentOfHelper && !goesOn.test(line))
+      indentOfHelper = defines.test(line) ? indent : Infinity;
+    if (indentOfHelper === Infinity) return;
+    // An operator may end the line.
     for (const [found, into] of changes)
-      for (const { 0: token, index } of line.matchAll(found))
+      for (const { 0: token, index } of (line + " ").matchAll(found))
         changed.push({
-          name: `${stem}--line-${at + 1}-at-${index}-${inWords[into.trim()] ?? (into.trim().replace(/\W+/g, "_") || "nothing")}${extension}`,
+          name: `${stem}--line-${at + 1}-at-${index}-${inWords.get(into.trim()) ?? (into.trim().replace(/\W+/g, "_") || "nothing")}${extension}`,
           text: [...lines.slice(0, at), line.slice(0, index) + into + line.slice(index + token.length), ...lines.slice(at + 1)].join("\n"), // prettier-ignore
         });
   });

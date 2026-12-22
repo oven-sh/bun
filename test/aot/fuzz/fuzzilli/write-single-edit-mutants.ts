@@ -39,7 +39,7 @@ const isTextFile = (path: string) =>
 // Matches a header directive that controls how the seed is built or run, and anything that depends on the clock, the machine, the garbage collector or another process.
 const excludedSeedPattern =
   /^\/\/ (?:Sizes|Passes|Grows|Env[^:\n]*|Flags|Reference|It writes a program|Build prints[^:\n]*|Entry points|Todo[^:\n]*|Runs by itself|Prints what[^:\n]*|No build under[^:\n]*|It sends bytes|The output is stored):|\b(?:Worker|Bun\.serve|Bun\.spawn\w*|child_process|cluster|setInterval|performance|Date\.now|new Date\(\)|Math\.random|hrtime|WeakRef|FinalizationRegistry|Bun\.gc|memoryUsage|node:http\w*|node:net|node:vm|fetch|execPath|stdin|mainModule|bun:test|bun:jsc)\b|\brequire\s*\.\s*main\b|\bmeta\s*\.\s*main\b|\bmodule\s*\.\s*parent\b|^#!|\r/m;
-const [maxBytes, maxFiles] = [24_000, 24];
+const [maxBytes, maxFiles] = [36_000, 24];
 
 function listFiles(folder: string, prefix = ""): string[] {
   return readdirSync(folder, { withFileTypes: true })

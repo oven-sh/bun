@@ -7,6 +7,8 @@
 // Eventually we will implement this in native code, but this is just a quick hack to get WASI working.
 
 const nodeFsConstants: typeof $processBindingConstants.fs & { O_RSYNC?: number } = $processBindingConstants.fs;
+const lseek = $bindgen("node_fs_binding.bind.ts", "lseek");
+const nativeFs = require("internal/fs/binding");
 
 interface WASIBindings {
   hrtime: () => bigint;
@@ -32,6 +34,7 @@ interface WASIConfig {
 /** What the `wasiImport` functions catch: a `WASIError`, or a `node:fs` error (possibly chained through `prev`). */
 interface WASICaughtError {
   code?: unknown;
+  syscall?: unknown;
   prev?: WASICaughtError | null;
 }
 
@@ -41,7 +44,14 @@ interface WASIFileDescriptor {
   rights: { base: bigint; inheriting: bigint };
   path: string;
   fakePath?: string;
+  /** Only if the system doesn't keep it, from the first read or seek on. */
   offset?: bigint;
+  /** Where the reads and writes before that have ended, if they began at 0. */
+  moved?: number;
+  isOpenedByGuest?: boolean;
+  append?: boolean;
+  isKnownToSystem?: boolean;
+  isOnDisk?: boolean;
 }
 
 class WASIError extends Error {
@@ -412,6 +422,8 @@ const SIGNAL_MAP = {
 
 let fs: $BunModules["node:fs"];
 var SC_OPEN_MAX = 32768;
+var SCRATCH_SIZE = 65536;
+var UNSTABLE_WHENCES = [WASI_WHENCE_CUR, WASI_WHENCE_END, WASI_WHENCE_SET];
 
 var STDIN_DEFAULT_RIGHTS =
   WASI_RIGHT_FD_DATASYNC |
@@ -442,23 +454,26 @@ var nsToMs = (ns: number | bigint) => {
   const nsInt = BigInt(ns);
   return Number(nsInt / BigInt(1e6));
 };
+var toErrnoOrThrow = (err: unknown): number => {
+  let e = err as WASICaughtError;
+  while (e.prev != null) {
+    e = e.prev;
+  }
+  if (e?.code && typeof e?.code === "string") {
+    return ERROR_MAP[e.code] || WASI_EINVAL;
+  }
+  if (e instanceof WASIError) {
+    return e.errno;
+  }
+  throw e;
+};
 var wrap =
   <A extends unknown[]>(f: (...args: A) => number) =>
   (...args: A): number => {
     try {
       return f(...args);
     } catch (err) {
-      let e = err as WASICaughtError;
-      while (e.prev != null) {
-        e = e.prev;
-      }
-      if (e?.code && typeof e?.code === "string") {
-        return ERROR_MAP[e.code] || WASI_EINVAL;
-      }
-      if (e instanceof WASIError) {
-        return e.errno;
-      }
-      throw e;
+      return toErrnoOrThrow(err);
     }
   };
 var stat = (wasi: WASI, fd: number) => {
@@ -584,6 +599,7 @@ class WASI {
   declare FD_MAP: Map<number, WASIFileDescriptor>;
   declare wasiImport: Record<string, (...args: any[]) => any>;
   declare stdinBuffer: Buffer | undefined;
+  declare isUnstable: boolean | undefined;
 
   constructor(wasiConfig: WASIConfig = {}) {
     const defaultConfig = getDefaults();
@@ -654,6 +670,7 @@ class WASI {
         path: v,
       });
     }
+    // Leaves out the empty ones.
     const getiovs = (iovs: number, iovsLen: number) => {
       this.refreshMemory();
 
@@ -661,31 +678,9 @@ class WASI {
       const { buffer } = memory;
       const { byteLength } = buffer;
 
-      if (iovsLen === 1) {
-        const ptr = iovs;
-        const buf = view.getUint32(ptr, true);
-        let bufLen = view.getUint32(ptr + 4, true);
-
-        if (bufLen > byteLength - buf) {
-          console.log({
-            buf,
-            bufLen,
-            total_memory: byteLength,
-          });
-          bufLen = Math.min(bufLen, Math.max(0, byteLength - buf));
-        }
-        try {
-          return [new Uint8Array(buffer, buf, bufLen)];
-        } catch (err) {
-          console.warn("WASI.getiovs -- invalid buffer", err);
-          throw new WASIError(WASI_EINVAL);
-        }
-      }
-
       // Avoid referencing Array because materializing the Array constructor can show up in profiling
       const buffers: Uint8Array[] = [];
-      buffers.length = iovsLen;
-
+      if (iovsLen < 0) throw new WASIError(WASI_EINVAL);
       for (let i = 0, ptr = iovs; i < iovsLen; i++, ptr += 8) {
         const buf = view.getUint32(ptr, true);
         let bufLen = view.getUint32(ptr + 4, true);
@@ -699,13 +694,118 @@ class WASI {
           bufLen = Math.min(bufLen, Math.max(0, byteLength - buf));
         }
         try {
-          buffers[i] = new Uint8Array(buffer, buf, bufLen);
+          const iov = new Uint8Array(buffer, buf, bufLen);
+          if (bufLen > 0) $arrayPush(buffers, iov);
         } catch (err) {
           console.warn("WASI.getiovs -- invalid buffer", err);
           throw new WASIError(WASI_EINVAL);
         }
       }
       return buffers;
+    };
+    const isPosition = (position: number) => position >= 0 && position <= Number.MAX_SAFE_INTEGER;
+    const getPosition = (offset: number | undefined, moved: number) => {
+      if (offset === void 0) return null;
+      const position = offset + moved;
+      // node:fs takes a position that is out of range for the current one.
+      if (!isPosition(position)) throw new WASIError(WASI_EINVAL);
+      return position;
+    };
+    // The guest has to learn how many bytes have moved. Its next call gets the error.
+    const throwUnlessMoved = (err: unknown, moved: number) => {
+      if (moved === 0) throw err;
+      toErrnoOrThrow(err);
+    };
+    const hasModeOfDisk = (real: number) => {
+      try {
+        const type = fs.fstatSync(real).mode & nodeFsConstants.S_IFMT;
+        return type == nodeFsConstants.S_IFREG || type == nodeFsConstants.S_IFBLK;
+      } catch {
+        return false;
+      }
+    };
+    // `filetype` calls stdio a device.
+    const isOnDisk = (stats: WASIFileDescriptor) =>
+      (stats.isOnDisk ??= stats.filetype == WASI_FILETYPE_REGULAR_FILE || hasModeOfDisk(stats.real));
+    let scratch: Buffer | undefined;
+    const readSome = (stats: WASIFileDescriptor, buffers: Uint8Array[], offset?: number) => {
+      // A second system call could block.
+      const isOneCall = buffers.length > 1 && offset === void 0 && !isOnDisk(stats);
+      let read = 0;
+      if (isOneCall && buffers[0].byteLength < SCRATCH_SIZE) {
+        let room = 0;
+        for (const iov of buffers) room += iov.byteLength;
+        const bytes = (scratch ??= Buffer.alloc(SCRATCH_SIZE)).subarray(0, room);
+        const r = fs.readSync(stats.real, bytes, 0, bytes.byteLength, null);
+        for (const iov of buffers) read += bytes.copy(iov, 0, read, r || 0);
+        return read;
+      }
+      try {
+        for (const iov of buffers) {
+          const r = fs.readSync(stats.real, iov, 0, iov.byteLength, getPosition(offset, read));
+          read += r;
+          if (r < iov.byteLength || isOneCall) break;
+        }
+      } catch (err) {
+        throwUnlessMoved(err, read);
+      }
+      return read;
+    };
+    const writeAll = (stats: WASIFileDescriptor, buffers: Uint8Array[], offset?: number, send?: WASI["sendStdout"]) => {
+      let written = 0;
+      try {
+        for (const iov of buffers) {
+          if (send != null) {
+            send.$call(this, iov);
+            written += iov.byteLength;
+            continue;
+          }
+          let w = 0;
+          while (w < iov.byteLength) {
+            const i = fs.writeSync(stats.real, iov, w, iov.byteLength - w, getPosition(offset, written));
+            w += i;
+            written += i;
+          }
+        }
+      } catch (err) {
+        throwUnlessMoved(err, written);
+      }
+      return written;
+    };
+    // Another file system, or a patched node:fs, has descriptors that the system knows as another file, or not at all.
+    const askSystem = (real: number) => {
+      const { readSync, writeSync } = require("node:fs");
+      if (fs.readSync !== readSync || fs.writeSync !== writeSync) return false;
+      try {
+        const known = nativeFs.fstatSync(real, { bigint: true });
+        const { dev, ino, mode } = fs.fstatSync(real, { bigint: true });
+        return known.dev == dev && known.ino == ino && known.mode == mode;
+      } catch {
+        return false;
+      }
+    };
+    const isKnownToSystem = (stats: WASIFileDescriptor) => (stats.isKnownToSystem ??= askSystem(stats.real));
+    const getOffsetIfSet = ({ offset }: WASIFileDescriptor) => (offset === void 0 ? void 0 : Number(offset));
+    const getOffsetUnlessSystemKeepsIt = (stats: WASIFileDescriptor) =>
+      getOffsetIfSet(stats) ?? (isKnownToSystem(stats) ? void 0 : (stats.moved ?? 0));
+    const seek = (stats: WASIFileDescriptor, offset: bigint, whence: number, newOffsetPtr: number) => {
+      if (whence !== WASI_WHENCE_SET && whence !== WASI_WHENCE_CUR && whence !== WASI_WHENCE_END) return WASI_EINVAL;
+      const current = getOffsetUnlessSystemKeepsIt(stats);
+      if (current === void 0) {
+        offset = lseek(stats.real, BigInt.asUintN(64, offset), whence);
+      } else {
+        if (stats.filetype == WASI_FILETYPE_SOCKET_STREAM) return WASI_ESPIPE;
+        const stays = whence == WASI_WHENCE_CUR && offset == BigInt(0);
+        let position = Number(BigInt.asIntN(64, offset));
+        if (whence == WASI_WHENCE_CUR) position += current;
+        if (whence == WASI_WHENCE_END) position += this.fstatSync(stats.real).size;
+        if (!isPosition(position)) return WASI_EINVAL;
+        offset = BigInt(position);
+        if (!stays) stats.offset = offset;
+      }
+      this.refreshMemory();
+      this.view.setBigUint64(newOffsetPtr, offset, true);
+      return WASI_ESUCCESS;
     };
     const CHECK_FD = (fd: number, rights: bigint) => {
       const stats = stat(this, fd);
@@ -933,6 +1033,7 @@ class WASI {
       }),
       fd_filestat_set_size: wrap((fd: number, stSize: bigint) => {
         const stats = CHECK_FD(fd, WASI_RIGHT_FD_FILESTAT_SET_SIZE);
+        if (stSize < 0) return WASI_EINVAL;
         fs.ftruncateSync(stats.real, Number(stSize));
         return WASI_ESUCCESS;
       }),
@@ -978,121 +1079,77 @@ class WASI {
       }),
       fd_pwrite: wrap((fd: number, iovs: number, iovsLen: number, offset: bigint, nwritten: number) => {
         const stats = CHECK_FD(fd, WASI_RIGHT_FD_WRITE | WASI_RIGHT_FD_SEEK);
-        let written = 0;
-        getiovs(iovs, iovsLen).forEach(iov => {
-          let w = 0;
-          while (w < iov.byteLength) {
-            w += fs.writeSync(stats.real, iov, w, iov.byteLength - w, Number(offset) + written + w);
-          }
-          written += w;
-        });
+        const written = writeAll(stats, getiovs(iovs, iovsLen), Number(offset));
         this.view.setUint32(nwritten, written, true);
         return WASI_ESUCCESS;
       }),
       fd_write: wrap((fd: number, iovs: number, iovsLen: number, nwritten: number) => {
         const stats = CHECK_FD(fd, WASI_RIGHT_FD_WRITE);
-        const IS_STDOUT = fd == WASI_STDOUT_FILENO;
-        const IS_STDERR = fd == WASI_STDERR_FILENO;
-        let written = 0;
-        getiovs(iovs, iovsLen).forEach(iov => {
-          if (iov.byteLength == 0) return;
-          if (IS_STDOUT && this.sendStdout != null) {
-            this.sendStdout(iov);
-            written += iov.byteLength;
-          } else if (IS_STDERR && this.sendStderr != null) {
-            this.sendStderr(iov);
-            written += iov.byteLength;
-          } else {
-            let w = 0;
-            while (w < iov.byteLength) {
-              const i = fs.writeSync(
-                stats.real,
-                iov,
-                w,
-                iov.byteLength - w,
-                stats.offset ? Number(stats.offset) : null,
-              );
-              if (stats.offset) stats.offset += BigInt(i);
-              w += i;
-            }
-            written += w;
-          }
-        });
+        const send = fd == WASI_STDOUT_FILENO ? this.sendStdout : fd == WASI_STDERR_FILENO ? this.sendStderr : void 0;
+        const buffers = getiovs(iovs, iovsLen);
+        let start = getOffsetIfSet(stats) ?? stats.moved ?? 0;
+        if (stats.append && buffers.length > 0 && !isKnownToSystem(stats)) start = this.fstatSync(stats.real).size;
+        // A terminal and an empty log end at 0. The one takes no position, and the host may write to the other too.
+        const isPositioned = stats.offset !== void 0 && (start !== 0 || (stats.isOpenedByGuest && isOnDisk(stats)));
+        const offset = isPositioned ? start : void 0;
+        const written = writeAll(stats, buffers, offset, send);
+        if (offset !== void 0) stats.offset = BigInt(offset + written);
+        else stats.moved = start + written;
         this.view.setUint32(nwritten, written, true);
         return WASI_ESUCCESS;
       }),
       fd_pread: wrap((fd: number, iovs: number, iovsLen: number, offset: bigint, nread: number) => {
         const stats = CHECK_FD(fd, WASI_RIGHT_FD_READ | WASI_RIGHT_FD_SEEK);
-        let read = 0;
-        outer: for (const iov of getiovs(iovs, iovsLen)) {
-          let r = 0;
-          while (r < iov.byteLength) {
-            const length = iov.byteLength - r;
-            const rr = fs.readSync(stats.real, iov, r, iov.byteLength - r, Number(offset) + read + r);
-            r += rr;
-            read += rr;
-            if (rr === 0 || rr < length) {
-              break outer;
-            }
-          }
-        }
+        const read = readSome(stats, getiovs(iovs, iovsLen), Number(offset));
         this.view.setUint32(nread, read, true);
         return WASI_ESUCCESS;
       }),
       fd_read: wrap((fd: number, iovs: number, iovsLen: number, nread: number) => {
         const stats = CHECK_FD(fd, WASI_RIGHT_FD_READ);
-        const IS_STDIN = fd == WASI_STDIN_FILENO;
+        const buffers = getiovs(iovs, iovsLen);
+        const getStdin = this.getStdin;
+        const counted =
+          fd != WASI_STDIN_FILENO && stats.filetype == WASI_FILETYPE_REGULAR_FILE
+            ? getOffsetUnlessSystemKeepsIt(stats)
+            : void 0;
+        let offset = fd != WASI_STDIN_FILENO || isOnDisk(stats) ? getOffsetIfSet(stats) : void 0;
+        // The host may have moved what it has opened.
+        if (stats.isOpenedByGuest) offset ??= counted;
         let read = 0;
-        outer: for (const iov of getiovs(iovs, iovsLen)) {
-          let r = 0;
-          while (r < iov.byteLength) {
-            let length = iov.byteLength - r;
-            let position = IS_STDIN || stats.offset === void 0 ? null : Number(stats.offset);
-            let rr = 0;
-            if (IS_STDIN) {
-              const getStdin = this.getStdin;
-              if (getStdin != null) {
-                if (this.stdinBuffer == null) {
-                  this.stdinBuffer = getStdin.$call(this);
-                }
-                if (this.stdinBuffer != null) {
-                  rr = this.stdinBuffer.copy(iov);
-                  if (rr == this.stdinBuffer.length) {
-                    this.stdinBuffer = void 0;
-                  } else {
-                    this.stdinBuffer = this.stdinBuffer.slice(rr);
-                  }
-                  if (rr > 0) {
-                    this.lastStdin = new Date().valueOf();
-                  }
-                }
-              } else {
-                if (this.sleep == null && !warnedAboutSleep) {
-                  warnedAboutSleep = true;
-                  console.log("(cpu waiting for stdin: please define a way to sleep!) ");
-                }
-                try {
-                  rr = fs.readSync(stats.real, iov, r, length, position);
-                } catch {}
-                if (rr == 0) {
-                  this.shortPause();
-                } else {
-                  this.lastStdin = new Date().valueOf();
-                }
-              }
+        if (fd != WASI_STDIN_FILENO) {
+          read = readSome(stats, buffers, offset);
+        } else if (getStdin != null) {
+          for (const iov of buffers) {
+            if (read === 0) this.stdinBuffer ??= getStdin.$call(this);
+            const chunk = this.stdinBuffer;
+            if (chunk == null) break;
+            const r = chunk.copy(iov);
+            this.stdinBuffer = r < chunk.length ? chunk.slice(r) : void 0;
+            read += r;
+            if (r < iov.byteLength) break;
+          }
+          if (read > 0) this.lastStdin = new Date().valueOf();
+        } else if (buffers.length > 0) {
+          if (this.sleep == null && !warnedAboutSleep) {
+            warnedAboutSleep = true;
+            console.log("(cpu waiting for stdin: please define a way to sleep!) ");
+          }
+          try {
+            read = readSome(stats, buffers, offset);
+          } catch (err) {
+            // Another file system need not have a stdin.
+            if ((err as WASICaughtError)?.syscall && isKnownToSystem(stats)) throw err;
+          } finally {
+            if (read == 0) {
+              this.shortPause();
             } else {
-              rr = fs.readSync(stats.real, iov, r, length, position);
-            }
-            if (stats.filetype == WASI_FILETYPE_REGULAR_FILE) {
-              stats.offset = (stats.offset ? stats.offset : BigInt(0)) + BigInt(rr);
-            }
-            r += rr;
-            read += rr;
-            if (rr === 0 || rr < length) {
-              break outer;
+              this.lastStdin = new Date().valueOf();
             }
           }
         }
+        if (offset !== void 0) stats.offset = BigInt(offset + read);
+        else if (counted !== void 0 && read > 0) stats.offset = BigInt(counted + read);
+        else stats.moved = (stats.moved ?? 0) + read;
         this.view.setUint32(nread, read, true);
         return WASI_ESUCCESS;
       }),
@@ -1173,35 +1230,12 @@ class WASI {
         return WASI_ESUCCESS;
       }),
       fd_seek: wrap((fd: number, offset: bigint, whence: number, newOffsetPtr: number) => {
-        const stats = CHECK_FD(fd, WASI_RIGHT_FD_SEEK);
-        this.refreshMemory();
-        switch (whence) {
-          case WASI_WHENCE_CUR:
-            stats.offset = (stats.offset ? stats.offset : BigInt(0)) + BigInt(offset);
-            break;
-          case WASI_WHENCE_END:
-            const { size } = this.fstatSync(stats.real);
-            stats.offset = BigInt(size) + BigInt(offset);
-            break;
-          case WASI_WHENCE_SET:
-            stats.offset = BigInt(offset);
-            break;
-        }
-        if (stats.offset == null) {
-          throw Error("stats.offset must be defined");
-        }
-        this.view.setBigUint64(newOffsetPtr, stats.offset, true);
-        return WASI_ESUCCESS;
+        if (this.isUnstable) whence = UNSTABLE_WHENCES[whence];
+        return seek(CHECK_FD(fd, WASI_RIGHT_FD_SEEK), BigInt(offset), whence, newOffsetPtr);
       }),
-      fd_tell: wrap((fd: number, offsetPtr: number) => {
-        const stats = CHECK_FD(fd, WASI_RIGHT_FD_TELL);
-        this.refreshMemory();
-        if (!stats.offset) {
-          stats.offset = BigInt(0);
-        }
-        this.view.setBigUint64(offsetPtr, stats.offset, true);
-        return WASI_ESUCCESS;
-      }),
+      fd_tell: wrap((fd: number, offsetPtr: number) =>
+        seek(CHECK_FD(fd, WASI_RIGHT_FD_TELL), BigInt(0), WASI_WHENCE_CUR, offsetPtr),
+      ),
       fd_sync: wrap((fd: number) => {
         const stats = CHECK_FD(fd, WASI_RIGHT_FD_SYNC);
         fs.fsyncSync(stats.real);
@@ -1447,18 +1481,7 @@ class WASI {
                 throw new WASIError(WASI_ENOTCAPABLE);
               }
             }
-            let isDirectory;
-            if (write) {
-              try {
-                isDirectory = fs.statSync(full).isDirectory();
-              } catch {}
-            }
-            let realfd;
-            if (!write && isDirectory) {
-              realfd = fs.openSync(full, nodeFsConstants.O_RDONLY);
-            } else {
-              realfd = fs.openSync(full, noflags);
-            }
+            const realfd = fs.openSync(full, noflags);
             const newfd = this.getUnusedFileDescriptor();
             this.FD_MAP.set(newfd, {
               real: realfd,
@@ -1468,6 +1491,8 @@ class WASI {
                 inheriting: neededInheriting,
               },
               path: full,
+              isOpenedByGuest: true,
+              append: (fsFlags & WASI_FDFLAG_APPEND) !== 0,
             });
             stat(this, newfd);
             this.view.setUint32(fdPtr, newfd, true);
@@ -1781,10 +1806,12 @@ class WASI {
 
     switch (namespace) {
       case "wasi_unstable":
+        this.isUnstable = true;
         return {
           wasi_unstable: this.wasiImport,
         };
       case "wasi_snapshot_preview1":
+        this.isUnstable = false;
         return {
           wasi_snapshot_preview1: this.wasiImport,
         };

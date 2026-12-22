@@ -234,6 +234,29 @@ describe.skipIf(!hasTier)("found in modules and scopes", () => {
   test("a pattern as the default export is skipped", () => {
     expect(hasInCode("export default /'/;\nmark;", /mark/g)).toBe(true);
   });
+  for (const flags of [[], OPEN]) {
+    for (const name of ["DisposableStack", "AsyncDisposableStack"])
+      agrees(
+        `a top-level ${name}`,
+        {
+          "main.mjs": `
+            const stack = new ${name}();
+            stack.defer(() => console.log("disposed"));
+            console.log(process.argv.length, stack.disposed);
+            stack.dispose ? stack.dispose() : stack.disposeAsync();`,
+        },
+        ...flags,
+      );
+    agrees(
+      "a top-level JSON.rawJSON",
+      {
+        "main.mjs": `
+          const limit = JSON.rawJSON("18446744073709551615");
+          console.log(process.argv.length, JSON.stringify({ limit }));`,
+      },
+      ...flags,
+    );
+  }
   agrees("the prelude's names at the top level", {
     "main.mjs": `import { join } from "path"; const __module = [1]; function __outside() {} function* g() { yield 1; }
       const all = [...g()]; console.log(__module, join("a"), all, __outside.name);`,

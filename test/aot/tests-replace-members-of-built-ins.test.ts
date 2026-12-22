@@ -903,6 +903,59 @@ test("a global class is replaced", async () => {
   });
 });
 
+// The one `constructor` of a built-in prototype that the tests may replace: a package that lays a Date of its own over the built-in one stores it there too.
+test("Date.prototype.constructor is replaced, and compiled code reads what lies there", async () => {
+  await expectCompiledToRunAsPlain({
+    "dates.ts": `
+      export function namedBy(date: Date): string { return date.constructor.name; }
+      export function again(date: Date): Date { return new (date.constructor as DateConstructor)(date.getTime() + 1); }`,
+    "one.test.ts": `
+      import { spyOn, test } from "bun:test";
+      import { again, namedBy } from "./dates";
+      class Clock extends Date {}
+      const early = new Date(0);
+      const says = () => console.log(namedBy(early), namedBy(new Date(1)), again(early) instanceof Clock, again(early).getTime(), namedBy(new Clock(2)));
+      test("assigned and put back", () => {
+        says();
+        Date.prototype.constructor = Clock;
+        says();
+        Date.prototype.constructor = Date;
+        says();
+      });
+      test("defined, as a package does that lays a Date of its own over the built-in one", () => {
+        const Original = Date;
+        function lay(kind: DateConstructor) {
+          const own = function Date(this: unknown, ...operands: []) { return Reflect.construct(kind, operands, new.target ?? own); } as unknown as DateConstructor;
+          Object.defineProperties(own, Object.getOwnPropertyDescriptors(kind));
+          Object.defineProperty(kind.prototype, "constructor", { value: own });
+          return own;
+        }
+        // @ts-expect-error
+        Date = lay(Date);
+        try {
+          console.log(Date === Original, new Date(3).constructor === Date, early.constructor === Date, again(early) instanceof Original, again(early).getTime());
+        } finally {
+          Object.defineProperty(Original.prototype, "constructor", { value: Original });
+          // @ts-expect-error
+          Date = Original;
+        }
+        says();
+      });
+      test("spied on", () => {
+        const spy = spyOn(Date.prototype, "constructor");
+        console.log(again(early).getTime(), spy.mock.calls, Date.prototype.constructor === (spy as unknown));
+        spy.mockRestore();
+        console.log(Date.prototype.constructor === Date);
+        says();
+      });
+      test("deleted", () => {
+        console.log(delete (Date.prototype as any).constructor, namedBy(early), Object.hasOwn(Date.prototype, "constructor"));
+        Object.defineProperty(Date.prototype, "constructor", { value: Date, writable: true, configurable: true });
+        says();
+      });`,
+  });
+});
+
 test("a method of Object.prototype, RegExp.prototype, Promise.prototype and Headers.prototype is replaced", async () => {
   await expectCompiledToRunAsPlain({
     "uses.ts": `

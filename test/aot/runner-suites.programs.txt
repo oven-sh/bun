@@ -400,8 +400,6 @@ trims test/bundler/compile-corrupted-embed.test.ts: a truncated standalone execu
 trims test/bundler/compile-corrupted-embed.test.ts: doesn't crash at startup when the graph length or address points outside mapped memory
 test/bundler/compile-node-compile-cache.test.ts: NODE_COMPILE_CACHE is ignored by compiled executables and honored by bun
 test/bundler/compile-sourcemap-internal.test.ts: compile --sourcemap remaps stack frames to original line:col
-# fake-timers.test.ts. `delete Date.prototype.constructor` throws in an executable: built-in objects are read-only, as docs/compiler/compatibility.mdx says.
-test/js/bun/test/fake-timers/fake-timers.test.ts: the functions useFakeTimers() replaces > useRealTimers() doesn't crash after Date.prototype.constructor was deleted
 # These give a child 50 ms to be killed in. harness/children-under-aot.ts gives every child that it compiles two minutes: nothing of --aot.
 test/js/bun/test/fake-timers/fake-timers.test.ts: runtime timeouts are not fake timers > Bun.spawn({ timeout }) armed under fake timers survives useRealTimers()
 test/js/bun/test/fake-timers/fake-timers.test.ts: runtime timeouts are not fake timers > Bun.spawn({ timeout }) kills the child while fake timers are active

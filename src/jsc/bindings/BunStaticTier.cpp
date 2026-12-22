@@ -328,6 +328,18 @@ static ALWAYS_INLINE void expectCrashes()
         sigaction(number, &action, nullptr);
 }
 
+RARE const char* explainRefusal(int error, bool isReserved)
+{
+    if (error == ENOEXEC)
+        return "this file has lost it, or is for another version of Bun. Tools like strip remove it";
+    if (error != ENOMEM)
+        return strerror(error);
+    // Only what is writable counts as data. The engine fits what it reserves to the other limit, but not to this one.
+    if (struct rlimit limit; !getrlimit(isReserved ? RLIMIT_DATA : RLIMIT_AS, &limit) && limit.rlim_cur != RLIM_INFINITY)
+        return isReserved ? "the limit on data (ulimit -d) is too low. Raise it to 12 GB or more" : "the limit on address space (ulimit -v) is too low. Raise it to 6 GB or more";
+    return "the system has refused 3 GB of address space for its heap. See ulimit -v and vm.overcommit_memory";
+}
+
 // Returns why it cannot be mapped, or null.
 static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
 {
@@ -356,7 +368,7 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
         && (!BLANK || !mprotect((P)BLANK, MAX_SYSTEM_PAGE, PROT_READ))
         && !mprotect((P)STACK_BOTTOM, HEAP_END + MAX_SYSTEM_PAGE - STACK_BOTTOM, PROT_READ | PROT_WRITE)
         && (!header.heap_size || mmap((P)HEAP, header.heap_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + header.heap_offset) != MAP_FAILED);
-    const char* failure = isMapped ? nullptr : strerror(errno);
+    const char* failure = isMapped ? nullptr : explainRefusal(errno, !refusal);
     close(fd);
     if (failure)
         return failure;

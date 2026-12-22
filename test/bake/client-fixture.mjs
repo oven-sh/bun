@@ -12,6 +12,14 @@ process.on("unhandledRejection", reason => {
   process.exit(exitCodeMap.reloadFailed);
 });
 
+// happy-dom holds the listener of a MutationObserver only through a WeakRef, so a collection would end the observer.
+globalThis.WeakRef = class extends WeakRef {
+  constructor(target) {
+    super(target);
+    if (typeof target === "function") this.target = target;
+  }
+};
+
 const args = process.argv.slice(2);
 let url = args.find(arg => !arg.startsWith("-"));
 if (!url) {
@@ -239,7 +247,7 @@ function createWindow(windowUrl) {
           checkAttempts++;
 
           // Get all link elements with rel="stylesheet"
-          const styleLinks = window.document.querySelectorAll('link[rel="stylesheet"]');
+          const styleLinks = window.document.querySelectorAll('link[rel="stylesheet"][href]');
           // Get all style elements
           const styleTags = window.document.querySelectorAll("style");
           // Check for adoptedStyleSheets

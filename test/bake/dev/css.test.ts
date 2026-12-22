@@ -1031,6 +1031,7 @@ for (const [name, html] of [
     },
     async test(dev) {
       await using c = await dev.client("/first");
+      await c.style(".b").color.expect.toBe("red");
       await c.js`{ document.querySelector("link").sheet.disabled = true; }`;
       await dev.write("first.ts", importing);
       await c.style(".a").color.expect.toBe("red");
@@ -1153,6 +1154,7 @@ for (const [name, html] of [
     async test(dev) {
       await using c = await dev.client("/second");
       await dev.write("styles.css", `.a { color: green; }`);
+      await c.style(".a").color.expect.toBe("green");
       await c.js`{
         const link = document.querySelector("link");
         link.sheet.disabled = false;
@@ -1204,6 +1206,7 @@ for (const [name, html] of [
     files,
     async test(dev) {
       await using c = await dev.client("/second");
+      await c.style(".a").color.expect.toBe("red");
       await c.js`{
         const link = document.querySelector("link");
         link.sheet.disabled = true;

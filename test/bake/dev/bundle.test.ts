@@ -1726,7 +1726,7 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
     });
   }
 
-  for (const importers of [["typed", "plain"], ["plain", "typed"], ["both"]] as const) {
+  for (const importers of [["typed"], ["typed", "plain"], ["plain", "typed"], ["both"]] as const) {
     devTest(`imports with and without a type, on the server (${importers})`, {
       framework: minimalFramework,
       files: {
@@ -1769,6 +1769,7 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
           const styles = (await dev.fetch("/" + last).text()).split("<link").length - 1;
           await check(dev, last, edited, await c.js`globalThis.values`, styles);
           if (styles) await c.style(".a").order.expect.toBe(edited ? "2" : "1");
+          else await c.style(".a").notFound();
         }
       },
     });

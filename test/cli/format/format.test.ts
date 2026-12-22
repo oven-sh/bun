@@ -954,6 +954,143 @@ describe.concurrent("bun fmt", () => {
     expect(checked.exitCode).toBe(0);
   });
 
+  describe("comparisons that look like type arguments", () => {
+    const configurations = [{}, { ".prettierrc": "{}\n" }, { ".oxfmtrc.json": "{}\n" }];
+    /** Formats the first column, and checks that the second comes out and stays. */
+    const expectRows = async (rows: string[][], extension: string, flags: string[] = [], configuration = {}) => {
+      const column = (index: number) => rows.map(it => it[index] + "\n").join("");
+      const [before, after] = [`before.${extension}`, `after.${extension}`];
+      const files = { ...configuration, [before]: column(0), [after]: column(1) };
+      const result = await formatChecked(files, [...flags, before, after], { reads: [before, after] });
+      expect(result.files).toEqual({ [before]: column(1), [after]: column(1) });
+      expect([result.stderr, result.exitCode]).toEqual(["", 0]);
+    };
+
+    // The input, what is printed, and what Prettier 3.9.9 prints. TypeScript 6.0 reads that as a call or rejects it.
+    test.each(configurations)("get parentheses: %j", async configuration => {
+      const rows = [
+        ["(a < b) > (c ?? d);", "(a < b) > (c ?? d);", "a < b > (c ?? d);"],
+        ["(a < b) > (c ?? d).e;", "(a < b) > (c ?? d).e;", "a < b > (c ?? d).e;"],
+        ["(a < b) > (c < d) > e;", "(a < b) > (c < d) > e;", "a < b > (c < d) > e;"],
+        ["(a < b) > `c`;", "(a < b) > `c`;", "a < b > `c`;"],
+        ["(a < b.c[0]) > (d ?? e);", "(a < b.c[0]) > (d ?? e);", "a < b.c[0] > (d ?? e);"],
+        ["(a < (b! | -1)) > (c ?? d);", "(a < (b! | -1)) > (c ?? d);", "a < (b! | -1) > (c ?? d);"],
+        ["(a < (this & 1n)) > (b ?? c);", "(a < (this & 1n)) > (b ?? c);", "a < (this & 1n) > (b ?? c);"],
+        ['(a < null[true]["b"]) > (c ?? d);', '(a < null[true]["b"]) > (c ?? d);', 'a < null[true]["b"] > (c ?? d);'],
+        ["((a++)! < false) > (b ?? c);", "((a++)! < false) > (b ?? c);", "(a++)! < false > (b ?? c);"],
+        ["((a + b++) * c < d) > (e ?? g);", "((a + b++) * c < d) > (e ?? g);", "(a + b++) * c < d > (e ?? g);"],
+        ["(a * (b + c++) < d) > (e ?? g);", "(a * (b + c++) < d) > (e ?? g);", "a * (b + c++) < d > (e ?? g);"],
+        ["(a in b < c) > (d ?? e);", "(a in b < c) > (d ?? e);", "a in b < c > (d ?? e);"],
+        ["(a < b) > (c in d).e;", "(a < b) > (c in d).e;", "a < b > (c in d).e;"],
+        ["a < b > await c;", "(a < b) > (await c);", "a < b > (await c);"],
+        ["a < b > c % d * e;", "(a < b) > (c % d) * e;", "a < b > (c % d) * e;"],
+        ["a < (b).c > await d;", "(a < b.c) > (await d);", "a < b.c > (await d);"],
+        ["(a << 1) > (b | c);", "(a << 1) > (b | c);", "a << 1 > (b | c);"],
+        ["(a << b.c) > (d | e);", "(a << b.c) > (d | e);", "a << b.c > (d | e);"],
+        ["(a << infer.b) > (c | d);", "(a << infer.b) > (c | d);", "a << infer.b > (c | d);"],
+        ["(a << (b & 31)) > (c | d);", "(a << (b & 31)) > (c | d);", "a << (b & 31) > (c | d);"],
+        ["(a << (b | 1)) > (c | d);", "(a << (b | 1)) > (c | d);", "a << (b | 1) > (c | d);"],
+        ["(a << (8 * b)) > (c | d);", "(a << (8 * b)) > (c | d);", "a << (8 * b) > (c | d);"],
+        ["(a << (b & c & 1n)) > (d | e);", "(a << (b & c & 1n)) > (d | e);", "a << (b & c & 1n) > (d | e);"],
+        ["(a << b(c, d)) > (e | g);", "(a << b(c, d)) > (e | g);", "a << b(c, d) > (e | g);"],
+        ["((a in b++) << 1) > (c | d);", "((a in b++) << 1) > (c | d);", "(a in b++) << 1 > (c | d);"],
+        ["a << 1 > await b;", "(a << 1) > (await b);", "a << 1 > (await b);"],
+      ];
+      await Promise.all(["ts", "tsx"].map(it => expectRows(rows, it, [], configuration)));
+    });
+
+    // As in Prettier 3.9.9.
+    test.each(configurations)("get none where TypeScript reads comparisons: %j", async configuration => {
+      const rows = [
+        ["(a < b) > c;", "a < b > c;"],
+        ["(a < b) > (c);", "a < b > c;"],
+        ["(a < b) > -c;", "a < b > -c;"],
+        ["(a < b) >= (c ?? d);", "a < b >= (c ?? d);"],
+        ["(a <= b) > (c ?? d);", "a <= b > (c ?? d);"],
+        ["(a < b + 1) > (c ?? d);", "a < b + 1 > (c ?? d);"],
+        ["(a < b()) > (c ?? d);", "a < b() > (c ?? d);"],
+        ["(a < b?.c) > (d ?? e);", "a < b?.c > (d ?? e);"],
+        ["(a < this.b) > (c ?? d);", "a < this.b > (c ?? d);"],
+        ["(a < -b) > (c ?? d);", "a < -b > (c ?? d);"],
+        ["(a++ < b) > (c ?? d);", "a++ < b > (c ?? d);"],
+        ["(a + -b-- < c) > (d ?? e);", "a + -b-- < c > (d ?? e);"],
+        ["(a << b) > (c | d);", "a << b > (c | d);"],
+        ["(a << (b + 1)) > (c | d);", "a << (b + 1) > (c | d);"],
+        ["(a << ((b * c) & d)) > (e | f);", "a << ((b * c) & d) > (e | f);"],
+        ["(a << (b & -1)) > (c | d);", "a << (b & -1) > (c | d);"],
+        ["(a << (-1)[0]) > (b | c);", "a << (-1)[0] > (b | c);"],
+        ["(a << b.c(d)) > (e | g);", "a << b.c(d) > (e | g);"],
+        ["(a << b?.(c)) > (d | e);", "a << b?.(c) > (d | e);"],
+        ["(a << b(1, c)) > (d | e);", "a << b(1, c) > (d | e);"],
+        ["(a << b<C<D<E>>>(g)) > (h | i);", "a << b<C<D<E>>>(g) > (h | i);"],
+        ["(a in b++ < c) > (d ?? e);", "a in b++ < c > (d ?? e);"],
+        ["a > (b << 1);", "a > b << 1;"],
+        ["(a < -/* b */ 1) > (c ?? d);", "a < -(/* b */ 1) > (c ?? d);"],
+        ["(a < b) > (/* c */\nd).e;", "a < b > /* c */ d.e;"],
+      ];
+      const onlyTs = [
+        ["(a < b) > <C>d;", "a < b > <C>d;"],
+        ["(<A>a++ < b) > (c ?? d);", "<A>a++ < b > (c ?? d);"],
+        ["(<A>await a++ < b) > (c ?? d);", "<A>await a++ < b > (c ?? d);"],
+        ["(<const>a++ < b) > (c ?? d);", "<const>a++ < b > (c ?? d);"],
+      ];
+      const onlyTsx = [
+        ["(a < b) > <c />;", "a < b > <c />;"],
+        ["x = (<a /> << 1) > (b | c);", "x = <a /> << 1 > (b | c);"],
+      ];
+      await Promise.all([
+        expectRows([...rows, ...onlyTs], "ts", [], configuration),
+        expectRows(onlyTsx, "tsx", [], configuration),
+      ]);
+    });
+
+    test("don't end a line", async () => {
+      const rows = [
+        ["(aaaaa << 1) > bbbbbbb;", "aaaaa <<\n  1 > bbbbbbb;", "aaaaa << 1 >\n  bbbbbbb;"],
+        ["(a < b) > (ccccc, d);", "(a < b) >\n  (ccccc,\n  d);", "a <\n  b >\n  (ccccc,\n  d);"],
+        // As in Prettier 3.9.9.
+        ["(aaaaa << b) > ccccccc;", "aaaaa << b >\n  ccccccc;"],
+        ["(aaaaa << 1) > -bbbbbb;", "aaaaa << 1 >\n  -bbbbbb;"],
+        ["(aaaaa << 1) > +bbbbbb;", "aaaaa << 1 >\n  +bbbbbb;"],
+        ["(aaaaa << 1) > <B>ccc;", "aaaaa << 1 >\n  <B>ccc;"],
+      ];
+      await expectRows(rows, "ts", ["--print-width=12"]);
+    });
+
+    test("follow the options", async () => {
+      const withoutSemicolons = [["a;\n(b < c) > (d ?? e);", "a\n;(b < c) > (d ?? e)", "a\nb < c > (d ?? e)"]];
+      const operatorFirst = [
+        ["(aaaaa << 1) > (b | c);", "(aaaaa << 1)\n  > (b | c);", "aaaaa << 1\n  > (b | c);"],
+        // As in Prettier 3.9.9.
+        ["(aaaaa << 1) > bbbbbbb;", "aaaaa << 1\n  > bbbbbbb;"],
+      ];
+      // As in oxfmt 0.72.0, which keeps the parentheses after such a comment.
+      const cast = "a =\n  /** @type {T} */ (bbbbbbbb << 1) >\n  ccccccccccccccc;";
+      await Promise.all([
+        expectRows(withoutSemicolons, "ts", ["--no-semi"]),
+        expectRows(operatorFirst, "ts", ["--experimental-operator-position=start", "--print-width=12"]),
+        expectRows([[cast, cast]], "ts", [], { ".oxfmtrc.json": '{ "printWidth": 40 }\n' }),
+      ]);
+    });
+
+    test("in other languages", async () => {
+      // As in Prettier 3.9.9.
+      const flow = [
+        ["// @flow", "// @flow"],
+        ["(a < this.b) > (c ?? d);", "a < this.b > (c ?? d);"],
+        ["(a < component.b) > (c ?? d);", "a < component.b > (c ?? d);"],
+        ["(a << 1) > (b | c);", "a << 1 > (b | c);"],
+      ];
+      const vue = (code: string) => `<script lang="ts">\n${code}\n</script>`;
+      await Promise.all([
+        expectRows(flow, "js"),
+        expectRows([["(a < b) > (c ?? d);", "(a < b) > (c ?? d);", "a < b > (c ?? d);"].map(vue)], "vue"),
+        expectRows([["(a < b) > (c ?? d);", "a < b > (c ?? d);"]], "js"),
+        expectRows([["<p>{{ (a < b) > (c ?? d) }}</p>", "<p>{{ a < b > (c ?? d) }}</p>"]], "component.html"),
+      ]);
+    });
+  });
+
   test("formats the syntax that's new in TypeScript 7.1", async () => {
     // The attributes of an ambient module are printed like those of an import.
     const rows = [
@@ -7503,6 +7640,16 @@ try {
       (list: (item: (i: number) => string) => string) => [
         `${list(i => `import a${i} from "m${i}";\n\n`)}declare module "m7" {}\n`,
         `import a7 from "m7";\n\ndeclare module "m7" {}\n`,
+      ],
+    ],
+    [
+      "comparisons after an in",
+      "a.ts",
+      {},
+      20_000,
+      (list: (item: (i: number) => string) => string) => [
+        `x = a${list(() => " in b < c > d")};\n`,
+        `x =\n  a${list(() => " in\n  b <\n  c > d")};\n`,
       ],
     ],
     [

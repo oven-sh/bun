@@ -170,7 +170,11 @@ describe.skipIf(!isLinux)("{ flush: true } when fsync fails", () => {
     const fs = require("node:fs");
     const { promisify } = require("node:util");
     const handle = await fs.promises.open("file.txt", "a");
-    const writers = { "handle.appendFile": (data, options) => handle.appendFile(data, options) };
+    const writers = {
+      "handle.appendFile": (data, options) => handle.appendFile(data, options),
+      "handle.writeFile": (data, options) => handle.writeFile(data, options),
+      "handle.writeFile iterable": (data, options) => handle.writeFile([data], options),
+    };
     for (const [kind, file] of [["path", "file.txt"], ["fd", handle.fd]]) {
       for (const name of ["writeFile", "appendFile"]) {
         writers[name + "Sync " + kind] = (data, options) => fs[name + "Sync"](file, data, options);
@@ -204,7 +208,7 @@ describe.skipIf(!isLinux)("{ flush: true } when fsync fails", () => {
       return;
     }
     expect(out.stderr).toBe("");
-    expect(JSON.parse(out.stdout)).toEqual({ [result]: expect.objectContaining({ length: 15 }) });
+    expect(JSON.parse(out.stdout)).toEqual({ [result]: expect.objectContaining({ length: 17 }) });
     expect(out.exitCode).toBe(0);
   });
 });

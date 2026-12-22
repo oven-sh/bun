@@ -7931,7 +7931,8 @@ impl NodeFS {
                         && let Err(cause) = made
                         && !matches!(cause.get_errno(), E::ENOENT | E::EEXIST)
                     {
-                        return Err(cause.with_path(&path_to_show(parent)));
+                        let parent = path_to_show(paths::without_trailing_sep(parent));
+                        return Err(cause.with_path_and_syscall(&parent, sys::Tag::mkdir));
                     }
                 }
                 if let Err(err) = result {
@@ -8473,7 +8474,9 @@ fn flush_written(fd: FD, args: &args::WriteFile) -> Maybe<()> {
     }
     // It would wait for the reader of a pipe.
     #[cfg(windows)]
-    if !windows::is_disk_file(fd) {
+    if let Ok(sys::FileKind::NamedPipe | sys::FileKind::CharacterDevice) =
+        sys::File::borrow(&fd).kind()
+    {
         return Ok(());
     }
     match sys::fsync(fd) {

@@ -3021,33 +3021,27 @@ fn write_file_with_empty_source_to_destination(
                 // truncate might return EPERM when the parent directory doesn't exist
                 // #6336
                 if matches!(err.get_errno(), bun_sys::E::EPERM | bun_sys::E::ENOENT) {
-                    if options.mkdirp_if_not_exists != Some(false)
-                        && let Some(dirpath) = bun_paths::dirname(path.slice())
-                        && let Err(e) = mkdirp(dirpath)
-                    {
-                        *err = e;
-                    } else {
-                        let mut buf = bun_paths::Path::new();
-                        let mode: bun_sys::Mode =
-                            options.mode.unwrap_or(node::fs::DEFAULT_PERMISSION);
-                        match bun_sys::File::open(
-                            path.slice_z(&mut buf),
-                            bun_sys::O::CREAT | bun_sys::O::TRUNC,
-                            mode,
-                        ) {
-                            Err(e) => *err = e,
-                            Ok(_) => {
-                                node::fs::note_opened_for_write(path.slice(), true);
-                                return Ok(JSPromise::resolved_promise_value(
-                                    cx.global(),
-                                    JSValue::js_number(0.0),
-                                ));
-                            }
+                    let mut mkdirp = options.mkdirp_if_not_exists != Some(false);
+                    let mut buf = bun_paths::Path::new();
+                    let path_z = path.slice_z(&mut buf);
+                    let mode = options.mode.unwrap_or(node::fs::DEFAULT_PERMISSION);
+                    match creating_parents(&mut mkdirp, path.slice(), || {
+                        bun_sys::File::open(path_z, bun_sys::O::CREAT | bun_sys::O::TRUNC, mode)
+                    }) {
+                        Err(e) => *err = e,
+                        Ok(_) => {
+                            node::fs::note_opened_for_write(path.slice(), true);
+                            return Ok(JSPromise::resolved_promise_value(
+                                cx.global(),
+                                JSValue::js_number(0.0),
+                            ));
                         }
                     }
                 }
 
-                *err = sys_error_with_path_like(err, &file.pathlike);
+                if err.syscall != bun_sys::Tag::mkdir {
+                    *err = sys_error_with_path_like(err, &file.pathlike);
+                }
                 return Ok(
                     JSPromise::rejected_promise(cx.global(), err.to_js(cx.global())).to_js(),
                 );

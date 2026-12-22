@@ -1293,9 +1293,11 @@ describe("only block", () => {
       stderr: "pipe",
       ...unprivileged,
     });
-    const [stderr] = await Promise.all([proc.stderr.text(), proc.exited]);
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
+    expect(stderr).toContain(" 1 pass");
     expect(stderr).toMatch(/Failed to write JUnit report to .*\nEACCES: read-only\/missing: /);
+    expect(exitCode).toBe(0);
   });
 
   it("prints a write error when the outfile is longer than the path buffer", async () => {

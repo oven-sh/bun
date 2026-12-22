@@ -765,12 +765,14 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
     async writeFile(
       data: string,
-      options: BufferEncoding | { encoding?: BufferEncoding | null; signal?: AbortSignal } | null = "utf8",
+      options:
+        BufferEncoding | { encoding?: BufferEncoding | null; signal?: AbortSignal; flush?: boolean } | null = "utf8",
     ) {
       const fd = this[kFd];
       throwEBADFIfNecessary("writeFile", fd);
       let encoding: BufferEncoding = "utf8";
       let signal: AbortSignal | undefined = undefined;
+      let flush = false;
 
       if (options == null || typeof options === "function") {
       } else if (typeof options === "string") {
@@ -778,6 +780,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       } else {
         encoding = options?.encoding ?? encoding;
         signal = options?.signal ?? undefined;
+        flush = options?.flush ?? flush;
       }
 
       try {
@@ -786,6 +789,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
           encoding,
           flag: this[kFlag],
           signal,
+          flush,
         });
       } finally {
         this[kUnref]();

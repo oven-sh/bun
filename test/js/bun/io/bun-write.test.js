@@ -1540,20 +1540,31 @@ int posix_fadvise(int fd, off_t offset, off_t len, int advice) {
       creates({ createPath: true });
     });
 
-    it.skipIf(isWindows).each([
+    describe.skipIf(isWindows).each([
       ["a string", file => Bun.write(file, "contents")],
+      ["an empty string", file => Bun.write(file, "")],
+      ["a stream", file => Bun.write(file, new Response(new Blob(["contents"]).stream().tee()[0]))],
       ["a Blob", file => Bun.write(file, new Blob(["contents"]))],
       ["a large buffer", file => Bun.write(file, Buffer.alloc(512 * 1024))],
       ["a file", file => Bun.write(file, Bun.file(import.meta.path))],
       ["an archive", file => Bun.write(file, new Bun.Archive({ entry: "contents" }))],
       ["an archive of a file", file => Bun.write(file, new Bun.Archive({ entry: Bun.file(import.meta.path) }))],
-    ])("%s: rejects with the error of mkdir if the directory cannot be created", async (_, write) => {
-      using dir = tempDir("write-mkdir-fails", {});
-      const parent = join(String(dir), "missing", Buffer.alloc(300, "a").toString());
-      expect(await write(join(parent, "file")).catch(error => error)).toMatchObject({
-        code: "ENAMETOOLONG",
-        syscall: "mkdir",
-        path: parent,
+    ])("%s", (_, write) => {
+      it("rejects with the error of mkdir if the directory cannot be created", async () => {
+        using dir = tempDir("write-mkdir-fails", {});
+        const parent = join(String(dir), "missing", Buffer.alloc(300, "a").toString());
+        expect(await write(join(parent, "file")).catch(error => error)).toMatchObject({
+          code: "ENAMETOOLONG",
+          syscall: "mkdir",
+          path: parent,
+        });
+      });
+
+      it("rejects with ENOENT if the directory is a symlink that leads nowhere", async () => {
+        using dir = tempDir("write-dangling-parent", {});
+        fs.symlinkSync("nowhere", join(String(dir), "link"));
+        const file = join(String(dir), "link", "file");
+        expect(await write(file).catch(error => error)).toMatchObject({ code: "ENOENT", syscall: "open", path: file });
       });
     });
 
@@ -1597,6 +1608,12 @@ int posix_fadvise(int fd, off_t offset, off_t len, int advice) {
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
       expect(fs.readFileSync(join(String(dir), "empty.txt"), "utf8")).toBe("");
+    });
+
+    it("creates the directory", async () => {
+      using dir = tempDir("write-empty-create-path", {});
+      expect(await Bun.write(join(String(dir), "missing", "empty.txt"), empty())).toBe(0);
+      expect(fs.readdirSync(join(String(dir), "missing"))).toEqual(["empty.txt"]);
     });
 
     it("creates a file but no directory with { createPath: false }", async () => {

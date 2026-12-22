@@ -53,6 +53,17 @@ for (const [name, copy] of impls) {
       });
     });
 
+    test.skipIf(!isWindows)("reports that the directory may not be created", async () => {
+      await using basename = tempDir("cp", { "a.txt": "a", "closed": {} });
+      const closed = join(String(basename), "closed");
+      expect(Bun.spawnSync({ cmd: ["icacls", closed, "/deny", "*S-1-1-0:(AD)"] }).exitCode).toBe(0);
+      expect(await copyShouldThrow(basename + "/a.txt", join(closed, "new", "a.txt"))).toMatchObject({
+        code: "EPERM",
+        syscall: "mkdir",
+        path: join(closed, "new"),
+      });
+    });
+
     test.skipIf(isWindows)("fails if the directory is a symlink that leads nowhere", async () => {
       await using basename = tempDir("cp", { "a.txt": "a" });
       fs.symlinkSync("nowhere", basename + "/out");

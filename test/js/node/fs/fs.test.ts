@@ -3181,6 +3181,31 @@ describe("open/mkdir mode string validation matches node", () => {
   });
 });
 
+describe("{ flush: true }", () => {
+  it.each(["writeFileSync", "appendFileSync"] as const)("%s passes over a pipe", async name => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", `require("fs").${name}(1, "data", { flush: true })`],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "data", stderr: "", exitCode: 0 });
+  });
+
+  it.each(["writeFileSync", "appendFileSync"] as const)("%s refuses a descriptor that is not open", name => {
+    expect(() => fs[name](2 ** 30, "", { flush: true })).toThrow(expect.objectContaining({ code: "EBADF" }));
+  });
+
+  it.each(["true", "", 0, 1])("promises.writeFile of an iterable refuses %j", async flush => {
+    using dir = tempDir("flush-not-boolean", {});
+    const file = join(String(dir), "file");
+    await expect(fs.promises.writeFile(file, ["data"], { flush } as any)).rejects.toMatchObject({
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+    expect(existsSync(file)).toBe(false);
+  });
+});
+
 describe("writeFileSync", () => {
   it("works", () => {
     const path = `${tmpdirSync()}/writeFileSync.txt`;

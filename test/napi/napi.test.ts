@@ -2481,6 +2481,22 @@ describe.skipIf(!canBuildNodeAddons())("cleanup hooks", () => {
       await checkSameOutput("test_env_teardown_skipped_by_process_exit", [], noDestruct);
     });
 
+    // This addon keeps a thread in a static and stops it from a cleanup hook. Where the hook is
+    // skipped the thread still runs when the process ends, and the destructor of a joinable
+    // std::thread calls std::terminate().
+    const staticThreadAddon = join(__dirname, "napi-app/build/Debug/test_static_thread_stopped_by_cleanup_hook.node");
+    // Windows: ExitProcess() detaches the addon, which destroys the static (0xC0000409).
+    // ASAN builds end with exit(), for the leak check, and exit() destroys it too.
+    const endOfProcessDestroysStatics = isWindows || isASAN;
+
+    it.skipIf(endOfProcessDestroysStatics)("process.exit() runs no static destructor of an addon either", async () => {
+      const result = await run(
+        `require(${JSON.stringify(staticThreadAddon)}); console.log("loaded"); process.exit(0);`,
+        noDestruct,
+      );
+      expect(result).toEqual({ lines: ["loaded"], stderr: "", exitCode: 0 });
+    });
+
     it("an uncaught exception while the entry point runs skips it", async () => {
       const { lines, stderr, exitCode } = await run(`${setup}; throw new Error("fatal");`, noDestruct);
       expect(stderr).toContain("fatal");
@@ -2535,6 +2551,19 @@ describe.skipIf(!canBuildNodeAddons())("cleanup hooks", () => {
       if (exitCode !== 0) expect(stderr).toBe("");
       expect(exitCode).toBe(0);
     });
+
+    it.skipIf(endOfProcessDestroysStatics)(
+      "the end of a `bun test` run runs no static destructor of an addon either",
+      async () => {
+        const files = {
+          "addon.test.js": `require(${JSON.stringify(staticThreadAddon)}); test("loads the addon", () => {});`,
+        };
+        const { stderr, exitCode } = await runBunTest([], files, noDestruct);
+        expect(stderr).toContain("1 pass");
+        if (exitCode !== 0) expect(stderr).toBe("");
+        expect(exitCode).toBe(0);
+      },
+    );
 
     it("the end of a `bun test --parallel` worker skips it", async () => {
       const files = { "a.test.js": testFile("loads the addons in a"), "b.test.js": testFile("loads the addons in b") };

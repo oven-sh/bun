@@ -24,6 +24,7 @@ for (const [name, modes, exitCode] of [
   ["uncaught.mjs", ["", "inference", "inference,system"], 1],
   ["reports.mjs", ["parts", "closed", "inference", "inference,system"], 1],
   ["default-hook.mjs", ["inference", "inference,system"], 0],
+  ["subclass.mjs", ["closed"], 0],
   ["tails.mjs", ["", "closed,layouts", "inference"], 0],
   ["dynamic-tails.mjs", ["inference", "inference,system"], 0],
 ] as const)

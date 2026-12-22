@@ -1613,8 +1613,13 @@ function bridge(roots, units, open) {
     }
     Object.assign(OPERATIONS, open.operations, {
       construct(target, F, ...args) {
-        const made =
-          target === F ? OPERATIONS.new(F, ...args) : (makerOf(F) ?? Reflect.construct)(F, withBodies(F, args), target);
+        let made;
+        if (target === F) made = OPERATIONS.new(F, ...args);
+        else {
+          const make = makerOf(F);
+          // Only a call of `Reflect.construct` that is written out has no frame in a stack trace.
+          made = make ? make(F, args, target) : Reflect.construct(F, withBodies(F, args), target);
+        }
         // Static code takes it for a pointer. A new "CString" of "bun:ffi" is a string.
         return typeof made === "string" ? made : Object(made);
       },

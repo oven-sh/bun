@@ -88,12 +88,20 @@ pub(crate) fn run_as_coordinator(
             // debugger is for it.
             let mut argv = Argv::of_same_run(ctx.test_options.seed)?;
             vm.run_with_api_lock(|| global_setup.run(vm, setup_modules, cwd, env));
+            // That process reads the env files itself, as it does without setup modules. One that is a pipe can be
+            // read once: then it gets what this process has read, as a worker does.
+            let env_files = ctx.args.env_files.iter().map(|path| &**path);
+            let environment =
+                match crate::cli::run_compiled::names_environment_file_that_is_no_file(env_files) {
+                    true => env.map.to_envp(),
+                    false => global_setup.environment_of_test_process(),
+                };
             let spawn = SpawnContext {
                 vm,
                 // It reads `--cwd` again, from where this process read it.
                 cwd: ctx.original_cwd.as_deref().unwrap_or(cwd),
                 argv: CStrList::from_unterminated(&mut argv.0),
-                envps: &[global_setup.environment_of_test_process()],
+                envps: &[environment],
                 compiled_program: crate::cli::run_compiled::graph_descriptor(),
                 inherits_stdio: true,
                 // It is in the job of this process, as everything that this process starts is.

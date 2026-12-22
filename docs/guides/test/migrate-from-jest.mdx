@@ -112,7 +112,7 @@ Many other Jest settings are irrelevant in `bun test`.
 Many other settings have an equivalent in the `[test]` section of `bunfig.toml`. For example:
 
 - `setupFiles`/`setupFilesAfterEnv` → `preload`
-- `globalSetup`/`globalTeardown` → [`globalSetup`](/test/lifecycle#run-code-once-per-bun-test). The setup function gets `{ provide }` instead of Jest's `globalConfig`. There is no `globalTeardown` key, and a `globalTeardown` file listed under `globalSetup` would run before the tests. Return the teardown function from the setup function, or export `setup` and `teardown` (and no default export) from one module.
+- `globalSetup`/`globalTeardown` → [`globalSetup`](/test/lifecycle#run-code-once-per-bun-test). The setup function gets `{ provide }` instead of Jest's `globalConfig`. There is no `globalTeardown` key, and a `globalTeardown` file listed under `globalSetup` would run before the tests. Return the teardown function from the setup function, or export `setup` and `teardown` (and no default export) from one module. In CommonJS, that is `exports.setup` and `exports.teardown`.
 - `testPathIgnorePatterns` → `pathIgnorePatterns`
 - `rootDir` → `root`
 - `coverageDirectory` → `coverageDir`

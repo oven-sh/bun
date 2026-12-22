@@ -2756,7 +2756,15 @@ impl TestCommand {
         }));
 
         // The worker's environment already holds the coordinator's env file values, and `BUN_OPTIONS` in it can carry `--env-file`.
-        if ctx.test_options.test_worker || run_compiled::has_environment_of_first_process() {
+        // So does that of the process that the one with the `--global-setup` modules starts, if an env file is a pipe.
+        let has_environment_of_global_setup = ctx.test_options.after_global_setup
+            && run_compiled::names_environment_file_that_is_no_file(
+                ctx.args.env_files.iter().map(|path| &**path),
+            );
+        if ctx.test_options.test_worker
+            || has_environment_of_global_setup
+            || run_compiled::has_environment_of_first_process()
+        {
             ctx.args.env_files.clear();
             ctx.args.disable_default_env_files = true;
         }
@@ -2815,6 +2823,14 @@ impl TestCommand {
         vm.load_extra_env();
         VirtualMachine::set_is_main_thread_vm(true);
 
+        // The process that ran the `--global-setup` modules has chosen the test files, and the order of a shuffle. Ahead
+        // of what reads the environment below: this takes out the variables that a setup function deleted.
+        let files_chosen_before_setup = ctx.test_options.after_global_setup.then(|| {
+            ctx.test_options.changed = None;
+            ctx.test_options.shard = None;
+            reporter.jest.global_setup.adopt_supervisor(vm)
+        });
+
         if ctx.test_options.isolate {
             vm.test_isolation_enabled.set(true);
             vm.auto_killer.enabled.set(true);
@@ -2872,12 +2888,6 @@ impl TestCommand {
             crate::run_command::start_profilers(vm, ctx);
             ParallelRunner::run_as_worker(reporter, vm, ctx);
         }
-        // The process that ran the `--global-setup` modules has chosen the test files, and the order of a shuffle.
-        let files_chosen_before_setup = ctx.test_options.after_global_setup.then(|| {
-            ctx.test_options.changed = None;
-            ctx.test_options.shard = None;
-            reporter.jest.global_setup.adopt_supervisor(vm)
-        });
 
         // Start the debugger before we scan for files
         // But, don't block the main thread waiting if they used --inspect-wait.

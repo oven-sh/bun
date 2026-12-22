@@ -23,13 +23,9 @@ use bun_jsc::{
 use bun_ptr::Interned;
 use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_resolver::fs::FileSystem;
-use bun_spawn::ctrl_c;
 use bun_sys::Fd;
-use bun_uws_sys::thunk::ExtSlot;
 
-use super::parallel::channel::Channel;
 use super::parallel::frame::{self, Frame};
-use super::parallel::runner::{CoordinatorLink, tick_until};
 use super::parallel::worker::{SpawnContext, Worker};
 use crate::api::bun::process::Status;
 use crate::generated_bindgen::jest::Bun__Jest__provide;
@@ -56,7 +52,7 @@ pub(crate) struct GlobalSetup {
     /// This process runs the setup modules, and no test file.
     pub(crate) runs_setup: Cell<bool>,
     /// In the process that `supervise` started: the channel to the one that ran the setup modules.
-    supervisor: OnceCell<CoordinatorLink>,
+    supervisor: OnceCell<SupervisorLink>,
     /// In that process: how many of the errors in what the setup modules left running are counted here.
     errors_counted: Cell<u32>,
 }
@@ -71,6 +67,9 @@ pub(crate) enum Ending {
     /// A signal ended the process that ran every test file, and this one ends the same way.
     KilledBy(u8),
 }
+
+/// What a `Provided` frame has ahead of the values: the count of their changes and the count of errors.
+const PROVIDED_HEADER_LEN: usize = 2 * size_of::<u32>();
 
 /// The variables of `process.env`, by name.
 type Environment = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -95,8 +94,8 @@ impl GlobalSetup {
         }
         push_str(&mut kept, key);
         push_str(&mut kept, clone);
-        // They reach a process as one frame, behind the count.
-        if kept.len() + size_of::<u32>() > frame::MAX_PAYLOAD as usize {
+        // They reach a process as one frame.
+        if kept.len() + PROVIDED_HEADER_LEN > frame::MAX_PAYLOAD as usize {
             return Err(global.throw(format_args!(
                 "Cannot provide \"{}\" because the provided values would be larger than {} MB",
                 BStr::new(key),
@@ -186,25 +185,27 @@ impl GlobalSetup {
 
     /// The process that `supervise` started: takes its end of the channel, which is descriptor 3, and returns the test
     /// files that it is to run. The process that ran the setup modules chose them, and what the setup functions did
-    /// does not change the choice.
+    /// does not change the choice. The variables that they deleted from `process.env` leave the environment here: an
+    /// env file that this process has read may have set one again.
     pub(crate) fn adopt_supervisor(&'static self, vm: &VirtualMachine) -> Vec<Interned> {
-        let link = self.supervisor.get_or_init(CoordinatorLink::default);
-        let end = bun_sys::File::from_fd(Fd::from_crt(3));
-        if !Channel::adopt(ExtSlot::from(&link.channel), vm, end) {
-            exit_without_supervisor();
-        }
-        let mut files = None;
-        vm.run_with_api_lock(|| {
-            wait_for(link, vm, frame::Kind::TestFiles, |rd| {
-                let mut paths = Vec::new();
-                while !rd.p.is_empty() {
-                    let path = FileSystem::get().filename_store.append_slice(rd.str());
-                    paths.push(Interned::from_static(bun_core::handle_oom(path)));
-                }
-                files = Some(paths);
-            });
+        let link = self.supervisor.get_or_init(SupervisorLink::default);
+        let start = vm.run_with_api_lock(|| {
+            link.adopt(vm);
+            link.exchange(vm, None, frame::Kind::TestFiles)
         });
-        files.unwrap_or_else(|| exit_without_supervisor())
+        let start = start.unwrap_or_else(|| exit_without_supervisor());
+        let mut rd = frame::Reader { p: &start };
+        // SAFETY: the loader lives as long as the process, and nothing else borrows it here.
+        let env = unsafe { &mut *vm.transpiler.get().env };
+        for _ in 0..rd.u32() {
+            env.map.remove(rd.str());
+        }
+        let mut files = Vec::new();
+        while !rd.p.is_empty() {
+            let path = FileSystem::get().filename_store.append_slice(rd.str());
+            files.push(Interned::from_static(bun_core::handle_oom(path)));
+        }
+        files
     }
 
     /// The process that `supervise` started, ahead of each test file and after the last: asks for the values as they are
@@ -213,16 +214,27 @@ impl GlobalSetup {
         let Some(link) = self.supervisor.get() else {
             return;
         };
-        link.emit(frame::Kind::Ready, |_| {});
-        let mut errors = None;
-        wait_for(link, vm, frame::Kind::Provided, |rd| {
-            errors = Some(self.receive(rd));
-        });
-        let errors = errors.unwrap_or_else(|| exit_without_supervisor());
+        let answer = link.exchange(vm, Some(frame::Kind::Ready), frame::Kind::Provided);
+        let answer = answer.unwrap_or_else(|| exit_without_supervisor());
+        let errors = self.receive(&mut frame::Reader { p: &answer });
         // They fail this run, and its report is the one that says so.
         let new = errors - self.errors_counted.replace(errors);
         if let Some(runner) = Jest::runner() {
             runner.unhandled_errors_between_tests.update(|n| n + new);
+        }
+    }
+
+    /// Supervisor: the first frame for the process that runs `files`.
+    fn write_start(&self, frame: &mut Frame, files: &[Interned]) {
+        let changes = self.environment_changes.borrow();
+        let deleted = || changes.iter().filter(|(_, value)| value.is_none());
+        frame.begin(frame::Kind::TestFiles);
+        frame.u32(deleted().count() as u32);
+        for (name, _) in deleted() {
+            frame.str(name);
+        }
+        for file in files {
+            frame.str(file.as_bytes());
         }
     }
 
@@ -422,43 +434,138 @@ impl GlobalSetup {
 /// Ends this process as `signal` ended the one that it waited for, so that what started it sees the same.
 fn die_of(signal: u8) -> ! {
     #[cfg(unix)]
-    if i32::from(signal) != libc::SIGINT {
-        bun_core::Global::raise_ignoring_panic_handler_raw(signal.into());
+    bun_core::Global::raise_ignoring_panic_handler_raw(signal.into());
+    #[cfg(not(unix))]
+    {
+        let _ = signal;
+        bun_spawn::ctrl_c::exit_like_child()
     }
-    let _ = signal;
-    ctrl_c::exit_like_child()
 }
 
 #[cold]
 fn exit_without_supervisor() -> ! {
-    // Where the kernel does not end this process with that one, this is how it learns that nothing waits for it.
-    Output::err_generic("the process that ran the globalSetup modules is gone", ());
+    // Where the kernel does not end this process with that one, this is how it learns that nothing waits for it. A test
+    // file that closed descriptor 3 comes here too.
+    Output::err_generic(
+        "lost the channel to the process that ran the globalSetup modules, which is file descriptor 3",
+        (),
+    );
     bun_core::Global::exit(1)
 }
 
-/// In the process that `supervise` started: runs the event loop until a frame of `kind` has come, and hands it to `read`,
-/// or until the channel has closed.
-fn wait_for(
-    link: &CoordinatorLink,
-    vm: &VirtualMachine,
-    kind: frame::Kind,
-    mut read: impl FnMut(&mut frame::Reader),
-) {
-    let mut has_come = false;
-    // The channel holds no reference on the loop, and a loop that nothing holds polls without sleeping.
-    let _waits = bun_io::JsKeepAlive::active();
-    tick_until(vm, || {
-        if let Some(mut incoming) = link.channel.take_incoming() {
-            while let Some((incoming_kind, mut rd)) = incoming.next_frame() {
-                if incoming_kind == kind {
-                    read(&mut rd);
-                    has_come = true;
-                }
-            }
-            link.channel.restore_incoming(incoming);
+/// In the process that `supervise` started: its end of the channel to the process that ran the setup modules.
+///
+/// It is read and written without the event loop. Between two test files nothing runs of what a test file left behind,
+/// as nothing runs there without setup modules.
+#[cfg(unix)]
+#[derive(Default)]
+struct SupervisorLink;
+
+#[cfg(unix)]
+impl SupervisorLink {
+    const END: Fd = Fd::from_native(3);
+
+    fn adopt(&self, _: &VirtualMachine) {}
+
+    /// Sends an empty frame of kind `send`, and returns the payload of the next frame of kind `want`. `None`: the channel
+    /// is gone.
+    fn exchange(
+        &self,
+        _: &VirtualMachine,
+        send: Option<frame::Kind>,
+        want: frame::Kind,
+    ) -> Option<Vec<u8>> {
+        // A test file may have closed the descriptor, and what it opened next has the number.
+        let is_socket = bun_sys::fstat(Self::END)
+            .is_ok_and(|stat| stat.st_mode as u32 & libc::S_IFMT as u32 == libc::S_IFSOCK as u32);
+        if !is_socket {
+            return None;
         }
-        has_come || link.channel.done.get()
-    });
+        if let Some(kind) = send {
+            let mut frame = Frame::default();
+            frame.begin(kind);
+            bun_sys::write_all_to_stdio(Self::END, frame.finish()).ok()?;
+        }
+        loop {
+            let mut header = [0u8; frame::HEADER_LEN];
+            Self::read_exact(&mut header)?;
+            let (len, kind) = header.split_at(size_of::<u32>());
+            let len = u32::from_le_bytes(len.try_into().ok()?);
+            if len > frame::MAX_PAYLOAD {
+                return None;
+            }
+            let mut payload = vec![0u8; len as usize];
+            Self::read_exact(&mut payload)?;
+            if frame::Kind::try_from(kind[0]) == Ok(want) {
+                return Some(payload);
+            }
+        }
+    }
+
+    fn read_exact(mut buffer: &mut [u8]) -> Option<()> {
+        while !buffer.is_empty() {
+            match bun_sys::read(Self::END, buffer) {
+                Ok(0) => return None,
+                Ok(count) => buffer = &mut buffer[count..],
+                Err(error) if error.get_errno() == bun_sys::E::EAGAIN => {
+                    let mut readable = [bun_sys::posix::PollFd {
+                        fd: Self::END.native(),
+                        events: bun_sys::posix::POLL_IN,
+                        revents: 0,
+                    }];
+                    bun_sys::posix::poll(&mut readable, -1).ok()?;
+                }
+                Err(_) => return None,
+            }
+        }
+        Some(())
+    }
+}
+
+/// On Windows the end of the channel is a pipe on the event loop, as it is in a worker of `--parallel`.
+#[cfg(windows)]
+#[derive(Default)]
+struct SupervisorLink(super::parallel::runner::CoordinatorLink);
+
+#[cfg(windows)]
+impl SupervisorLink {
+    fn adopt(&'static self, vm: &VirtualMachine) {
+        use super::parallel::channel::Channel;
+        let end = bun_sys::File::from_fd(Fd::from_crt(3));
+        if !Channel::adopt(bun_uws_sys::thunk::ExtSlot::from(&self.0.channel), vm, end) {
+            exit_without_supervisor();
+        }
+    }
+
+    fn exchange(
+        &self,
+        vm: &VirtualMachine,
+        send: Option<frame::Kind>,
+        want: frame::Kind,
+    ) -> Option<Vec<u8>> {
+        let channel = &self.0.channel;
+        if let Some(kind) = send {
+            self.0.emit(kind, |_| {});
+        }
+        let mut payload = None;
+        // The channel holds no reference on the loop, and a loop that nothing holds polls without sleeping.
+        let _waits = bun_io::JsKeepAlive::active();
+        // What a test file left behind runs in this wait, with no test file to take its errors. They count for the run.
+        let handler = vm.on_unhandled_rejection.replace(on_unhandled_rejection);
+        super::parallel::runner::tick_until(vm, || {
+            if let Some(mut incoming) = channel.take_incoming() {
+                while let Some((kind, rd)) = incoming.next_frame() {
+                    if kind == want {
+                        payload = Some(rd.p.to_vec());
+                    }
+                }
+                channel.restore_incoming(incoming);
+            }
+            payload.is_some() || channel.done.get()
+        });
+        vm.on_unhandled_rejection.set(handler);
+        payload
+    }
 }
 
 /// `process.env` as scripts see it now. They may have replaced the object.
@@ -600,30 +707,51 @@ fn load<'a>(vm: &VirtualMachine, module: &'a [u8], cwd: &[u8]) -> Result<Module,
     const EXPORTS: [&str; 3] = ["default", "setup", "teardown"];
     let mut exports = [None, None, None];
     for (export, name) in exports.iter_mut().zip(EXPORTS) {
-        let value = namespace
+        *export = namespace
             .get(global, name)
-            .map_err(|thrown| fail(global.take_exception(thrown)))?;
-        let Some(value) = value.filter(|value| !value.is_undefined_or_null()) else {
-            continue;
+            .map_err(|thrown| fail(global.take_exception(thrown)))?
+            .filter(|value| !value.is_undefined_or_null());
+    }
+    // A CommonJS module has its `exports` object as the default export, beside the names of that object. Then the names
+    // count. (Vitest refuses such a module.)
+    if let [Some(default), setup, teardown] = exports
+        && !default.is_callable()
+        && default.is_object()
+        && (setup.is_some() || teardown.is_some())
+    {
+        let is_same = |name, export: Option<JSValue>| -> JsResult<bool> {
+            let of_default = default.get(global, name)?;
+            Ok(of_default.filter(|value| !value.is_undefined_or_null()) == export)
         };
-        if !value.is_callable() {
+        let is_exports_object =
+            (|| Ok(is_same("setup", setup)? && is_same("teardown", teardown)?))()
+                .map_err(|thrown: JsError| fail(global.take_exception(thrown)))?;
+        if is_exports_object {
+            exports[0] = None;
+        }
+    }
+    for (export, name) in exports.iter().zip(EXPORTS) {
+        if export.is_some_and(|value| !value.is_callable()) {
             return Err(fail(global.create_error_instance(format_args!(
                 "invalid export in globalSetup file {}: {name} must be a function",
                 BStr::new(module)
             ))));
         }
-        *export = Some(Strong::create(value, global));
     }
+    let hold = |export: Option<JSValue>| export.map(|value| Strong::create(value, global));
     match exports {
         [None, None, None] => Err(fail(global.create_error_instance(format_args!(
             "invalid globalSetup file {}. Must export setup, teardown or have a default export",
             BStr::new(module)
         )))),
-        [Some(default), ..] => Ok(Module {
-            setup: Some(default),
+        [default @ Some(_), ..] => Ok(Module {
+            setup: hold(default),
             teardown: None,
         }),
-        [None, setup, teardown] => Ok(Module { setup, teardown }),
+        [None, setup, teardown] => Ok(Module {
+            setup: hold(setup),
+            teardown: hold(teardown),
+        }),
     }
 }
 
@@ -662,55 +790,92 @@ fn on_unhandled_rejection(vm: &VirtualMachine, global: &JSGlobalObject, rejectio
     }
 }
 
-/// SIGTERM for the process that `supervise` waits for. A terminal sends its signals to both processes, and anything else
-/// names this one alone.
+/// SIGINT and SIGTERM in the process that `supervise` runs in, while the other process runs the test files. That one is to
+/// end the run as it does without setup modules, so a signal that names this process alone is passed on to it.
 #[cfg(unix)]
-mod sigterm {
-    use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+mod signals {
+    use core::ffi::{c_int, c_void};
+    use core::sync::atomic::{AtomicBool, Ordering};
 
-    static CHILD: AtomicI32 = AtomicI32::new(0);
-    static WAS_PASSED_ON: AtomicBool = AtomicBool::new(false);
+    pub(super) const PASSED_ON: [c_int; 2] = [libc::SIGINT, libc::SIGTERM];
+    static RECEIVED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    static TO_PASS_ON: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
-    extern "C" fn pass_on(signal: core::ffi::c_int) {
-        match CHILD.load(Ordering::SeqCst) {
-            0 => bun_core::Global::raise_default_action(signal),
-            child => {
-                WAS_PASSED_ON.store(true, Ordering::SeqCst);
-                let _ = bun_spawn::ffi::kill(child, signal);
+    extern "C" fn note(signal: c_int, info: *const libc::siginfo_t, _: *const c_void) {
+        let index = match signal {
+            libc::SIGINT => 0,
+            libc::SIGTERM => 1,
+            _ => return,
+        };
+        RECEIVED[index].store(true, Ordering::SeqCst);
+        // Ctrl+C: the terminal has sent it to the other process too. Only Linux says who sent a signal.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if signal == libc::SIGINT && !info.is_null() {
+            // SAFETY: with `SA_SIGINFO` the kernel passes a valid `siginfo_t`.
+            let code = unsafe { (*info).si_code };
+            if code == libc::SI_KERNEL {
+                return;
+            }
+        }
+        let _ = info;
+        TO_PASS_ON[index].store(true, Ordering::SeqCst);
+    }
+
+    /// Puts back what was there before, when dropped.
+    pub(super) struct Guard(Vec<(c_int, libc::sigaction)>);
+
+    /// A signal that this process was started to ignore stays ignored.
+    pub(super) fn install() -> Guard {
+        let mut previous = Vec::with_capacity(PASSED_ON.len());
+        for signal in PASSED_ON {
+            let mut act: libc::sigaction = bun_core::ffi::zeroed();
+            act.sa_sigaction = note as *const () as usize;
+            act.sa_flags = libc::SA_SIGINFO;
+            let mut before: libc::sigaction = bun_core::ffi::zeroed();
+            // SAFETY: `note` has the signature that `SA_SIGINFO` asks for, and only stores to atomics.
+            unsafe {
+                libc::sigaction(signal, core::ptr::null(), &raw mut before);
+                if before.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                libc::sigemptyset(&raw mut act.sa_mask);
+                libc::sigaction(signal, &raw const act, core::ptr::null_mut());
+            }
+            previous.push((signal, before));
+        }
+        Guard(previous)
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            for (signal, before) in &self.0 {
+                // SAFETY: `install` got `before` from `sigaction` for this signal.
+                unsafe { libc::sigaction(*signal, before, core::ptr::null_mut()) };
             }
         }
     }
 
-    fn set_action(action: usize) {
-        let mut act: libc::sigaction = bun_core::ffi::zeroed();
-        act.sa_sigaction = action;
-        act.sa_flags = libc::SA_RESTART;
-        // SAFETY: `act` is a valid disposition, and `pass_on` only reads and writes atomics and calls `kill`.
-        unsafe {
-            libc::sigemptyset(&raw mut act.sa_mask);
-            libc::sigaction(libc::SIGTERM, &raw const act, core::ptr::null_mut());
-        }
+    /// The signals that came since the last call and that the other process has not got.
+    pub(super) fn take_to_pass_on() -> impl Iterator<Item = c_int> {
+        (PASSED_ON.into_iter().zip(&TO_PASS_ON))
+            .filter(|(_, flag)| flag.swap(false, Ordering::SeqCst))
+            .map(|(signal, _)| signal)
     }
 
-    pub(super) fn pass_on_to(child: libc::pid_t) {
-        CHILD.store(child, Ordering::SeqCst);
-        set_action(pass_on as *const () as usize);
-    }
-
-    /// From here on the signal ends this process. Returns whether it was passed on.
-    pub(super) fn stop_passing_on() -> bool {
-        set_action(libc::SIG_DFL);
-        CHILD.store(0, Ordering::SeqCst);
-        WAS_PASSED_ON.load(Ordering::SeqCst)
+    pub(super) fn was_received(signal: c_int) -> bool {
+        (PASSED_ON.into_iter().zip(&RECEIVED))
+            .any(|(passed_on, flag)| passed_on == signal && flag.load(Ordering::SeqCst))
     }
 }
+
+/// How long `supervise` waits at most before it looks for a signal to pass on. A signal interrupts the wait only if the
+/// kernel delivers it to this thread.
+const MS_BETWEEN_SIGNAL_CHECKS_OF_SUPERVISOR: i64 = 100;
 
 /// `--global-setup` where one process runs every test file: without `--parallel`, or where that has nothing to share out.
 /// This process has run the setup modules and has chosen `files`. It starts `bun test` again with the same arguments, on its
 /// own terminal, and that process runs the files and reports as it does without `--global-setup`. This one answers what that
 /// one asks, waits for it, and ends as that one ended.
-///
-/// As for `bun run` and its script, Ctrl+C is the other process's: the terminal sends it to both.
 #[optimize(size)]
 pub(crate) fn supervise(
     reporter: &CommandLineReporter,
@@ -721,25 +886,36 @@ pub(crate) fn supervise(
     let global_setup = &reporter.jest.global_setup;
     let mut process = Worker::new(vm, 0);
     Output::flush();
-    ctrl_c::install();
-    let in_foreground = ctrl_c::Child::enter();
+    // Ctrl+C on Windows reaches every process of the console, and nothing else sends a signal there.
+    #[cfg(windows)]
+    let in_foreground = {
+        bun_spawn::ctrl_c::install();
+        bun_spawn::ctrl_c::Child::enter()
+    };
+    let started = vm.run_with_api_lock(|| process.start(spawn));
+    // After the start: the other process has the signal actions that this one was started with.
+    #[cfg(unix)]
+    let passing_on = signals::install();
     let status = vm.run_with_api_lock(|| {
-        if let Err(error) = process.start(spawn) {
+        if let Err(error) = started {
             let what = "failed to start the process that runs the test files";
             Output::err(error, what, ());
             return None;
         }
-        #[cfg(unix)]
-        if let Some(child) = &process.process {
-            sigterm::pass_on_to(child.pid);
-        }
         let mut frame = Frame::default();
-        frame.begin(frame::Kind::TestFiles);
-        for file in files {
-            frame.str(file.as_bytes());
-        }
+        global_setup.write_start(&mut frame, files);
         process.ipc.send(frame.finish());
         loop {
+            // Only while it has not been reaped: its pid may be another process's afterwards.
+            if let Some(status) = process.process.as_ref().and_then(|child| child.status()) {
+                break Some(status.clone());
+            }
+            #[cfg(unix)]
+            for signal in signals::take_to_pass_on() {
+                if let Some(child) = &process.process {
+                    let _ = child.kill(signal as u8);
+                }
+            }
             vm.event_loop().tick();
             if let Some(mut incoming) = process.ipc.take_incoming() {
                 while let Some((kind, _)) = incoming.next_frame() {
@@ -755,21 +931,16 @@ pub(crate) fn supervise(
             {
                 let _ = child.kill(9);
             }
-            if let Some(status) = process.process.as_ref().and_then(|child| child.status()) {
-                break Some(status.clone());
+            if process
+                .process
+                .as_ref()
+                .is_some_and(|child| child.has_exited())
+            {
+                continue;
             }
-            let longest_wait_ms = Some(crate::jsc_hooks::MS_BETWEEN_SIGNAL_CHECKS);
-            crate::jsc_hooks::auto_tick_within(vm, longest_wait_ms);
+            crate::jsc_hooks::auto_tick_within(vm, Some(MS_BETWEEN_SIGNAL_CHECKS_OF_SUPERVISOR));
         }
     });
-    // From here on a signal ends this process, also in a teardown function that does not return.
-    #[cfg(unix)]
-    let was_terminated = sigterm::stop_passing_on()
-        && matches!(&status, Some(Status::Signaled(signal)) if i32::from(*signal) == libc::SIGTERM);
-    #[cfg(not(unix))]
-    let was_terminated = false;
-    let was_interrupted = status.as_ref().is_some_and(ctrl_c::child_died_of_it);
-    drop(in_foreground);
 
     let exit_code = &vm.exit_handler.exit_code;
     match &status {
@@ -786,12 +957,27 @@ pub(crate) fn supervise(
         );
         exit_code.set(1);
     }
-    global_setup.finish(
-        vm,
-        match (was_interrupted, was_terminated) {
-            (true, _) => Ending::KilledBy(libc::SIGINT as u8),
-            (false, true) => Ending::KilledBy(libc::SIGTERM as u8),
-            (false, false) => Ending::Complete,
-        },
-    )
+
+    // From here on a signal ends this process, also in a teardown function that does not return.
+    #[cfg(unix)]
+    let killed_by = {
+        drop(passing_on);
+        let of_child = match &status {
+            Some(Status::Signaled(signal)) if signals::was_received((*signal).into()) => {
+                Some(*signal)
+            }
+            _ => None,
+        };
+        // One that came after the other process had ended is this one's.
+        of_child.or_else(|| signals::take_to_pass_on().next().map(|signal| signal as u8))
+    };
+    #[cfg(windows)]
+    let killed_by = {
+        let was_interrupted = status
+            .as_ref()
+            .is_some_and(bun_spawn::ctrl_c::child_died_of_it);
+        drop(in_foreground);
+        was_interrupted.then_some(libc::SIGINT as u8)
+    };
+    global_setup.finish(vm, killed_by.map_or(Ending::Complete, Ending::KilledBy))
 }

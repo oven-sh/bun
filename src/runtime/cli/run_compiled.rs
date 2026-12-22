@@ -1749,15 +1749,27 @@ static NAMES_ENVIRONMENT_FILE_THAT_IS_NO_FILE: AtomicBool = AtomicBool::new(fals
 
 /// Asked where the flags are read, so every process of a run has the same answer.
 pub(crate) fn note_environment_files(paths: &[&[u8]]) {
+    let names_no_file = names_environment_file_that_is_no_file(paths.iter().copied());
+    NAMES_ENVIRONMENT_FILE_THAT_IS_NO_FILE.store(names_no_file, Ordering::Relaxed);
+}
+
+/// Whether one of the `--env-file` paths is no regular file: a pipe, which only the first process of a run can read. Each
+/// process of the run has the same answer.
+pub(crate) fn names_environment_file_that_is_no_file<'p>(
+    paths: impl IntoIterator<Item = &'p [u8]>,
+) -> bool {
     #[cfg(unix)]
-    let is_file = |path: &&[u8]| {
+    let is_file = |path: &[u8]| {
         bun_sys::stat(&ZBox::from_bytes(path))
             .is_ok_and(|stat| bun_sys::is_regular_file(stat.st_mode as _))
     };
     #[cfg(unix)]
-    NAMES_ENVIRONMENT_FILE_THAT_IS_NO_FILE.store(!paths.iter().all(is_file), Ordering::Relaxed);
+    return !paths.into_iter().all(is_file);
     #[cfg(not(unix))]
-    let _ = paths;
+    {
+        let _ = paths;
+        false
+    }
 }
 
 /// `--env-file` may name a pipe, which can be read once, and the first process has read it. Then the process that it starts finds the values in its

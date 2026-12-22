@@ -42,7 +42,8 @@ pub(crate) enum Kind {
     /// A worker gets it ahead of a `Run`. The process that `global_setup::supervise` started sends `Ready` ahead of each
     /// file and after the last, and gets it as the answer.
     Provided,
-    /// Per test file: str path. To the process that `global_setup::supervise` started, as its first frame.
+    /// To the process that `global_setup::supervise` started, as its first frame. u32 count, then per variable that a
+    /// setup function deleted from `process.env`: str name. Then per test file: str path.
     TestFiles,
 }
 

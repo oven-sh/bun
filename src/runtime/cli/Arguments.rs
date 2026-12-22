@@ -1395,7 +1395,12 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             ctx.positionals.push(Box::from(&b"test"[..]));
         }
         let typed = ctx.positionals.len();
-        for list in args.options(b"--files-from") {
+        // The process that ran the `--global-setup` modules has read the lists, which may be pipes, and hands the files over.
+        let lists = args.options(b"--files-from");
+        for list in lists
+            .iter()
+            .filter(|_| !ctx.test_options.after_global_setup)
+        {
             append_test_files_from(list, &mut ctx.positionals);
         }
         // Beside a path every argument is a path, and one that leads nowhere is passed over: the listed files would run as if the filter were not there.

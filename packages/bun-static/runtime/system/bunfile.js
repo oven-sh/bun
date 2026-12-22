@@ -238,7 +238,7 @@ function piecesOfPipe(fd, skipped, limit) {
       kept.length ? callback(kept) : pull(callback);
     });
   }
-  return { pull, close: () => pipe.close(), waits: true };
+  return { pull, close: () => pipe.close(), pipe };
 }
 /** The feed of a stream. */
 class FileFeed {
@@ -286,7 +286,8 @@ class FileFeed {
     source.onPull = () =>
       new Promise((resolve, reject) => {
         // Waiting for a pipe on behalf of no reader would keep the process alive.
-        if (pieces.waits) source.onRelease = () => (pieces.pull(), resolve());
+        if (pieces.pipe) source.onRelease = () => (pieces.pull(), resolve());
+        if (pieces.pipe && this.#store.target === 0) (require("./pipes").Source.ofInputStream = pieces.pipe).hold(true);
         pieces.pull((bytes, error) => {
           if (error) return reject(error);
           resolve(bytes ? source.enqueue(require("./contents").valueOfBytes(bytes, "bytes", true)) : source.close());

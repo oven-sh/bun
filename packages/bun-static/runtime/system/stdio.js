@@ -19,7 +19,8 @@ $provide("node_process.bind.ts:setStdioBlocking", (fd, blocks) => $sys.setStream
 /** As much of "Bun.stdin.stream()" as process.stdin uses. */
 function input() {
   const [fd, kind] = [$sys.openInput(), $sys.streamKind(0)];
-  const source = new (require("./pipes").Source)(fd, kind !== FILE && kind !== TERMINAL);
+  const { Source } = require("./pipes");
+  const source = new Source(fd, kind !== FILE && kind !== TERMINAL);
   const waiting = [];
   function take(bytes, error) {
     const read = waiting.shift();
@@ -34,10 +35,13 @@ function input() {
     return (source.pull(take), waiting[waiting.push(Promise.withResolvers()) - 1].promise);
   }
   const releaseLock = () => (source.pull(), waiting.splice(0).forEach(({ reject }) => reject()));
+  // Bun has one source for both, so a pause here also lets the process end in spite of a read there.
   return {
-    locked: false,
+    get locked() {
+      return !!Source.ofInputStream?.isAwaited;
+    },
     getReader: () => ({ read, releaseLock }),
-    $bunNativePtr: { updateRef: isHeld => source.hold(isHeld) },
+    $bunNativePtr: { updateRef: isHeld => (source.hold(isHeld), Source.ofInputStream?.hold(isHeld)) },
   };
 }
 

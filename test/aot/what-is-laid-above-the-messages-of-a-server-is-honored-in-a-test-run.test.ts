@@ -21,8 +21,7 @@ const programs = [
   "an-accessor-under-the-state-above-requests-is-asked-as-often-as-in-plain.cjs",
 ];
 
-// Each program prints its answer and exits. One only closes its server, and a test run would wait for the time limit of its test.
-const exiting = (text: string) => text.replace("server.close();", "server.close(() => process.exit(0));");
+// Each program prints its answer and exits.
 const runsTheProgram = `import { test } from "bun:test";
 test("the program", async () => {
   require("./program.cjs");
@@ -36,16 +35,15 @@ const wouldAddName = `test("never reached", () => {
 `;
 
 async function take(directory: string, file: string, ...flags: string[]) {
-  const { stdout } = await run([bunExe(), "test", ...flags, file], directory, bunEnv);
+  const { stdout, stderr, exitCode } = await run([bunExe(), "test", ...flags, file], directory, bunEnv);
+  expect(exitCode, stdout + stderr).toBe(0);
   return stdout.split("\n").filter(line => line !== "" && !line.startsWith("bun test"));
 }
 
 describe.concurrent("what is laid above the messages of a server", () => {
   test.each(programs)("%s", async program => {
-    const text = exiting(await Bun.file(join(import.meta.dir, "parallel", "node-http", program)).text());
-    expect(text).toContain("process.exit(0)");
     using dir = tempDir("laid-above-the-messages-of-a-server", {
-      "program.cjs": text,
+      "program.cjs": await Bun.file(join(import.meta.dir, "parallel", "node-http", program)).text(),
       "usual.test.js": runsTheProgram,
       "opened.test.js": runsTheProgram + wouldAddName,
     });

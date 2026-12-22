@@ -13,6 +13,7 @@ import {
   isMacOS,
   isPosix,
   isWindows,
+  libcPathForDlopen,
   MAX_PATH_BYTES,
   tempDir,
   tempDirWithFiles,
@@ -832,6 +833,75 @@ describe("appendFile honors an explicit 'w' flag", () => {
   });
 });
 
+describe.each([
+  ["writeFileSync", async file => writeFileSync(file, "new")],
+  ["promises.writeFile", file => promises.writeFile(file, "new")],
+  ["Bun.write", file => Bun.write(file, "new")],
+] as [string, (file: string) => Promise<unknown>][])("%s over a longer file that cannot be cut", (_, write) => {
+  it.skipIf(!isLinux)("fails if it is sealed", async () => {
+    const libc = dlopen(libcPathForDlopen(), {
+      memfd_create: { args: ["ptr", "u32"], returns: "int" },
+      fcntl: { args: ["int", "int", "int"], returns: "int" },
+    });
+    const [MFD_ALLOW_SEALING, F_ADD_SEALS, F_SEAL_SHRINK] = [2, 1033, 2];
+    const fd = libc.symbols.memfd_create(Buffer.from("sealed\0"), MFD_ALLOW_SEALING);
+    try {
+      writeSync(fd, "old and long");
+      expect(libc.symbols.fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK)).toBe(0);
+      await expect(write(`/proc/self/fd/${fd}`)).rejects.toMatchObject({ code: "EPERM", syscall: "open" });
+    } finally {
+      closeSync(fd);
+      libc.close();
+    }
+  });
+
+  // https://github.com/oven-sh/bun/issues/47945
+  it.skipIf(!isWindows)("fails and leaves it as it is if it is mapped", async () => {
+    using dir = tempDir("write-mapped", { "mapped.txt": "old and long" });
+    const path = join(String(dir), "mapped.txt");
+    const kernel32 = dlopen("kernel32.dll", {
+      CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "usize"], returns: "usize" },
+      CreateFileMappingW: { args: ["usize", "ptr", "u32", "u32", "u32", "ptr"], returns: "usize" },
+      MapViewOfFile: { args: ["usize", "u32", "u32", "u32", "usize"], returns: "usize" },
+      UnmapViewOfFile: { args: ["usize"], returns: "i32" },
+      CloseHandle: { args: ["usize"], returns: "i32" },
+    });
+    const { CreateFileW, CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, CloseHandle } = kernel32.symbols;
+    const [GENERIC_READ, FILE_SHARE_ALL, OPEN_EXISTING, PAGE_READONLY, FILE_MAP_READ] = [0x80000000, 7, 3, 2, 4];
+    const file = CreateFileW(
+      Buffer.from(path + "\0", "utf16le"),
+      GENERIC_READ,
+      FILE_SHARE_ALL,
+      null,
+      OPEN_EXISTING,
+      0,
+      0,
+    );
+    const mapping = CreateFileMappingW(file, null, PAGE_READONLY, 0, 0, null);
+    const view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    try {
+      expect(Number(view)).not.toBe(0);
+      await expect(write(path)).rejects.toMatchObject({ code: "EUNKNOWN", syscall: "open" });
+      expect(readFileSync(path, "utf8")).toBe("old and long");
+    } finally {
+      UnmapViewOfFile(view);
+      CloseHandle(mapping);
+      CloseHandle(file);
+      kernel32.close();
+    }
+  });
+});
+
+it.skipIf(isWindows).each([
+  ["writeFileSync", writeFileSync],
+  ["Bun.write", Bun.write],
+])("%s takes its data from a mapping of the file that it replaces", async (_, write) => {
+  using dir = tempDir("write-from-mmap", { "file.txt": "0123456789" });
+  const path = join(String(dir), "file.txt");
+  await write(path, Bun.mmap(path).subarray(4));
+  expect(readFileSync(path, "utf8")).toBe("456789");
+});
+
 // A write that dies partway through must not leave the old tail sitting behind
 // the bytes that did land. `ulimit -f 1` gives the child a 512 byte RLIMIT_FSIZE,
 // and Linux's generic_write_checks() then clamps the write to the limit and fails
@@ -842,9 +912,10 @@ describe.skipIf(!isLinux)("writeFileSync when the write fails partway", () => {
 
   async function runUnderFileSizeLimit(path: string, flag: string) {
     writeFileSync(path, Buffer.alloc(2000, "B"));
+    writeFileSync(path + ".source", Buffer.alloc(1000, "A"));
     await using proc = Bun.spawn({
       cmd: ["/bin/sh", "-c", `ulimit -f 1; exec "$0" "$1" "$2" "$3"`, bunExe(), fixture, path, flag],
-      env: bunEnv,
+      env: { ...bunEnv, BUN_CONFIG_DISABLE_COPY_FILE_RANGE: "1" },
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -852,15 +923,18 @@ describe.skipIf(!isLinux)("writeFileSync when the write fails partway", () => {
     return JSON.parse(stdout);
   }
 
-  it.each(["default", "w", "w+"])("with flag %p the file holds only what was written", async flag => {
-    const path = join(tmpdirSync(), "write-error.bin");
-    const { code, size, written, stale } = await runUnderFileSizeLimit(path, flag);
-    expect({ code, stale, sizeIsOnlyWrittenBytes: size === written }).toEqual({
-      code: "EFBIG",
-      stale: 0,
-      sizeIsOnlyWrittenBytes: true,
-    });
-  });
+  it.each(["default", "w", "w+", "Bun.write", "copyFile"])(
+    "with %p the file holds only what was written",
+    async flag => {
+      const path = join(tmpdirSync(), "write-error.bin");
+      const { code, size, written, stale } = await runUnderFileSizeLimit(path, flag);
+      expect({ code, stale, sizeIsOnlyWrittenBytes: size === written }).toEqual({
+        code: "EFBIG",
+        stale: 0,
+        sizeIsOnlyWrittenBytes: true,
+      });
+    },
+  );
 
   // 512 new bytes over the head, the other 1488 untouched, and no resize.
   it("with flag 'r+' the rest of the file survives", async () => {

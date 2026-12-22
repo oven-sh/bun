@@ -1132,7 +1132,7 @@ impl Tag {
     pub const fstat: Tag = Tag(16);
     pub const fstatat: Tag = Tag(17);
     pub const fsync: Tag = Tag(18);
-    pub(crate) const ftruncate: Tag = Tag(19);
+    pub const ftruncate: Tag = Tag(19);
     #[cfg(not(windows))]
     pub(crate) const futimens: Tag = Tag(20);
     pub const getdents64: Tag = Tag(21);
@@ -6250,6 +6250,24 @@ pub fn write_nowait(fd: Fd, buf: &[u8]) -> Maybe<Option<usize>> {
             libc::EOPNOTSUPP | libc::EPERM | libc::EACCES => return Ok(None),
             e => return Err(Error::from_code_int(e, Tag::write).with_fd(fd)),
         }
+    }
+}
+
+/// A pipe, a device or a directory has no length.
+#[cfg(not(windows))]
+pub fn is_longer_than(fd: Fd, len: u64) -> bool {
+    fstat(fd).map_or(true, |stat| {
+        is_regular_file(stat.st_mode as Mode) && stat.st_size as u64 > len
+    })
+}
+#[cfg(windows)]
+pub use windows::is_longer_than;
+
+/// `ftruncate` that only fails if the file stays longer than `len`.
+pub fn cut_to_length(fd: Fd, len: u64) -> Maybe<()> {
+    match ftruncate(fd, (len & i64::MAX as u64) as i64) {
+        Err(err) if is_longer_than(fd, len) => Err(err),
+        _ => Ok(()),
     }
 }
 

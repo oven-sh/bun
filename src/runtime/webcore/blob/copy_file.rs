@@ -2,6 +2,8 @@
 
 use crate::node::fs as node_fs;
 use crate::webcore::blob::creating_parents;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use crate::webcore::blob::sys_error_with_path_like;
 use crate::webcore::blob::write_file::{note_written, settle};
 use crate::webcore::blob::{MAX_SIZE, SizeType, Store};
 use crate::webcore::node_types::PathOrFileDescriptor;
@@ -114,7 +116,9 @@ impl CopyFile {
                 if bun_sys::S::ISDIR(stat.st_mode as u32) {
                     return Err(unsupported_directory_error());
                 }
-                if bun_sys::S::ISREG(stat.st_mode as u32) {
+                // Not for a part: a clone has the mode and the flags of the source, which may not let it be cut.
+                if bun_sys::S::ISREG(stat.st_mode as u32) && self.max_length >= size_of_file(&stat)
+                {
                     let to = &Path::from(to.slice());
                     // The destination may exist or be on a network volume: then go on to fcopyfile.
                     let clone = || bun_sys::clonefile(from, to);
@@ -250,18 +254,17 @@ impl CopyFile {
 
     #[cfg(target_os = "macos")]
     fn finish_clone(&self, to: &bun_core::ZStr, stat: &Stat) -> bun_sys::Result<SizeType> {
-        let size = size_of_file(stat);
-        let copied = if self.max_length != MAX_SIZE && self.max_length < size {
-            let _ = bun_sys::truncate(to, self.max_length as i64);
-            self.max_length
-        } else {
-            size
-        };
         // clonefile() copies the permissions of the source.
         if let Some(mode) = self.new_mode {
             bun_sys::chmod(to, mode)?;
         }
-        Ok(copied)
+        Ok(size_of_file(stat))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn cut_destination(&self, dest: Fd, len: SizeType) -> bun_sys::Result<()> {
+        let pathlike = &self.destination.data.as_file().pathlike;
+        bun_sys::cut_to_length(dest, len).map_err(|err| sys_error_with_path_like(&err, pathlike))
     }
 
     fn copy_opened(&self, src: Fd, dest: Fd, stat: &Stat) -> Result<SizeType, Box<SystemError>> {
@@ -294,8 +297,7 @@ impl CopyFile {
             let copied = self.copy_in_kernel(syscall, src, dest, max_length, start)?;
             // A descriptor that is not at its start, or a file that shrinks, has less.
             if is_preallocated && copied < max_length {
-                // Fails for a pipe or a device, where nothing was allocated.
-                let _ = bun_sys::ftruncate(dest, copied as i64);
+                self.cut_destination(dest, copied)?;
             }
             self.leave_behind_slice(src, start, copied);
             Ok(copied)
@@ -452,7 +454,7 @@ impl CopyFile {
             read_write_loop_capped(src, dest, cap, position, &mut copied)?;
         }
         if self.opens_destination() {
-            let _ = bun_sys::ftruncate(dest, copied as i64);
+            self.cut_destination(dest, copied)?;
         }
         Ok(copied)
     }

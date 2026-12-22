@@ -912,6 +912,12 @@ pub fn is_delete_pending(file: HANDLE) -> Option<bool> {
     Some(info.DeletePending != 0)
 }
 
+/// Unlike `fstat`, this works on a handle that may only write.
+pub fn is_longer_than(fd: Fd, len: u64) -> bool {
+    nt::query_file_info::<w::FILE_STANDARD_INFORMATION>(fd.native())
+        .is_ok_and(|info| info.EndOfFile as u64 > len && info.Directory == 0 && is_disk_file(fd))
+}
+
 pub fn unlink(path: &ZStr) -> Maybe<()> {
     let result = resolve_nt_path(path).and_then(|nt_path| {
         let (file, attributes) = open_for_delete(&nt_path)?;

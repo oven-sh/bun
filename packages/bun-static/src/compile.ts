@@ -114,6 +114,8 @@ export interface CompileOptions extends PartOptions {
   origins?: Origins;
   /** What the entry is called at run time. */
   script?: string;
+  /** As in `FlattenOptions`. */
+  replaced?: string[];
   /** A program in parts that has this many characters is only bundled, and thrown as `Bundled`. */
   stopsFrom?: number;
   /** For the fuzzers, which may stop the build here. */
@@ -814,11 +816,11 @@ export const compile = (entry: string, options: CompileOptions) =>
   makeExecutable(entry, options, options.noBundle ? compileBundle : compileProgram);
 export async function makeExecutable(entry: string, given: CompileOptions, makeImage: typeof compileProgram) {
   const outfile = resolve(given.outfile);
-  const outputs = [outfile, given.record, given.saveProfile, given.observe].flatMap(path =>
-    path ? resolve(path) : [],
-  );
-  for (const path of [entry, ...(given.otherEntries ?? [])])
-    if (outputs.includes(resolve(path))) throw new Error(`the output would overwrite "${path}"`);
+  // A pipe has no real path.
+  const real = (path?: string) => (path && existsSync(path) && statSync(path).isFile() ? [realpathSync(path)] : []);
+  const replaced = [outfile, given.record, given.saveProfile, given.observe].flatMap(real);
+  for (const path of [entry, given.signatures, given.otherEntries, given.assets].flat())
+    if (replaced.length && replaced.includes(real(path)[0])) throw new Error(`the output would overwrite "${path}"`);
   if (given.verify && !given.sealed) throw new Error("--verify-prebuilt needs --sealed");
   if (given.observe && !given.sealed) throw new Error("--observe needs --sealed");
   if (given.saveProfile && !given.profile) throw new Error("--save-profile needs a recording as --profile");
@@ -866,6 +868,7 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
       ...given,
       strict,
       script,
+      replaced,
       takeEngine,
       rules: signatures,
     });

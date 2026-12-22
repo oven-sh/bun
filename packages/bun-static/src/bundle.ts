@@ -47,7 +47,7 @@ import { mentions, statementsOf } from "./parse";
 import { boundNames, children, useNames, type Node } from "./scope";
 import { cutsOf, findInCode, hasInCode, matchesInCode } from "./skim";
 import { applyEdits, ODD_NAMES, resolveAlone, respell, saysUseStrict, WITH, type Edit } from "./sloppy";
-import { failOnMacro } from "./tools";
+import { failOnMacro, ToolFailure } from "./tools";
 
 /** Where the engine's program and its files are at run time. */
 export const EMBEDDED = "/$bunfs/root/";
@@ -718,6 +718,12 @@ export interface FlattenOptions {
   otherEntries?: string[];
   assets?: string[];
   without?: string[];
+  /** The real paths of the files that the build is going to replace. */
+  replaced?: string[];
+}
+function refuseToReplace(inputs: string[], { replaced }: FlattenOptions) {
+  const path = replaced?.length && inputs.find(path => replaced.includes(resolve(path)));
+  if (path) throw new ToolFailure(`the output would overwrite "${relative("", path)}"`);
 }
 async function link(
   entry: string,
@@ -810,6 +816,7 @@ async function combine(entry: string, options: FlattenOptions) {
   );
   const bundling = bundle(entry, options.assetNaming, lessons);
   const made = await bundling.catch(error => void failOnMacro([error]));
+  refuseToReplace(Object.keys(made?.metafile?.inputs ?? {}), options);
   async function choose(made?: Bundle) {
     if (!without.includes("linker") && (!made || without.includes("bundler") || showsLoader(made, lessons)))
       try {
@@ -848,6 +855,7 @@ export async function flatten(
   entry = realpathSync(entry);
   const { source, links, ...files } =
     made.bundle ?? (await transpileAlone(entry, open)) ?? (made.bundle = await combine(entry, options));
+  refuseToReplace([...files.origins.map.sources, ...files.workers], options);
   const [imports, parts]: string[][] = [[], []];
   const isCopy = (name: string, module: string) =>
     source.includes(`${name}.default`) || readsReplaced(source, name, module);
@@ -910,7 +918,7 @@ function isAsBundled(source: string, cuts: number[]) {
   return MARKED.test(source) && (!spaces.length || spaces.some(Boolean));
 }
 /** For --no-bundle. Only the imports are parsed, and nothing moves but by what is put in front. */
-export async function adopt(entry: string, { assetNaming }: FlattenOptions, known?: number[]): Promise<Bundle> {
+export async function adopt(entry: string, options: FlattenOptions, known?: number[]): Promise<Bundle> {
   entry = realpathSync(entry);
   const source = readFileSync(entry, "utf8");
   const cuts = known ?? cutsOf(source);
@@ -920,12 +928,13 @@ export async function adopt(entry: string, { assetNaming }: FlattenOptions, know
   for (const [text] of matchesInCode(source, cuts, /(?:import|require)\(["']\..*?\.[cm]?js["']\)/g))
     throw new Error(`"${entry}" has ${text}, so it is no finished bundle`);
   const paths = [...new Set(files.values())];
+  refuseToReplace(paths, options);
   const stub = paths.map((path, n) => `import f${n} from ${JSON.stringify(path)} with { type: "file" };`).join("");
   const { outputs } = await Bun.build({
     entrypoints: [entry],
     files: { [entry]: `${stub}export default [${paths.map((_, n) => `f${n}`)}];` },
     publicPath: EMBEDDED,
-    naming: { asset: assetNaming },
+    naming: { asset: options.assetNaming },
   });
   const embedded = (await import(URL.createObjectURL(new Blob([outputs[0]])))).default;
 

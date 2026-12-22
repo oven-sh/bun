@@ -8,7 +8,14 @@ import { plant } from "./plant";
 import { hasTier } from "./tier";
 
 const CLI = join(import.meta.dir, "../cli.ts");
-const FILES = { "main.ts": "console.log(1);", "worker.ts": "console.log(2);", "broken.ts": "\nlet x = ;" };
+const FILES = {
+  "main.ts": "console.log(1);",
+  "worker.ts": "console.log(2);",
+  "broken.ts": "\nlet x = ;",
+  "imports.ts": `import "./main.ts"; import data from "./data.json"; console.log(data, new Worker(new URL("./worker.ts", import.meta.url)));`,
+  "bundle.js": `// @bun\nimport path from "./data.json" with { type: "file" };\nconsole.log(path);`,
+  "data.json": "[1]",
+};
 
 async function run(cwd: string, ...args: string[]) {
   await using proc = Bun.spawn({ cmd: [bunExe(), ...args], cwd: String(cwd), stderr: "pipe", env: bunEnv });
@@ -47,6 +54,13 @@ describe.concurrent.skipIf(!hasTier)("the command", () => {
     ["main.ts -o main --save-profile saved", /^error: --save-profile needs a recording/, 1],
     ["main.ts -o main --record main.ts", /^error: the output would overwrite "main.ts"/, 1],
     ["main.ts worker.ts -o worker.ts", /^error: the output would overwrite "worker.ts"/, 1],
+    ["imports.ts -o main.ts", /^error: the output would overwrite "main.ts"/, 1],
+    ["imports.ts -o worker.ts", /^error: the output would overwrite "worker.ts"/, 1],
+    ["imports.ts -o data.json --without bundler", /^error: the output would overwrite "data.json"/, 1],
+    ["imports.ts -o main --record data.json", /^error: the output would overwrite "data.json"/, 1],
+    ["bundle.js -o data.json --no-bundle", /^error: the output would overwrite "data.json"/, 1],
+    ["main.ts -o data.json --asset data.json", /^error: the output would overwrite "data.json"/, 1],
+    ["main.ts -o /proc/self/cwd/main.ts", /^error: the output would overwrite "main.ts"/, 1],
     ["broken.ts -o main", /^error: Unexpected ;\n.*\/broken.ts:2:9/, 1],
   ])("refuses %s", async (args, message, exitCode) => {
     using cwd = tempDir("bun-static-command", FILES);

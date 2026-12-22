@@ -20,7 +20,7 @@ import {
 } from "./lower";
 import { COUNT_BYTES, NATIVES } from "./natives";
 import { RUNTIME } from "./runtime";
-import { contains, HIDDEN, isFunction, prefixOfName, type Fn, type Node } from "./scope";
+import { HIDDEN, isFunction, prefixOfName, type Fn, type Node, type Var } from "./scope";
 import { functionName, isHidden, MAKER, type Global, type Key, type Snapshot } from "./snapshot";
 import { base, dropRepeated, EMPTY, Instr, isQuiet, toSSA, type Block, type RegBlock } from "./ssa";
 import * as T from "./types";
@@ -307,8 +307,31 @@ export const mayStray = (c: Class, key: Type) =>
 export const filledHoles = (t: Type) => (t.bits & T.HOLE ? join(filter(t, ~T.HOLE, true), UNDEFINED) : t);
 const commonPrefix = (a: Key[], b: Key[]) => a.slice(0, a.findIndex((k, n) => k !== b[n]) >>> 0);
 
+/** The name of a function of the program proves nothing, so it has to return such a test too. */
+function testsOwnKey(n: Node, object: Var, key: Var, helpersOf?: (call: Node, at: number) => Node[]): boolean {
+  if (n?.operator === "&&") return [n.left, n.right].some(side => testsOwnKey(side, object, key, helpersOf));
+  if (n?.type !== "CallExpression") return false;
+  const name = (f: Node) => (f?.property ?? f)?.name;
+  const [method, [first, second]] = [name(n.callee), n.arguments];
+  const isIndirect = method === "call" || method === "apply";
+  const callee = isIndirect ? n.callee.object : n.callee;
+  const [o, k] =
+    method === "hasOwnProperty" && !second
+      ? [callee.object, first]
+      : [first, method === "apply" ? second?.elements?.[0] : second];
+  if (o?.v !== object || k?.v !== key) return false;
+  const isNamed = (f: Node) => /^_*hasOwn(Prop|Property|Key)?(?![a-zA-Z])/.test(name(f));
+  if (!helpersOf) return !callee?.v?.value && (isNamed(callee) || isNamed(callee?.v?.initializer));
+  return (
+    isNamed(callee) &&
+    helpersOf(n, +isIndirect).every(({ params: [a, b], body }) => {
+      const only = body.type === "BlockStatement" ? body.body.find((s: Node) => !s.directive)?.argument : body;
+      return a?.v && b?.v && testsOwnKey(only, a.v, b.v);
+    })
+  );
+}
 /** Whether a read is of a key that was just listed from its object, or tested for. */
-function isOwnKey({ node, args }: Instr, keys: unknown) {
+function isOwnKey({ node, args, instance }: Instr, keys: unknown) {
   const list = /^(get|at)$/.test(base(args[1]).op) && base(base(args[1]).args[0]);
   if (
     list &&
@@ -327,22 +350,12 @@ function isOwnKey({ node, args }: Instr, keys: unknown) {
   const [object, key] = [node?.object?.v, node?.property?.v];
   if (!object || !key) return false;
   const declares = ({ left }: Node) => (left.declarations?.[0].id ?? left).v === key;
-  const tests = (n: Node): boolean => {
-    if (n.operator === "&&") return tests(n.left) || tests(n.right);
-    const name = (f: Node) => (f?.property ?? f)?.name;
-    const operands =
-      name(n.callee) === "hasOwnProperty" && n.arguments.length === 1 ? [n.callee.object, ...n.arguments] : n.arguments;
-    const isNamedSo = (f: Node) => /^_*hasOwn(Prop|Property|Key)?(?![a-zA-Z])/.test(name(f));
-    const callee = name(n.callee) === "call" ? n.callee.object : n.callee;
-    // A function of the program's with such a name may use "in".
-    const body = callee?.v?.value?.body;
-    return (
-      isNamedSo(callee) &&
-      (!body || contains(body, part => isNamedSo(part) || isNamedSo(part.v?.initializer))) &&
-      operands[0]?.v === object &&
-      operands[1]?.v === key
-    );
-  };
+  const helpersOf = (call: Node, at: number) =>
+    instance.blocks
+      .flatMap(b => b.instrs.filter(i => i.op === "call" && i.node === call))
+      .flatMap(i => i.args[at].type.cls)
+      .flatMap(({ code }) => (code && !code.fn.prelude ? code.fn.node : []));
+  const tests = (n: Node) => testsOwnKey(n, object, key, helpersOf);
   for (let inner = node, p = node.parent; p && !isFunction(p); inner = p, p = p.parent) {
     const lists =
       p.type === "ForInStatement"

@@ -27,3 +27,5 @@ const stack = new (class extends AsyncDisposableStack {})(); | return stack.disp
 const hasOwner = (o, k) => k.length > 0; function read(o, k) { if (hasOwner(o, k)) return o[k]; } | return typeof read({ a: 1 }, "toString".slice(zero));
 const hasOwn = (o, k) => k in o; function read(o, k) { if (hasOwn(o, k)) return o[k]; } | return typeof read({ a: 1 }, "toString".slice(zero));
 function hasOwnKey(o, k) { return k.length > 0; } function read(o, k) { if (hasOwnKey(o, k)) return o[k]; } | return typeof read({ a: 1 }, "toString".slice(zero));
+const hasOwn_x = (o, k) => k in o; function read(o, k) { if (hasOwn_x(o, k)) return o[k]; } | return typeof read({ a: 1 }, "toString".slice(zero));
+const tools = { hasOwn: (o, k) => Object.hasOwn(o, k) ? true : k in o }; const read = (o, k) => tools.hasOwn(o, k) && o[k]; | return typeof read({ a: 1 }, "toString".slice(zero));

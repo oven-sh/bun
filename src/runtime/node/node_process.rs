@@ -438,6 +438,14 @@ mod _impl {
             } else {
                 args_list.push(BunString::clone_utf8(main));
             }
+        } else if vm.main().is_none()
+            && worker.is_none()
+            && let Some(runner) = crate::test_runner::jest::Jest::runner()
+            && let Some(test_file) = runner.global_setup.script_of_argv()
+        {
+            // The process that runs the `--global-setup` modules of `bun test` has no main module. A script finds a
+            // test file here, as it does in a preload.
+            args_list.push(BunString::clone_utf8(test_file.as_bytes()));
         }
 
         if let Some(worker) = worker {

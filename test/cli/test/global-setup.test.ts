@@ -96,6 +96,12 @@ async function untilGone(pid: number) {
   while (isAlive()) await Bun.sleep(5);
 }
 
+/** What the process printed and how it ended. Both pipes are read: a full one would block the process. */
+async function endOf(proc: Bun.Subprocess<"ignore", "pipe", "pipe">) {
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, out: stdout + stderr, exitCode, signalCode: proc.signalCode };
+}
+
 /** The lines that test files print with `console.log("OUT=" + JSON.stringify(value))`. */
 const printed = (out: string) => Array.from(out.matchAll(/^OUT=(.*)$/gm), match => JSON.parse(match[1]));
 
@@ -503,18 +509,32 @@ describe.concurrent("--global-setup", () => {
     "the test files run and the reports are written where bun test was started, and teardown runs where setup left the process: %j",
     async flags => {
       using dir = tempDir("global-setup-chdir", {
-        // The log is a relative path.
+        // The log is a relative path. process.cwd() keeps what it returned until the directory changes.
         "setup.ts": `
           ${defineLog}
-          export default () => {
+          const here = () => require("node:path").basename(process.cwd());
+          export default ({ provide }) => {
             process.chdir("elsewhere");
-            process.on("exit", () => log("exit listener"));
-            return () => log("teardown, and keep is " + (require("node:fs").existsSync("keep") ? "found" : "missing"));
+            const server = Bun.serve({ port: 0, fetch: () => new Response(here()) });
+            provide("url", server.url.href);
+            provide("where setup left", here());
+            process.on("exit", () => log("exit listener in " + here()));
+            return async () => {
+              await server.stop(true);
+              log("teardown in " + here() + ", and keep is " + (require("node:fs").existsSync("keep") ? "found" : "missing"));
+            };
           };
         `,
         "elsewhere/keep": "",
         "preload.ts": `globalThis.preloaded = true;`,
-        "a.test.ts": `console.log("OUT=" + JSON.stringify([require("node:path").basename(process.cwd()) === "elsewhere", globalThis.preloaded]));`,
+        "a.test.ts": `
+          import { inject } from "vitest";
+          const whereTheHandlerIs = await (await fetch(inject("url"))).text();
+          console.log("OUT=" + JSON.stringify([
+            require("node:path").basename(process.cwd()) === "elsewhere", globalThis.preloaded,
+            inject("where setup left"), whereTheHandlerIs === "elsewhere",
+          ]));
+        `,
         "b.test.ts": passes,
       });
       const report = ["--reporter=junit", "--reporter-outfile=junit.xml"];
@@ -540,14 +560,83 @@ describe.concurrent("--global-setup", () => {
         exitCode,
         hasReport: existsSync(join(String(dir), "junit.xml")),
       }).toEqual({
-        printed: [[false, true]],
+        printed: [[false, true, "elsewhere", false]],
         log: [],
-        logWhereSetupLeft: ["teardown, and keep is found", "exit listener"],
+        logWhereSetupLeft: ["teardown in elsewhere, and keep is found", "exit listener in elsewhere"],
         exitCode: 0,
         hasReport: true,
       });
     },
   );
+
+  // A relative path of a teardown function would lead to other files.
+  test.each(eachWay)("teardown does not run if the directory where setup left the process is gone: %j", async flags => {
+    const { out, log, exitCode } = await run(
+      {
+        "setup.ts": `
+          const log = line => require("node:fs").appendFileSync(require("node:path").join(import.meta.dir, "log"), line + "\\n");
+          export default () => {
+            require("node:fs").mkdirSync("gone");
+            process.chdir("gone");
+            log("setup");
+            return () => log("teardown");
+          };
+        `,
+        "a.test.ts": `
+          import { test } from "bun:test";
+          test("removes the directory", () => require("node:fs").rmSync("gone", { recursive: true }));
+        `,
+        "b.test.ts": passes,
+      },
+      ["--global-setup", "./setup.ts", ...flags],
+    );
+    expect(out).toContain(" 2 pass\n 0 fail");
+    expect(out).toContain("in which globalSetup left the process, so the teardown functions did not run");
+    expect({ log, exitCode }).toEqual({ log: ["setup"], exitCode: 1 });
+  });
+
+  // That process has no main module. A script that checks whether it is the entry point finds a test file, as in a preload.
+  test.each(eachWay)("process.argv[1] in a setup module is the first test file: %j", async flags => {
+    const { out, exitCode } = await run(
+      {
+        "setup.ts": `
+          import { isEntryPoint } from "./migrate";
+          const names = argv => argv.slice(1).map(it => require("node:path").basename(it));
+          export default ({ provide }) => provide("seen by setup", [isEntryPoint, import.meta.main, names(process.argv), names(Bun.argv)]);
+        `,
+        "migrate.ts": `
+          import { pathToFileURL } from "node:url";
+          export const isEntryPoint = import.meta.url === pathToFileURL(process.argv[1]).href;
+        `,
+        "a.test.ts": `
+          import { inject } from "vitest";
+          console.log("OUT=" + JSON.stringify(inject("seen by setup")));
+        `,
+        "b.test.ts": passes,
+      },
+      ["--global-setup", "./setup.ts", ...flags, "./a.test.ts", "./b.test.ts"],
+    );
+    const argv = ["a.test.ts"];
+    expect({ printed: printed(out), exitCode }).toEqual({ printed: [[false, false, argv, argv]], exitCode: 0 });
+  });
+
+  // Only the listeners of setup follow Vitest. Its checks follow the module that expect() is from, as in a preload.
+  test("expect() from bun:test in a setup module has the rules of bun:test", async () => {
+    const { out, exitCode } = await run(
+      {
+        "setup.ts": `
+          import { expect } from "bun:test";
+          export default function () {
+            expect([1, undefined]).toEqual([1]);
+          }
+        `,
+        "a.test.ts": passes,
+      },
+      ["--global-setup", "./setup.ts"],
+    );
+    expect(out).toContain(" 1 pass\n 0 fail");
+    expect(exitCode).toBe(0);
+  });
 
   // The process that ran the setup modules chose the files, and with them how many processes run them.
   test.each([[[]], [["--parallel=2"]]] as string[][][])(
@@ -1188,11 +1277,11 @@ describe.concurrent("--global-setup", () => {
       });
       await before(proc, ask.asked);
       proc.kill(signal);
-      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      const { out, exitCode, signalCode } = await endOf(proc);
       const log = readFileSync(join(String(dir), "log"), "utf8")
         .trim()
         .split("\n");
-      return { stderr, log, exitCode, signalCode: proc.signalCode };
+      return { out, log, exitCode, signalCode };
     }
 
     // As with nohup. A process that Bun starts ignores no signal by itself. A listener of a setup module replaces the
@@ -1227,14 +1316,14 @@ describe.concurrent("--global-setup", () => {
           stdout: "pipe",
           stderr: "pipe",
         });
-        const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-        expect(stderr).toContain(" 1 pass\n 0 fail");
+        const { out, exitCode, signalCode } = await endOf(proc);
+        expect(out).toContain(" 1 pass\n 0 fail");
         expect({
           log: readFileSync(join(String(dir), "log"), "utf8")
             .trim()
             .split("\n"),
           exitCode,
-          signalCode: proc.signalCode,
+          signalCode,
         }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 0, signalCode: null });
       },
     );
@@ -1272,14 +1361,14 @@ describe.concurrent("--global-setup", () => {
           stdout: "pipe",
           stderr: "pipe",
         });
-        const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-        expect(stderr).toContain(message);
+        const { out, exitCode, signalCode } = await endOf(proc);
+        expect(out).toContain(message);
         expect({
           log: readFileSync(join(String(dir), "log"), "utf8")
             .trim()
             .split("\n"),
           exitCode,
-          signalCode: proc.signalCode,
+          signalCode,
         }).toEqual({ log: ["module", "setup", "teardown"], exitCode: code, signalCode: null });
       },
     );
@@ -1304,14 +1393,14 @@ describe.concurrent("--global-setup", () => {
         stdout: "pipe",
         stderr: "pipe",
       });
-      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-      expect(stderr).toContain(" 1 pass\n 0 fail");
+      const { out, exitCode, signalCode } = await endOf(proc);
+      expect(out).toContain(" 1 pass\n 0 fail");
       expect({
         log: readFileSync(join(String(dir), "log"), "utf8")
           .trim()
           .split("\n"),
         exitCode,
-        signalCode: proc.signalCode,
+        signalCode,
       }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 0, signalCode: null });
     });
 
@@ -1320,7 +1409,7 @@ describe.concurrent("--global-setup", () => {
     test.each(["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"] as Signal[])(
       "a test file that handles %s ends the run itself, and teardown runs",
       async signal => {
-        const { stderr, log, exitCode } = await runUntilAsked(
+        const { out, log, exitCode } = await runUntilAsked(
           {
             "setup.ts": setup,
             "a.test.ts": `
@@ -1336,7 +1425,7 @@ describe.concurrent("--global-setup", () => {
           [],
           signal,
         );
-        expect(stderr).toContain(" 1 pass\n 0 fail");
+        expect(out).toContain(" 1 pass\n 0 fail");
         expect({ log, exitCode }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 0 });
       },
     );
@@ -1459,7 +1548,7 @@ describe.concurrent("--global-setup", () => {
     });
 
     test.each(eachWay)("a signal ends a teardown that does not return: %j", async flags => {
-      const { stderr, log, signalCode } = await runUntilAsked(
+      const { out, log, signalCode } = await runUntilAsked(
         {
           "setup.ts": `
             ${defineLog}
@@ -1476,7 +1565,7 @@ describe.concurrent("--global-setup", () => {
         flags,
         "SIGINT",
       );
-      expect(stderr).toContain(" 2 pass\n 0 fail");
+      expect(out).toContain(" 2 pass\n 0 fail");
       expect({ log, signalCode }).toEqual({ log: ["teardown began"], signalCode: "SIGINT" });
     });
   });
@@ -1786,8 +1875,8 @@ describe.concurrent("--global-setup", () => {
         await before(proc, ended);
         expect(found).toEqual(["reported"]);
         await Bun.write(join(String(dir), "events-read"), "");
-        const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-        expect(stderr).toContain(" 1 pass\n 0 fail");
+        const { out, exitCode } = await endOf(proc);
+        expect(out).toContain(" 1 pass\n 0 fail");
         expect(
           readFileSync(join(String(dir), "log"), "utf8")
             .trim()

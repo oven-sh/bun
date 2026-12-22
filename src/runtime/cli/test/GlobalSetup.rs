@@ -60,6 +60,9 @@ pub(crate) struct GlobalSetup {
     errors_counted: Cell<u32>,
     /// Where the setup functions left the process, if not where `bun test` runs. The teardown functions run there.
     directory_of_setup: RefCell<Option<Box<[u8]>>>,
+    /// In the process that runs the setup modules: the first test file of the run. It is `process.argv[1]` there, as it
+    /// is in a preload, because that process has no main module.
+    first_test_file: Cell<Option<Interned>>,
 }
 
 /// How a run with setup modules ended, for `GlobalSetup::finish`.
@@ -272,15 +275,23 @@ impl GlobalSetup {
     /// `cwd` is where `bun test` runs. If a setup function leaves the process in another directory, it is put back, so
     /// that the reports are written where they are without setup modules. `finish` returns to that directory.
     ///
-    /// The caller holds no reference to the env loader: the setup functions write to it.
+    /// The caller holds no reference to the env loader: the setup functions write to it. `files` are the test files of
+    /// the run.
     #[optimize(size)]
-    pub(crate) fn run(&self, vm: &VirtualMachine, modules: &[Box<[u8]>], cwd: &[u8]) {
+    pub(crate) fn run(
+        &self,
+        vm: &VirtualMachine,
+        modules: &[Box<[u8]>],
+        cwd: &[u8],
+        files: &[Interned],
+    ) {
         self.runs_setup.set(true);
+        self.first_test_file.set(files.first().copied());
         vm.on_unhandled_rejection_ctx.set(None);
         vm.on_unhandled_rejection.set(on_unhandled_rejection);
         // The contract of the modules is Vitest's: an error that nothing handles goes to their `process.on()` listeners
-        // first, as it does while a test from "vitest" runs. No test ever runs here that would change this.
-        vm.is_running_vitest_entry.set(true);
+        // first, as it does while a test from "vitest" runs.
+        vm.runs_global_setup.set(true);
         // No main module ever loads here. What the setup modules import loads as the imports of one do: a file of an
         // unknown type is a file, not a script.
         if !vm.transpiler.get().options.disable_transpilation {
@@ -327,11 +338,26 @@ impl GlobalSetup {
             vm.exit_handler.exit_code.set(1);
             self.finish(vm, Ending::Complete);
         }
-        let left_in = FileSystem::get().top_level_dir();
-        if left_in != cwd {
-            self.directory_of_setup.replace(Some(left_in.into()));
-            let _ = vm.set_process_cwd(&bun_core::ZBox::from_bytes(cwd));
+        let left_in: Box<[u8]> = FileSystem::get().top_level_dir().into();
+        if *left_in != *cwd {
+            if let Err(error) = vm.set_process_cwd(&bun_core::ZBox::from_bytes(cwd)) {
+                // The reports would be written where the setup functions left the process. It is still there, and so
+                // are the teardown functions.
+                Output::err(
+                    error,
+                    "globalSetup left the directory {}, and bun test could not return to it, so no test file was run",
+                    (bun_core::fmt::format_json_string_latin1(cwd),),
+                );
+                vm.exit_handler.exit_code.set(1);
+                self.finish(vm, Ending::Complete);
+            }
+            self.directory_of_setup.replace(Some(left_in));
         }
+    }
+
+    /// `process.argv[1]` and `Bun.argv[1]` in the process that runs the setup modules.
+    pub(crate) fn script_of_argv(&self) -> Option<Interned> {
+        self.first_test_file.get()
     }
 
     /// The environment for the process that `supervise` starts: that of this process as it was started, with what the
@@ -470,10 +496,26 @@ impl GlobalSetup {
     /// a path that is relative to it still leads to what setup started.
     pub(crate) fn finish(&self, vm: &VirtualMachine, ending: Ending) -> ! {
         self.code_of_run.set(Some(vm.exit_handler.exit_code.get()));
-        if let Some(directory) = self.directory_of_setup.take() {
-            let _ = vm.set_process_cwd(&bun_core::ZBox::from_bytes(&directory));
+        let mut is_where_setup_left = true;
+        if let Some(directory) = self.directory_of_setup.take()
+            && let Err(error) = vm.set_process_cwd(&bun_core::ZBox::from_bytes(&directory))
+        {
+            is_where_setup_left = false;
+            if let Ending::Complete = ending {
+                // A relative path of a teardown function would lead to other files here.
+                Output::err(
+                    error,
+                    "bun test could not return to the directory {}, in which globalSetup left the process, so the teardown functions did not run",
+                    (bun_core::fmt::format_json_string_latin1(&directory),),
+                );
+                if self.code_of_run.get() == Some(0) {
+                    self.code_of_run.set(Some(1));
+                }
+            }
         }
-        if let Ending::Complete = ending {
+        if let Ending::Complete = ending
+            && is_where_setup_left
+        {
             vm.run_with_api_lock(|| self.tear_down(vm));
         }
         self.keep_failure(vm);

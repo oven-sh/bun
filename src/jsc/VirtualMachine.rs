@@ -350,6 +350,9 @@ pub struct VirtualMachine {
     /// `bun test`: what is running is a test or a hook of Vitest's. There, an error that a `process` listener takes is
     /// not the runner's, and arrays of different lengths are never equal.
     pub is_running_vitest_entry: Cell<bool>,
+    /// `bun test`: this process runs the `--global-setup` modules and no test. An error that a `process` listener takes
+    /// is not the runner's there either, and nothing else is as in Vitest.
+    pub runs_global_setup: Cell<bool>,
     /// When set, `print_error_instance_body` calls this with the remapped
     /// `ZigException` (same lifecycle as the GitHub Actions annotation hook),
     /// so observers can read name/message/stack without re-running the
@@ -509,6 +512,7 @@ unsafe extern "C" {
     safe fn Zig__GlobalObject__retireForTestIsolation(global: &JSGlobalObject);
     safe fn Bun__TestFile__enterModuleGraph(global: &JSGlobalObject) -> u32;
     safe fn Bun__Process__resetArgv(global: &JSGlobalObject);
+    safe fn Bun__Process__clearCachedCwd(global: &JSGlobalObject);
     safe fn Bun__TestFile__leaveModuleGraph(global: &JSGlobalObject);
     safe fn Zig__GlobalObject__retireDerivedRealmsForTestIsolation(global: &JSGlobalObject);
     safe fn Zig__GlobalObject__destructOnExit(global: &JSGlobalObject);
@@ -1511,6 +1515,11 @@ impl VirtualMachine {
         self.has_queued_work_excluding_immediates() || self.has_immediates()
     }
 
+    /// `bun test`: whether an error that nothing handles goes to the `process` listeners ahead of the runner.
+    fn process_listeners_take_errors(&self) -> bool {
+        self.is_running_vitest_entry.get() || self.runs_global_setup.get()
+    }
+
     fn count_unhandled_error(&self) {
         self.unhandled_error_counter.update(|n| n + 1);
         // The run loop polls once more before it checks `is_event_loop_alive`.
@@ -1790,7 +1799,7 @@ impl VirtualMachine {
 
         if isBunTest.load(core::sync::atomic::Ordering::Relaxed) {
             // What a listener throws comes back here, and is the runner's.
-            if self.is_running_vitest_entry.get() && !self.is_handling_uncaught_exception.get() {
+            if self.process_listeners_take_errors() && !self.is_handling_uncaught_exception.get() {
                 let _handling = self.is_handling_uncaught_exception.raise_for_scope();
                 let handled = Bun__handleUncaughtException(
                     global_object,
@@ -2886,6 +2895,7 @@ impl VirtualMachine {
             on_unhandled_rejection_exception_list: Cell::new(None),
             unhandled_error_counter: Cell::new(0),
             is_running_vitest_entry: Cell::new(false),
+            runs_global_setup: Cell::new(false),
             on_print_error_zig_exception: Cell::new(None),
             is_handling_uncaught_exception: Cell::new(false),
             exit_on_uncaught_exception: Cell::new(false),
@@ -3926,7 +3936,7 @@ impl VirtualMachine {
         }
 
         if isBunTest.load(core::sync::atomic::Ordering::Relaxed) {
-            if self.is_running_vitest_entry.get()
+            if self.process_listeners_take_errors()
                 && Bun__handleUnhandledRejection(global_object, reason, promise) > 0
             {
                 let _ = self.event_loop().drain_microtasks();
@@ -5217,6 +5227,8 @@ impl VirtualMachine {
         };
         cwd.push_trailing_sep();
         fs.set_top_level_dir(Self::intern_cwd(fs, &cwd));
+        // `process.cwd()` keeps the string that it returned.
+        Bun__Process__clearCachedCwd(self.global());
         Ok(())
     }
 

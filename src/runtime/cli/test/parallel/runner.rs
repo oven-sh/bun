@@ -92,7 +92,7 @@ pub(crate) fn run_as_coordinator(
             // Also ahead of them: a `process.on("SIGHUP")` listener of a setup module replaces the action that this
             // process was started with, and its removal does not put it back.
             let ignored_signals: Vec<i32> = global_setup::ignored_signals().collect();
-            vm.run_with_api_lock(|| global_setup.run(vm, setup_modules, cwd));
+            vm.run_with_api_lock(|| global_setup.run(vm, setup_modules, cwd, files));
             // SAFETY: as above. Nothing runs user code until `supervise`, which gets no reference to the loader.
             let env = unsafe { &*vm.transpiler.get().env };
             // That process reads the env files itself, as it does without setup modules. If it cannot read one of them,
@@ -137,7 +137,7 @@ pub(crate) fn run_as_coordinator(
     let mut environment_of_workers;
     let env_map = if has_global_setup {
         vm.ensure_debugger(false);
-        vm.run_with_api_lock(|| global_setup.run(vm, setup_modules, cwd));
+        vm.run_with_api_lock(|| global_setup.run(vm, setup_modules, cwd, files));
         // SAFETY: as above.
         env = unsafe { &mut *vm.transpiler.get().env };
         environment_of_workers = env.map.clone_with_allocator();

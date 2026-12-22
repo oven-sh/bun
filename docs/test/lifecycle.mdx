@@ -273,7 +273,7 @@ How it works:
 - `inject()` returns `undefined` for a key that nothing provided. Every call in a test file returns the same copy. With `--isolate`, each test file gets a copy of its own.
 - A value that is provided while the files run reaches the test files that start after it.
 - A variable that setup sets on `process.env` or deletes from it is set or missing in the environment of every test file, also if it comes from one of your [env files](/test/configuration#environment-variables). The setup module itself sees the variables of those files.
-- The test files run in the directory where `bun test` runs, also if setup calls `process.chdir()`. Teardown runs in the directory where setup left the process, so a relative path there still leads to what setup started.
+- The test files run in the directory where `bun test` runs, also if setup calls `process.chdir()`. Teardown runs in the directory where setup left the process, so a relative path there still leads to what setup started. If that directory is gone when the run ends, the teardown functions don't run, and the run fails.
 - With several modules, every module is loaded first. Then the setup functions run in order, and the teardown functions run in reverse order.
 - A module with a default export uses the function that the default export returns as its teardown. A `teardown` export is used only beside a `setup` export, as in Vitest. A CommonJS module can set `exports.setup` and `exports.teardown`, or set `module.exports` to the setup function.
 - If a setup function throws, no test file runs, and the modules that did set up are torn down. The exit code is `1`.
@@ -283,6 +283,7 @@ How it works:
 - If a setup module calls `process.exit(0)` before the test files have run, the run fails with exit code `1`. This covers a module that a setup module imports, such as a migration script that ends with `process.exit(0)`.
 - A setup or teardown function is awaited as `await` does it, so it can return a promise or another thenable, such as a [Bun Shell](/runtime/shell) command.
 - No setup runs when no test file matches.
+- In a setup module, `process.argv[1]` is the first test file of the run, as in a preload script. `import.meta.main` is `false`.
 
 Limits:
 

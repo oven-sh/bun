@@ -66,6 +66,7 @@
 #include "JavaScriptCore/FunctionCodeBlock.h"
 #include "JavaScriptCore/JIT.h"
 #include "JavaScriptCore/ProgramCodeBlock.h"
+#include "JavaScriptCore/SourceCharacters.h"
 #include "JavaScriptCore/GlobalObjectMethodTable.h"
 #include "NodeVMScriptFetcher.h"
 #include "BunModuleSource.h"
@@ -318,9 +319,7 @@ JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, c
         }
         offset = std::min(offset, body.length());
 
-        int line = position.m_line.oneBasedInt();
-        for (unsigned i = 0; i < offset; i++)
-            line += body[i] == '\n';
+        int line = static_cast<int>(bodySource.provider()->documentLineColumnForOffset(offset).line);
 
         JSToken token;
         token.m_startPosition.offset = offset;
@@ -486,7 +485,7 @@ static JSC::EncodedJSValue finishImport(JSGlobalObject* globalObject, JSValue re
             if (!property.isUndefinedOrNull())
                 return JSValue::encode(property);
         }
-        if (nonModuleResult != NonModuleResult::Reject)
+        if (nonModuleResult != NonModuleResult::Reject && !result.isUndefinedOrNull())
             return JSValue::encode(result);
         throwException(globalObject, scope, createErrorInRealm(globalObject, ErrorCode::ERR_VM_MODULE_NOT_MODULE, "Provided module is not an instance of Module"_s));
         return {};
@@ -556,7 +555,7 @@ static JSPromise* importModuleInner(JSGlobalObject* globalObject, JSString* modu
 
     auto* promise = dynamicDowncast<JSPromise>(result);
     auto nonModuleResult = NonModuleResult::Reject;
-    if (!isSourcePhase && !referrerIsModule && !result.isUndefinedOrNull())
+    if (!isSourcePhase && !referrerIsModule)
         nonModuleResult = promise ? NonModuleResult::Use : NonModuleResult::PreferNamespaceProperty;
 
     if (!promise || !promise->isThenFastAndNonObservable()) {
@@ -685,19 +684,20 @@ static String nthSourceLineForArrowHeader(StringView source, int64_t physicalLin
 {
     if (physicalLine1Based < 1 || physicalLine1Based > static_cast<int64_t>(source.length()) + 1)
         return {};
+    auto endOfLine = [&](size_t start) -> size_t {
+        auto find = [&](auto characters) { return JSC::findLineTerminator(characters.subspan(start)) - characters.data(); };
+        return source.is8Bit() ? find(source.span8()) : find(source.span16());
+    };
     size_t lineStart = 0;
-    for (int64_t currentLine = 1; currentLine < physicalLine1Based && lineStart != WTF::notFound; currentLine++) {
-        size_t newline = source.find('\n', lineStart);
-        lineStart = newline == WTF::notFound ? WTF::notFound : newline + 1;
+    for (int64_t currentLine = 1; currentLine < physicalLine1Based; currentLine++) {
+        size_t lineEnd = endOfLine(lineStart);
+        if (lineEnd == source.length())
+            return {};
+        lineStart = lineEnd + 1;
+        if (lineStart < source.length() && JSC::isCRLFPair(source[lineEnd], source[lineStart]))
+            lineStart++;
     }
-    if (lineStart == WTF::notFound)
-        return {};
-    size_t lineEnd = source.find('\n', lineStart);
-    if (lineEnd == WTF::notFound)
-        lineEnd = source.length();
-    StringView lineView = source.substring(lineStart, lineEnd - lineStart);
-    if (lineView.endsWith('\r'))
-        lineView = lineView.left(lineView.length() - 1);
+    StringView lineView = source.substring(lineStart, endOfLine(lineStart) - lineStart);
     // Like Node, skip the decoration for excessively long lines.
     if (lineView.length() > 1024)
         return {};
@@ -828,8 +828,8 @@ void decorateParseErrorStack(JSGlobalObject* globalObject, VM& vm, JSObject* err
         // The token offset is physical, so columnOffset needs no adjustment.
         int offset = parseError.token().m_startPosition.offset;
         if (offset >= 0 && static_cast<unsigned>(offset) <= sourceString.length()) {
-            size_t newline = offset ? sourceString.reverseFind('\n', offset - 1) : WTF::notFound;
-            caretColumn = offset - (newline == WTF::notFound ? 0 : newline + 1) + 1;
+            for (; offset && !JSC::isLineTerminator(sourceString[offset - 1]); offset--)
+                caretColumn++;
         }
     }
 

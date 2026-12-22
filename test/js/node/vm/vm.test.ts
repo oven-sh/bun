@@ -4170,6 +4170,9 @@ describe.each<[string, (code: string, context: object, importModuleDynamically: 
     ["no callback for a deferred import", 'import.defer("dep")', undefined, missing],
     ["no referrer", `Promise.resolve('import("dep")').then(eval)`, undefined, missing],
     ["undefined", 'import("dep")', () => {}, notModule],
+    ["a promise of undefined", 'import("dep")', async () => {}, notModule],
+    ["a promise of null", 'import("dep")', async () => null, notModule],
+    ["a thenable of undefined", 'import("dep")', () => ({ then: (resolve: () => void) => resolve() }), notModule],
     ["a plain object as a source", 'import.source("dep")', () => ({ namespace: {} }), notModule],
     ["an unlinked module", 'import("dep")', context => new SourceTextModule("", { context }), unlinked],
     ["a source import", 'import.source("dep")', synthetic, noSource],
@@ -4284,6 +4287,24 @@ describe("a source that does not parse", () => {
       expect(withParams).toEqual(without);
     },
   );
+
+  test.each([
+    ["CRLF", "\r\n"],
+    ["CR", "\r"],
+    ["U+2028", "\u2028"],
+    ["U+2029", "\u2029"],
+  ])("counts %s as one line break", (_, lineBreak) => {
+    const code = `1;${lineBreak}2;\n${lineBreak}  %${lineBreak}3;`;
+    const headers = [
+      () => compileFunction(code, ["a"], { filename: "f.js" }),
+      () => compileFunction(code, [], { filename: "f.js" }),
+      () => new Script(code, { filename: "f.js" }),
+    ].map(compile => errorOf(compile).stack.split("\n", 3));
+    expect(headers).toEqual(Array(3).fill(["f.js:4", "  %", "  ^"]));
+
+    const thrown = errorOf(() => runInNewContext(code.replace("%", "missing"), {}, { filename: "f.js" }));
+    expect(thrown.stack.split("\n", 2)).toEqual(["f.js:4", "  missing"]);
+  });
 
   test("points at a parameter that does not parse", () => {
     const [, line, caret] = errorOf(() => compileFunction("return 1", ["a", "%"])).stack.split("\n");

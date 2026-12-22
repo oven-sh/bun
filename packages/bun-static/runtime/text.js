@@ -139,7 +139,8 @@ provideClass(
       if (input !== undefined && !$is(input, "object")) refuse("decoder", "decode", input);
       if (options != null && typeof options !== "object" && typeof options !== "function")
         refuse("decoder", "decode", undefined, options);
-      if ($is(input, "host") && input.byteLength > (__leavesBytes ? 2 ** 29 : MAX_BYTES)) refuseLargeFile();
+      if ($is(input, "host") && input.byteLength > (__leavesBytes ? 2 ** 29 : MAX_BYTES))
+        throw new RangeError("Out of memory");
       const isBuffer = $is(input, "host")
         ? engine("isAnyArrayBuffer", input)
         : !ArrayBuffer.isView(input) && (input instanceof ArrayBuffer || isSharedBuffer(input));

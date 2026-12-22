@@ -49,4 +49,8 @@ for (const blobOf of [stream => stream.blob(), stream => new Response(stream).bl
   for (const target of [own, other]) Readable.from(["a"]).pipe(target);
   await once(other, "finish");
   log(own.writableEnded);
+  const claimant = Object.assign(new Writable({ write: (chunk, encoding, done) => done() }), { _isStdio: true });
+  await once(Readable.from(["a"]).pipe(claimant), "finish");
+  process.stdout.end = () => log("ended");
+  Readable.from(["piped\n"]).pipe(process.stdout);
 }

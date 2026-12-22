@@ -31,12 +31,15 @@ function typesAfter(options, earlier) {
   if (!$isObject(options) || $prelude.kindToPrint(options) !== "Object") return;
   const { entryTypes, type, buffered } = $optionsIn(options);
   const isList = entryTypes !== undefined;
-  if (buffered && type !== "gc") return;
   if (isList ? type !== undefined || !Array.isArray(entryTypes) || !entryTypes.length : type === undefined) return;
   const given = isList ? [...entryTypes] : [type];
   if (!given.every(type => OWN_TYPES.includes(type)) || (earlier && earlier.isList !== isList)) return;
   const types = given.filter(type => type !== "gc");
-  return { isList, types: earlier && !(isList && types.length) ? [...new Set([...earlier.types, ...types])] : types };
+  return {
+    isList,
+    types: earlier && !(isList && types.length) ? [...new Set([...earlier.types, ...types])] : types,
+    bufferedType: buffered && !isList && types[0],
+  };
 }
 
 function observerClass(key) {
@@ -84,6 +87,13 @@ function observerClass(key) {
       if (!observed.types.length) return;
       this.#observed = observed;
       marks.observers.add(this.#add);
+      if (!observed.bufferedType) return;
+      this.#entries = this.#entries.concat(marks.ofType(observed.bufferedType));
+      try {
+        this.#deliver();
+      } catch (error) {
+        $prelude.report(error);
+      }
     }
     disconnect() {
       marks.observers.delete(this.#add);

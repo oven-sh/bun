@@ -33,3 +33,20 @@ for (const maxVersion of ["TLSv1.2", "TLSv1.3"]) {
   await thrice({}, servers[1]);
   for (const server of servers) server.close();
 }
+
+// A session belongs to a name. Brackets come off an IPv6 address only.
+{
+  const server = tls.createServer({ key, cert: leaf + middle }, socket =>
+    socket
+      .on("error", () => {})
+      .once("data", () => socket.end(`HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n${socket.servername}`)),
+  );
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  for (const serverName of ["[::2]", "[::2%a]", "[::2/8]", "[127.0.0.2]", "[a]"]) {
+    const options = { tls: { serverName, rejectUnauthorized: false } };
+    log(serverName, await (await fetch(`https://127.0.0.1:${server.address().port}/`, options)).text());
+  }
+  server.close();
+  for (const text of ["::2", "::2\0a", "::3\0::2"])
+    log(tls.checkServerIdentity("::2", { subjectaltname: `IP Address:${text}`, subject: {} })?.code);
+}

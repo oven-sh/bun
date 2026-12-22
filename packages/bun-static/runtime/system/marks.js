@@ -79,13 +79,14 @@ const clearer = (key, type) => name => {
 $provide("performance.clearMarks", clearer("clearMarks", "mark"));
 $provide("performance.clearMeasures", clearer("clearMeasures", "measure"));
 
+const byTime = (a, b) => a.startTime - b.startTime || (b.entryType === "mark") - (a.entryType === "mark");
 function find(key, args, name, type) {
   const found = entries.filter(
     e => (name === undefined || e.name === name) && (type === undefined || e.entryType === `${type}`),
   );
   if (($prelude.engineLeads() && !Object.hasOwn(CLASSES, type)) || (!args.length && key !== "getEntries"))
     for (const entry of inEngine(key, ...args)) if (!Object.hasOwn(CLASSES, entry.entryType)) found.push(entry);
-  return found.sort((a, b) => a.startTime - b.startTime || (b.entryType === "mark") - (a.entryType === "mark"));
+  return found.sort(byTime);
 }
 // The engine's clock has started later.
 $provide("performance.toJSON", function toJSON() {
@@ -95,4 +96,4 @@ $provide("performance.getEntries", () => find("getEntries", []));
 $provide("performance.getEntriesByType", (...args) => find("getEntriesByType", args, undefined, `${args[0]}`));
 $provide("performance.getEntriesByName", (...args) => find("getEntriesByName", args, `${args[0]}`, args[1]));
 
-module.exports = { observers };
+module.exports = { observers, ofType: type => entries.filter(e => e.entryType === type) };

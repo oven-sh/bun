@@ -993,8 +993,6 @@ const SYSTEM = {
   codesWarned: { has: code => warnedCodes.has(code) || !claimsCode(code), add: code => void warnedCodes.add(code) },
   /** The built-in function that the library has replaced. It may be static too. */
   original: path => ORIGINALS[path] ?? engine("original", path),
-  /** Whether nothing has asked for this member of the library's yet. */
-  isUnmade: (o, key) => isBuiltin(o) && suppliedPath(objectOnly(o), textOnly(key)) !== undefined,
   /** One of OPERATIONS in engine.js. */
   engine: (...args) => engine(...args),
   beginSetup: () => (beginSetup(), void making++),

@@ -12,6 +12,19 @@ try {
 performance.measure("measure", { start: 1, end: 2 });
 performance.mark("mark", { startTime: 1 });
 log(performance.getEntries().map(({ name }) => name));
+for (const Observer of [PerformanceObserver, require("node:perf_hooks").PerformanceObserver]) {
+  const observer = new Observer((list, given) => log(given === observer, ...list.getEntries().map(({ name }) => name)));
+  observer.observe({ type: "measure", buffered: true });
+  performance.measure("waiting", { start: 0, end: 2 });
+  for (const type of ["gc", "mark"]) (observer.observe({ type, buffered: true }), log(type));
+  await new Promise(setImmediate);
+  observer.disconnect();
+  process.once("uncaughtException", error => log(error));
+  const failing = new Observer(() => {
+    throw "thrown";
+  });
+  log(failing.observe({ type: "mark", buffered: true }), failing.disconnect());
+}
 checkpoint();
 
 if (process.env.ENGINE_AT) {

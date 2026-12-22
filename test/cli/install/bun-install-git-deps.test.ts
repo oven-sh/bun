@@ -3487,6 +3487,35 @@ test.concurrent("names a git dependency without a package.json name after its re
   expect(exitCode).toBe(0);
 });
 
+test.concurrent.each(["hoisted", "isolated"])(
+  "a trusted git dependency without a package.json has no scripts (%s)",
+  async linker => {
+    using dir = tempDir("git-dep-trusted-no-package-json", {});
+    const root = String(dir);
+    const bare = join(root, "repo.git");
+    await git(root, "init", "-q", "--bare", "repo.git");
+    await commitTo(bare, [{ ref: "refs/heads/main", message: "main", files: { "index.js": indexJs("git") } }]);
+    const tarball = await tarballOf("testowner-assets-ddddddd", { "index.js": indexJs("github") });
+    await using github = Bun.serve({ port: 0, fetch: () => new Response(tarball) });
+    const project = writeProject(root, {});
+    writeFileSync(
+      join(project, "package.json"),
+      JSON.stringify({
+        dependencies: { a: `git+${pathToFileURL(bare)}#main`, b: "github:testowner/assets#main" },
+        trustedDependencies: ["a", "b"],
+      }),
+    );
+
+    for (const _ of [1, 2]) {
+      const env = { GITHUB_API_URL: `http://localhost:${github.port}` };
+      const { stderr, exitCode } = await runInstall(project, join(root, "cache"), env, "--linker", linker);
+      expect(stderr).not.toContain("ENOENT");
+      expect(await installedVersions(project, ["a", "b"])).toEqual({ a: "git", b: "github" });
+      expect(exitCode).toBe(0);
+    }
+  },
+);
+
 // The tests below refresh a bare clone that the cache already has. `git clone --bare`
 // configures no fetch refspec, so the refresh, a plain `git fetch`, only wrote
 // FETCH_HEAD: every later lookup of a branch, a tag or HEAD read the refs as they were

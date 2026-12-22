@@ -1,6 +1,6 @@
 // Bun__deepEquals of src/jsc/bindings/bindings.cpp. An object that only the engine knows leaves the whole comparison to it.
 
-const { ACCESSOR, MAX_NESTING, NEEDS_ENGINE, UNLISTED, namedKeys, ownData } = require("./printedMembers");
+const { ACCESSOR, MAX_NESTING, NEEDS_ENGINE, UNLISTED, classNameOf, namedKeys, ownData } = require("./printedMembers");
 
 const KINDS = new Set(["Object", "Array", "Error", "Map", "Set", "Date", "RegExp", "Wrapper", "Class", "Function"]);
 const ERRORS = [
@@ -14,6 +14,7 @@ const ERRORS = [
   SuppressedError,
 ];
 
+const isBoxedText = o => typeof $prelude.primitiveIn(o) === "string";
 function kindOf(o) {
   const kind = $prelude.kindToPrint(o);
   if (kind === "Builtin") return "Function";
@@ -21,10 +22,14 @@ function kindOf(o) {
   if (kind === "ArrayBuffer") return o.detached ? undefined : kind;
   // The classes of the library have tags.
   if (kind === "Object" && Symbol.toStringTag in o) return;
-  if (kind === "Wrapper" && typeof $prelude.primitiveIn(o) === "string") return;
+  if (kind === "Wrapper" && isBoxedText(o)) return;
   if (kind === "Array" && hasAccessor(o, $prelude.addedKeys(o))) return;
   if (KINDS.has(kind)) return kind;
 }
+/** The engine cannot see the name of the class on its copies. */
+const areTextsOfTwoClasses = (a, b) =>
+  [a, b].every(o => $prelude.kindToPrint(o) === "Wrapper" && isBoxedText(o)) &&
+  classNameOf(a, "String") !== classNameOf(b, "String");
 const hasAccessor = (o, keys) => keys.some(key => $prelude.flagsOf(o, key) & ACCESSOR);
 const listedAmong = (o, keys) => keys.filter(key => !($prelude.flagsOf(o, key) & UNLISTED));
 const ownKeys = o => $prelude.listedKeys(o);
@@ -50,8 +55,8 @@ class Comparison {
   depth = 0;
 
   /** That of Node is strict, and looks at constructors and at the properties of every kind of object. */
-  constructor(isStrict, isOfNode, inEngine) {
-    [this.isStrict, this.isOfNode, this.inEngine] = [isStrict, isOfNode, inEngine];
+  constructor(isStrict, isOfNode, inEngine, comparesNames = false) {
+    [this.isStrict, this.isOfNode, this.inEngine, this.comparesNames] = [isStrict, isOfNode, inEngine, comparesNames];
   }
 
   whole(a, b) {
@@ -80,7 +85,7 @@ class Comparison {
   /** This and the methods below return undefined to leave the pair to the engine. */
   objects(a, b) {
     const [kind, other] = [kindOf(a), kindOf(b)];
-    if (!kind || !other) return;
+    if (!kind || !other) return this.comparesNames && areTextsOfTwoClasses(a, b) ? false : undefined;
     if (kind === "Function" || kind === "Class") return false;
     if (kind !== other) return false;
     if (this.isOfNode) {
@@ -229,7 +234,8 @@ $provide("Bun.deepEquals", function deepEquals(...args) {
   if (args.length < 2 || typeof isStrict !== "boolean") return inEngine("Bun.deepEquals", ...args);
   const found = $prelude.compareData(a, b);
   if (found) return found > 0;
-  return new Comparison(isStrict, false, (a, b) => inEngine("Bun.deepEquals", a, b, isStrict, args[3])).whole(a, b);
+  const leave = (a, b) => inEngine("Bun.deepEquals", a, b, isStrict, args[3]);
+  return new Comparison(isStrict, false, leave, !(isStrict && args[3])).whole(a, b);
 });
 
 const isEqualInEngine = $engineFunction("NodeUtilTypesModule.cpp:jsFunctionIsDeepStrictEqual");

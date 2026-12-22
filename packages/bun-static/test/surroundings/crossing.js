@@ -36,6 +36,8 @@ log(Bun.deepEquals(Object.assign(new String("ab"), { 5: "x" }), new String("ab")
 
 log(inspect(Object.defineProperty(new Float32Array(2), "length", { value: -1 })));
 log(Bun.deepEquals(new (class A {})(), new (class B {})(), true, true));
+const texts = [new String("a"), new (class Text extends String {})("a")];
+log([[], [true], [true, true]].map(options => Bun.deepEquals(...texts, ...options)));
 log(inspect(vm.runInNewContext("[new Int16Array(1), new Float16Array(1)]")));
 
 const element = (type, props) => ({ $$typeof: Symbol.for("react.element"), type, key: null, ref: null, props });

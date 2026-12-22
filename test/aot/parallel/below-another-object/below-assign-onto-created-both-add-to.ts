@@ -10,9 +10,10 @@ class V {
 class Plain {
   own = 1;
 }
-let kept: any[] = []; // @ts-expect-error
+let kept: any[] = [];
 function makeAbove(): any {
   return {
+    // @ts-expect-error
     get slot(this: any) {
       return this.hidden;
     },

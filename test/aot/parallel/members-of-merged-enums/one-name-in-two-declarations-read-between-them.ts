@@ -1,5 +1,5 @@
-// @ts-expect-error
 enum Level {
+  // @ts-expect-error
   Low = 1,
   High = 2,
 }
@@ -9,8 +9,9 @@ function early() {
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
   return Level.Low + work;
 }
-const called = early(); // @ts-expect-error
+const called = early();
 enum Level {
+  // @ts-expect-error
   Low = 5,
 }
 console.log(between, called, early(), Level.Low);

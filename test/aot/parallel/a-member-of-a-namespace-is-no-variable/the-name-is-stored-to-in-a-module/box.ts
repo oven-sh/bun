@@ -5,7 +5,7 @@ export namespace Box {
   }
 }
 export const peek = Box.peek;
-// @ts-ignore
 export function swap() {
+  // @ts-ignore
   Box = { size: "another object" };
 }

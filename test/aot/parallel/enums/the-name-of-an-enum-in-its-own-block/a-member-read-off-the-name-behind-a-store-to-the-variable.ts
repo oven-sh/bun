@@ -1,6 +1,6 @@
 let read: any;
-// @ts-ignore
 function swap() {
+  // @ts-ignore
   Level = { Low: 9, Middle: 90 };
   return 1;
 }

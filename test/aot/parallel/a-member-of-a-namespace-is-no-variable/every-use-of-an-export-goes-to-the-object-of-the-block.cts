@@ -12,8 +12,8 @@ namespace Box {
     size = "grown";
     size += "!";
   }
-  // @ts-ignore
   export function drop() {
+    // @ts-ignore
     return delete tag;
   }
   export class Item {

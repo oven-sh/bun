@@ -18,8 +18,9 @@ function callee(this: any, a?: any) {
   arguments[1] = "changed";
   return { held: arguments, a };
 }
-const read = (r: any) => show(r.held) + "|" + r.held[1] + "|" + String(r.a); // @ts-expect-error
+const read = (r: any) => show(r.held) + "|" + r.held[1] + "|" + String(r.a);
 async function run(x: number): Promise<unknown> {
+  // @ts-expect-error
   const r = callee(x, "text", { k: x });
   await null;
   Bun.gc(true);

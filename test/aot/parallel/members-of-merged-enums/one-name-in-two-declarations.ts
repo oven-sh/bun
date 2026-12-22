@@ -1,9 +1,10 @@
-// @ts-expect-error
 enum Level {
+  // @ts-expect-error
   Low = 1,
   High = 2,
-} // @ts-expect-error
+}
 enum Level {
+  // @ts-expect-error
   Low = 5,
 }
 console.log(Level.Low, Level["Low"]); // @ts-expect-error

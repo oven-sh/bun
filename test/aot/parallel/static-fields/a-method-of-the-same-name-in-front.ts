@@ -1,8 +1,9 @@
-// @ts-expect-error
 class Both {
+  // @ts-expect-error
   static raw() {
     return 1;
   }
+  // @ts-expect-error
   static raw = 5 as any;
 }
 function run(times: number) {

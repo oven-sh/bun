@@ -73,8 +73,9 @@ for (let turn = 0; turn < 4; turn++) {
   );
   out.push(String(sumOf([whole, stripped, bare, whole])));
   // The name comes back behind the others.
-  out.push([written(storeA(stripped, 7)), keysOf(stripped), readA(stripped), written(whole)].join(" ")); // @ts-expect-error
+  out.push([written(storeA(stripped, 7)), keysOf(stripped), readA(stripped), written(whole)].join(" "));
   out.push(
+    // @ts-expect-error
     [written(without(stripped)), written(without(without(whole))), written(withoutTwo(without(whole)))].join(" "),
   );
   out.push(

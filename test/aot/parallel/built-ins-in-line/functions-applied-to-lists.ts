@@ -12,11 +12,12 @@ function applyTo(list: number[]) {
   return sum.apply({ base: 10 }, list as [number, number, number]);
 }
 for (const list of [[], [1], [1, 2], [1, 2, 3], [1, 2, 3, 4], [, 2] as number[]])
-  console.log(list.length, applyTo(list)); // @ts-expect-error
+  console.log(list.length, applyTo(list));
 console.log(
   sum.apply(undefined, [1, 2, 3]),
   sum.apply({ base: 1 }),
   sum.apply({ base: 1 }, null as never),
+  // @ts-expect-error
   sum.apply({ base: 1 }, undefined),
 );
 console.log(sum.apply({ base: 1 }, { length: 2, 0: 5, 1: 6 } as never));

@@ -435,10 +435,11 @@ function dressed(i: number): Wide {
   putters[(i + 1) % putters.length](one, i + 1);
   if (i % 3 === 0) under(one, "r" + (i % 5), i);
   return one;
-} // @ts-expect-error
+}
 function born(): Wide[] {
   return [
     { kind: "w", text: "c", q0: 7 },
+    // @ts-expect-error
     { kind: "w", q2: 1, text: "d" },
   ] as Wide[];
 }

@@ -1,12 +1,14 @@
-// @ts-expect-error
 enum Level {
+  // @ts-expect-error
   Low = 1,
-} // @ts-expect-error
+}
 enum Level {
+  // @ts-expect-error
   Low = 5,
   Mid = Low * 2,
-} // @ts-expect-error
+}
 enum Level {
+  // @ts-expect-error
   Low = 9,
 }
 function read() {

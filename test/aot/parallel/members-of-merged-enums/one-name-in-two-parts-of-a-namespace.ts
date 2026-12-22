@@ -1,12 +1,13 @@
-// @ts-expect-error
 namespace Shelf {
   export enum Level {
+    // @ts-expect-error
     Low = 1,
   }
   export const early = Level.Low;
-} // @ts-expect-error
+}
 namespace Shelf {
   export enum Level {
+    // @ts-expect-error
     Low = 5,
   }
   export const late = Level.Low;

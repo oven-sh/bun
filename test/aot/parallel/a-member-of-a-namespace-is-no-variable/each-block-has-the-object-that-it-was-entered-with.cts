@@ -23,8 +23,8 @@ namespace Outer {
       return size + " " + depth;
     }
   }
-  // @ts-ignore
   export function swap() {
+    // @ts-ignore
     Inner = { size: "another object" };
   }
   export function inner() {

@@ -74,7 +74,7 @@ add(1);
 console.log(show());
 function scope() {
   let count: number | undefined;
-  let other: number | null = null; // @ts-expect-error
+  let other: number | null = null;
   return {
     up() {
       count!++;
@@ -84,6 +84,7 @@ function scope() {
       count = value;
     },
     down() {
+      // @ts-expect-error
       (other as number)--;
       return other;
     },

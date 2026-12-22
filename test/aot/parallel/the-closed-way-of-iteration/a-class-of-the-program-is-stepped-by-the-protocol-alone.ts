@@ -26,9 +26,10 @@ function flush(): string {
   const text = log.join();
   log.length = 0;
   return text;
-} // @ts-expect-error
+}
 function total(items: Steps): number {
   let sum = 0;
+  // @ts-expect-error
   for (const item of items) sum += item;
   return sum;
 }

@@ -38,7 +38,7 @@ function deed(stopsAt: number): string {
     a20 = 0,
     a21 = 0,
     a22 = 0,
-    a23 = 0; // @ts-expect-error
+    a23 = 0;
   try {
     a0 =
       a1 =
@@ -65,6 +65,7 @@ function deed(stopsAt: number): string {
       a22 =
       a23 =
         1;
+    // @ts-expect-error
     for (const step of steps) {
       last = step;
       if (step === stopsAt) throw "stop";

@@ -50,11 +50,11 @@ for (let t = 0; t < 40; t++) {
   out.push(h.count("-") + "," + h.changing() + "," + h.lengths() + "," + h.nested());
 }
 console.log(out.join("|"));
-// @ts-expect-error The loop runs in the dead zone of the variable: that is what is asked.
 (() => {
   try {
     (() => {
       let s = 0;
+      // @ts-expect-error The loop runs in the dead zone of the variable: that is what is asked.
       for (let i = 0; i < 2; i++) s += late.length;
       return s;
     })();

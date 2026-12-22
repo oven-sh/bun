@@ -1,6 +1,6 @@
 let mode = "strict";
-// @ts-ignore
 try {
+  // @ts-ignore
   undeclared = 1;
   mode = "sloppy";
 } catch {}

@@ -38,8 +38,9 @@ function widen(state: State, c: number): Wide {
 }
 function over(state: State, a: number): State {
   return { ...state, a };
-} // @ts-expect-error
+}
 function under(state: State, a: number): State {
+  // @ts-expect-error
   return { a, ...state };
 }
 function rest(wide: Wide): { b: number; c: number } {

@@ -28,11 +28,13 @@ class Point3 extends Point {
   }
 }
 let said = "";
-const any = (value: unknown): any => value; // @ts-expect-error
+const any = (value: unknown): any => value;
 function tell(run: () => unknown) {
   try {
+    // @ts-expect-error
     report(String(run()));
   } catch (thrown) {
+    // @ts-expect-error
     report((thrown as Error).name);
   }
 }

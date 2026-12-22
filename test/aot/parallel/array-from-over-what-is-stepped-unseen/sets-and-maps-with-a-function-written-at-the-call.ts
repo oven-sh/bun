@@ -39,8 +39,9 @@ function thenDo(items: Set<number>, atIndex: number, then: () => void): number[]
     if (index === atIndex) then();
     return value;
   });
-} // @ts-expect-error
+}
 function into(maker: any, items: Set<number>): any {
+  // @ts-expect-error
   return Array.from.call(maker, items, (value: number) => value + 1);
 }
 

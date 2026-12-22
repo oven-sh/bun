@@ -105,8 +105,8 @@ function run(what: Item[]): string {
   let total = 0,
     count = 0;
   for (const x of what) {
-    // @ts-expect-error
     total += weigh(x);
+    // @ts-expect-error
     if (count++ < 2 && Array.isArray(what)) what.push(10 + count);
     if (count > 2 || total > 50) break;
   }

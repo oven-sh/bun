@@ -17,8 +17,9 @@ const show = (a: any) =>
 function callee(this: any, a?: any) {
   return arguments;
 }
-const read = (r: any) => show(r); // @ts-expect-error
+const read = (r: any) => show(r);
 async function run(x: number): Promise<unknown> {
+  // @ts-expect-error
   const r = callee(x, "text", { k: x });
   await null;
   Bun.gc(true);

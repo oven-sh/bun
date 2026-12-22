@@ -1,6 +1,6 @@
 let kept: any;
-// @ts-ignore
 function swap() {
+  // @ts-ignore
   Level = { Low: 9 };
   return 1;
 }

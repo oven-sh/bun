@@ -21,12 +21,14 @@ report(sum(ended));
 const begun = count(4);
 begun.next(); // @ts-expect-error
 report(sum(begun));
-let running: Generator<number>; // @ts-expect-error
+let running: Generator<number>;
 function* stepsItself(): Generator<number> {
   yield 1;
   try {
+    // @ts-expect-error
     for (const value of running) report("never " + value);
   } catch (error: any) {
+    // @ts-expect-error
     report(error.name);
   }
   yield 2;
@@ -49,9 +51,10 @@ function takeOne(iterable: Generator<string>, log: string[]) {
   log.push("behind the loop");
   return log.join(", ");
 } // @ts-expect-error
-report(takeOne(guarded([]), [])); // @ts-expect-error
+report(takeOne(guarded([]), []));
 {
   const log: string[] = [];
+  // @ts-expect-error
   report(takeOne(guarded(log), log));
 }
 function throwInLoop(iterable: Generator<string>, log: string[]) {
@@ -64,9 +67,10 @@ function throwInLoop(iterable: Generator<string>, log: string[]) {
     log.push(error.message);
   }
   return log.join(", ");
-} // @ts-expect-error
+}
 {
   const log: string[] = [];
+  // @ts-expect-error
   report(throwInLoop(guarded(log), log));
 }
 function* failing() {
@@ -93,31 +97,36 @@ function* odd() {
   yield { done: true, value: "looks like a result" };
   yield [1, 2];
   yield Promise;
-} // @ts-expect-error
+}
 for (const value of odd())
+  // @ts-expect-error
   report(
     typeof value === "object" && value
       ? JSON.stringify(value)
       : typeof value === "function"
         ? value.name
         : (value as any),
-  ); // @ts-expect-error
+  );
 function* echoes(): Generator<string, void, unknown> {
   const first = yield "ask";
+  // @ts-expect-error
   report("sent " + first);
   const second = yield "ask again";
+  // @ts-expect-error
   report("sent " + second);
 } // @ts-expect-error
-for (const value of echoes()) report(value); // @ts-expect-error
+for (const value of echoes()) report(value);
 function* inner(): Generator<string, string, unknown> {
   const sent = yield "inner 1";
+  // @ts-expect-error
   report("inner got " + sent);
   yield "inner 2";
   return "what inner returns";
-} // @ts-expect-error
+}
 function* outer(): Generator<unknown, void, unknown> {
   yield "outer 1";
   const returned = yield* inner();
+  // @ts-expect-error
   report(returned);
   yield* [10, 20];
   yield* "ab";
@@ -136,11 +145,12 @@ function* delegatesWithCleanup(log: string[]): Generator<string> {
   } finally {
     log.push("outer cleaned up");
   }
-} // @ts-expect-error
+}
 {
   const log: string[] = [];
+  // @ts-expect-error
   report(takeOne(delegatesWithCleanup(log), log));
-} // @ts-expect-error
+}
 {
   const log: string[] = [];
   const generator = delegatesWithCleanup(log);
@@ -150,6 +160,7 @@ function* delegatesWithCleanup(log: string[]): Generator<string> {
   } catch (error: any) {
     log.push(error.message);
   }
+  // @ts-expect-error
   report(log.join(", "));
 }
 const [one, two, ...rest] = count(5); // @ts-expect-error

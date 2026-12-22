@@ -3,9 +3,9 @@ namespace Other {
   export var thing = "thing";
 }
 let block: any;
-// @ts-ignore
 function swap() {
   block = Box;
+  // @ts-ignore
   Box = { size: "another object" };
   return "member";
 }

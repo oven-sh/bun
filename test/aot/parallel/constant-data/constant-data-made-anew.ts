@@ -89,12 +89,14 @@ report(Object.keys(keyed()).join() + show(keyed()));
 function proto() {
   return { __proto__: null, a: 1 } as any;
 }
-report(Object.getPrototypeOf(proto()) === null && proto().a === 1); // @ts-expect-error
+report(Object.getPrototypeOf(proto()) === null && proto().a === 1);
 function quoted() {
+  // @ts-expect-error
   return { "__proto__": 1, ["__proto__"]: 2 } as any;
 }
-report(Object.keys(quoted()).join() + String(Object.getPrototypeOf(quoted()) === Object.prototype)); // @ts-expect-error
+report(Object.keys(quoted()).join() + String(Object.getPrototypeOf(quoted()) === Object.prototype));
 function repeated() {
+  // @ts-expect-error
   return { a: 1, b: 2, a: 3 } as any;
 }
 report(show(repeated()));

@@ -62,9 +62,9 @@ function halves(x: number, w: number): number {
   const t = w / 2;
   return halves(x % t, t);
 }
-// @ts-expect-error
 function refersToItself(n: number): number {
   if (n === 0) return 1;
+  // @ts-expect-error
   const x: number = n > 2 ? n : x + 1;
   return refersToItself(x - 1);
 }

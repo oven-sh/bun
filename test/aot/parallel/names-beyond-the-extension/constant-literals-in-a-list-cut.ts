@@ -770,10 +770,11 @@ function dressed(i: number): Wide {
   setters[i % setters.length](one);
   putters[(i + 1) % putters.length](one, i + 1);
   return one;
-} // @ts-expect-error
+}
 function born(): Wide[] {
   return [
     { kind: "w", text: "c", q0: 7 },
+    // @ts-expect-error
     { kind: "w", q2: 1, text: "d" },
   ] as Wide[];
 }

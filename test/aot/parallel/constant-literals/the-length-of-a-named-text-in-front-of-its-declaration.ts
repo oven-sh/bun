@@ -6,8 +6,9 @@ try {
   console.log(early());
 } catch (error: any) {
   console.log(error.constructor.name, error.message);
-} // @ts-expect-error
+}
 try {
+  // @ts-expect-error
   console.log(late.length);
 } catch (error: any) {
   console.log(error.constructor.name, error.message);

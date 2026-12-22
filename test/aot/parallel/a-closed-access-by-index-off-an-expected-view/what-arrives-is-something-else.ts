@@ -50,7 +50,7 @@ const arrivals: [string, unknown][] = [
   ["short list", []],
   ["text", "abc"],
   ["object", {}],
-  ["keyed", { 1: "one" }], // @ts-expect-error
+  ["keyed", { 1: "one" }],
   ["above", above],
   ["proxy", proxy],
   ["frozen", frozen],
@@ -61,6 +61,7 @@ const arrivals: [string, unknown][] = [
     "arguments",
     (function () {
       return arguments;
+      // @ts-expect-error
     })(1, 2, 3),
   ],
   ["number", 5],

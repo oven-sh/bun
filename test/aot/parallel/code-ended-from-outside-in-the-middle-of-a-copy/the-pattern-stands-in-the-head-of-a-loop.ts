@@ -16,9 +16,10 @@ function keep<T>(value: T): T {
   return value;
 }
 function deed(): void {
-  // @ts-expect-error
   const list: Record<string, unknown>[] = [
+    // @ts-expect-error
     label<Note>({ kind: "note", text: "t" }, "s"),
+    // @ts-expect-error
     label<Note>({ kind: "note", text: "u" }, "r"),
   ];
   for (const { label_id: _id, ...rest } of list) sum += Object.keys(keep(rest)).length;

@@ -1,8 +1,9 @@
-// @ts-expect-error
 enum Level {
+  // @ts-expect-error
   Low = 1,
-} // @ts-expect-error
+}
 declare enum Level {
+  // @ts-expect-error
   Low = 5,
 }
 console.log(Level.Low, Level.Low === 1 ? "made" : "declared");

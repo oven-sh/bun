@@ -44,8 +44,9 @@ for (let turn = 0; turn < 3; turn++) {
   ask(bare);
   ask(full);
   ask(new Kind(turn));
-} // @ts-expect-error
+}
 try {
+  // @ts-expect-error
   Kind.prototype.part = part;
 } catch (error) {
   tell("the deed threw " + (error as Error).name);

@@ -68,8 +68,9 @@ base.push({ v: 1 }, { v: 2 }, { v: 3 });
     for (let i = 0; i < hidden<number>("4"); i++) got.push(say(l[i]));
     out.push(got.join());
   }
-} // @ts-expect-error
+}
 {
+  // @ts-expect-error
   const l = Array.of(1, "two");
   {
     const got: string[] = [];

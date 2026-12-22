@@ -1,7 +1,7 @@
 // By a function that an initializer calls, and behind the enum. An enum in a function has an object for each call.
 let kept: any, read: any;
-// @ts-ignore
 function swap() {
+  // @ts-ignore
   Level = { Low: 9 };
   return 1;
 }

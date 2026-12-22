@@ -35,8 +35,8 @@ changed = "the second one";
 console.log(changed.length);
 const seen: number[] = [];
 for (let turn = 0; turn < 2; turn++) {
-  // @ts-expect-error
   try {
+    // @ts-expect-error
     seen.push(inLoop.length);
   } catch (error: any) {
     seen.push(-1);

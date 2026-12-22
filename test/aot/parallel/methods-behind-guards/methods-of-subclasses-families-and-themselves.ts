@@ -332,8 +332,9 @@ class Plain {
 }
 class FieldOver extends Plain {
   m = () => "field";
-} // @ts-expect-error
+}
 class GetterOver extends Plain {
+  // @ts-expect-error
   get m(): () => string {
     log += "G";
     return () => "getter";

@@ -22,9 +22,10 @@ const attempt = (label: string, make: () => object) => {
   }
 };
 const kState = Symbol("state");
-const name = ["na", "me"].join(""); // @ts-expect-error
+const name = ["na", "me"].join("");
 class Exchange {
   [kState]: number;
+  // @ts-expect-error
   [name]: string;
   plain: number;
   constructor() {

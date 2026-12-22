@@ -397,7 +397,11 @@ const FAMILIES: Record<string, Entry[]> = {
     {
       name: "fs.readFile",
       phases: ["inside", "after"],
-      worker: `const fs = require("node:fs"); fs.readFile(process.execPath, () => hit(() => fs.readFile(process.execPath, () => {})));`,
+      worker: `
+        const fs = require("node:fs"), { LARGE_FILE } = process.env;
+        const untilStopped = () => fs.readFile(LARGE_FILE, untilStopped);
+        fs.readFile(LARGE_FILE, err => { if (err) throw err; hit(untilStopped); });
+      `,
     },
     {
       name: "fs.promises.stat",

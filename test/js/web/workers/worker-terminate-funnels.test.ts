@@ -4,11 +4,20 @@
 // completion in flight. Every case must end with 'exit' and nothing else. On
 // debug/ASAN builds the runtime's own assertions turn "script entered after the
 // stop was requested", use-after-free and leaked handles into failures here.
-import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug } from "harness";
+import { afterAll, describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { statSync, truncateSync } from "node:fs";
 import { join } from "node:path";
 
 const fixture = join(import.meta.dirname, "worker-terminate-funnels-fixture.ts");
+
+// Takes a while to read, with no disk to wait for. Twice LARGE_FILE_BYTES of node_fs.rs, from which POSIX reads on
+// several threads.
+const dir = tempDir("worker-terminate-funnels", { large: "" });
+const LARGE_FILE = join(String(dir), "large");
+truncateSync(LARGE_FILE, 128 << 20);
+expect(statSync(LARGE_FILE).size).toBe(128 << 20);
+afterAll(() => dir[Symbol.dispose]());
 
 const FAMILIES: Record<string, number> = {
   timers: 16,
@@ -30,7 +39,7 @@ describe.concurrent("terminate() at every native→JS entry point", () => {
       async () => {
         await using proc = Bun.spawn({
           cmd: [bunExe(), fixture, family],
-          env: bunEnv,
+          env: { ...bunEnv, LARGE_FILE },
           stdout: "pipe",
           stderr: "pipe",
         });

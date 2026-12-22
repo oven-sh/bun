@@ -708,11 +708,16 @@ impl Archiver {
                         }
                     };
 
-                    let output = File::from_fd(file_handle_native);
-                    #[cfg(unix)]
-                    if let Some(extracted) = &mut extracted {
-                        extracted.extend(extract::identity(&output.stat()?));
-                    }
+                    let mut output = File::from_fd(file_handle_native);
+                    // On FAT a file gets its number with its first byte.
+                    #[cfg_attr(windows, allow(unused_mut, unused_variables))]
+                    let mut note_written = |file: &File| -> bun_sys::Result<()> {
+                        #[cfg(unix)]
+                        if let Some(extracted) = &mut extracted {
+                            extracted.extend(extract::identity(&file.stat()?));
+                        }
+                        Ok(())
+                    };
 
                     let size = usize::lossless_from(entry.size().max(0).unsigned_abs());
 
@@ -736,19 +741,21 @@ impl Archiver {
                                         return Err(err.into());
                                     }
                                     output.write_all(&plucker_.contents.list)?;
+                                    note_written(&output)?;
                                     plucker_.file =
                                         (!plucker_.contents.list.is_empty()).then_some(output);
                                     continue 'loop_;
                                 }
                             }
                         }
-                        if let Err(err) = read_data_into(&mut reader, output, &mut write_strategy) {
-                            if options.log {
-                                log_archive_error(path_slice, &err);
-                            }
-                            return Err(err.into());
-                        }
+                        output = read_data_into(&mut reader, output, &mut write_strategy)
+                            .inspect_err(|err| {
+                                if options.log {
+                                    log_archive_error(path_slice, err);
+                                }
+                            })?;
                     }
+                    note_written(&output)?;
                 }
                 _ => {}
             }

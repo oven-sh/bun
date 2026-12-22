@@ -295,6 +295,16 @@ console.log(old === require, old.main.require("os").EOL);`,
       ],
     ]),
   ),
+  "the program has another name for createRequire": [
+    {
+      "main.mjs": `import { createRequire as make } from "node:module";
+      const load = make(import.meta.url); console.log(load("./data.json"), load("a"), load("path").sep);`,
+      "data.json": `[1]`,
+      "node_modules/a/index.js": `module.exports = 1;`,
+    },
+    "--without",
+    "linker",
+  ],
   "workers by names that have to be resolved": [
     {
       "main.ts": `

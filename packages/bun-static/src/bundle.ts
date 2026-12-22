@@ -97,9 +97,10 @@ const BESIDE =
 
 const TAKES_REQUIRE = /\} ?= ?import\.meta(?![.\w])(?<=\brequire\s*(,[^{}]*)?\} ?= ?import\.meta)/;
 const namesCode = (name: unknown) => typeof name === "string" && /^[\w@.#][^:]*$/.test(name) && !isBuiltin(name);
-/** The variable for `import.meta.require`, as Bun's bundler writes one, if it loads more than built-in modules. */
-function holderOfRequire(source: string) {
-  const name = /import\.meta\.require(?![\w.(])(?<=([\w$]+) ?= ?import\.meta\.require)/.exec(source)?.[1];
+const META_REQUIRE = "import.meta.require";
+/** The variable that is given that `require`, as in the output of a bundler, if it loads more than built-in modules. */
+function holderOfRequire(source: string, value = META_REQUIRE) {
+  const name = RegExp(`${RegExp.escape(value)}(?![\\w.(])(?<=([\\w$]+) ?= ?.{${value.length}})`).exec(source)?.[1];
   const calls = name && source.matchAll(RegExp(`(?<![\\w$.])${RegExp.escape(name)}\\(["']([^"']+)["']\\)`, "g"));
   if (calls && calls.some(([, wanted]) => namesCode(wanted))) return name;
 }
@@ -109,15 +110,17 @@ const hidesImports = (source: string) =>
 /** Spells out the imports that the bundler would not see. */
 function revealImports(path: string, source: string, workers: string[], entry: string, isLinked: boolean) {
   // A package may be the output of a bundler, which has renamed `createRequire` or calls it in another chunk.
-  const maker = packageOf(path) && /\bcreateRequire as ([\w$]+)/.exec(source)?.[1];
+  const renamed = /\bcreateRequire as ([\w$]+)/.exec(source)?.[1];
+  const maker = packageOf(path) && renamed;
   const importsRequire = packageOf(path) && /^import \{[^}]*\b__require\s*(,[^}]*)?\} from ["']\./m.test(source);
-  const holder = !isLinked && holderOfRequire(source);
+  const held = renamed && !maker && !renamed.endsWith("createRequire") ? `${renamed}(import.meta.url)` : META_REQUIRE;
+  const holder = !isLinked && holderOfRequire(source, held);
   const takesRequire =
     TAKES_REQUIRE.test(source) && !OWN_REQUIRE.test(source) && !/\bexport ?\{[^}]*\brequire\b/.test(source);
   const hasOtherName = maker || importsRequire || holder || takesRequire;
   if (!hasOtherName && !/createRequire\)?\(|meta\.require\(|\bWorker\(/.test(source)) return source;
   const text = (n: Node) => source.slice(n.start, n.end);
-  const isHolder = (n: Node) => n.init && holder && n.id?.name === holder && text(n.init) === "import.meta.require";
+  const isHolder = (n: Node) => n.init && holder && n.id?.name === holder && text(n.init) === held;
   const edits: Edit[] = [];
   const all: Node[] = [];
   const starts: number[] = [];

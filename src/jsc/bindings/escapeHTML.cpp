@@ -167,7 +167,7 @@ static ALWAYS_INLINE size_t htmlEscapeExtraLen(std::span<const CharacterType> sp
 // String::MaxLength — each metacharacter expands up to 6× (`&quot;`/`&#x27;`),
 // so `outLength` can be several times the input length.
 template<typename CharacterType>
-static WTF::String escapeHTMLFrom(std::span<const CharacterType> span, size_t firstEscape)
+static ALWAYS_INLINE WTF::String escapeHTMLFrom(std::span<const CharacterType> span, size_t firstEscape)
 {
     const size_t length = span.size();
     const CharacterType* const src = span.data();

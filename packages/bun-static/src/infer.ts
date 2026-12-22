@@ -20,7 +20,7 @@ import {
 } from "./lower";
 import { COUNT_BYTES, NATIVES } from "./natives";
 import { RUNTIME } from "./runtime";
-import { HIDDEN, isFunction, prefixOfName, type Fn, type Node } from "./scope";
+import { contains, HIDDEN, isFunction, prefixOfName, type Fn, type Node } from "./scope";
 import { functionName, isHidden, MAKER, type Global, type Key, type Snapshot } from "./snapshot";
 import { base, dropRepeated, EMPTY, Instr, isQuiet, toSSA, type Block, type RegBlock } from "./ssa";
 import * as T from "./types";
@@ -332,8 +332,13 @@ function isOwnKey({ node, args }: Instr, keys: unknown) {
     const name = (f: Node) => (f?.property ?? f)?.name;
     const operands =
       name(n.callee) === "hasOwnProperty" && n.arguments.length === 1 ? [n.callee.object, ...n.arguments] : n.arguments;
+    const isNamedSo = (f: Node) => /^_*hasOwn(Prop|Property|Key)?(?![a-zA-Z])/.test(name(f));
+    const callee = name(n.callee) === "call" ? n.callee.object : n.callee;
+    // A function of the program's with such a name may use "in".
+    const body = callee?.v?.value?.body;
     return (
-      /^_*hasOwn(Prop|Property|Key)?(?![a-zA-Z])/.test(name(name(n.callee) === "call" ? n.callee.object : n.callee)) &&
+      isNamedSo(callee) &&
+      (!body || contains(body, part => isNamedSo(part) || isNamedSo(part.v?.initializer))) &&
       operands[0]?.v === object &&
       operands[1]?.v === key
     );

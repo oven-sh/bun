@@ -25,3 +25,5 @@ const id = JSON.rawJSON("12345678901234567890"); | return JSON.stringify({ id, z
 let done = 0; const stack = new DisposableStack(); stack.defer(() => done++); | stack.dispose(); return done + zero;
 const stack = new (class extends AsyncDisposableStack {})(); | return stack.disposed + zero;
 const hasOwner = (o, k) => k.length > 0; function read(o, k) { if (hasOwner(o, k)) return o[k]; } | return typeof read({ a: 1 }, "toString".slice(zero));
+const hasOwn = (o, k) => k in o; function read(o, k) { if (hasOwn(o, k)) return o[k]; } | return typeof read({ a: 1 }, "toString".slice(zero));
+function hasOwnKey(o, k) { return k.length > 0; } function read(o, k) { if (hasOwnKey(o, k)) return o[k]; } | return typeof read({ a: 1 }, "toString".slice(zero));

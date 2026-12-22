@@ -781,6 +781,7 @@ impl<'p, 's> Checker<'p, 's> {
             if (under, of) == (at, serial) {
                 (self.p.context_checked).insert(&self.task, function, assigned, Stored::new());
                 self.context_checked_here.insert(function);
+                self.note_function_checked(function.0, function.1);
                 if let Some(this) = assigned_this {
                     let hir = self.hir(function.0);
                     let name = (function.0, hir[hir[function.1].this_param].pat);
@@ -2056,8 +2057,7 @@ impl<'p, 's> Checker<'p, 's> {
                     let mapper = self.mapper_from(&type_params, &filled);
                     check_candidate = self.instantiate_sig(candidate, mapper);
                 } else {
-                    let mut context =
-                        Box::new(Inference::for_params(&type_params, Some(candidate)));
+                    let mut context = Inference::of_candidate(&type_params, candidate);
                     context.any_default = self.hir(s.file).is_js();
                     // A recursive resolution of a call with one candidate skips the constraints, which could
                     // otherwise be circular.
@@ -2215,6 +2215,8 @@ impl<'p, 's> Checker<'p, 's> {
                         != Some(contextual_type)
                         || self.is_contextual_type_newly_created(contextual_type)
                 };
+                // The source that all the candidates of `context` are from.
+                let mut source_of_candidates = None;
                 if !is_from_binding_pattern {
                     // `getMapperFromContext(cloneInferenceContext(outerContext, InferenceFlagsNoDefault))`
                     let instantiated_type = outer_context
@@ -2234,12 +2236,14 @@ impl<'p, 's> Checker<'p, 's> {
                         }
                         _ => instantiated_type,
                     };
+                    let was_blank = context.is_blank();
                     self.infer(
                         context,
                         inference_source_type,
                         inference_target_type,
                         PRIORITY_RETURN,
                     );
+                    source_of_candidates = was_blank.then_some(inference_source_type);
                 }
                 // `returnMapper`, which instantiates the contextual types of the arguments. At this priority its
                 // candidates are alternatives: several make a union, and the constraint removes those it rejects.
@@ -2253,6 +2257,12 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     None => contextual_type,
                 };
+                if source_of_candidates == Some(return_source_type)
+                    && self.is_large_and_repeatable(context)
+                {
+                    context.return_context = Self::clone_inferred_part_of_context(context);
+                    return;
+                }
                 self.infer(
                     &mut return_context,
                     return_source_type,

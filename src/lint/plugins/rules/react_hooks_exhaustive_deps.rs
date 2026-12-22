@@ -1085,7 +1085,7 @@ Learn more about data fetching with Hooks: https://react.dev/link/hooks-data-fet
             let Some(key) = analyze_property_chain(declared, None) else {
                 let is_literal = matches!(
                     declared.tag(),
-                    ExprTag::String | ExprTag::Number | ExprTag::BigInt | ExprTag::True | ExprTag::False | ExprTag::Null | ExprTag::Regex
+                    ExprTag::String | ExprTag::Number | ExprTag::BigInt | ExprTag::Decimal | ExprTag::True | ExprTag::False | ExprTag::Null | ExprTag::Regex
                 );
                 let message = match declared.as_string() {
                     Some(value) if !value.bytes().is_empty() && dependency_by_key.contains_key(value.bytes()) => text(&[

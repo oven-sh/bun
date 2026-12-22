@@ -342,10 +342,10 @@ impl Rule for Order {
 
 /// A `Literal`
 fn is_literal(e: Expr) -> bool {
-    use ExprKind::{BigInt, False, Null, Number, Regex, String, True};
+    use ExprKind::{BigInt, Decimal, False, Null, Number, Regex, String, True};
     matches!(
         e.kind(),
-        String(_) | Number(_) | True | False | Null | Regex(_) | BigInt(_)
+        String(_) | Number(_) | True | False | Null | Regex(_) | BigInt(_) | Decimal(_)
     )
 }
 

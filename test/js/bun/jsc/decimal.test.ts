@@ -699,6 +699,21 @@ async function spawn(cmd: string[], cwd: string, variables: Record<string, strin
   return { stdout, stderr, exitCode };
 }
 
+test.concurrent("bun lint knows the global where there is one", async () => {
+  using dir = tempDir("decimal-lint", { "a.js": `export const a = new Decimal("1.5"), b = Bun;\nDecimal = 1;\n` });
+  const rules = async (variables: Record<string, string | undefined>) => {
+    const { stdout } = await spawn([bunExe(), "lint", "--format=json", "a.js"], String(dir), variables);
+    return JSON.parse(stdout)[0].messages.map(({ line, ruleId }) => [line, ruleId]);
+  };
+  expect(await Promise.all([rules(env), rules(off)])).toEqual([
+    [[2, "no-global-assign"]],
+    [
+      [1, "no-undef"],
+      [2, "no-undef"],
+    ],
+  ]);
+});
+
 test.concurrent("there is no literal without its option", async () => {
   using dir = tempDir("decimal-literal", { "a.js": "f(1.5m);" });
   for (const command of ["run", "build", "fmt"]) {
@@ -1058,6 +1073,27 @@ describe.concurrent("literals, in the front ends", () => {
     expect(stdout.match(/a\.ts:\d/g)).toEqual(["a.ts:4"]);
   });
 
+  test("bun lint, the rules of plugins that ask for a literal", async () => {
+    using dir = tempDir("decimal-literal", {
+      "eslint.config.js": `
+        const plugin = (name, version, rule) => ({ meta: { name, version }, rules: { [rule]: { create: () => ({}) } } });
+        export default [{
+          plugins: {
+            import: plugin("eslint-plugin-import", "2.32.0", "order"),
+            "react-hooks": plugin("eslint-plugin-react-hooks", "7.1.1", "exhaustive-deps"),
+          },
+          rules: { "import/order": "error", "react-hooks/exhaustive-deps": "error" },
+        }];`,
+      "a.js": `const b = require("./b");\nconst c = require(1m);\nconst fs = require("fs");\nconst A = () => useEffect(f => f, [1m]);\n`,
+    });
+    const { stdout } = await spawn([bunExe(), "lint", "--format=json", "--fix-dry-run", "a.js"], String(dir), literals);
+    const [{ messages, output }] = JSON.parse(stdout);
+    expect({ messages: messages.map(({ message }) => message), output }).toEqual({
+      messages: ["The 1m literal is not a valid dependency because it never changes. You can safely remove it."],
+      output: `const fs = require("fs");\nconst b = require("./b");\nconst c = require(1m);\nconst A = () => useEffect(f => f, [1m]);\n`,
+    });
+  });
+
   test("bun check", async () => {
     using dir = tempDir("decimal-literal", {
       "tsconfig.json": `{ "compilerOptions": { "strict": true, "skipLibCheck": true, "types": [], "lib": ["es5"] } }`,
@@ -1065,6 +1101,18 @@ describe.concurrent("literals, in the front ends", () => {
     });
     const { stdout, stderr, exitCode } = await spawn([bunExe(), "check"], String(dir), literals);
     expect((stdout + stderr).match(/TS\d+/g)).toEqual(["TS2839", "TS2839", "TS2839"]);
+    expect(exitCode).toBe(1);
+  });
+
+  // The word in a comment ahead of a token is a second reason for the file to be in the program.
+  test("bun check takes one for a token", async () => {
+    using dir = tempDir("decimal-literal", {
+      "tsconfig.json": `{ "compilerOptions": { "composite": true, "module": "esnext", "types": [] }, "files": ["a.ts"] }`,
+      "a.ts": `import("./b", /* import */ 1m);`,
+      "b.ts": `export {};`,
+    });
+    const { stdout, stderr, exitCode } = await spawn([bunExe(), "check"], String(dir), literals);
+    expect((stdout + stderr).match(/TS\d+|Imported via/g)).toEqual(["TS6307", "Imported via", "Imported via"]);
     expect(exitCode).toBe(1);
   });
 

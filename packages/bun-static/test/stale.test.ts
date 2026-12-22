@@ -256,6 +256,13 @@ describe.concurrent.skipIf(!hasTier).each(["parts", "closed,parts", "inference"]
     expect(await outputOf(source)).toBe("0 true");
   }, 600_000);
 
+  test("a new CString is a string", async () => {
+    const source = `import { CString } from "bun:ffi";
+      const text = new CString(ptr(make(2, 97)), 0, 2);
+      console.log(typeof text, text === "aa", new Set(["aa"]).has(text), new CString(0) || "empty", [...text].join());`;
+    expect(await outputOf(source)).toBe("string true true empty a,a");
+  }, 600_000);
+
   const REUSE = `async function reuse() {
     for (let round = 0; round < 4; round++) {
       await new Promise(resolve => setImmediate(resolve));

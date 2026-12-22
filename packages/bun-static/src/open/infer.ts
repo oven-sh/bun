@@ -856,7 +856,8 @@ export class OpenInference extends Inference {
         if (base(i.args[0]).op === "get") this.spell(keyOf(base(i.args[0]).args[1]));
         return escapeAll(any);
       case "new":
-        return escapeAll(T.kindPart(any, "%object", true));
+        // A new CString of bun:ffi is a string.
+        return escapeAll(join(T.kindPart(any, "%object", true), make(T.STR)));
       case "instanceof":
         if (!this.current.fn.prelude || !b.only?.prototype) return escapeAll(BOOLEAN);
         i.dynamic = "pure";

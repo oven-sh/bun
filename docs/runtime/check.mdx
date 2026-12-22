@@ -299,7 +299,7 @@ The built-in copy is not used if:
 
 These rules apply to all the files without a `tsconfig.json` that one command checks, because they are checked together.
 
-If the project has its own `node_modules/@types/node`, that package is used in place of the built-in `@types/node`. A program has one copy of Bun's types. If a file you check imports from a package that has its own `@types/bun`, that file is checked with the built-in copy too.
+If the project has its own `node_modules/@types/node`, that package is used in place of the built-in `@types/node`. Files that are checked together share one `@types/node`: if two packages that you check in one command each have their own, the first one is used for both. Give each package a `tsconfig.json` to check it with its own. A program has one copy of Bun's types. If a file you check imports from a package that has its own `@types/bun`, that file is checked with the built-in copy too.
 
 [`bun build --dts`](/bundler#dts) and [`bun lint`](/lint) read installed types only. A declaration file that you publish can only name types that its project has installed.
 

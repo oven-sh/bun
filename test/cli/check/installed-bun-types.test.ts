@@ -322,6 +322,37 @@ describe("without a tsconfig.json and without @types/bun", () => {
     }
   });
 
+  // Bun's types refer to the types of Node.js, so the program has those once, for every file: the first that the
+  // checked files have above them.
+  test.concurrent("a check of two packages with their own @types/node has one of the two", async () => {
+    const node = (directory: string, version: string) => ({
+      [`${directory}/node_modules/@types/node/package.json`]: JSON.stringify({
+        name: "@types/node",
+        version,
+        types: "index.d.ts",
+      }),
+      [`${directory}/node_modules/@types/node/index.d.ts`]: `declare var process: { of_${directory}: true };\n`,
+    });
+    using dir = tempDir("check-installed-bun-types", {
+      ...node("a", "18.0.0"),
+      ...node("b", "20.0.0"),
+      "a/index.ts": `export const version: string = Bun.version;\n`,
+      "b/index.ts": `/// <reference types="node" />\nexport const keys = Object.keys(process);\n`,
+    });
+    for (const [first, second] of [
+      ["a", "b"],
+      ["b", "a"],
+    ]) {
+      const files = [join(first, "index.ts"), join(second, "index.ts"), "--listFiles"];
+      const { stdout, exitCode } = await run([bunExe(), "check", ...files], String(dir));
+      const nodeTypes = listedIn(stdout.replaceAll("\\", "/").split("\n"), "@types/node/index.d.ts");
+      expect(nodeTypes.map(line => line.slice(line.indexOf(`/${first}/node_modules/`)))).toEqual([
+        `/${first}/node_modules/@types/node/index.d.ts`,
+      ]);
+      expect(exitCode).toBe(0);
+    }
+  });
+
   // The project itself has no types of Bun, so the program has the ones that Bun holds, and no second copy beside them.
   test.concurrent(
     "a file that the program imports from a package with its own @types/bun finds the same types",
@@ -476,18 +507,23 @@ describe("without a tsconfig.json and without @types/bun", () => {
   test.concurrent("Bun.build({ check: true }) checks with them, more than once in a process", async () => {
     using dir = tempDir("check-installed-bun-types", {
       "a.ts": `export const version: string = Bun.version;\n`,
-      "wrong.ts": `export const version: number = Bun.version;\n`,
-      "build.ts": `for (const entry of ["a.ts", "wrong.ts", "a.ts"]) {
+      "wrong.ts": `export const version: number = Bun.version;\nexport const length: string = Bun.version.length;\n`,
+      "build.ts": `const shown = log => log.level + ": " + log.message + log.notes.map(note => " (" + note.message + ")").join("");
+for (const entry of ["a.ts", "wrong.ts", "a.ts"]) {
   const built = await Bun.build({ entrypoints: [entry], target: "bun", check: true, throw: false });
-  console.log(entry, built.success, built.logs.map(log => log.level + ": " + log.message).join("; "));
+  console.log(entry, built.success, built.logs.map(shown).join("; "));
 }
+// Each entry of what a failed build throws is an error of the program.
+const thrown = await Bun.build({ entrypoints: ["wrong.ts"], target: "bun", check: true }).catch(error => error);
+console.log(thrown.errors.map(error => error.level + " at line " + error.position.line).join("; "));
 `,
     });
     const { stdout, exitCode } = await run([bunExe(), "build.ts"], String(dir));
     expect(stdout.split("\n")).toEqual([
       "a.ts true ",
-      `wrong.ts false error: TS2322: Type 'string' is not assignable to type 'number'.; note: ${builtIn}${withoutThem}`,
+      `wrong.ts false error: TS2322: Type 'string' is not assignable to type 'number'. (${builtIn}${withoutThem}); error: TS2322: Type 'number' is not assignable to type 'string'.`,
       "a.ts true ",
+      "error at line 1; error at line 2",
       "",
     ]);
     expect(exitCode).toBe(0);

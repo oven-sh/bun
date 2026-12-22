@@ -963,6 +963,18 @@ fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, build: Build) -> bo
         true => run(cwd, tsconfig, &paths, &[], 0, provided, then),
         false => run_quietly(cwd, tsconfig, &paths, &[], 0, None, provided, then),
     };
+    // The log has no summary, where `bun check` says this. So the first error says it, of which it can be the cause.
+    let mut note_of_first_error = (report.uses_embedded_bun_types).then(|| bun_ast::Data {
+        text: std::borrow::Cow::Owned(
+            [
+                format::USES_EMBEDDED_BUN_TYPES,
+                format::HOW_TO_CHECK_WITHOUT_EMBEDDED_BUN_TYPES,
+            ]
+            .concat()
+            .into_bytes(),
+        ),
+        ..Default::default()
+    });
     for reported in &report.diagnostics {
         let kind = match reported.category {
             Category::Error => bun_ast::Kind::Err,
@@ -973,11 +985,13 @@ fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, build: Build) -> bo
             bun_ast::Kind::Err => log.errors.update(|n| n + 1),
             _ => log.warnings.update(|n| n + 1),
         }
+        let related = reported.related.iter().map(log_data_of);
+        let note = note_of_first_error.take_if(|_| kind == bun_ast::Kind::Err);
         log.add_msg(bun_ast::Msg {
             kind,
             data: log_data_of(reported),
             metadata: format::metadata_of(reported),
-            notes: reported.related.iter().map(log_data_of).collect(),
+            notes: related.chain(note).collect(),
             ..Default::default()
         });
     }
@@ -988,21 +1002,6 @@ fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, build: Build) -> bo
             bun_ast::Loc::EMPTY,
             format_args!("{}", BStr::new(&file.message(path))),
         );
-    }
-    // The log has no summary, where `bun check` says this.
-    if report.uses_embedded_bun_types && report.error_count() > 0 {
-        let note = [
-            format::USES_EMBEDDED_BUN_TYPES,
-            format::HOW_TO_CHECK_WITHOUT_EMBEDDED_BUN_TYPES,
-        ];
-        log.add_msg(bun_ast::Msg {
-            kind: bun_ast::Kind::Note,
-            data: bun_ast::Data {
-                text: std::borrow::Cow::Owned(note.concat().into_bytes()),
-                ..Default::default()
-            },
-            ..Default::default()
-        });
     }
     report.is_ok()
 }

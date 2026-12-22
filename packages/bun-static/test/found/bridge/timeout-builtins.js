@@ -39,3 +39,19 @@ for (context.loop of loops)
     // The next long loop runs to its end.
     console.log(error.code, [].indexOf.call({ length: 2e5 }, 1));
   }
+
+// It does not stop one halfway through an array.
+const list = Array.from({ length: 5e5 }, (_, n) => n);
+list.constructor = Array;
+for (const change of [() => list.reverse(), () => list.shift(), () => list.splice(0, 1)]) {
+  context.loop = () => {
+    for (let n = 0; n < 1e5; n++) change();
+    for (;;);
+  };
+  try {
+    runInContext("loop()", context, { timeout: 5 });
+  } catch (error) {
+    const isWhole = list.every((x, n) => !n || x - list[n - 1] === list[1] - list[0]);
+    console.log(error.code, isWhole);
+  }
+}

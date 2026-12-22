@@ -101,9 +101,14 @@ const listCallback = (f, name) =>
 /** Reading past the end could find an element of a prototype. */
 const nth = (args, n) => (n < args.length ? args[n] : undefined);
 const listPosition = (x, length, fallback) => (x === undefined ? fallback : startIn(length, toInteger(x)));
+/** A loop over an array ends by itself, and must not leave its elements half moved. */
+function stopUnlessArray(o) {
+  "use inline";
+  if (__mentions.vm && (!$is(o, "array") || isProxy(o))) stopIfLate();
+}
 /** The first position from this one on that may have an element. */
 function pastHoles(o, i, step) {
-  stopIfLate();
+  stopUnlessArray(o);
   return $state(o) & IRREGULAR && i >= 0 && i < 4294967295 ? $c_dyn_skip_holes(o, i >>> 0, step) : i;
 }
 const setListLength = (o, length) =>
@@ -351,7 +356,7 @@ const ANY_LIST = {
     const o = toObject(x);
     const length = lengthOfAny(o);
     for (let i = listPosition(nth(args, 1), length, 0), end = listPosition(nth(args, 2), length, length); i < end; i++)
-      (stopIfLate(), (o[i] = nth(args, 0)));
+      (stopUnlessArray(o), (o[i] = nth(args, 0)));
     return o;
   },
   copyWithin(x, args) {

@@ -737,6 +737,25 @@ test.concurrent.skipIf(!hasTier)(
   300_000,
 );
 
+describe.skipIf(!hasTier)("a computed name among the imports of package.json", () => {
+  const FILES = {
+    "package.json": JSON.stringify({ imports: { "#locales/*": "./locales/*.mjs", "#db": { default: "./db.mjs" } } }),
+    "locales/ja.mjs": `export default "ja";`,
+    "locales/en.mjs": `export default "en";`,
+    "db.mjs": `export default "db";`,
+  };
+  const loads = (how: string) => `const language = process.env.NO_LANGUAGE ?? "ja";
+    console.log((${how}(\`#locales/\${language}\`)).default, (${how}(process.env.NO_DRIVER ?? "#db")).default);`;
+  agrees("is imported", { "main.mjs": loads("await import"), ...FILES });
+  agrees("is required", { "main.cjs": loads("require"), ...FILES }, ...PARTS);
+  agrees("is linked", { "main.cjs": loads("require") + "console.log(module.children.length);", ...FILES });
+  agrees("is found in a package", {
+    "main.mjs": `import "other";`,
+    "node_modules/other/index.mjs": loads("await import"),
+    ...Object.fromEntries(Object.entries(FILES).map(([name, text]) => [`node_modules/other/${name}`, text])),
+  });
+});
+
 test.concurrent.skipIf(!hasTier)(
   "a build that is interrupted leaves nothing",
   async () => {

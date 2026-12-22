@@ -19,6 +19,7 @@ import {
   typeIn,
   type Request,
 } from "./file";
+import { subpathsOf } from "./subpaths";
 
 export interface Host {
   entry: string;
@@ -190,6 +191,12 @@ export class Graph {
     for (const path of contents.keys())
       if (!named.has(path) && existsSync(path) && !this.files.some(file => file.path === path))
         this.guesses.getOrInsert(this.entry, []).push({ name: path, kind: "require", target: await this.#read(path) });
+    for (const file of this.files.filter(file => file.isOwn && file.origins))
+      for (const kind of ["import", "require"] as const)
+        if ((kind === "import" ? file.computedImports : file.loaders).length)
+          for (const name of subpathsOf(file.path, contents))
+            if (!this.guesses.get(file)?.some(other => other.name === name && other.kind === kind))
+              this.guesses.getOrInsert(file, []).push({ name, kind, target: await this.#follow(file, { name, kind }) });
     const isRead = new Set(this.files.map(file => file.path));
     for (const path of contents.keys())
       if (!isRead.has(path) && existsSync(path) && !path.includes("/node_modules/")) await this.#read(path);

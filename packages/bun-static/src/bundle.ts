@@ -47,6 +47,7 @@ import {
 import { reach, resolveName } from "./modules/graph";
 import { linkModules } from "./modules/link";
 import { declaresReserved, showsLoader } from "./modules/signs";
+import { subpathsOf } from "./modules/subpaths";
 import { lastUpTo, Origins, OwnOrigins, shownPath } from "./origins";
 import { mentions, statementsOf } from "./parse";
 import { boundNames, children, useNames, type Node } from "./scope";
@@ -391,6 +392,7 @@ class Revealer {
   #named(path: string) {
     const { contents, bundled } = this.lessons;
     const names = contents?.get(path)?.flatMap(({ name, kind }) => (kind === "import-statement" ? [] : name)) ?? [];
+    if (contents) names.push(...subpathsOf(path, contents));
     if (path.includes("/node_modules/")) return names;
     this.needsNames = true;
     for (const file of contents?.keys() ?? []) if (!bundled.has(file)) names.push(`./${relative(dirname(path), file)}`);

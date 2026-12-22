@@ -7,7 +7,7 @@ use bun_archive::{Archiver, archiver};
 use bun_clap as clap;
 use bun_core::Progress::{NodeId, Progress};
 use bun_core::{Global, Output, pretty_error, pretty_errorln};
-use bun_core::{LosslessFrom, MutableString, strings};
+use bun_core::{MutableString, strings};
 use bun_dotenv as DotEnv;
 use bun_http as HTTP;
 use bun_js_printer as JSPrinter;
@@ -16,6 +16,7 @@ use bun_paths::portable::from_portable_rooted;
 use bun_paths::{OSPathSlice, Path};
 use bun_resolver::fs;
 use bun_sys::FdDirExt as _;
+use bun_sys::FileKind;
 #[cfg(not(windows))]
 use bun_sys::copy_file as CopyFile;
 use bun_url::URL;
@@ -48,7 +49,7 @@ const SKIP_FILES: &[&OSPathSlice] = &[
     bun_core::w!(".git"),
 ];
 
-const NEVER_CONFLICT: &[&[u8]] = &[b"README.md", b"gitignore", b".git/"];
+const NEVER_CONFLICT: &[&[u8]] = &[b"README.md", b"gitignore"];
 
 /// Runs one `bun-create` task like a package.json script. A non-zero exit ends the process.
 fn exec_task(
@@ -189,39 +190,73 @@ fn destination_is_inside_template(
     }
 }
 
-/// A component of `path` is a link in `destination`. `overwrite` removes the link instead.
-fn leaves_destination(destination: &[u8], path: &[u8], overwrite: bool) -> bun_sys::Result<bool> {
-    use bun_sys::FileKind;
-    let mut component = Path::from(destination);
-    for name in bun_paths::components(path) {
-        component.push(name);
-        match bun_sys::lstat(&component) {
-            Ok(stat) => match bun_sys::kind_from_mode(stat.st_mode as _) {
-                FileKind::Directory => {}
-                FileKind::SymLink if overwrite => {
-                    let removed = bun_sys::unlink(&component);
-                    #[cfg(windows)]
-                    let removed = removed.or_else(|_| bun_sys::rmdir(&component));
-                    return removed.map(|()| false);
+/// What a template finds in its destination.
+struct Obstacles<'a> {
+    destination: &'a [u8],
+    overwrite: bool,
+    /// What `overwrite` replaces and can't write over.
+    to_remove: Vec<Path>,
+}
+
+impl Obstacles<'_> {
+    /// `path` is a `kind` in the template. Nothing of the user's is deleted for something of another kind.
+    fn is_conflict(&mut self, path: &[u8], kind: FileKind) -> bun_sys::Result<bool> {
+        use FileKind::{Directory, File, SymLink};
+        let never_conflicts = NEVER_CONFLICT.contains(&path);
+        let mut component = Path::from(self.destination);
+        let mut names = bun_paths::components(path).peekable();
+        while let Some(name) = names.next() {
+            component.push(name);
+            let existing = match bun_sys::lstat(&component) {
+                Ok(stat) => stat,
+                Err(err) if err.get_errno() == bun_sys::E::ENOENT => return Ok(false),
+                Err(err) => return Err(err),
+            };
+            let wanted = names.peek().map_or(kind, |_| Directory);
+            match (bun_sys::kind_from_mode(existing.st_mode as _), wanted) {
+                (Directory, Directory) => {}
+                (File, File)
+                    if (self.overwrite || never_conflicts || existing.st_size == 0)
+                        && bun_sys::access(&component, bun_sys::posix::W_OK).is_ok() =>
+                {
+                    return Ok(false);
                 }
-                kind => return Ok(kind == FileKind::SymLink),
-            },
-            Err(err) if err.get_errno() == bun_sys::E::ENOENT => return Ok(false),
-            Err(err) => return Err(err),
+                (File, SymLink) => return Ok(!never_conflicts),
+                (Directory, _) | (File, Directory) => return Ok(true),
+                _ if self.overwrite => {
+                    self.to_remove.push(component);
+                    return Ok(false);
+                }
+                _ => return Ok(true),
+            }
         }
+        Ok(false)
     }
-    Ok(false)
+
+    /// Once it is known that nothing conflicts.
+    fn remove(self) -> bun_sys::Result<()> {
+        for path in &self.to_remove {
+            let removed = bun_sys::unlink(path);
+            #[cfg(windows)]
+            let removed = removed.or_else(|_| bun_sys::rmdir(path));
+            match removed {
+                // A link in the place of a directory is listed for each file in there.
+                Err(err) if err.get_errno() == bun_sys::E::ENOENT => {}
+                removed => removed?,
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The template's files that have something of `destination` in their way, relative to it.
 fn local_template_conflicts(
     abs_template_path: &[u8],
-    destination: &[u8],
-    overwrite: bool,
+    obstacles: &mut Obstacles<'_>,
 ) -> crate::Result<Vec<Vec<u8>>> {
-    let Ok(existing) = bun_sys::Dir::open(destination) else {
+    if bun_sys::Dir::open(obstacles.destination).is_err() {
         return Ok(Vec::new());
-    };
+    }
     let mut walker = bun_sys::walker_skippable::walk_owned(
         bun_sys::Dir::open(abs_template_path)?,
         SKIP_FILES,
@@ -229,34 +264,40 @@ fn local_template_conflicts(
     );
     let mut conflicts = Vec::new();
     while let Some(entry) = walker.next()? {
-        let is_file = entry.kind == bun_sys::FileKind::File;
         // On Windows the copy makes the template's directories too, even empty ones.
-        if !is_file && !(cfg!(windows) && entry.kind == bun_sys::FileKind::Directory) {
+        if entry.kind != FileKind::File && !(cfg!(windows) && entry.kind == FileKind::Directory) {
             continue;
         }
         #[cfg(windows)]
         let path: Vec<u8> = strings::to_utf8_alloc(entry.path);
         #[cfg(not(windows))]
         let path: Vec<u8> = entry.path.as_bytes().to_vec();
-        if leaves_destination(destination, &path, overwrite)?
-            || (is_file
-                && !overwrite
-                && match existing.open_file(&path, bun_sys::O::WRONLY, 0) {
-                    // Windows opens a directory for writing.
-                    Ok(_) => {
-                        !NEVER_CONFLICT.contains(&path.as_slice())
-                            || (cfg!(windows) && existing.open_at(&path).is_ok())
-                    }
-                    Err(err) => matches!(err.get_errno(), bun_sys::E::EISDIR | bun_sys::E::ENOTDIR),
-                })
-        {
+        if obstacles.is_conflict(&path, entry.kind)? {
             conflicts.push(path);
         }
     }
     Ok(conflicts)
 }
 
-fn exit_with_conflicts<'a>(destination: &[u8], paths: impl Iterator<Item = &'a [u8]>) -> ! {
+struct WarnAboutSkippedLinks<'a>(&'a Progress);
+
+impl bun_archive::ArchiveAppender for WarnAboutSkippedLinks<'_> {
+    fn on_skipped_symlink(&mut self, path: &[bun_paths::OSPathChar], target: &[u8]) {
+        self.0.end();
+        self.0.refresh();
+        bun_core::warn!(
+            "could not create the link {} -\\> {}",
+            bun_core::fmt::escape_control_chars(&Path::from(path)),
+            bun_core::fmt::escape_control_chars(target),
+        );
+    }
+}
+
+fn exit_with_conflicts<'a>(
+    destination: &[u8],
+    paths: impl Iterator<Item = &'a [u8]>,
+    overwrite: bool,
+) -> ! {
     // Thank you create-react-app for this copy (and idea)
     pretty_errorln!(
         "<r>\n<red>error<r><d>: <r>The directory <b><blue>{}<r>/ contains files that could conflict:\n\n",
@@ -274,7 +315,24 @@ fn exit_with_conflicts<'a>(destination: &[u8], paths: impl Iterator<Item = &'a [
         }
     }
 
-    pretty_errorln!("<r>\n<d>To overwrite them, use --force<r>");
+    if overwrite {
+        pretty_errorln!("<r>\n<d>--force only overwrites a file with a file. Move them first<r>");
+    } else {
+        pretty_errorln!("<r>\n<d>To overwrite them, use --force<r>");
+    }
+    Global::exit(1);
+}
+
+#[cold]
+fn exit_could_not(verb: &str, what: &[u8], reason: &[u8], progress: &Progress) -> ! {
+    progress.end();
+    progress.refresh();
+    pretty_errorln!(
+        "<r><red>error<r><d>:<r> could not {} {}: {}",
+        verb,
+        bun_core::fmt::escape_control_chars(what),
+        bstr::BStr::new(reason),
+    );
     Global::exit(1);
 }
 
@@ -349,6 +407,11 @@ impl CreateCommand {
                 Err(_) => (false, false, false, false),
             };
         let mut template_has_dot_gitignore = false;
+        let mut obstacles = Obstacles {
+            destination,
+            overwrite: create_options.overwrite,
+            to_remove: Vec::new(),
+        };
 
         if example_tag != ExampleTag::LocalFolder && create_options.verbose {
             pretty_errorln!("Downloading as {}\n", <&'static str>::from(example_tag),);
@@ -475,40 +538,41 @@ impl CreateCommand {
                         &tarball_buf_list,
                         destination,
                         &mut archive_context,
-                        &mut |path: &[u8]| {
+                        &mut |path: &[u8], kind: FileKind| {
                             template_has_dot_gitignore |= path == b".gitignore";
-                            leaves_destination(destination, path, create_options.overwrite)
+                            obstacles.is_conflict(path, kind)
                         },
                     )?;
 
-                    for never_conflict_path in NEVER_CONFLICT {
-                        if !leaves_destination(destination, never_conflict_path, false)? {
-                            let _ = archive_context
-                                .overwrite_list
-                                .swap_remove(never_conflict_path);
-                        }
-                    }
-
-                    if !create_options.overwrite && archive_context.overwrite_list.count() > 0 {
+                    if archive_context.overwrite_list.count() > 0 {
                         progress.end();
                         progress.refresh();
                         exit_with_conflicts(
                             destination,
                             archive_context.overwrite_list.keys().iter().map(|k| &**k),
+                            create_options.overwrite,
                         );
+                    }
+                    if let Err(err) = obstacles.remove() {
+                        exit_could_not("remove", &err.path, err.name(), &progress);
                     }
                 }
 
-                let _ = Archiver::extract_to_disk(
+                let extracted = Archiver::extract_to_disk(
                     &tarball_buf_list,
                     destination,
                     Some(&mut archive_context),
-                    &mut (),
+                    &mut WarnAboutSkippedLinks(&progress),
                     archiver::ExtractOptions {
                         depth_to_skip: 1,
                         ..Default::default()
                     },
-                )?;
+                );
+                if let Err(bun_archive::Error::Sys(errno)) = extracted {
+                    let reason = <&'static str>::from(errno).as_bytes();
+                    exit_could_not("write the template into", destination, reason, &progress);
+                }
+                extracted?;
 
                 if !create_options.skip_package_json {
                     let plucker = &mut archive_context.pluckers[0];
@@ -516,6 +580,11 @@ impl CreateCommand {
                     if let Some(file) = plucker.file.take() {
                         progress.root().set_name(b"Updating package.json");
                         progress.refresh();
+
+                        // One that doesn't parse stays as the template has it.
+                        if let Err(err) = file.pwrite_all(&plucker.contents.list, 0) {
+                            exit_could_not("write", b"package.json", err.name(), &progress);
+                        }
 
                         package_json_contents = plucker.contents.clone();
                         package_json_file = Some(file);
@@ -555,15 +624,18 @@ impl CreateCommand {
                     Global::exit(1);
                 }
 
-                let conflicts = local_template_conflicts(
-                    abs_template_path,
-                    destination,
-                    create_options.overwrite,
-                )?;
+                let conflicts = local_template_conflicts(abs_template_path, &mut obstacles)?;
                 if !conflicts.is_empty() {
                     progress.end();
                     progress.refresh();
-                    exit_with_conflicts(destination, conflicts.iter().map(Vec::as_slice));
+                    exit_with_conflicts(
+                        destination,
+                        conflicts.iter().map(Vec::as_slice),
+                        create_options.overwrite,
+                    );
+                }
+                if let Err(err) = obstacles.remove() {
+                    exit_could_not("remove", &err.path, err.name(), &progress);
                 }
 
                 let destination_dir = match bun_sys::Fd::cwd().make_open_path(destination) {
@@ -605,71 +677,12 @@ impl CreateCommand {
                         .ok();
                 }
 
-                'read_package_json: {
-                    if let Some(ref pkg) = package_json_file {
-                        let size: u64 = 'brk: {
-                            #[cfg(windows)]
-                            {
-                                break 'brk pkg.get_end_pos()? as u64;
-                            }
-                            #[cfg(not(windows))]
-                            {
-                                let stat = match pkg.stat() {
-                                    Ok(s) => s,
-                                    Err(err) => {
-                                        progress.end();
-                                        progress.refresh();
-
-                                        package_json_file = None;
-                                        pretty_errorln!(
-                                            "<r><red>error<r><d>:<r> could not read package.json: {}",
-                                            bstr::BStr::new(err.name()),
-                                        );
-                                        break 'read_package_json;
-                                    }
-                                };
-
-                                if bun_sys::kind_from_mode(stat.st_mode as _)
-                                    != bun_sys::FileKind::File
-                                    || stat.st_size == 0
-                                {
-                                    package_json_file = None;
-                                    progress.end();
-                                    progress.refresh();
-                                    break 'read_package_json;
-                                }
-
-                                break 'brk stat.st_size as u64;
-                            }
-                        };
-
-                        package_json_contents = MutableString::init(usize::lossless_from(size));
-                        // Set len to capacity so the buffer is readable.
-                        let cap = package_json_contents.list.capacity();
-                        package_json_contents.list.resize(cap, 0);
-
-                        #[cfg(windows)]
-                        let prev_file_pos = pkg.get_pos()?;
-
-                        if let Err(err) =
-                            pkg.pread_all(package_json_contents.list.as_mut_slice(), 0)
-                        {
-                            package_json_file = None;
-                            progress.end();
-                            progress.refresh();
-
-                            pretty_errorln!(
-                                "<r><red>error<r><d>:<r> could not read package.json: {}",
-                                bstr::BStr::new(err.name()),
-                            );
-                            break 'read_package_json;
-                        }
-                        #[cfg(windows)]
-                        pkg.seek_to(prev_file_pos)?;
-                        // The printer doesn't truncate, so we must do so manually
-                        let _ = bun_sys::ftruncate(pkg.handle(), 0);
-
-                        bun_ast::initialize_store();
+                if let Some(pkg) = &package_json_file {
+                    package_json_contents.list = pkg.read_to_end().unwrap_or_else(|err| {
+                        exit_could_not("read", b"package.json", err.name(), &progress)
+                    });
+                    if package_json_contents.list.is_empty() {
+                        package_json_file = None;
                     }
                 }
             }
@@ -908,20 +921,13 @@ impl CreateCommand {
                         ..Default::default()
                     },
                 ) {
-                    bun_core::pretty_errorln!(
-                        "<r><red>error<r><d>:<r> could not write package.json: {}",
-                        err,
-                    );
-                    break 'process_package_json;
+                    exit_could_not("write", b"package.json", err.name().as_bytes(), &progress);
                 }
                 let written = package_json_writer.ctx.get_written();
-                if let Err(err) = package_json_file.write_all(written).and_then(|()| {
+                if let Err(err) = package_json_file.pwrite_all(written, 0).and_then(|()| {
                     bun_sys::ftruncate(package_json_file.handle, written.len() as i64)
                 }) {
-                    bun_core::pretty_errorln!(
-                        "<r><red>error<r><d>:<r> could not write package.json: {}",
-                        bstr::BStr::new(err.name()),
-                    );
+                    exit_could_not("write", b"package.json", err.name(), &progress);
                 }
             }
         }

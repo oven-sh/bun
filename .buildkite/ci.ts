@@ -877,6 +877,9 @@ function getWindowsCargoTestStep(platform: Platform): CommandStep {
   };
 }
 
+const staticTierFiles =
+  /^packages\/bun-static\/(?!.*\.md$)|static_tier|BunStatic|^src\/(runtime\/.*\/static_|trim\/packed_texts\.rs|aot\/compile\/inputs\.rs)/;
+
 /**
  * The tests of packages/bun-static. A pull request that changes the tier, or has [static tests] in its commit's subject,
  * has to pass them all, on x64 and arm64. The tier also reads src/js and the bundler's output as text, so any other
@@ -891,8 +894,7 @@ function getStaticTierTestStep(
   if (distro !== "debian" || profile !== "release") return;
   const runsEverything =
     !isMainBranch() &&
-    (changedFiles.some(file => /^packages\/bun-static\/(?!.*\.md$)|static_tier|static_http_parser|BunStatic/.test(file)) ||
-      /\[static tests?\]/i.test(getCommitMessage() ?? ""));
+    (changedFiles.some(file => staticTierFiles.test(file)) || /\[static tests?\]/i.test(getCommitMessage() ?? ""));
   if (!runsEverything && !(isMainBranch() && arch === "x64")) return;
 
   const buildStep = `${getTargetKey(platform)}-build-bun`;

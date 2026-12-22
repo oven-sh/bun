@@ -2344,7 +2344,7 @@ fn non_ascii_to_utf16_alloc(
     let mut out: Vec<u16> = Vec::new();
     out.try_reserve_exact(cap.max(1))
         .map_err(|_| ToUTF16Error::OutOfMemory)?;
-    let mut remaining = crate::vec::append_with(&mut out, usize::MAX, |out| {
+    let remaining = crate::vec::append_with(&mut out, usize::MAX, |out| {
         simdutf::convert::utf8::to::utf16le(bytes, out)
     });
     if remaining.is_empty() {
@@ -2359,23 +2359,64 @@ fn non_ascii_to_utf16_alloc(
     // Slow path: WTF-8 decode with replacement, which emits at most one unit per byte.
     out.try_reserve(remaining.len() + if sentinel { 1 } else { 0 })
         .map_err(|_| ToUTF16Error::OutOfMemory)?;
-    while let Some(i) = first_non_ascii(remaining) {
-        let i = i as usize;
-        // Copy ASCII prefix as-is (one u16 per byte).
-        unicode_draft::append_u8_as_u16(&mut out, &remaining[..i]);
-        remaining = &remaining[i..];
+    append_utf8_with_replacement(&mut out, remaining);
+    if sentinel {
+        out.push(0);
+    }
+    Ok(out)
+}
+
+#[inline(never)]
+fn append_utf8_with_replacement(out: &mut Vec<u16>, mut remaining: &[u8]) {
+    const RETRY_SIMD_AFTER: usize = 64;
+    const LONG_ASCII_RUN: usize = 32;
+    // Since the last invalid sequence or long ASCII run: this loop beats simdutf on text that is mostly ASCII.
+    let mut adjacent_non_ascii = 0;
+    while let Some(&byte) = remaining.first() {
+        if byte.is_ascii() {
+            let Some(i) = first_non_ascii_usize(remaining) else {
+                return unicode_draft::append_u8_as_u16(out, remaining);
+            };
+            unicode_draft::append_u8_as_u16(out, &remaining[..i]);
+            remaining = &remaining[i..];
+            if i >= LONG_ASCII_RUN {
+                adjacent_non_ascii = 0;
+            }
+        }
         // Decode one codepoint via `convert_utf8_bytes_into_utf16` so the
         // number/position of U+FFFD emissions stays consistent: advance by
         // `replacement.len.max(1)`, not 1.
         let replacement = unicode_draft::convert_utf8_bytes_into_utf16(remaining);
         remaining = &remaining[(replacement.len as usize).max(1)..];
-        push_codepoint_utf16(&mut out, replacement.code_point);
+        push_codepoint_utf16(out, replacement.code_point);
+        if replacement.failed() {
+            adjacent_non_ascii = 0;
+        } else if !byte.is_ascii() {
+            adjacent_non_ascii += 1;
+            if adjacent_non_ascii == RETRY_SIMD_AFTER {
+                remaining = append_valid_utf8_pieces(out, remaining);
+            }
+        }
     }
-    unicode_draft::append_u8_as_u16(&mut out, remaining);
-    if sentinel {
-        out.push(0);
+}
+
+/// Returns `remaining` from the first piece that is invalid. The work on that one is lost, so pieces start small.
+#[inline(never)]
+fn append_valid_utf8_pieces<'a>(out: &mut Vec<u16>, mut remaining: &'a [u8]) -> &'a [u8] {
+    const MIN_PIECE_LEN: usize = 128;
+    const MAX_PIECE_LEN: usize = 4096;
+    let mut piece_len = MIN_PIECE_LEN;
+    loop {
+        let piece = truncate_to_char_boundary(remaining, piece_len);
+        let rest = crate::vec::append_with(out, usize::MAX, |out| {
+            simdutf::convert::utf8::to::utf16le(piece, out)
+        });
+        remaining = &remaining[piece.len() - rest.len()..];
+        if piece.is_empty() || !rest.is_empty() {
+            return remaining;
+        }
+        piece_len = (piece_len * 2).min(MAX_PIECE_LEN);
     }
-    Ok(out)
 }
 
 /// WTF-8 → UTF-16LE iff `bytes` contains any non-ASCII byte; pure-ASCII inputs return `None`.

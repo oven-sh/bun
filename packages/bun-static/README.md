@@ -178,7 +178,7 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 - What a program drops without allocating stays until it allocates again or calls `Bun.gc(true)`, however long it is idle.
 - A getter or a `toJSON` may run twice if a call goes to the engine after all.
 - As in Node.js, a rejection is reported in its own turn, nothing runs after an error that nothing handles, and a paused socket does not notice a reset.
-- What has arrived of a body can be read after its connection has failed.
+- What has arrived of a body can be read after its connection has failed, if the stream has had a reader by then.
 - [test/fuzzers/system/known.ts](test/fuzzers/system/known.ts) has smaller differences.
 
 ### Starting from the build's memory
@@ -611,6 +611,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - **An executable has paths of the build** if the program spells `__dirname`, `__filename` or `require.resolve`, as in AOT. Unlike there, also if it has a worker or may be one, reads the path of a module object, or both loads by computed name and resolves paths.
   A JSON file with a default import may be embedded whole, where AOT drops the keys that nothing reads.
 - **A program above 16 MB, one above 1 MB that is a bundle already, or one with an addon, a macro, CSS, `?worker`, `import defer` or `import source`, has the bundler's semantics.** CommonJS files run in the order of the imports, a module that awaits holds up all later ones, `using` at the top level lasts until the entry has run, and dead zones, hooks and `require.cache` are missing. From 1 MB on, only an await or a `using` at the top of a module, a query, a hook or `require.cache` brings in the linker.
+- **An imported HTML file is bundled during the build, for production.** As in AOT, there is no development server, and `[serve.static]` of `bunfig.toml` does not apply, so neither do plugins such as Tailwind's.
 - A JSON file that is required by a relative path or from `__dirname` has the contents that it had during the build. A package that calls `require` under another name, as moment does for locales, only gets a file if the program's own code spells its name or that of its directory. In a package, `module.require` only works where it is spelled so, or in a helper that is called like `dynamicRequire(module, name)`.
 - An `arguments` object that is only indexed, spread, or passed to something named like `apply` or `slice.call` is an array. A method of the program's own by such a name can tell, and its changes to that list or to a rest parameter may be lost. A computed name finds no `callee` in it, and may find the methods of an array, though hardly in parts. In parts, a function that is called where it is written shares its variables between calls if it gets at its `callee` other than as `arguments.callee`. A function that replaces the iterator of arrays may still spread its own rest parameter by index.
 - Behind its end, `arguments` may miss an element of `Object.prototype`, or, unless the program is in parts, find one of `Array.prototype`. Outside of parts, so may a missing parameter of a function that has defaults and uses `arguments`. `Array.from`, and a loop that is not in parts, go by its elements even if they change its `length`.

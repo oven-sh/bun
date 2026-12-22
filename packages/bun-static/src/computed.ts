@@ -5,7 +5,7 @@ import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, normalize, resolve } from "node:path";
 import { exportsOf, homeOf, metaOf, packageOf, virtualPath } from "./loader";
-import { resolveName } from "./modules/graph";
+import { reach, resolveName } from "./modules/graph";
 import { mentions, statementsOf } from "./parse";
 import { boundNames, children, type Node } from "./scope";
 import { applyEdits, prune, resolveAlone, type Edit } from "./sloppy";
@@ -141,7 +141,14 @@ export async function contentsByAOT(entrypoints: string[]): Promise<Contents | u
   const { success, metafile } = await buildWithAOT(entrypoints, ["InputsOnly"]);
   if (!success) return;
   const data = new Set(Object.entries(metafile!.inputs).flatMap(([name, { format }]) => (format ? [] : resolve(name))));
-  return Object.assign(contentsOf(metafile!), { data });
+  const contents = contentsOf(metafile!);
+  // The only data with imports are HTML files, and those are for the browser.
+  const next = (path: string) => contents.get(path)?.map(({ file }) => file) ?? [];
+  const ofBrowser = reach([...data].flatMap(next), next);
+  for (const path of data) contents.set(path, []);
+  const ofProgram = reach([...entrypoints, ...contents.keys().filter(path => !ofBrowser.has(path))], next);
+  for (const path of ofBrowser.difference(ofProgram)) (contents.delete(path), data.delete(path));
+  return Object.assign(contents, { data });
 }
 /** Whether AOT cannot tell what some name is, so that it keeps all of each file. To know that, it has to compile the program. */
 export async function hasUnknownName(entrypoints: string[]) {

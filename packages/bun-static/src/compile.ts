@@ -343,7 +343,7 @@ export class Bundled {
   async pack() {
     const { bundle, flat, reason } = this;
     const assets = await Promise.all(
-      bundle.assets.map(async blob => ({ path: blob.path, bytes: await blob.arrayBuffer() })),
+      bundle.assets.map(async blob => ({ path: blob.path, isOfPage: blob.isOfPage, bytes: await blob.arrayBuffer() })),
     );
     return {
       ...bundle,
@@ -358,7 +358,7 @@ export class Bundled {
 }
 export async function compilePacked(packed: Awaited<ReturnType<Bundled["pack"]>>, options: CompileOptions) {
   const { flat, reason, names, ...rest } = packed;
-  const assets = rest.assets.map(({ path, bytes }) => Object.assign(new Blob([bytes]), { path }));
+  const assets = rest.assets.map(({ bytes, ...facts }) => Object.assign(new Blob([bytes]), facts));
   const bundle = { ...rest, origins: Origins.unpack(rest.origins), assets };
   useNames(names);
   return { ...(await compileInParts(bundle, flat, options, options.prepared!.system)), reason };
@@ -657,7 +657,8 @@ async function buildEngine(
       path
     );
   };
-  const files = new Map<string, Blob>(bundle.assets.map(asset => [join(asset.path), asset]));
+  const files = new Map<string, Blob>();
+  for (const asset of bundle.assets) if (!asset.isOfPage) files.set(join(asset.path), asset);
   const [workers, names, unwrapped] = [new Map<string, string>(), [] as string[][], [] as string[]];
   function pathsOf(path: string) {
     // Only a program that has paths of the build can ask by one.
@@ -727,6 +728,10 @@ async function buildEngine(
     for (const name of statSync(path).isFile() ? [""] : new Bun.Glob("**").scanSync(path))
       data.set(join(path, name), true);
   const roots = new Set<string>();
+  // If these were imported, AOT would compile the scripts among them, and lose one that a worker's page has too.
+  for (const asset of bundle.assets)
+    if (asset.isOfPage && !files.has(join(asset.path)))
+      roots.add(`--asset=${write(asset.path, Buffer.from(await asset.arrayBuffer()))}`);
   for (const [path, hasContents] of data) {
     const name = virtualPath(path, realpathSync(entry)).slice(EMBEDDED.length);
     if (name === script) continue;

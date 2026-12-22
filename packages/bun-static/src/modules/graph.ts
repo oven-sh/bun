@@ -18,6 +18,8 @@ export interface Host {
   reveal(path: string, text: string): string;
   /** Embeds a file, and gives its path at run time. */
   embed(path: string): Promise<string>;
+  /** What the import of each HTML file gives. "contents" adds those of computed names. */
+  manifests: Map<string, object>;
   /** What computed names may mean. */
   contents(): Promise<Contents>;
   /** Whether one may mean anything. This is slow. */
@@ -94,6 +96,8 @@ export class Graph {
     const file = new File(path, query, loader, form);
     this.#files.set(key, file);
     if (loader === "file") return Object.assign(file, { value: await this.host.embed(path) });
+    const manifest = loader === "html" && this.host.manifests.get(path);
+    if (manifest) return Object.assign(file, { value: manifest });
     if ((this.#size += statSync(path).size) > MAX_LINKED_SOURCE) throw new NeedsBundler();
     if (loader !== "code") {
       if (!Object.hasOwn(PARSERS, loader)) throw new NeedsBundler();
@@ -156,7 +160,7 @@ export class Graph {
         const isComputed = kind === "dynamic-import" && !file.requests.some(other => other.name === name);
         const only = (isComputed && types.size === 1 && [...types][0]) || undefined;
         const request = { name, kind: kind === "require-call" ? "require" : "import", type: type ?? only } as const;
-        if (kind === "require-call" || kind === "dynamic-import")
+        if (kind === "require-call" || kind === "dynamic-import" || kind === "html_manifest")
           this.guesses.getOrInsert(file, []).push({ ...request, target: await this.#follow(file, request) });
       }
     const named = new Set(contents.values().flatMap(list => list.map(({ file }) => file)));

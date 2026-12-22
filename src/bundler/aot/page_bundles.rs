@@ -110,6 +110,19 @@ fn create_page_transpiler<'h>(
     options.public_path.clone_from(&context.module_prefix);
     options.banner = Cow::Borrowed(b"");
     options.footer = Cow::Borrowed(b"");
+    // The static tier has a worker read these from its environment, and a browser has none.
+    if bun_core::getenv_z(bun_core::zstr!("BUN_STATIC_KEEPS_RUNTIME")).is_some() {
+        use crate::defines::{DefineData, string_constant};
+        let mode: &[u8] = match options.production {
+            true => b"production",
+            false => b"development",
+        };
+        let define = &mut options.define;
+        for name in [b"NODE_ENV".as_slice(), b"BUN_ENV"] {
+            define.insert(&[b"process", b"env", name], string_constant(mode, heap));
+        }
+        define.insert(&[b"import", b"meta", b"env"], DefineData::default());
+    }
 
     transpiler.sync_resolver_opts();
     transpiler

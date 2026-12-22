@@ -14,6 +14,7 @@ import {
   type Contents,
 } from "./computed";
 import { MACROS } from "./home";
+import { bundlePages, pagesIn, type Pages } from "./html";
 import { isProvided, replaceInCode } from "./library";
 import {
   COMMON_JS_ENTRY,
@@ -63,7 +64,8 @@ export interface Bundle {
   source: string;
   /** The entry points of worker threads. */
   workers: string[];
-  assets: (Blob & { path: string })[];
+  /** Those of pages are only for a browser. */
+  assets: (Blob & { path: string; isOfPage?: boolean })[];
   /** Files that the program reads, and whether it needs more than their names. */
   data?: Map<string, boolean>;
   /** Those that no file names. They are loaded by their paths. */
@@ -236,6 +238,8 @@ export class Lessons {
   words?: Set<string>;
   /** The files that hide no imports and have no `eval`. Another attempt need not read them. */
   plain = new Set<string>();
+  /** The HTML files that the program imports. */
+  pages?: Pages;
   constructor(
     public entries: string[],
     public assets: string[],
@@ -471,6 +475,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
     metafile: true,
     plugins: [
       { name: "reveal imports", setup },
+      ...(lessons.pages ? [lessons.pages.plugin] : []),
       {
         name: "workers by their suffix",
         setup: build =>
@@ -500,6 +505,11 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
     throw: false,
   });
   if (success) {
+    const pages = new Set([...(lessons.pages?.manifests.keys() ?? []), ...pagesIn(metafile!, entry)]);
+    if (pages.size > (lessons.pages?.manifests.size ?? 0)) {
+      lessons.pages = await bundlePages(pages, entry, EMBEDDED);
+      return bundle(entry, assetNaming, lessons);
+    }
     const source = withoutSourcePhase(withOneWrapper((await outputs[0].text()).replace(/\n\/\/# debugId=\w+\n$/, "")));
     const learned = () => lessons.wrapped.size + lessons.helpers.size + +lessons.hasDevelopment;
     const [inputs, before] = [Object.entries(metafile!.inputs), learned()];
@@ -588,7 +598,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
     const map = outputs.find(o => o.path === `${outputs[0].path}.map`)!;
     const origins = Object.assign(new Origins(source, await map.json()), { earlier });
     for (const [name, { format }] of inputs) if (format === "cjs") origins.commonJS.add(shownPath(name));
-    const assets = outputs.filter(o => o.kind === "asset");
+    const assets = outputs.filter(o => o.kind === "asset").concat(lessons.pages?.files ?? []);
     const libraries = [...(lessons.contents?.data ?? [])].filter(path => hasLibraries && /\.so[.\d]*$/.test(path));
     for (const path of libraries)
       if (!revealer.read.has(path) && linked.some(addon => addon.includes(basename(path)))) data.delete(path);
@@ -753,8 +763,9 @@ async function link(
   lessons: Lessons,
   { source = "", metafile }: Partial<Bundle>,
 ) {
-  const [revealer, assets] = [new Revealer(entry, lessons), [] as Bun.BuildArtifact[]];
+  const [revealer, assets] = [new Revealer(entry, lessons), [...(lessons.pages?.files ?? [])]];
   const bundled: Contents = metafile ? contentsOf(metafile) : new Map();
+  const manifests = new Map(lessons.pages?.manifests);
   const kept = new Set(
     Object.values(metafile?.outputs ?? {}).flatMap(({ inputs }) => Object.keys(inputs).map(name => resolve(name))),
   );
@@ -777,7 +788,16 @@ async function link(
       });
       return (assets.push(outputs[1]), join(EMBEDDED, outputs[1].path));
     },
-    contents: async () => lessons.contents ?? (await contentsByAOT(lessons.entries)) ?? bundled,
+    manifests,
+    async contents() {
+      const contents = lessons.contents ?? (await contentsByAOT(lessons.entries)) ?? bundled;
+      const pages = contents.values().flatMap(list => list.flatMap(i => (i.kind === "html_manifest" ? i.file : [])));
+      const missing = new Set(pages).difference(manifests);
+      if (!missing.size) return contents;
+      const more = await bundlePages(missing, entry, EMBEDDED);
+      for (const [path, manifest] of more.manifests) manifests.set(path, manifest);
+      return (assets.push(...more.files), contents);
+    },
     hasUnknownName: () => hasUnknownName(lessons.entries),
     resolved: (path, wanted, isRequired) =>
       bundled

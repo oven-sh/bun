@@ -1564,6 +1564,60 @@ describe.concurrent("bun fmt", () => {
     });
   });
 
+  describe("a setter's parameter has no trailing comma", () => {
+    // ECMA-262 PropertySetParameterList allows only a single FormalParameter with no trailing comma.
+    // Prettier 3.9.9 and oxfmt print a trailing comma under `trailingComma: "all"`, which JavaScriptCore rejects.
+    const flavors = [
+      ["Prettier", {}],
+      ["oxfmt", { ".oxfmtrc.json": `{ "printWidth": 80 }` }],
+    ] as const;
+    const rows: [name: string, input: string, expected: string][] = [
+      [
+        "class.js",
+        "class Settings {\n  set timeout(milliseconds = Settings.defaultTimeoutInMillisecondsForAllRequests) {}\n}\n",
+        "class Settings {\n  set timeout(\n    milliseconds = Settings.defaultTimeoutInMillisecondsForAllRequests\n  ) {}\n}\n",
+      ],
+      [
+        "object.js",
+        "const settings = {\n  set timeout(milliseconds = Settings.defaultTimeoutInMillisecondsForAllRequests) {},\n};\n",
+        "const settings = {\n  set timeout(\n    milliseconds = Settings.defaultTimeoutInMillisecondsForAllRequests\n  ) {},\n};\n",
+      ],
+      [
+        "strip.js",
+        "class Settings {\n  set timeout(\n    milliseconds = Settings.defaultTimeoutInMillisecondsForAllRequests,\n  ) {}\n}\n",
+        "class Settings {\n  set timeout(\n    milliseconds = Settings.defaultTimeoutInMillisecondsForAllRequests\n  ) {}\n}\n",
+      ],
+      [
+        "computed.js",
+        'const o = {\n  set ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"](v) {},\n};\n',
+        'const o = {\n  set ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"](\n    v\n  ) {},\n};\n',
+      ],
+      [
+        "types.ts",
+        "interface I {\n  set timeout(milliseconds: VeryLongTypeNameForTimeoutInMillisecondsForAllRequests);\n}\nclass C {\n  set timeout(milliseconds: VeryLongTypeNameForTimeoutInMillisecondsForAllRequests) {}\n}\n",
+        "interface I {\n  set timeout(\n    milliseconds: VeryLongTypeNameForTimeoutInMillisecondsForAllRequests\n  );\n}\nclass C {\n  set timeout(\n    milliseconds: VeryLongTypeNameForTimeoutInMillisecondsForAllRequests\n  ) {}\n}\n",
+      ],
+    ];
+    const names = rows.map(([name]) => name);
+    const inputs = Object.fromEntries(rows.map(([name, input]) => [name, input]));
+    const expected = Object.fromEntries(rows.map(([name, , output]) => [name, output]));
+
+    test.each(flavors)("omits the trailing comma and parses in JSC: %s", async (_flavor, config) => {
+      const first = await format({ ...config, ...inputs }, [], { reads: names });
+      expect(first.files).toEqual(expected);
+      expect(first.exitCode).toBe(0);
+
+      const second = await format({ ...config, ...expected }, ["--check", ...names]);
+      expect(second.exitCode).toBe(0);
+
+      for (const name of names) {
+        if (name.endsWith(".js")) {
+          expect(() => new Function(expected[name])).not.toThrow();
+        }
+      }
+    });
+  });
+
   test("copies a comment inside code under `prettier-ignore` once, along with the code", async () => {
     const text = "x = <a {\n  // prettier-ignore\n  ...b\n  // c1\n  .c} />;\n";
     const result = await format({ "a.jsx": text }, [], { reads: ["a.jsx"] });

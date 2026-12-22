@@ -261,7 +261,13 @@ impl Settings {
                 (_, []) => DELETE,
                 _ => REPLACE,
             };
-            cx.report(span, message)
+            let mut report = cx.report(span, message);
+            if let Some(range) = &range
+                && range.a_hi != it.a_hi
+            {
+                report = report.fix_reaches(Span::new(span.start, (skipped + range.a_hi) as u32));
+            }
+            report
                 .data("deleteText", show_invisibles(deleted))
                 .data("insertText", show_invisibles(inserted))
                 .fix(|fixer| {

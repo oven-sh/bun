@@ -535,14 +535,54 @@ describe.concurrent("prettier/prettier", () => {
       expect(imports.sort()).toEqual([b, m, up].map(it => it.trimEnd()).sort());
     });
 
+    describe("a line where the rule is off keeps its text", () => {
+      const off = "// eslint-disable-next-line bun/format\n";
+      const [from, to] = ["/* eslint-disable bun/format */\n", "/* eslint-enable bun/format */\n"];
+      const c = 'import { x,   y } from "./c";\n';
+      const wide = 'import { m,   n } from "m";\n';
+
+      test.each([
+        ["between the places", b + off + c + m],
+        ["between two moves", b + off + c + m + up],
+        ["the one that moves", b + off + wide],
+        ["the one that moves, over others", b + up + off + wide],
+        ["the first one", off + c + m],
+        ["in a block", b + from + c + to + m],
+        ["that moves, in a block", b + from + wide + to + up],
+        ["with a comment behind it", b + c.trimEnd() + " // eslint-disable-line bun/format\n" + m],
+        ["with a comment for all rules", b + "// eslint-disable-next-line\n" + c + m],
+        ["with CRLF", (b + off + c + m).replaceAll("\n", "\r\n")],
+      ])("%s", async (_, imports) => {
+        expect(await fixed(imports + use, format)).toBe(imports + use);
+      });
+
+      test("behind the move", async () => {
+        expect(await fixed(b + m + off + c + use, format)).toBe(`${m}\n${b}${off}${c}${use}`);
+        expect(await fixed(b + m + from + c + use, format)).toBe(`${m}\n${b}${from}${c}${use}`);
+      });
+
+      test("with another rule's fix", async () => {
+        const rules = { ...format, ...remove };
+        expect(await fixed(b + vitest + off + c + m + use, rules)).toBe(`${b}\n${off}${c}${m}${use}`);
+      });
+
+      test("behind a byte order mark", async () => {
+        expect((await fixed("\uFEFF" + b + off + c + m + use, format)).replace("\uFEFF", "")).toBe(b + off + c + m + use);
+      });
+
+      test("in an oxlint config", async () => {
+        const text = b + off + c + m + use;
+        expect(await fixed(text, format, ".oxlintrc.json")).toBe(text);
+      });
+    });
+
     // Comments move code too. For seven of upstream's cases, conformance/expected.txt lists that the fixes differ for this
     // reason. Here the second place is off, and `two` alone would be another export.
     test("code that moves behind a comment", async () => {
       const text = (exported: string) => `const one = 1;\nconst two = 2;\nexport {${exported}};\nf(one);\n`;
       const comment = "  // eslint-disable-next-line bun/format\n";
       const after = await fixed(text(`\n  two as three,\n  one as\n${comment}\t\ttwo,\n`), format);
-      // The comment has no use any more, so it's removed too.
-      expect(after).toBe(text(" two as three, one as two "));
+      expect(after).toBe(text(`\n  two as three,\n  one as\n${comment}\t\ttwo,\n`));
     });
 
     test("a place that only adds letters has its own fix", async () => {

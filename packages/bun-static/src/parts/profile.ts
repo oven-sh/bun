@@ -176,6 +176,22 @@ export function readProfile(path: string, source: string): Summary {
     recording,
   };
 }
+/** The first function with a removed block that has run. A recording is made without the solver, so it can refute that. */
+export function wronglyRemoved<F extends { blocks: number; removed?: number[] }>(
+  { recording }: Summary,
+  functions: Map<number, F>,
+) {
+  if (!recording) return;
+  const { words, totals } = recording;
+  for (let n = 0; n < words[1]; n++) {
+    const [id, at, , next] = words.subarray(ENTRIES + 2 * n, ENTRIES + 2 * n + 4);
+    const f = functions.get(id);
+    // Such a variant of a function has no counters.
+    if (!f?.blocks) continue;
+    // A recording with other flags may have other blocks.
+    if (f.removed?.some(block => totals[at + block] && (!block || next === at + f.blocks + 1))) return f;
+  }
+}
 /** By the slot of a chunk and a key. */
 export type Entries = Map<number, Record<string, any>>;
 export function saveProfile(path: string, { recording, saved, marks, places, runs, ...rest }: Summary, all: Entries[]) {

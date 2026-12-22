@@ -15,7 +15,7 @@ import { packSource } from "../source";
 import type { LiveTable } from "../stale";
 import { imageOf, progress, writeSymbols } from "../tools";
 import { TYPEOF } from "../types";
-import { placeDeclaration } from "./annotations";
+import { placeDeclaration, positionAt } from "./annotations";
 import { B, BL } from "./arm64";
 import {
   ALIGNMENT,
@@ -38,12 +38,20 @@ import { countersFor, LeadTable } from "./leads";
 import { checkLinked, originalsOf } from "./linked";
 import { markOf, placeMatchers, type CompiledPattern, type LoweredMatchers, type Matchers } from "./matchers";
 import { clearOrders } from "./orders";
-import { FIRST_FUNCTION } from "./outline";
+import { FIRST_FUNCTION, positionOfId } from "./outline";
 import { FINDS_DANGLING } from "./owned";
 import { allStructs } from "./packing";
 import type { Plan } from "./prebuilt";
 import type { Stages } from "./prelude";
-import { CLOCK, emptyProfile, mismatchesBeside, patternsBeside, saveProfile, shapesBeside } from "./profile";
+import {
+  CLOCK,
+  emptyProfile,
+  mismatchesBeside,
+  patternsBeside,
+  saveProfile,
+  shapesBeside,
+  wronglyRemoved,
+} from "./profile";
 import { rosterPlacers } from "./rosters";
 import { wordsOfBuiltin } from "./sealed";
 import { placeShapes } from "./shapes";
@@ -235,6 +243,12 @@ export class Linker {
       await placer.next();
     }
     placer.finish();
+    const refuted = this.#profile && front.trusts && wronglyRemoved(this.#profile, this.descriptions);
+    if (refuted)
+      throw new Error(
+        `${positionAt(positionOfId(refuted.id))}: the recording has run code of this function that the solver takes for dead. ` +
+          "If it was made with the same flags, that is a bug of the compiler: build with --without solver",
+      );
     const path = front.options.saveProfile;
     const entries = path && Promise.all(front.helpers.map(helper => helper.ask("entries")));
     this.#assemble();

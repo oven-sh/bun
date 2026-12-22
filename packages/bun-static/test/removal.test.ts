@@ -51,6 +51,28 @@ function main() { console.log(new Shelf().liveMethod(), deadBranch(1), typeof ne
     expect(actual.exitCode).toBe(70);
   });
 
+  test("fails the build if the recording has run it", async () => {
+    using cwd = tempDir("bun-static-removal", {
+      "main.mjs": `// @bun
+function liveOne() { console.log("one"); }
+function liveBranch(n) { const box = { unseen: null }; box.unseen = [n]; if (box.unseen) console.log("set"); }
+liveOne(), liveBranch(process.argv.length);`,
+    });
+    const command = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--no-bundle", "--sealed"];
+    expect(await run(cwd, [...command, "--record", "profile"])).toMatchObject({ exitCode: 0 });
+    expect(await run(cwd, ["./main"])).toMatchObject({ stdout: "one\nset\n", exitCode: 0 });
+    command.push("--profile", "profile");
+    for (const [line, env] of [
+      [2, { BUN_STATIC_PLANT_REMOVAL: "liveOne" }],
+      [3, { BUN_STATIC_PLANT_BLINDNESS: "unseen" }],
+    ] as const)
+      expect(await run(cwd, command, env)).toMatchObject({
+        stderr: expect.stringContaining(`main.mjs:${line}:1: the recording has run code`),
+        exitCode: 1,
+      });
+    expect(await run(cwd, command)).toMatchObject({ stderr: "", exitCode: 0 });
+  });
+
   test("is doubted like any other proof", async () => {
     const env = { BUN_STATIC_PLANT_REMOVAL: "liveMethod", BUN_STATIC_DOUBT: "1" };
     expect((await build(PROGRAM, [], env)).actual.stderr).toContain("refuted\treached");

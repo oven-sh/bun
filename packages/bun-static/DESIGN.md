@@ -847,7 +847,7 @@ objects each value may be, and `src/parts/facts.ts` reads the answers: types, ki
 A function or a block that the solver never reaches is a call of `part_removed`, which names the function and ends the process. The strings, shapes, patterns, caches, descriptions and frames that only it needs
 are left out, and the build does not evaluate it. `--keep` lists it in `removed.txt`, and `--without removal` turns this off.
 
-- **It rests on the proof alone.** A profile has no say. What gets to the engine, to `eval` or to any other unknown code has escaped, and so is reached. Workers have their own code in the engine.
+- **It rests on the proof alone.** A profile has no say, but a recording that has run such code fails the build, unless that is `--without trust`. What gets to the engine, to `eval` or to any other unknown code has escaped, and so is reached. Workers have their own code in the engine.
 - **The function stays a value,** with its name, its length and its source.
 - **Functions that never ran are emitted before the proof is there.** Those with dead code are then withdrawn and emitted again. The linker counts who needs each link, and gives no address before that.
 - **A wrong proof cannot go on into other code.** Such a function gets no other facts, so its tests stay in front of the trap. `BUN_STATIC_PLANT_REMOVAL=<name>` plants one.

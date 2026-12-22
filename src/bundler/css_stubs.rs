@@ -74,9 +74,8 @@ pub(crate) fn lazy_export_ast<'a>(
         stmts: stmts.into(),
         ..Default::default()
     });
-    (ast.top_level_symbols_to_parts.entry(ast.exports_ref))
-        .or_insert_with(AstAlloc::vec)
-        .push(bun_ast::NAMESPACE_EXPORT_PART_INDEX);
+    ast.top_level_symbols_to_parts
+        .push(ast.exports_ref, bun_ast::NAMESPACE_EXPORT_PART_INDEX);
     ast
 }
 

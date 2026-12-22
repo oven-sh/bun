@@ -867,8 +867,23 @@ impl DeclaredSymbolList {
         self.entries.items::<"ref_", Ref>()
     }
 
+    pub fn top_level_count(&self) -> usize {
+        self.entries
+            .items::<"is_top_level", bool>()
+            .iter()
+            .filter(|it| **it)
+            .count()
+    }
+
+    /// Moves the entries to a list of their size. `self` keeps its capacity.
     pub fn to_owned_slice(&mut self) -> DeclaredSymbolList {
-        core::mem::take(self)
+        let mut owned = Self::default();
+        if self.len() > 0 {
+            bun_core::handle_oom(owned.entries.set_capacity(self.len()));
+            owned.append_list_assume_capacity(self);
+            self.clear_retaining_capacity();
+        }
+        owned
     }
 
     pub fn clone(&self) -> core::result::Result<DeclaredSymbolList, bun_alloc::AllocError> {

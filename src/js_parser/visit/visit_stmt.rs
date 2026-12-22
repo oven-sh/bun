@@ -33,7 +33,7 @@ fn stmts_to_list<'a>(arena: &'a bun_alloc::Arena, ptr: StmtNodeList) -> StmtList
 }
 #[inline]
 fn list_to_stmts<'a>(list: StmtList<'a>) -> StmtNodeList {
-    StmtNodeList::from_bump(list)
+    StmtNodeList::new_mut(list.into_node_list())
 }
 
 // a direct `impl P` block. The 30+ per-variant `s_*` helpers are private; only

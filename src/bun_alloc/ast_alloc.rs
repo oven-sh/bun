@@ -49,6 +49,66 @@ const BUMP_MAX: usize = 512;
 /// through to the spill heap.
 const BUMP_CHUNK: usize = 16 * 1024;
 
+/// The most that [`Sequence`] takes from its heap at a time.
+const SEQUENCE_CHUNK: usize = 64 * 1024;
+
+/// Small blocks, in the order they are asked for, so that a pass over a file reads one run of memory.
+struct Sequence {
+    heap: &'static mimalloc::Heap,
+    next: *mut u8,
+    left: usize,
+    chunk_size: usize,
+}
+
+impl Sequence {
+    const ALIGN: usize = 8;
+
+    #[inline(always)]
+    fn alloc(&mut self, layout: Layout) -> Option<NonNull<u8>> {
+        if !(1..=BUMP_MAX).contains(&layout.size()) || layout.align() > Self::ALIGN {
+            return None;
+        }
+        // Overflows are only detected at the end of a block of the heap.
+        if cfg!(any(bun_asan, debug_assertions)) {
+            return NonNull::new(
+                mimalloc::patient::mi_heap_malloc_auto_align(
+                    self.heap,
+                    layout.size(),
+                    layout.align(),
+                )
+                .cast(),
+            );
+        }
+        let size = layout.size().next_multiple_of(Self::ALIGN);
+        if self.left < size {
+            self.refill()?;
+        }
+        let block = self.next;
+        self.next = block.wrapping_add(size);
+        self.left -= size;
+        NonNull::new(block)
+    }
+
+    #[cold]
+    fn refill(&mut self) -> Option<()> {
+        self.chunk_size = (self.chunk_size * 2).clamp(BUMP_CHUNK, SEQUENCE_CHUNK);
+        let chunk =
+            mimalloc::patient::mi_heap_malloc_auto_align(self.heap, self.chunk_size, Self::ALIGN);
+        self.next = NonNull::new(chunk)?.as_ptr().cast();
+        self.left = self.chunk_size;
+        // SAFETY: a new block of `left` bytes.
+        crate::prefault::<u8>(unsafe { core::slice::from_raw_parts_mut(chunk.cast(), self.left) });
+        Some(())
+    }
+}
+
+/// A block of `heap` that cannot be freed or resized, if this thread is filling `heap` in sequence.
+#[inline(always)]
+pub(crate) fn alloc_in_sequence(heap: &mimalloc::Heap, layout: Layout) -> Option<NonNull<u8>> {
+    let sequence = active_state()?.sequence.as_mut()?;
+    core::ptr::eq(sequence.heap, heap).then(|| sequence.alloc(layout))?
+}
+
 /// Per-scope allocation state for [`AstAlloc`]. Owned by whichever component
 /// opened the AST allocation scope and moved into the [`AST_ALLOC`]
 /// thread-local while the scope is active; the owner decides when the
@@ -63,6 +123,8 @@ pub struct AstAllocState {
     spill: Option<&'static mimalloc::Heap>,
     /// Backing storage for `spill` when no borrowed target was provided.
     owned_spill: Option<MimallocArena>,
+    /// Tried ahead of `bump_chunk`.
+    sequence: Option<Sequence>,
     /// Inline small-allocation buffer.
     bump_chunk: [MaybeUninit<u8>; BUMP_CHUNK],
 }
@@ -74,6 +136,7 @@ impl AstAllocState {
             bump_cursor: 0,
             spill: None,
             owned_spill: None,
+            sequence: None,
             bump_chunk: [MaybeUninit::uninit(); BUMP_CHUNK],
         })
     }
@@ -84,6 +147,7 @@ impl AstAllocState {
     pub fn reset(&mut self) {
         self.bump_cursor = 0;
         self.spill = None;
+        self.sequence = None;
         self.owned_spill = None;
     }
 
@@ -97,6 +161,23 @@ impl AstAllocState {
             "AstAllocState: switching an owned spill heap to a borrowed one would strand its contents"
         );
         self.spill = Some(heap);
+    }
+
+    /// Until `reset`, small blocks are cut from chunks of `heap`.
+    ///
+    /// # Safety
+    /// `heap` must not be destroyed before `reset` or `end_sequence`.
+    pub unsafe fn fill_in_sequence(&mut self, heap: &'static mimalloc::Heap) {
+        self.sequence = Some(Sequence {
+            heap,
+            next: core::ptr::null_mut(),
+            left: 0,
+            chunk_size: 0,
+        });
+    }
+
+    pub fn end_sequence(&mut self) {
+        self.sequence = None;
     }
 
     /// Carve `size` bytes at `align` (a power of two `<= MI_MAX_ALIGN_SIZE`)
@@ -305,6 +386,9 @@ fn heap_alloc(layout: Layout) -> *mut u8 {
         // `size == 0` (unique non-null pointer), so no special-casing.
         return mimalloc::patient::mi_malloc_auto_align(layout.size(), layout.align()).cast();
     };
+    if let Some(block) = state.sequence.as_mut().and_then(|it| it.alloc(layout)) {
+        return block.as_ptr();
+    }
     // Small, normally-aligned requests: carve from the state's inline chunk so
     // a burst of tiny `AstVec`s costs zero mallocs (and stays out of
     // `_mi_malloc_generic`). Zero-size layouts and over-aligned ones (no AST
@@ -324,7 +408,7 @@ fn heap_alloc(layout: Layout) -> *mut u8 {
 
 // SAFETY:
 // - `allocate`/`grow` return blocks carved from the active state's inline
-//   chunk, from `mi_heap_malloc[_aligned]` on its spill heap, or from global
+//   chunk or its `Sequence` (both at most `BUMP_MAX` bytes), from `mi_heap_malloc[_aligned]` on its spill heap, or from global
 //   `mi_malloc[_aligned]` when no state is installed; all satisfy `layout`.
 //   State-owned blocks are bulk-freed when the owner resets/releases the
 //   state.

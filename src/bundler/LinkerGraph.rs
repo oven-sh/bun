@@ -376,13 +376,10 @@ pub(crate) fn top_level_symbol_to_parts<'a>(
     id: u32,
     ref_: Ref,
 ) -> &'a [u32] {
-    if let Some(overlay) = top_level_symbol_to_parts_overlay[id as usize].get(&ref_) {
-        return overlay.slice();
-    }
-    if let Some(list) = top_level_symbols_to_parts[id as usize].get(&ref_) {
-        return list.slice();
-    }
-    &[]
+    top_level_symbol_to_parts_overlay[id as usize]
+        .get(ref_)
+        .or_else(|| top_level_symbols_to_parts[id as usize].get(ref_))
+        .unwrap_or_default()
 }
 
 pub(crate) fn add_part_to_file(
@@ -416,14 +413,13 @@ pub(crate) fn add_part_to_file(
     DeclaredSymbol::for_each_top_level_symbol(declared_symbols, &mut ctx, |ctx, ref_| {
         let id = ctx.id;
         let part_id = ctx.part_id;
-        let slot = ctx.overlay[id as usize].entry(ref_).or_insert_with(|| {
-            if let Some(original_parts) = ctx.ast_tlsp[id as usize].get(&ref_) {
-                original_parts.clone()
-            } else {
-                bun_alloc::AstAlloc::vec()
+        let overlay = &mut ctx.overlay[id as usize];
+        if overlay.get(ref_).is_none() {
+            for &part in ctx.ast_tlsp[id as usize].get(ref_).unwrap_or_default() {
+                overlay.push(ref_, part);
             }
-        });
-        slot.push(part_id);
+        }
+        overlay.push(ref_, part_id);
     });
 
     part_id

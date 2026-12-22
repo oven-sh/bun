@@ -344,7 +344,7 @@ macro_rules! thread_local_ast_store {
                 // SAFETY: an arena stays in place from `push`/`enter` until `pop`/`Scope::exit` overwrites
                 // `NODE_ARENA`, and scopes exit in reverse order.
                 if let Some(arena) = unsafe { NODE_ARENA.get().as_ref() } {
-                    return $crate::StoreRef::from_bump(arena.alloc(value));
+                    return $crate::StoreRef::from_bump(arena.alloc_node(value));
                 }
                 Disabler::assert();
                 // The slab returns stable addresses until reset().

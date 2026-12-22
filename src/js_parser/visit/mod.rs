@@ -244,7 +244,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         func.body = G::FnBody {
-            stmts: bun_ast::StoreSlice::new_mut(stmts.into_bump_slice_mut()),
+            stmts: bun_ast::StoreSlice::new_mut(stmts.into_node_list()),
             loc: body_loc,
         };
 
@@ -963,7 +963,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         stmts.extend_from_slice(block_stmts);
         self.visit_stmts(&mut stmts, kind);
         self.pop_scope();
-        let items: &'a mut [Stmt] = stmts.into_bump_slice_mut();
+        let items: &'a mut [Stmt] = stmts.into_node_list();
         if let StmtData::SBlock(mut b) = new_stmt.data {
             b.stmts = bun_ast::StoreSlice::new_mut(items);
         }
@@ -1101,7 +1101,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     body.extend(self.hoisted_decls_to_stmt(decl.as_slice()));
                 }
             }
-            case.body = bun_ast::StoreSlice::from_bump(body);
+            case.body = bun_ast::StoreSlice::new_mut(body.into_node_list());
         }
     }
 
@@ -1150,7 +1150,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.pop_scope();
         }
 
-        self.stmts_to_single_stmt(stmt.loc, stmts.into_bump_slice_mut())
+        self.stmts_to_single_stmt(stmt.loc, stmts.into_node_list())
     }
 
     pub(crate) fn visit_class(

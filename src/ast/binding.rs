@@ -44,19 +44,19 @@ pub trait BindingAlloc: Sized {
 impl BindingAlloc for crate::b::Identifier {
     #[inline]
     fn alloc_into_b(self, bump: &Arena) -> B {
-        B::BIdentifier(StoreRef::from_bump(bump.alloc(self)))
+        B::BIdentifier(StoreRef::from_bump(bump.alloc_node(self)))
     }
 }
 impl BindingAlloc for crate::b::Array {
     #[inline]
     fn alloc_into_b(self, bump: &Arena) -> B {
-        B::BArray(StoreRef::from_bump(bump.alloc(self)))
+        B::BArray(StoreRef::from_bump(bump.alloc_node(self)))
     }
 }
 impl BindingAlloc for crate::b::Object {
     #[inline]
     fn alloc_into_b(self, bump: &Arena) -> B {
-        B::BObject(StoreRef::from_bump(bump.alloc(self)))
+        B::BObject(StoreRef::from_bump(bump.alloc_node(self)))
     }
 }
 impl BindingAlloc for crate::b::Missing {

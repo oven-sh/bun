@@ -16,7 +16,6 @@ use crate::parser::{
     VisitArgsOpts, prefill,
 };
 use crate::scan::scan_side_effects::SideEffects;
-use bun_alloc::ArenaVecExt as _;
 use bun_ast as js_ast;
 use bun_ast::flags as Flags;
 use bun_ast::simplify;
@@ -2334,7 +2333,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.nearest_stmt_list = Some(nearest_stmt_list);
 
             p.handle_react_refresh_post_visit_function_body(&mut stmts_list, hook.signature_cb);
-            e_.body.stmts = bun_ast::StoreSlice::new_mut(stmts_list.into_bump_slice_mut());
+            e_.body.stmts = bun_ast::StoreSlice::new_mut(stmts_list.into_node_list());
 
             *e = p.get_react_refresh_hook_signal_init(&hook, expr);
             return;
@@ -2355,7 +2354,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             e_.prefer_expr = true;
         }
 
-        e_.body.stmts = bun_ast::StoreSlice::new_mut(stmts_list.into_bump_slice_mut());
+        e_.body.stmts = bun_ast::StoreSlice::new_mut(stmts_list.into_node_list());
     }
     #[inline(never)] // PERF(port:frame): see e_jsx_element.
     fn e_function(p: &mut Self, e: &mut Expr) {

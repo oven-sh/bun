@@ -5517,6 +5517,37 @@ describe("bundler", () => {
     ).toEqual(["for browser", "for server"]);
   });
 
+  // The parser reads the comments of `a < b` twice: first as type arguments.
+  test.concurrent("edgecase/CommentsDoNotPickMinifiedNames", async () => {
+    async function build(comment: string) {
+      using dir = tempDir("bundler-comment-names", {
+        "entry.ts": `${comment}export function f(a, b) { return ${comment}${comment} a < ${comment} b; }${comment}`,
+      });
+      const { outputs } = await Bun.build({ entrypoints: [join(String(dir), "entry.ts")], minify: true });
+      return outputs[0].text();
+    }
+    expect(await build(`/* ${Buffer.alloc(1024, "Z")} */`)).toBe(await build(""));
+  });
+
+  for (const late of [false, true])
+    itBundled(`edgecase/NamesAskedOfExportStarsOneAfterAnother${late ? "ResolvedByPlugin" : ""}`, {
+      plugins(build) {
+        if (late) build.onResolve({ filter: /inner/ }, async () => undefined);
+      },
+      files: {
+        "/entry.js": `import { a } from "pkg"; import "./second.js"; console.log(a);`,
+        "/second.js": `import { b } from "pkg"; import "./third.js"; console.log(b);`,
+        "/third.js": `import { c, named } from "pkg"; console.log(c, named);`,
+        "/node_modules/pkg/package.json": `{ "sideEffects": false }`,
+        "/node_modules/pkg/index.js": `export * from "./a.js"; export * from "./inner.js"; export { named } from "./named.js";`,
+        "/node_modules/pkg/inner.js": `export { b } from "./b.js"; export { c } from "./c.js";`,
+        ...Object.fromEntries(
+          ["a", "b", "c", "named"].map(it => [`/node_modules/pkg/${it}.js`, `export const ${it} = "${it}";`]),
+        ),
+      },
+      run: { stdout: "c named\nb\na" },
+    });
+
   itBundled("edgecase/SameSpecifierWithQueryStaysItsOwnModule", {
     files: {
       "/entry.js": `import a from "./m.js"; import b from "./m.js?x"; import c from "./c.js"; console.log(c === a, c === b);`,

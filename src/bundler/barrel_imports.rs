@@ -839,11 +839,16 @@ pub(crate) fn schedule_barrel_deferred_imports(
             &this.graph.ast.items_named_imports()[barrel_idx as usize],
         );
         let Some(resolution) = resolution else {
+            if this.settled_export_stars.contains(&barrel_idx) {
+                qi += 1;
+                continue;
+            }
             // Name not in named re-exports — might come from export *.
             // Clone the small u32 slice so iterating it doesn't
             // alias the mutable `barrel_ir` borrow taken inside the loop.
             let star_records: Vec<u32> =
                 this.graph.ast.items_export_star_import_records()[barrel_idx as usize].to_vec();
+            let mut is_settled = dev_handle.is_none() && !star_records.is_empty();
             for star_idx in star_records {
                 let barrel_ir = &mut this.graph.ast.items_import_records_mut()[barrel_idx as usize];
                 if star_idx as usize >= barrel_ir.len() {
@@ -856,12 +861,24 @@ pub(crate) fn schedule_barrel_deferred_imports(
                 let star_rec_si = this.graph.ast.items_import_records()[barrel_idx as usize]
                     .as_slice()[star_idx as usize]
                     .source_index;
-                if star_rec_si.is_valid() && !ends_requests(&this.graph, star_rec_si.get()) {
+                if !star_rec_si.is_valid() {
+                    // A plugin may still resolve it.
+                    is_settled = false;
+                } else if !ends_requests(&this.graph, star_rec_si.get())
+                    && !matches!(
+                        RequestedExports::lookup(&this.requested_exports, star_rec_si.get()),
+                        Some(RequestedExports::All)
+                    )
+                {
+                    is_settled = false;
                     queue.push(BarrelWorkItem {
                         barrel_source_index: star_rec_si.get(),
                         export: RequestedExport::Named(alias),
                     });
                 }
+            }
+            if is_settled {
+                this.settled_export_stars.put(barrel_idx, ());
             }
             qi += 1;
             continue;

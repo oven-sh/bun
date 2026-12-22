@@ -377,6 +377,16 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
 ) -> Result<(), bun_alloc::AllocError> {
     let mut inert: Option<AutoBitSet> = None;
 
+    let mut js_chunks_of_entry_point: Vec<Vec<u32>> = vec![Vec::new(); c.graph.entry_points.len()];
+    for (chunk_index, chunk) in chunks.iter().enumerate() {
+        if matches!(chunk.content, chunk::Content::Javascript(_)) {
+            let mut bits = chunk.entry_bits.iterator::<true, true>();
+            while let Some(entry_point_id) = bits.next() {
+                js_chunks_of_entry_point[entry_point_id].push(chunk_index as u32);
+            }
+        }
+    }
+
     // Mark imported symbols as exported in the chunk from which they are declared
     // The loop body also indexes chunk_metas[other_chunk_index] /
     // chunks[other_chunk_index], so iterate by index and re-borrow per access.
@@ -437,19 +447,9 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
         // these chunks are evaluated for their side effects too.
         if chunks[chunk_index].entry_point.is_entry_point() {
             let entry_point_id = chunks[chunk_index].entry_point.entry_point_id();
-            for other_chunk_index in 0..chunks.len() {
+            for &other_chunk_index in &js_chunks_of_entry_point[entry_point_id as usize] {
+                let other_chunk_index = other_chunk_index as usize;
                 if other_chunk_index == chunk_index
-                    || !matches!(
-                        chunks[other_chunk_index].content,
-                        chunk::Content::Javascript(_)
-                    )
-                {
-                    continue;
-                }
-
-                if !chunks[other_chunk_index]
-                    .entry_bits
-                    .is_set(entry_point_id as usize)
                     || chunks[chunk_index]
                         .content
                         .javascript()

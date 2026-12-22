@@ -376,6 +376,15 @@ pub fn prefetch_after<T>(node: *const T) {
     }
 }
 
+/// For a list that is out of the cache and is about to be read in no particular order.
+#[inline]
+pub fn prefetch_list<T>(list: &[T]) {
+    use core::hint::{Locality, prefetch_read};
+    for offset in (0..size_of_val(list).min(16 * 1024)).step_by(64) {
+        prefetch_read(list.as_ptr().wrapping_byte_add(offset), Locality::L2);
+    }
+}
+
 impl fmt::Debug for Ref {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)

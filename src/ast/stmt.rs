@@ -284,6 +284,8 @@ impl Tag {
 
 #[derive(Clone, Copy, bun_core::EnumTag)]
 #[enum_tag(existing = Tag)]
+// With a narrower tag, moves copy in odd pieces, which stalls the loads that follow.
+#[repr(u32)]
 pub enum Data {
     SBlock(StoreRef<S::Block>),
     SBreak(StoreRef<S::Break>),
@@ -324,10 +326,9 @@ pub enum Data {
 
 // ── Layout guards ─────────────────────────────────────────────────────────
 // Every payload variant is either a `StoreRef<T>` (8 bytes, align 4) or a ZST,
-// so `Data` = 1-byte discriminant + 8-byte payload → 12 at align 4. `Stmt` =
+// so `Data` = 4-byte discriminant + 8-byte payload → 12 at align 4. `Stmt` =
 // `Data` (12, align 4) + `Loc` (i32) → 16. `Option<Data>`/`Option<Stmt>`
-// niche-pack via spare discriminant values (33 variants < 256); a
-// `#[repr(C)]`/`#[repr(u32)]` on `Data` would break it.
+// niche-pack via spare discriminant values.
 const _: () = assert!(core::mem::size_of::<Data>() == 12);
 const _: () = assert!(core::mem::align_of::<Data>() == 4);
 const _: () = assert!(
@@ -336,7 +337,7 @@ const _: () = assert!(
 );
 const _: () = assert!(
     core::mem::size_of::<Option<Data>>() == core::mem::size_of::<Data>(),
-    "stmt::Data lost its niche — check for #[repr] or nullable-ptr payload"
+    "stmt::Data lost its niche — check for nullable-ptr payload"
 );
 const _: () = assert!(
     core::mem::size_of::<Option<Stmt>>() == core::mem::size_of::<Stmt>(),

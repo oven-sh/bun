@@ -137,6 +137,8 @@ pub struct BundleV2<'a> {
     /// dense and this is probed once per import in `on_parse_task_complete`
     /// (the main-thread parse-phase throughput limiter).
     pub(crate) requested_exports: Vec<Option<RequestedExports>>,
+    /// Files whose every `export *` leads to a file that has nothing left to be asked for.
+    pub(crate) settled_export_stars: bun_collections::ArrayHashMap<u32, ()>,
 }
 
 /// For the files whose target is not the one of `BundleV2::transpiler`.
@@ -2412,8 +2414,11 @@ pub mod bv2_impl {
                     completion.wait_for_plugins(|| mini.wait_for_tasks());
                     continue;
                 }
+                self.let_results_accumulate();
                 any_loop.tick(core::ptr::from_mut(self).cast());
             }
+            // What follows may point import records at other files.
+            self.settled_export_stars.clear();
             bun_core::scoped_log!(
                 Bundle,
                 "Parsed {} files, producing {} ASTs",
@@ -2425,6 +2430,28 @@ pub mod bv2_impl {
                 .entry_points
                 .retain(|entry_point| entry_point.is_valid());
             self.report_conflicting_attributes();
+        }
+
+        /// With few cores, waking up for each parsed file takes a core from a worker each time.
+        fn let_results_accumulate(&self) {
+            /// With more, the workers wait for this thread.
+            const MAX_THREADS: usize = 4;
+            /// Even the smallest files keep a worker busy for longer than `PAUSE`.
+            const MIN_FILES_PER_THREAD: usize = 64;
+            const PAUSE: core::time::Duration = core::time::Duration::from_micros(300);
+
+            let pending = self.graph.pending_items as usize;
+            // Elsewhere a sleep can take many times as long as asked for.
+            if cfg!(target_os = "linux")
+                && pending > MIN_FILES_PER_THREAD
+                && self.plugins.is_none()
+                && let threads @ ..=MAX_THREADS = self.graph.pool().worker_pool().allowed_threads()
+                && pending > MIN_FILES_PER_THREAD * threads
+                && let bun_event_loop::AnyEventLoop::Mini(mini) = self.r#loop
+                && !mini.has_tasks()
+            {
+                std::thread::sleep(PAUSE);
+            }
         }
 
         /// Callers require an entry point, so none after parsing means one was dropped without an error.
@@ -2944,6 +2971,7 @@ pub mod bv2_impl {
                 drain_defer_task: DeferredBatchTask::default(),
                 has_any_top_level_await_modules: false,
                 requested_exports: Vec::new(),
+                settled_export_stars: Default::default(),
             });
             if let Some(bo) = bake_options {
                 debug_assert_eq!(
@@ -7634,6 +7662,11 @@ pub mod bv2_impl {
                     };
 
                     this.graph.ast.set(result_source_index, result.ast);
+                    debug_assert!(
+                        !this
+                            .settled_export_stars
+                            .contains(&(result_source_index as u32))
+                    );
                     this.graph.input_files.items_flags_mut()[result_source_index].set(
                         crate::Graph::InputFileFlags::HAS_NO_RE_EXPORTS,
                         !result.has_re_exports,

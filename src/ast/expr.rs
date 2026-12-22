@@ -1282,6 +1282,8 @@ impl PrimitiveType {
 /// `Data` is `Copy` and `let Data::EBinary(b) = data; b.op` works.
 #[derive(Clone, Copy, bun_core::EnumTag)]
 #[enum_tag(existing = Tag)]
+// With a narrower tag, moves copy in odd pieces, which stalls the loads that follow.
+#[repr(u32)]
 pub enum Data {
     EArray(StoreRef<E::Array>),
     EUnary(StoreRef<E::Unary>),
@@ -1347,16 +1349,15 @@ pub enum Data {
 
 // ── Layout guards ─────────────────────────────────────────────────────────
 // Every payload — `StoreRef<T>` and the inline identifier/`Number`/etc.
-// structs — is ≤ 8 bytes at align 4, so `Data` = 1-byte discriminant + 8-byte
+// structs — is ≤ 8 bytes at align 4, so `Data` = 4-byte discriminant + 8-byte
 // payload → 12 at align 4. `Expr` = `Data` (12, align 4) + `Loc` (i32) → 16.
-// `Option<Data>`/`Option<Expr>` niche-pack via spare discriminant values
-// (47 variants < 256); a `#[repr(C)]`/`#[repr(u32)]` on `Data` would break it.
+// `Option<Data>`/`Option<Expr>` niche-pack via spare discriminant values.
 const _: () = assert!(core::mem::size_of::<Data>() == 12); // Do not increase the size of Expr
 const _: () = assert!(core::mem::align_of::<Data>() == 4);
 const _: () = assert!(core::mem::size_of::<Expr>() == 16);
 const _: () = assert!(
     core::mem::size_of::<Option<Data>>() == core::mem::size_of::<Data>(),
-    "expr::Data lost its niche — check for #[repr] or nullable-ptr payload"
+    "expr::Data lost its niche — check for nullable-ptr payload"
 );
 const _: () = assert!(
     core::mem::size_of::<Option<Expr>>() == core::mem::size_of::<Expr>(),

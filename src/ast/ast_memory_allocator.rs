@@ -140,6 +140,15 @@ impl<'a> ASTMemoryAllocator<'a> {
         }
     }
 
+    /// Like `borrowing`, for many files that are read again long after they are parsed.
+    pub fn filling_in_sequence(arena: &'a Arena) -> Self {
+        let mut this = Self::borrowing(arena);
+        let state = this.ast_state.insert(ast_alloc::acquire_state());
+        // SAFETY: `this` borrows `arena`, and ends the sequence when it gives up the state.
+        unsafe { state.fill_in_sequence(arena.heap_ptr()) };
+        this
+    }
+
     /// The arena every allocation routes to: the caller-owned one for
     /// [`Self::borrowing`] instances, else the owned pooled one.
     #[inline]
@@ -166,6 +175,7 @@ impl<'a> ASTMemoryAllocator<'a> {
     /// keeps the box alive for as long as `AstVec`s allocated under this
     /// allocator's scope are read, then drops it.
     pub fn into_ast_state(mut self) -> Option<Box<AstAllocState>> {
+        self.ast_state.as_mut()?.end_sequence();
         self.ast_state.take()
     }
 

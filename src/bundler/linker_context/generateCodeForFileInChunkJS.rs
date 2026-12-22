@@ -62,6 +62,10 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     let source_ref = &c.parse_graph().input_files.items_source()[source_index];
     let parts: &[Part] = &c.graph.ast.items_parts()[source_index].as_slice()
         [part_range.part_index_begin as usize..part_range.part_index_end as usize];
+    bun_ast::prefetch_list(&c.graph.symbols.symbols_for_source[source_index]);
+    for part in parts {
+        bun_ast::prefetch_list(part.stmts.slice());
+    }
     let flags: crate::js_meta::Flags = c.graph.meta.items_flags()[source_index];
     let wrapper_part_index = if flags.wrap != WrapKind::None {
         c.graph.meta.items_wrapper_part_index()[source_index]

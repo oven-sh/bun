@@ -84,6 +84,26 @@ impl<'a, T> ArenaVec<'a, T> {
         // (the buffer is owned by `me.alloc`, which outlives `'a`).
         unsafe { slice::from_raw_parts_mut(me.ptr.as_ptr(), me.len as usize) }
     }
+
+    /// The finished list of an AST node. Where possible it moves next to the nodes, and its buffer is reused.
+    #[inline]
+    pub fn into_node_list(self) -> &'a mut [T]
+    where
+        T: Copy,
+    {
+        match crate::ast_alloc::alloc_in_sequence(
+            self.alloc.heap_ptr(),
+            Layout::for_value(self.as_slice()),
+        ) {
+            // SAFETY: a new block for `len` of `T`, which lives as long as the arena.
+            Some(block) => unsafe {
+                NonNull::slice_from_raw_parts(block.cast::<core::mem::MaybeUninit<T>>(), self.len())
+                    .as_mut()
+            }
+            .write_copy_of_slice(self.as_slice()),
+            None => self.leak(),
+        }
+    }
 }
 
 impl<T, A: Allocator + Copy> BabyVec<T, A> {

@@ -565,7 +565,7 @@ describe.concurrent("a pattern in a rule's options", () => {
   };
   const oxlintConfig = (rule: string, options: unknown[]) => {
     const rules = { [rule]: ["error", ...options] };
-    const plugins = ["typescript", "react"];
+    const plugins = ["typescript", "react", "node", "unicorn", "jest"];
     return { ".oxlintrc.json": JSON.stringify({ plugins, categories: { correctness: "off" }, rules }) };
   };
 
@@ -773,6 +773,23 @@ describe.concurrent("a pattern in a rule's options", () => {
       expect(stdout.match(/\w\.[jt]s(?=:\d)/g)).toEqual([a]);
       expect(exitCode).toBe(1);
     });
+  });
+
+  // oxlint 1.87 reports the same.
+  test.each<[rule: string, options: unknown[], reported: string, fine: string]>([
+    ["node/handle-callback-err", ["^\\p{Ll}\\_"], "function f(a_) {}", "function f(A_) {}"],
+    [
+      "unicorn/catch-error-name",
+      [{ ignore: ["^\\p{Ll}\\_"] }],
+      "try {} catch (A_) { A_; }",
+      "try {} catch (a_) { a_; }",
+    ],
+    ["jest/valid-title", [{ mustMatch: "(?i)^A" }], 'it("b", () => {});', 'it("a", () => {});'],
+  ])("means the same in the rules of oxlint's plugins: %s %j", async (rule, options, reported, fine) => {
+    const files = { ...oxlintConfig(rule, options), "a.test.js": reported + "\n", "b.test.js": fine + "\n" };
+    const { stdout, exitCode } = await lint(files, ["-f", "unix", "a.test.js", "b.test.js"]);
+    expect(stdout.match(/\w\.test\.js(?=:\d)/g)).toEqual(["a.test.js"]);
+    expect(exitCode).toBe(1);
   });
 
   test("is printed as it's written", async () => {

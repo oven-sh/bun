@@ -164,14 +164,31 @@ impl File<'_> {
     }
 }
 
+/// `error.name`
+#[derive(Copy, Clone)]
+pub enum ErrorName {
+    Error,
+    RangeError,
+    SyntaxError,
+}
+
+impl ErrorName {
+    pub(crate) fn text(self) -> &'static [u8] {
+        match self {
+            ErrorName::Error => b"Error",
+            ErrorName::RangeError => b"RangeError",
+            ErrorName::SyntaxError => b"SyntaxError",
+        }
+    }
+}
+
 /// [`Cx::throw`], [`Cx::throw_for_selector`]
 pub(crate) struct Thrown {
     /// Same as `Diagnostic::rule`.
     pub(crate) rule: u16,
     /// `None` if it's thrown before ESLint reaches any node, outside the rule's code.
     pub(crate) at: Option<u32>,
-    /// `error.name`
-    pub(crate) name: &'static str,
+    pub(crate) name: ErrorName,
     /// `error.message`
     pub(crate) message: Vec<u8>,
 }
@@ -234,7 +251,7 @@ impl<'a, R: Rule> Cx<'a, R> {
     /// Only one throw per file counts, so it's fine to call this for every node. The call returns, so `return` after
     /// it.
     #[inline]
-    pub fn throw(&self, at: impl Spanned, name: &'static str, message: impl Into<Vec<u8>>) {
+    pub fn throw(&self, at: impl Spanned, name: ErrorName, message: impl Into<Vec<u8>>) {
         self.base.throw(at.span().start, name, message.into());
     }
 
@@ -243,7 +260,7 @@ impl<'a, R: Rule> Cx<'a, R> {
     #[cold]
     pub fn throw_for_pattern(&self, at: impl Spanned, error: &crate::regex::SyntaxError) {
         if !self.language().is_oxlint() {
-            self.throw(at, "SyntaxError", &*error.message);
+            self.throw(at, ErrorName::SyntaxError, &*error.message);
         }
     }
 
@@ -254,7 +271,7 @@ impl<'a, R: Rule> Cx<'a, R> {
         match self.base.repeat_count(count) {
             Ok(count) => Some(count),
             Err(message) => {
-                self.throw(at, "RangeError", message);
+                self.throw(at, ErrorName::RangeError, message);
                 None
             }
         }
@@ -267,7 +284,7 @@ impl<'a, R: Rule> Cx<'a, R> {
         *self.base.file.sink.thrown.borrow_mut() = Some(Thrown {
             rule: self.base.rule,
             at: None,
-            name: "Error",
+            name: ErrorName::Error,
             message: error.message().to_vec(),
         });
     }
@@ -372,7 +389,7 @@ impl<'a> CxBase<'a> {
 
     #[cold]
     #[inline(never)]
-    fn throw(&self, at: u32, name: &'static str, message: Vec<u8>) {
+    fn throw(&self, at: u32, name: ErrorName, message: Vec<u8>) {
         let (rule, at) = (self.rule, Some(at));
         let mut thrown = self.file.sink.thrown.borrow_mut();
         // Listeners are called in no particular order here. ESLint gets to the first node in the text first.

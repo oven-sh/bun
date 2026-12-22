@@ -114,8 +114,8 @@ pub fn is_regexp_callee(callee: Expr) -> bool {
 /// Approximates a pattern for the `regex` crate, which is Unicode-aware, with a JavaScript regular expression.
 pub fn rust_regex(pattern: &str, ignores_case: bool) -> Option<Regex> {
     let (unicode, plain) = if ignores_case { ("iu", "i") } else { ("u", "") };
-    // With the `u` flag JavaScript rejects unnecessary escapes such as `\-`.
-    Regex::new(pattern, unicode)
+    // With the `u` flag JavaScript rejects more than the crate does, such as a lone `]`.
+    Regex::from_option(pattern.as_bytes(), unicode)
         .or_else(|_| Regex::new(pattern, plain))
         .ok()
 }

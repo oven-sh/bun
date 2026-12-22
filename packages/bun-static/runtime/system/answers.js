@@ -78,7 +78,7 @@ function send(exchange, answer) {
   if (kind === BYTES && $prelude.isHost(content)) return sendHuge(exchange, answer, partOfBytes(content));
   if (kind === BLOB && $prelude.isHost(content.bytes)) return sendHuge(exchange, answer, content);
   if (kind === TEXT || kind === BYTES) {
-    const type = fields?.has("content-type") ? "" : body.wasText ? LINE_OF_TEXT : LINE_OF_BYTES;
+    const type = fields?.has("content-type") ? "" : body.wasText ? LINE_OF_TEXT : content.length ? LINE_OF_BYTES : "";
     exchange.ownsBytes = kind === BYTES;
     return sendPlain(exchange, status, linesFor(exchange, fields), body.take(), framing, type);
   }
@@ -88,7 +88,7 @@ function send(exchange, answer) {
   }
   if (isHead) return sendHead(exchange, answer);
   if (kind === NULL || kind === EMPTY) return answerWith(exchange, WITH_BYTES, answer, "");
-  // A stream in a new Response only fails once it is read.
+  // An aborted stream in a new Response only fails once it is read.
   if (kind === FAILED && (answer.url || !body.hasFailedStream)) return exchange.fail(body.take());
   if (kind === USED || (body.isDisturbed && !body.stream)) {
     const advice = "A Response body can only be sent once; create a new Response for each request.";

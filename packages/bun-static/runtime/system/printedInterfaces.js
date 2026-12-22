@@ -56,9 +56,9 @@ function beginMessage(printer, name, { body }, headers, isReceived) {
   (printer.add(`${name} (${sizeText(size)}) {`), printer.indent++);
   return size;
 }
-function endMessage(printer, { kind, content, stream }, size, needsComma) {
+function endMessage(printer, { kind, content, stream, isBroken }, size, needsComma) {
   const { TEXT, BYTES, BLOB } = $optional("./bodies");
-  if (kind === TEXT || kind === BYTES || kind === BLOB || stream) {
+  if (kind === TEXT || kind === BYTES || kind === BLOB || (stream && !isBroken)) {
     if (stream && $prelude.isHost(stream)) throw NEEDS_ENGINE;
     if (needsComma) printer.comma();
     printer.newLine();

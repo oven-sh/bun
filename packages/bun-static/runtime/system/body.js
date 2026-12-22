@@ -45,7 +45,7 @@ class Body {
   #stream;
   /** Something reads all of the stream. */
   #hasConsumer = false;
-  /** Its failure is that of a stream that the program has. */
+  /** Its failure is that of a stream that the program has, and not one of a download. */
   hasFailedStream = false;
   constructor(kind, content) {
     this.#kind = kind;
@@ -63,7 +63,7 @@ class Body {
   get kind() {
     if (this.#inflow?.hasFailed && !this.#hasConsumer) this.#become(FAILED, this.#inflow.error);
     else if (this.#source?.error && this.#source.facts & NATIVE_STREAM && !this.isForeign && this.isUsable)
-      ((this.hasFailedStream = !!this.#stream), this.#become(FAILED, this.#source.error));
+      ((this.hasFailedStream = !!this.#stream && !this.isBroken), this.#become(FAILED, this.#source.error));
     return this.#kind;
   }
   #become(kind, content) {
@@ -107,6 +107,10 @@ class Body {
   /** If there is one yet. */
   get stream() {
     return this.#kind === STREAM ? this.#stream : undefined;
+  }
+  /** Whether it is the stream of a download that has failed by itself. */
+  get isBroken() {
+    return !!this.#source?.isBroken;
   }
   /** Whether it is a stream that the engine has. */
   get isForeign() {

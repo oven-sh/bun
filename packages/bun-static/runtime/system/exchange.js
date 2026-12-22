@@ -297,7 +297,7 @@ class Download {
   }
   lift() {
     const { stage, failure, coding, plan, unread } = this.#exchange;
-    if (stage !== DONE || failure || coding || plan.signal?.aborted) return;
+    if (stage !== DONE || failure || plan.signal?.aborted || (coding && !this.#exchange.decodeAhead())) return;
     this.#exchange.unreadSize = 0;
     return unread.length === 1 ? unread.pop() : joinOwned(unread.splice(0));
   }
@@ -315,6 +315,8 @@ class Exchange {
   received = 0;
   source;
   decoder;
+  /** What was decoded before there was a reader. The decoder has more. */
+  firstPiece;
   failure;
   /** What has the content, if that is for "leaveRoom". */
   room;
@@ -587,7 +589,7 @@ class Exchange {
     parsed.statusText = Buffer.from(parsed.statusText, "latin1").toString();
     return this.takeHead(parsed, bytes, at + from + end.index + end[0].length - before);
   }
-  /** Returns "next", which is where it ends. */
+  /** It ends at "next". Returns where to go on. */
   takeHead({ isOld, status, statusText, lines }, bytes, next) {
     if (lines.length > 2 * MAX_FIELDS) throw this.error("ResponseHeadersTooLarge");
     const fields = new Fields();
@@ -604,9 +606,11 @@ class Exchange {
     if (status < 200 && status !== 101) return next;
     this.watchTime();
     const head = { isOld, status, statusText, fields, location, isAlone: next === bytes.length };
-    return (this.stage === TUNNEL ? this.enterTunnel(head) : this.respond(head), next);
+    if (this.stage !== TUNNEL) return (this.respond(head), next);
+    // Nothing that the proxy sends in the clear may be taken for the response.
+    return (this.enterTunnel(head, bytes.subarray(next)), bytes.length);
   }
-  enterTunnel({ status, statusText, fields, isAlone }) {
+  enterTunnel({ status, statusText, fields }, rest) {
     if (status < 200 || status > 299) {
       const error = require("./errors").codedError(
         Error,
@@ -615,14 +619,10 @@ class Exchange {
       );
       throw Object.assign(error, { status, statusText, headers: headersOf(fields) });
     }
-    // Nothing that the proxy sends in the clear may be taken for the response.
-    if (!isAlone) throw this.error("EPROTO");
-    const tls = this.plan.tls();
+    const [tls, { socket }] = [this.plan.tls(), this.link];
     this.stage = HEAD;
-    this.link.socket.startTLS({
-      ...withStrictCheck(tls, this.context),
-      servername: tls.servername || this.plan.url.hostname,
-    });
+    socket.startTLS({ ...withStrictCheck(tls, this.context), servername: tls.servername || this.plan.url.hostname });
+    if (rest.length && this.stage === HEAD) socket.channel.onData(rest);
   }
   respond({ isOld, status, statusText, fields, location, isAlone }) {
     const { plan } = this;
@@ -771,6 +771,23 @@ class Exchange {
     else throw this.error("InvalidHTTPResponse");
     return end;
   }
+  decode(bytes) {
+    return (this.decoder ??= new (require("./compression").Decompressor)(this.coding)).push(bytes, MAX_CHUNK);
+  }
+  /** Decodes the first piece of a whole body that has had no reader. Returns whether that is all, which is then in "unread". */
+  decodeAhead() {
+    if (this.decoder || this.isCutShort) return false;
+    let bytes = joinOwned(this.unread.splice(0));
+    this.unreadSize = 0;
+    try {
+      bytes = this.decode(bytes);
+    } catch {
+      return (this.fail(this.decodingError()), false);
+    }
+    if (this.decoder.hasMore) return ((this.firstPiece = bytes), false);
+    if (bytes.length) this.unread.push(bytes);
+    return (this.decoder.close(), true);
+  }
   /** Gives a waiting reader all that has arrived. */
   deliver(isAsked) {
     const { source, link } = this;
@@ -781,10 +798,7 @@ class Exchange {
       while (source.lock?.requests.length && (this.unreadSize || this.decoder?.hasMore)) {
         let bytes;
         if (!this.decoder?.hasMore) ((bytes = joinOwned(this.unread)), (this.unread = []), (this.unreadSize = 0));
-        if (this.coding) {
-          this.decoder ??= new (require("./compression").Decompressor)(this.coding);
-          bytes = this.decoder.push(bytes, MAX_CHUNK);
-        }
+        if (this.coding) [bytes, this.firstPiece] = [this.firstPiece ?? this.decode(bytes)];
         if (bytes.length) source.enqueue(bytes);
       }
     } catch {
@@ -862,15 +876,17 @@ class Exchange {
     this.plan.signal?.removeEventListener("abort", this.abort);
     (this.release(isClean, reason), this.load?.close(), this.endTurn());
   }
-  /** Unless it is urgent, the reader first gets what has arrived. */
+  /** Unless it is urgent, the stream stays open until it is read. One that has had a reader first gives what has arrived. */
   fail(error, isUrgent) {
     this.failure = { error };
     this.finish(false, error);
     if (!this.source) return this.result.reject(error);
-    if (!isUrgent) return this.deliver();
+    if (!isUrgent && !this.source.feed) return this.deliver();
     this.unreadSize = this.unread.length = 0;
-    this.decoder = this.decoder?.close();
-    this.source.fail(error);
+    this.decoder = this.firstPiece = this.decoder?.close();
+    if (!this.source.accepts()) return;
+    this.source.isBroken = !this.plan.signal?.aborted;
+    isUrgent ? this.source.fail(error) : (this.source.error = error);
   }
 }
 

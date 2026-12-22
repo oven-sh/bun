@@ -118,6 +118,7 @@ const [OPEN, CLOSED, ERRORED] = [0, 1, 2];
 /** The state of a stream and of its controller. */
 class Source {
   state = OPEN;
+  /** A download has it while it is still open, if the first read is going to fail. */
   error;
   lock;
   queue = new Queue();

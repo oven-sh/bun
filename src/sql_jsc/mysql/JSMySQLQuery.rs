@@ -2,8 +2,8 @@ use core::cell::Cell;
 
 use crate::generated_bindgen::js_my_sql_query::js_MySQLQuery as js;
 use crate::jsc::{
-    JSArrayIterator, JSGlobalObject, JSValue, JsRef, JsResult, MarkedArgumentBuffer,
-    VirtualMachine, VirtualMachineSqlExt as _, bun_string_jsc, js_error_to_mysql,
+    JSArrayIterator, JSGlobalObject, JSValue, JsRef, JsResult, MarkedArgumentBuffer, SqlCallback,
+    VirtualMachine, bun_string_jsc, js_error_to_mysql, realm_callback,
 };
 use crate::shared::cached_structure::Undescribed;
 use crate::shared::query_ctor_args;
@@ -273,17 +273,15 @@ impl JSMySQLQuery {
         let Some(target_value) = js::target_get_cached(this_value) else {
             return;
         };
-        let vm = VirtualMachine::get();
-        let Some(function) = vm.sql_state().mysql_context.on_query_resolve_fn.get() else {
+        let Ok(function) = realm_callback(global, SqlCallback::MySQLResolveQuery) else {
             return;
         };
-        debug_assert!(function.is_callable(), "onQueryResolveFn is not callable");
 
         let pending_value = js::pending_value_get_cached(this_value).unwrap_or(JSValue::UNDEFINED);
         pending_value.ensure_still_alive();
         js::pending_value_set_cached(this_value, global, JSValue::UNDEFINED);
 
-        vm.event_loop().run_callback(
+        VirtualMachine::get().event_loop().run_callback(
             bun_event_loop::ContextId::NONE,
             function,
             global,
@@ -360,12 +358,10 @@ impl JSMySQLQuery {
         }
         debug_assert!(!js_error.is_empty(), "js_error is zero");
         js_error.ensure_still_alive();
-        let vm = VirtualMachine::get();
-        let Some(function) = vm.sql_state().mysql_context.on_query_reject_fn.get() else {
+        let Ok(function) = realm_callback(global, SqlCallback::MySQLRejectQuery) else {
             return;
         };
-        debug_assert!(function.is_callable(), "onQueryRejectFn is not callable");
-        vm.event_loop().run_callback(
+        VirtualMachine::get().event_loop().run_callback(
             bun_event_loop::ContextId::NONE,
             function,
             global,

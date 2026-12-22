@@ -3,7 +3,24 @@ import { bunEnv, bunExe, Heap, isASAN, isDebug, isMacOS, isWindows, normalizeBun
 import fs from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
-import { mysqlHandshakeV10, mysqlOkPacket, pgAuthenticationOk, pgReadyForQuery } from "../../js/sql/wire-frames";
+import {
+  listeningServer,
+  mysqlAckSessionSetup,
+  mysqlErrPacket,
+  mysqlHandshakeV10,
+  mysqlOkPacket,
+  mysqlReadPackets,
+  pgAuthenticationOk,
+  pgBindComplete,
+  pgCommandComplete,
+  pgDecodeBind,
+  pgErrorResponse,
+  pgMockServer,
+  pgNoData,
+  pgParameterDescription,
+  pgParseComplete,
+  pgReadyForQuery,
+} from "../../js/sql/wire-frames";
 
 // Every case spawns at least one full `bun test --isolate` child; the heavy
 // ones (8-file leak fixtures, 500-2000-export module_info modules) exceed the
@@ -1354,6 +1371,8 @@ describe.concurrent("bun test --isolate", () => {
     const context = `globalThis.context = vm.createContext({ kept }); vm.runInContext("1", context);`;
     const bareContext = `globalThis.bareContext = vm.createContext(vm.constants.DONT_CONTEXTIFY); bareContext.kept = kept;`;
     const channel = `new ShadowRealm().evaluate('globalThis.channel = new BroadcastChannel("kept"); channel.onmessage = () => {}; 0');`;
+    // Its adapters hand native code functions of the realm that loads them.
+    const sqlAdapters = `void Bun.SQL; new ShadowRealm().evaluate("void Bun.SQL");`;
     const read = `
       const path = import.meta.path + ".never-written";
       Bun.spawnSync(["mkfifo", path]);
@@ -1368,7 +1387,8 @@ describe.concurrent("bun test --isolate", () => {
       ["a node:vm context", context],
       ["a node:vm context without a sandbox", bareContext],
       ["a BroadcastChannel in a ShadowRealm", channel],
-      ["all of them", shadowRealm + context + bareContext + channel],
+      ["the bun:sql adapters, in it and in a ShadowRealm", sqlAdapters],
+      ["all of them", shadowRealm + context + bareContext + channel + sqlAdapters],
       ...(isWindows ? [] : [["a read of a pipe that nobody writes", read]]),
     ])("that makes %s", (_, make) => {
       test.each([3, 12, 48])("%d files", async count => {
@@ -1774,6 +1794,97 @@ describe.concurrent("bun test --isolate=modules", () => {
       },
       2,
     );
+  });
+
+  // The built-in modules stay loaded from one file to the next. An adapter of bun:sql hands native code the functions
+  // that settle a query when it loads, so it does that once for all the files.
+  describe.each([
+    {
+      client: "Postgres",
+      scheme: "postgres",
+      // Every prepared statement is described with one int4[] parameter and no columns.
+      listen: (binds: string[]) =>
+        pgMockServer((type, body) => {
+          switch (type) {
+            case "Q":
+              return body.includes("refused")
+                ? [pgErrorResponse({ S: "ERROR", C: "XX000", M: "refused" }), pgReadyForQuery()]
+                : [pgCommandComplete("SELECT 0"), pgReadyForQuery()];
+            case "P":
+              return pgParseComplete();
+            case "D":
+              return [pgParameterDescription([1007]), pgNoData()];
+            case "B":
+              binds.push(String(pgDecodeBind(body).params[0]));
+              return pgBindComplete();
+            case "E":
+              return pgCommandComplete("SELECT 0");
+            case "S":
+              return pgReadyForQuery();
+          }
+        }),
+      // The adapter makes the text of the array with a function of its own.
+      bind: "await sql`select ${[1, 2]}`;",
+      bound: ['{"1","2"}'],
+    },
+    {
+      client: "MySQL",
+      scheme: "mysql",
+      listen: () =>
+        listeningServer(socket => {
+          let buffered = Buffer.alloc(0);
+          let authed = false;
+          socket.on("error", () => {});
+          socket.write(mysqlHandshakeV10());
+          socket.on("data", (chunk: Buffer) => {
+            buffered = mysqlReadPackets(Buffer.concat([buffered, chunk]), (seq, payload) => {
+              if (!authed) {
+                authed = true;
+                socket.write(mysqlOkPacket(seq + 1));
+              } else if (!mysqlAckSessionSetup(socket, payload) && payload[0] === 0x03 /* COM_QUERY */) {
+                socket.write(
+                  payload.includes("refused") ? mysqlErrPacket(1, 1105, "HY000", "refused") : mysqlOkPacket(1),
+                );
+              }
+            });
+          });
+        }),
+      bind: "",
+      bound: [],
+    },
+  ])("a $client client of Bun.SQL", ({ scheme, listen, bind, bound }) => {
+    test.each([
+      { where: "in every file", args: [], realm: "" },
+      { where: "in every file of a --parallel worker", args: ["--parallel=2"], realm: "" },
+      // The adapters load again in the ShadowRealm, and hand over the functions of that realm.
+      { where: "after a ShadowRealm loaded bun:sql", args: [], realm: `new ShadowRealm().evaluate("void Bun.SQL");` },
+    ])("settles its queries $where", async ({ args, realm }) => {
+      const file = `
+        import { expect, test } from "bun:test";
+        const sql = new Bun.SQL({ url: "${scheme}://u@127.0.0.1:" + process.env.PORT + "/db", max: 1 });
+        test("every query settles", async () => {
+          expect((await sql.unsafe("select 1")).count).toBe(0);
+          expect(await sql.unsafe("select refused").catch(error => error.message)).toBe("refused");
+          ${bind}
+          ${realm}
+        });
+      `;
+      using dir = tempDir("isolate-modules-sql", { "a.test.ts": file, "b.test.ts": file, "c.test.ts": file });
+      const binds: string[] = [];
+      const { port, server } = await listen(binds);
+      try {
+        const { stderr, exitCode } = await runTests(
+          String(dir),
+          ["--isolate=modules", ...args],
+          ["./a.test.ts", "./b.test.ts", "./c.test.ts"],
+          { ...bunEnv, PORT: String(port) },
+        );
+        expect(stderr).toContain(" 3 pass\n 0 fail\n");
+        expect({ binds, exitCode }).toEqual({ binds: [...bound, ...bound, ...bound], exitCode: 0 });
+      } finally {
+        server.close();
+      }
+    });
   });
 
   test("Bun.main, import.meta.main, process.argv and Bun.argv name the running file", async () => {

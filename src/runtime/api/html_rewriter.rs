@@ -483,6 +483,14 @@ impl RewriterPipe {
         js_HTMLRewriterTransform::input_stream_set_cached(cell, vm, JSValue::UNDEFINED);
     }
 
+    /// For calls that can run script.
+    #[inline(always)]
+    fn keep_cell_and_input_alive(&self) -> [jsc::EnsureStillAlive; 2] {
+        let cell = self.cell.try_get();
+        let input = cell.and_then(js_HTMLRewriterTransform::input_stream_get_cached);
+        [cell, input].map(|value| jsc::EnsureStillAlive(value.unwrap_or_default()))
+    }
+
     fn detach_output(&self) {
         if let Output::Stream(out) = self.output.get() {
             self.output.set(Output::Over);
@@ -871,6 +879,8 @@ impl RewriterPipe {
         } else if !self.is_idle() || !self.pending_input.is_empty() {
             self.input_end.set(InputEnd::Ended);
         } else {
+            // Also while a handler for the end of the document waits: see `has_all_input`.
+            self.input_end.set(InputEnd::Ended);
             self.end_rewrite();
         }
         self.release_input_roots(src);
@@ -890,6 +900,7 @@ impl RewriterPipe {
 
     pub fn cancel_from_output(&self, _err: Option<SysError>) {
         let _pin = self.pin();
+        let _alive = self.keep_cell_and_input_alive();
         self.stop();
         // The reader's own reason does not travel through the output `ByteStream`.
         let reason =
@@ -987,12 +998,9 @@ impl RewriterPipe {
             then,
             suspending: None,
         });
-        let cell = self.cell.try_get();
         // A handler can cut every other path to the cell while lol-html has handlers left to run.
-        let _cell = jsc::EnsureStillAlive(cell.unwrap_or_default());
-        // A handler can end the input, which unroots a source that is delivering this chunk.
-        let input = cell.and_then(js_HTMLRewriterTransform::input_stream_get_cached);
-        let _input = jsc::EnsureStillAlive(input.unwrap_or_default());
+        // It can also end the input, which unroots a source that is delivering this chunk.
+        let _alive = self.keep_cell_and_input_alive();
         let rewriter = self.run(rewriter, call)?;
         // One chunk per call: each `on_data` may be a socket write or a downstream rewriter's `write`.
         self.flush_output();
@@ -1283,6 +1291,7 @@ impl RewriterPipe {
 
     fn fail(&self, mut err: webcore::body::ValueError) {
         let _pin = self.pin();
+        let _alive = self.keep_cell_and_input_alive();
         self.stop();
         let global = self.cell.try_global();
         let src = self.take_and_cancel_input_source(global.map(|global| err.to_js(global)));

@@ -773,7 +773,7 @@ pub(crate) fn decode_uri_component<'a>(
             uri_component::decode(text.to_encoded_slice().try_to_utf8()?.slice())?
         }
         StringOrJsBytes::Bytes(bytes) => {
-            uri_component::decode(bytes.get_or_copy_if_shared(heap, &mut Vec::new())?)?
+            uri_component::decode(&bytes.get_or_copy_if_buffer(heap)?)?
         }
     }))
 }

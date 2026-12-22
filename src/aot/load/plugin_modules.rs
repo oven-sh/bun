@@ -1,7 +1,7 @@
 use crate::diagnostics::LoadMessages;
 use crate::load::source_provider::{
-    Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest, SourceOrigin,
-    SourceProvider,
+    FILE_NAMESPACE, Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
+    SourceOrigin, SourceProvider,
 };
 use crate::load::{HOST_ROOT, is_host_path, read_file_bytes};
 use crate::module_keys::{DATABASE_NAMESPACE, name_of_database};
@@ -21,7 +21,6 @@ use std::cmp::Ordering;
 use std::sync::OnceLock;
 use std::sync::atomic::{self, AtomicBool};
 
-const FILE_NAMESPACE: &[u8] = b"file";
 pub(super) const ENTRY_TEXT_NAMESPACE: &[u8] = b"entrytext";
 pub(crate) const FOLDER_OF_DATABASE_NAMESPACE: &[u8] = b"folder-of-database";
 const VIRTUAL_DIRECTORY: &[u8] = b"plugin/";
@@ -63,14 +62,22 @@ pub(crate) enum StoredText {
 
 pub(crate) struct StoredModule {
     pub loader: Loader,
+    /// Where its imports resolve from, if an onLoad plugin named a directory.
+    resolve_dir: Option<Box<[u8]>>,
     pub text: StoredText,
 }
 
 impl StoredModule {
     #[allow(clippy::ptr_arg)]
-    fn new(contents: &Cow<'static, [u8]>, loader: Loader, origin: SourceOrigin) -> StoredModule {
+    fn new(
+        contents: &Cow<'static, [u8]>,
+        loader: Loader,
+        origin: SourceOrigin,
+        resolve_dir: Option<Box<[u8]>>,
+    ) -> StoredModule {
         StoredModule {
             loader,
+            resolve_dir,
             text: match origin {
                 SourceOrigin::File => StoredText::OnDisk,
                 SourceOrigin::Plugin => StoredText::OfPlugin(contents.clone()),
@@ -93,7 +100,15 @@ impl DeferredModule {
 }
 
 type Attributes = Vec<(Vec<u8>, Vec<u8>)>;
-type ResolutionKey = (Vec<u8>, Vec<u8>, CodeImportKind, CodeImportForm, Attributes);
+type StartsAtResolveDir = bool;
+type ResolutionKey = (
+    Vec<u8>,
+    Vec<u8>,
+    CodeImportKind,
+    CodeImportForm,
+    Attributes,
+    StartsAtResolveDir,
+);
 
 pub(crate) struct PluginModules<'a> {
     provider: &'a dyn SourceProvider,
@@ -159,33 +174,41 @@ impl<'a> PluginModules<'a> {
         failed
     }
 
-    pub(crate) fn resolve(&self, request: &CodeRequest<'_>) -> PluginResolution {
+    /// `importer_file`: the file behind the importer, if that has a query.
+    pub(crate) fn resolve(
+        &self,
+        request: &CodeRequest<'_>,
+        importer_file: &[u8],
+    ) -> PluginResolution {
         if !self.provider.has_resolve_plugins() {
             return PluginResolution::NotHandled;
         }
         let resolve = || {
             let mut log = Log::init();
-            let resolved = (self.provider).resolve(&self.create_request(request), &mut log);
+            let resolved =
+                (self.provider).resolve(&self.create_request(request, importer_file), &mut log);
             self.read_answer(request, resolved, log)
         };
-        self.resolution_of(request).get_or_init(resolve).clone()
+        self.resolution_of(request, importer_file)
+            .get_or_init(resolve)
+            .clone()
     }
 
-    /// Asks plugins all of `requests` at once, for `resolve()` to find the answers.
-    pub(crate) fn resolve_all(&self, requests: &[CodeRequest<'_>]) {
+    /// Asks plugins all of `requests` of one importer at once, for `resolve()` to find the answers.
+    pub(crate) fn resolve_all(&self, requests: &[CodeRequest<'_>], importer_file: &[u8]) {
         if requests.len() < 2 {
             return;
         }
         let mut cells = FxHashSet::default();
         let mut asked = Vec::with_capacity(requests.len());
         for request in requests {
-            let cell = self.resolution_of(request);
+            let cell = self.resolution_of(request, importer_file);
             if cell.get().is_none() && cells.insert(std::ptr::from_ref(cell)) {
                 asked.push((request, cell));
             }
         }
         let provider_requests: Vec<ResolveRequest<'_>> = (asked.iter())
-            .map(|&(request, _)| self.create_request(request))
+            .map(|&(request, _)| self.create_request(request, importer_file))
             .collect();
         let resolved = self.provider.resolve_all(&provider_requests);
         for ((request, cell), (resolved, log)) in asked.into_iter().zip(resolved) {
@@ -193,13 +216,22 @@ impl<'a> PluginModules<'a> {
         }
     }
 
-    fn resolution_of(&self, request: &CodeRequest<'_>) -> &OnceLock<PluginResolution> {
+    fn starts_at_resolve_dir(&self, request: &CodeRequest<'_>, importer_file: &[u8]) -> bool {
+        (self.resolve_dir(importer_file)).is_some_and(|it| it == request.directory)
+    }
+
+    fn resolution_of(
+        &self,
+        request: &CodeRequest<'_>,
+        importer_file: &[u8],
+    ) -> &OnceLock<PluginResolution> {
         let key = (
             request.specifier.to_vec(),
             request.importer.to_vec(),
             request.kind,
             request.form,
             request.attributes.to_vec(),
+            self.starts_at_resolve_dir(request, importer_file),
         );
         match self.resolutions.get_ref(&key) {
             Some(cell) => cell,
@@ -207,10 +239,20 @@ impl<'a> PluginModules<'a> {
         }
     }
 
-    fn create_request<'q>(&'q self, request: &CodeRequest<'q>) -> ResolveRequest<'q> {
+    fn create_request<'q>(
+        &'q self,
+        request: &CodeRequest<'q>,
+        importer_file: &[u8],
+    ) -> ResolveRequest<'q> {
+        let importer = self.loaded(importer_file);
         ResolveRequest {
             specifier: request.specifier,
             importer: self.module_name(request.importer),
+            is_importer_from_plugin: importer
+                .is_some_and(|importer| matches!(importer.text, StoredText::OfPlugin(_))),
+            resolve_dir: importer
+                .filter(|_| self.starts_at_resolve_dir(request, importer_file))
+                .and_then(|importer| importer.resolve_dir.as_deref()),
             kind: import_kind(request.kind, request.form),
             attributes: request.attributes,
         }
@@ -251,6 +293,7 @@ impl<'a> PluginModules<'a> {
         let virtual_path = create_virtual_path(DATABASE_NAMESPACE, &name);
         let module = StoredModule {
             loader: Loader::Sqlite,
+            resolve_dir: None,
             text: StoredText::OfBuild(Cow::Borrowed(b"")),
         };
         let load = OnceLock::from(ModuleLoad::Loaded(module));
@@ -268,6 +311,7 @@ impl<'a> PluginModules<'a> {
         let virtual_path = create_virtual_path(FOLDER_OF_DATABASE_NAMESPACE, name);
         let module = StoredModule {
             loader: Loader::Js,
+            resolve_dir: None,
             text: StoredText::OfPlugin(Cow::Borrowed(b"module.exports = process.cwd();\n")),
         };
         let load = OnceLock::from(ModuleLoad::Loaded(module));
@@ -285,6 +329,7 @@ impl<'a> PluginModules<'a> {
         let virtual_path = create_virtual_path(ENTRY_TEXT_NAMESPACE, &place);
         let module = StoredModule {
             loader: text.loader,
+            resolve_dir: None,
             text: StoredText::OfBuild(Cow::Owned(text.contents.clone())),
         };
         let load = OnceLock::from(ModuleLoad::Loaded(module));
@@ -351,11 +396,12 @@ impl<'a> PluginModules<'a> {
                     contents,
                     loader,
                     origin,
+                    resolve_dir,
                 }) => {
                     if origin == SourceOrigin::Plugin {
                         bun_sema_driver::did_read_source(contents.len());
                     }
-                    let stored = StoredModule::new(&contents, loader, origin);
+                    let stored = StoredModule::new(&contents, loader, origin, resolve_dir);
                     first_text = Some(contents);
                     ModuleLoad::Loaded(stored)
                 }
@@ -410,8 +456,11 @@ impl<'a> PluginModules<'a> {
                     contents,
                     loader,
                     origin,
+                    resolve_dir,
                 }) => {
-                    cell.get_or_init(|| Some(StoredModule::new(&contents, loader, origin)));
+                    cell.get_or_init(|| {
+                        Some(StoredModule::new(&contents, loader, origin, resolve_dir))
+                    });
                     reads.texts.push((host_path.clone(), contents));
                 }
                 Ok(Loaded::NotFound) => {
@@ -475,6 +524,12 @@ impl<'a> PluginModules<'a> {
         Some((namespace.as_slice(), plugin_path.as_slice()))
     }
 
+    /// The directory that an onLoad plugin gave the module at `path` to resolve its imports from.
+    pub(crate) fn resolve_dir(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let resolve_dir = self.loaded(path)?.resolve_dir.as_deref()?;
+        Some(from_native(resolve_dir))
+    }
+
     pub(crate) fn directory_of_virtual_module(
         &self,
         path: &[u8],
@@ -492,7 +547,7 @@ impl<'a> PluginModules<'a> {
         self.module_name(path).path
     }
 
-    fn module_name<'p>(&'p self, path: &'p [u8]) -> ModuleName<'p> {
+    pub(crate) fn module_name<'p>(&'p self, path: &'p [u8]) -> ModuleName<'p> {
         match self.virtual_module(path) {
             Some((namespace, plugin_path)) => ModuleName {
                 namespace,

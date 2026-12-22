@@ -52,7 +52,6 @@ const checkerSpeaksFirst = "the program is refused, in the words of the type che
 const untypedParameters = "TS7006: the parameters of the decorator have no types";
 const dynamicImport = "bundler > dynamic_import_dce/";
 const callsThen = "as under `bun run`, `await import()` calls the export `then`, and in a bundle it doesn't";
-const storeThrows = "as under `bun run`, a store to the object of a module throws, and in a bundle it doesn't";
 const deadZone = "as under `bun run`, a read of an export in its dead zone throws, and in a bundle it doesn't";
 const externalBesideBundle = "its external package lies beside the bundle, where an executable doesn't look";
 const missingReExport = "as under `bun run`, a re-export of a name that a JavaScript file lacks is an error";
@@ -71,6 +70,14 @@ const expectedFailures: Record<string, Record<string, string>> = {
     [`${classFields} > false: computed literal keys use [[Set]] semantics`]: fieldOverridesAccessor,
     [`${classFields} > false: computed non-literal key keeps the class native`]:
       "TS1166: the computed name of a field is no literal",
+    [`${classFields} > a constructor keeps its \`arguments\` if the key of a decorated field uses that name`]:
+      "TS1166: the computed name of a field is no literal",
+    [`${classFields} > experimentalDecorators: a field does not read the constructor's variables`]:
+      "TS1166: the computed name of a field is no literal",
+    [`${classFields} > useDefineForClassFields: false: a field does not read the constructor's variables`]:
+      "TS2301: the initializer of a field uses the name of a variable of the constructor",
+    [`${classFields} > useDefineForClassFields: false: super() can return the same object again`]:
+      "TS2301: the initializer of a field uses the name of a variable of the constructor",
     [`${classFields} > false: matches tsc/esbuild ordering and [[Set]] semantics`]: fieldOverridesAccessor,
     [`${classFields} > false: static method named 'constructor' is not treated as the constructor`]:
       "TS1089: a constructor cannot be static",
@@ -130,8 +137,6 @@ const expectedFailures: Record<string, Record<string, string>> = {
     [`${dynamicImport}NoSplitThenableImportee`]: callsThen,
     [`${dynamicImport}ElideThenExport_esm`]: callsThen,
     [`${dynamicImport}ElideThenExport_esmMinify`]: callsThen,
-    [`${dynamicImport}InlineAwaitDotAssignBails`]: storeThrows,
-    [`${dynamicImport}InlineConstNsAssignBails`]: storeThrows,
     [`${dynamicImport}ElideRequireDuringInitThroughCycleIsCopy_esm`]: deadZone,
     [`${dynamicImport}ElideRequireDuringInitThroughCycleIsCopy_esmMinify`]: deadZone,
     [`${dynamicImport}ElideRequireDuringInitCopiesEachForm_esm`]: requiredAgain,
@@ -144,6 +149,10 @@ const expectedFailures: Record<string, Record<string, string>> = {
 
 // path -> how the names of a group of tests begin that all read the output of one program -> the difference.
 const expectedFailuresOfGroups: Record<string, Record<string, string>> = {
+  "test/bundler/transpiler/jsx-tsconfig-react-jsx.test.ts": {
+    "an option that bunfig.toml or a --jsx-* flag states is not taken from tsconfig.json > an HTML route ":
+      "TS100050: --aot does not support an import of an HTML page in a program that runs in place",
+  },
   "test/bundler/transpiler/es-decorators.test.ts": {
     "ES decorators lowering matrix > .ts > ":
       "TS7005 and others: the generated program has variables and parameters without types",

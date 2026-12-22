@@ -1,0 +1,99 @@
+warning: the 200 entries of `SMALL_NUMBERS` take 8 bytes each and need 1: 1400 bytes are spare
+  --> $DIR/wide_table.rs:14:1
+   |
+LL | static SMALL_NUMBERS: [u64; 200] = counting(1);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: narrow the fields, and store offsets into one blob in place of references
+   = note: `#[warn(wide_table)]` on by default
+
+warning: the 100 entries of `NAMES` take 16 bytes each and need 4: 1200 bytes are spare
+  --> $DIR/wide_table.rs:16:1
+   |
+LL | static NAMES: [&str; 100] = ["name"; 100];
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: narrow the fields, and store offsets into one blob in place of references
+
+warning: the 200 entries of `BEHIND_A_REFERENCE` take 8 bytes each and need 1: 1400 bytes are spare
+  --> $DIR/wide_table.rs:18:1
+   |
+LL | static BEHIND_A_REFERENCE: &[u64] = &counting::<200>(1);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: narrow the fields, and store offsets into one blob in place of references
+
+warning: the 200 entries of `READ_AT_RUN_TIME` take 8 bytes each and need 1: 1400 bytes are spare
+  --> $DIR/wide_table.rs:20:1
+   |
+LL | const READ_AT_RUN_TIME: &[u64] = &counting::<200>(1);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: narrow the fields, and store offsets into one blob in place of references
+
+warning: the 100 entries of `PADDED` take 16 bytes each and need 2: 1400 bytes are spare
+  --> $DIR/wide_table.rs:25:1
+   |
+LL | static PADDED: [Padded; 100] = {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: narrow the fields, and store offsets into one blob in place of references
+
+warning: the 200 entries of `READ_BY_CONST_FN` take 8 bytes each and need 1: 1400 bytes are spare
+  --> $DIR/wide_table.rs:94:1
+   |
+LL | const READ_BY_CONST_FN: [u64; 200] = counting(1);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: narrow the fields, and store offsets into one blob in place of references
+
+warning: the 400 entries of `OWN_NAME` take 8 bytes each and need 2: 2400 bytes are spare
+  --> $DIR/wide_table.rs:102:1
+   |
+LL | const OWN_NAME: &[u64] = &counting::<400>(1);
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: narrow the fields, and store offsets into one blob in place of references
+
+warning: the 200 entries of `BEHIND_A_THIN_REFERENCE` take 8 bytes each and need 1: 1400 bytes are spare
+  --> $DIR/wide_table.rs:145:1
+   |
+LL | static BEHIND_A_THIN_REFERENCE: &[u64; 200] = &counting(1);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: narrow the fields, and store offsets into one blob in place of references
+
+warning: the 300 entries of `POINTERS` take 8 bytes each and need 4: 1200 bytes are spare
+  --> $DIR/wide_table.rs:147:1
+   |
+LL | static POINTERS: [&u64; 300] = [&ONE; 300];
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: narrow the fields, and store offsets into one blob in place of references
+
+warning: the 200 entries of `TABLE` take 8 bytes each and need 1: 1400 bytes are spare
+  --> $DIR/wide_table.rs:37:5
+   |
+LL |     const TABLE: [u64; 200] = counting(1);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: narrow the fields, and store offsets into one blob in place of references
+
+warning: the 300 entries of `OTHER` take 8 bytes each and need 2: 1800 bytes are spare
+  --> $DIR/wide_table.rs:86:5
+   |
+LL |     pub const OTHER: &'static [u64] = &counting::<300>(1);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: narrow the fields, and store offsets into one blob in place of references
+
+warning: the 300 entries of `BY_VALUE` take 8 bytes each and need 2: 1800 bytes are spare
+  --> $DIR/wide_table.rs:110:5
+   |
+LL |     pub const BY_VALUE: [u64; 300] = counting(1);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: narrow the fields, and store offsets into one blob in place of references
+
+warning: 12 warnings emitted
+

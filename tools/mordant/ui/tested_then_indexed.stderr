@@ -181,5 +181,18 @@ LL |         if len > 2 {
    |            ^^^^^^^
    = help: take the items out where the length is tested, as with a slice pattern
 
-warning: 14 warnings emitted
+warning: this index cannot be out of bounds, and only a test further up says so
+  --> $DIR/tested_then_indexed.rs:186:10
+   |
+LL |     &text[..start.len()]
+   |          ^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_indexed.rs:182:8
+   |
+LL |     if text.len() < start.len() {
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: take the items out where the length is tested, as with a slice pattern
+
+warning: 15 warnings emitted
 

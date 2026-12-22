@@ -1,7 +1,7 @@
 {
   "private": true,
   "name": "bun",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "workspaces": [
     "./packages/bun-types"
   ],
@@ -44,7 +44,6 @@
     "build:ci": "bun scripts/build.ts --profile=release --ci=on --buildkite=on --build-dir=build/release-ci",
     "build:assert": "bun scripts/build.ts --profile=release-assertions --build-dir=build/release-assert",
     "build:asan": "bun scripts/build.ts --profile=release-asan --build-dir=build/release-asan",
-    "build:logs": "bun scripts/build.ts --profile=release --logs=on --build-dir=build/release-logs",
     "build:smol": "bun scripts/build.ts --profile=release --build-type=MinSizeRel --build-dir=build/release-smol",
     "build:local": "bun scripts/build.ts --profile=debug-local --build-dir=build/debug-local",
     "build:types": "bun scripts/build.ts --mode=codegen --target=generated-types",

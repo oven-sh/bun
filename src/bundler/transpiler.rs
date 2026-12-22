@@ -176,6 +176,21 @@ impl<'a> Transpiler<'a> {
         unsafe { &mut *self.env }
     }
 
+    /// For a scan that inlines no environment variable, because no branch on one is dead:
+    /// ``require(`./config/${process.env.NODE_ENV}.js`)`` still has the path that a run loads.
+    pub fn define_node_env_in_specifiers(&mut self) {
+        let env = self.env_mut();
+        for name in [b"NODE_ENV".as_slice(), b"BUN_ENV"] {
+            let key = [b"process".as_slice(), b"env", name];
+            if let Some(value) = env.get(name)
+                && self.options.define.get(&key).is_none()
+            {
+                let data = defines::string_constant(value, self.arena);
+                self.options.define.insert_in_specifiers(&key, data);
+            }
+        }
+    }
+
     /// Per-worker / client-transpiler constructor.
     ///
     /// The prior bitwise
@@ -305,6 +320,7 @@ impl<'a> Transpiler<'a> {
         entry_point: &'e [u8],
         dot_slash: &'e OnceCell<Vec<u8>>,
     ) -> crate::Result<resolver::Result<'e>> {
+        let bust_count = Resolver::dir_cache_bust_count();
         match self._resolve_entry_point(entry_point, dot_slash) {
             Ok(r) => self.reject_unbundleable_entry_point(r, entry_point),
             Err(err) => {
@@ -323,7 +339,7 @@ impl<'a> Transpiler<'a> {
                 }
 
                 // Only re-query if we previously had something cached.
-                if busted {
+                if busted || Resolver::dir_cache_bust_count() != bust_count {
                     if let Ok(result) = self._resolve_entry_point(entry_point, dot_slash) {
                         return self.reject_unbundleable_entry_point(result, entry_point);
                     }
@@ -394,10 +410,7 @@ impl<'a> Transpiler<'a> {
     fn text_of_defined_node_env(&self) -> Option<&[u8]> {
         let define = self.options.transform_options.define.as_ref()?;
         (define.keys.iter().zip(&define.values))
-            .filter(|(key, _)| {
-                defines::parse_global_name(key)
-                    .is_some_and(|it| defines::are_parts_equal(&it, defines::NODE_ENV))
-            })
+            .filter(|(key, _)| defines::is_node_env_key(key))
             .max_by_key(|&(key, _)| key)
             .map(|(_, text)| &**text)
     }
@@ -417,10 +430,7 @@ impl<'a> Transpiler<'a> {
     pub fn set_node_env_of_process(&mut self, requested: RequestedNodeEnv) {
         self.set_node_env(requested);
         if let Some(value) = self.options.env.node_env.value() {
-            let env = self.env_mut();
-            env.load_process();
-            env.map.put(b"NODE_ENV", value);
-            env.map.put(b"BUN_ENV", value);
+            self.env_mut().set_node_env(value);
         }
     }
 
@@ -564,6 +574,7 @@ impl<'a> Transpiler<'a> {
         // Most of the time, this will already be cached
         let top_level_dir = Fs::FileSystem::get().top_level_dir();
         if let Ok(Some(root_dir)) = self.resolver.read_dir_info(top_level_dir) {
+            self.note_stated_jsx(root_dir);
             if let Some(tsconfig) = self.resolver.tsconfig_json(root_dir) {
                 // If we don't explicitly pass JSX, try to get it from the root tsconfig
                 if self.options.transform_options.jsx.is_none() {
@@ -574,6 +585,21 @@ impl<'a> Transpiler<'a> {
                 }
                 self.options.ts_config = tsconfig.settings();
             }
+        }
+    }
+
+    /// After [`Self::configure_from_tsconfig`], for a transpiler that was not made from the options of the process.
+    pub fn inherit_stated_jsx(&mut self, stated: &bun_options_types::schema::api::Jsx) {
+        self.options.jsx.set_stated(stated.clone());
+        let top_level_dir = Fs::FileSystem::get().top_level_dir();
+        if let Ok(Some(root_dir)) = self.resolver.read_dir_info(top_level_dir) {
+            self.resolver.note_stated_jsx(stated, root_dir);
+        }
+    }
+
+    fn note_stated_jsx(&mut self, working_directory: &bun_resolver::DirInfo) {
+        if let Some(stated) = &self.options.transform_options.jsx {
+            self.resolver.note_stated_jsx(stated, working_directory);
         }
     }
 
@@ -630,26 +656,34 @@ impl<'a> Transpiler<'a> {
                     self.resolver.opts.set_production(true);
                 }
 
+                // `new Bun.Transpiler()` in an executable gets here, in any directory of the user.
+                let loads_default_files = !skip_default_env && self.options.env.files.is_empty();
+                let dir_is_needed = loads_default_files || self.resolver.opts.load_tsconfig_json;
+
                 // Load the project root for .env file discovery. If the cwd
                 // (or a parent) is unreadable, readDirInfo may return null;
                 // bail out of .env file loading in that case, but process
                 // env vars were already loaded above.
-                let top_level_dir = Fs::FileSystem::get().top_level_dir();
-                let dir_info = match self.resolver.read_dir_info(top_level_dir) {
-                    Ok(Some(d)) => d,
-                    _ => return Ok(()),
-                };
+                let dir = if dir_is_needed {
+                    let top_level_dir = Fs::FileSystem::get().top_level_dir();
+                    let dir_info = match self.resolver.read_dir_info(top_level_dir) {
+                        Ok(Some(d)) => d,
+                        _ => return Ok(()),
+                    };
 
-                if let Some(tsconfig) = self.resolver.tsconfig_json(dir_info) {
-                    merge_tsconfig_jsx_into(&tsconfig, &mut self.options.jsx);
-                }
+                    self.note_stated_jsx(dir_info);
+                    if let Some(tsconfig) = self.resolver.tsconfig_json(dir_info) {
+                        self.options.jsx = tsconfig.merge_jsx_under(
+                            &self.resolver.stated_jsx,
+                            core::mem::take(&mut self.options.jsx),
+                        );
+                    }
 
-                // Copy the listing's basenames out under the `entries` lock,
-                // refreshing it at our generation in the same critical
-                // section: concurrent resolvers rewrite the `DirEntry` map in
-                // place under that lock, and `dot_env::Loader::load` does
-                // file I/O between probes.
-                let dir = {
+                    // Copy the listing's basenames out under the `entries` lock,
+                    // refreshing it at our generation in the same critical
+                    // section: concurrent resolvers rewrite the `DirEntry` map in
+                    // place under that lock, and `dot_env::Loader::load` does
+                    // file I/O between probes.
                     let mut entries_map = Fs::FileSystem::get().fs.entries.lock();
                     match dir_info.get_entries(&mut entries_map, self.resolver.generation) {
                         Some(entries) => dot_env::DirEntryKeys(
@@ -657,6 +691,8 @@ impl<'a> Transpiler<'a> {
                         ),
                         None => return Ok(()),
                     }
+                } else {
+                    dot_env::DirEntryKeys(Vec::new())
                 };
 
                 // `Env.files: Box<[Box<[u8]>]>` but `Loader::load`
@@ -1263,12 +1299,14 @@ impl<'a> Transpiler<'a> {
                     } else {
                         js_ast::ImportMetaGlobMode::LeaveAsWritten
                     },
+                    resolve_dir: None,
                     import_meta_main_value: None,
                     lower_import_meta_main_for_node_js: false,
                     framework: None,
                     repl_mode: self.options.repl_mode,
                     lower_toml_datetimes: false,
                     is_entry_point: false,
+                    is_without_commonjs_wrapper: false,
                 };
 
                 opts.apply_ts_config(this_parse.ts_config);
@@ -2223,6 +2261,7 @@ impl<'a> Transpiler<'a> {
         let entries: Vec<Box<[u8]>> = self.options.entry_points.to_vec();
         let top_level_dir = Fs::FileSystem::get().top_level_dir();
 
+        self.resolve_queue.reserve(entries.len());
         for _entry in entries.iter() {
             let entry = Self::normalize_entry_point_path(_entry);
 
@@ -2341,36 +2380,51 @@ impl<'a> Transpiler<'a> {
         import_path_format: options::ImportPathFormat,
         others: &mut no_bundle::OtherOutputs,
     ) {
-        while let Some(item) = self.resolve_queue.pop_front() {
+        /// A reset saves page faults, but takes longer than those of one small file.
+        const FILES_PER_ARENA_RESET: usize = 16;
+
+        let queue = core::mem::take(&mut self.resolve_queue);
+        self.output_files.reserve(queue.len());
+        let mut arena = Arena::new();
+        let mut runtime_cache = Default::default();
+        for (index, item) in queue.iter().enumerate() {
             bun_ast::Expr::data_store_reset();
             bun_ast::Stmt::data_store_reset();
             bun_ast::store_ast_alloc_heap::reset();
+            if index.is_multiple_of(FILES_PER_ARENA_RESET) {
+                arena.reset();
+            }
 
             let errors_before = self.log().errors.get();
-            let output_file =
-                match self.build_with_resolve_result_eager(&item, import_path_format, others) {
-                    Ok(Some(f)) => f,
-                    Ok(None) => continue,
-                    Err(err) => {
-                        // Print errors (unlike parse errors) add nothing to the
-                        // log, and an unlogged failure exits 0 with no output.
-                        if self.log().errors.get() == errors_before {
-                            let path: &[u8] = item.path_const().map(|p| p.text).unwrap_or(b"");
-                            let message: &str = match err {
-                                crate::Error::JsPrinter(js_printer::Error::StackOverflow) => {
-                                    "Maximum call stack size exceeded while generating code for"
-                                }
-                                _ => "Failed to generate code for",
-                            };
-                            self.log().add_error_fmt(
-                                None,
-                                bun_ast::Loc::EMPTY,
-                                format_args!("{} \"{}\"", message, bstr::BStr::new(path)),
-                            );
-                        }
-                        continue;
+            let output_file = match self.build_with_resolve_result_eager(
+                &arena,
+                &mut runtime_cache,
+                item,
+                import_path_format,
+                others,
+            ) {
+                Ok(Some(f)) => f,
+                Ok(None) => continue,
+                Err(err) => {
+                    // Print errors (unlike parse errors) add nothing to the
+                    // log, and an unlogged failure exits 0 with no output.
+                    if self.log().errors.get() == errors_before {
+                        let path: &[u8] = item.path_const().map(|p| p.text).unwrap_or(b"");
+                        let message: &str = match err {
+                            crate::Error::JsPrinter(js_printer::Error::StackOverflow) => {
+                                "Maximum call stack size exceeded while generating code for"
+                            }
+                            _ => "Failed to generate code for",
+                        };
+                        self.log().add_error_fmt(
+                            None,
+                            bun_ast::Loc::EMPTY,
+                            format_args!("{} \"{}\"", message, bstr::BStr::new(path)),
+                        );
                     }
-                };
+                    continue;
+                }
+            };
             self.output_files.push(output_file);
         }
     }
@@ -2379,18 +2433,20 @@ impl<'a> Transpiler<'a> {
     fn reject_duplicate_output_paths(&mut self) -> crate::Result<()> {
         use std::io::Write as _;
 
+        let mut seen = bun_hash::FxHashSet::<&[u8]>::default();
+        seen.reserve(self.output_files.len());
+        let mut dest_paths = self.output_files.iter().map(|file| &*file.dest_path);
+        if dest_paths.all(|path| path.is_empty() || seen.insert(path)) {
+            return Ok(());
+        }
+
         let mut by_dest_path: bun_collections::StringArrayHashMap<Vec<usize>> = Default::default();
-        let mut has_duplicates = false;
         for (index, file) in self.output_files.iter().enumerate() {
             if file.dest_path.is_empty() {
                 continue;
             }
             let entry = by_dest_path.get_or_put(&file.dest_path);
-            has_duplicates |= entry.found_existing;
             entry.value_ptr.push(index);
-        }
-        if !has_duplicates {
-            return Ok(());
         }
 
         let mut msg: Vec<u8> = Vec::new();
@@ -2427,9 +2483,10 @@ impl<'a> Transpiler<'a> {
         Ok(())
     }
 
-    #[optimize(size)]
     fn build_with_resolve_result_eager(
         &mut self,
+        arena: &Arena,
+        runtime_cache: &mut crate::inline_runtime::RuntimeCache,
         resolve_result: &resolver::Result,
         import_path_format: options::ImportPathFormat,
         others: &mut no_bundle::OtherOutputs,
@@ -2449,11 +2506,9 @@ impl<'a> Transpiler<'a> {
         })
         .unwrap_or(options::Loader::File);
 
-        let mut file_path = Fs::Path::init(file_path_text);
-
         let top_level_dir = Fs::FileSystem::get().top_level_dir();
-        let rel = bun_paths::Path::relative(top_level_dir, file_path_text);
-        file_path.pretty = crate::linker::dupe(&rel);
+        let pretty =
+            || crate::linker::dupe(&bun_paths::Path::relative(top_level_dir, file_path_text));
 
         let mut output_file = options::OutputFile::zero_value();
         output_file.src_path = file_path_text.into();
@@ -2478,7 +2533,10 @@ impl<'a> Transpiler<'a> {
             | options::Loader::Md => {
                 // borrowck — `parse` consumes `&mut self`, so capture
                 // the option fields needed for `ParseOptions` first.
-                let jsx = jsx_pragma_from_resolver(&resolve_result.jsx);
+                let mut jsx = jsx_pragma_from_resolver(&resolve_result.jsx);
+                // Only ever off: React is not bundled, so it goes by the `NODE_ENV` that the output runs with
+                jsx.development &= self.options.forced_jsx_development()
+                    && self.options.env.node_env != options::ForceNodeEnv::Production;
                 let dirname_fd = resolve_result.dirname_fd;
                 let ts_config = resolve_result.ts_config;
                 // `MacroRemap` (StringArrayHashMap of StringArrayHashMap) has
@@ -2495,7 +2553,7 @@ impl<'a> Transpiler<'a> {
 
                 let mut data_url_body = Vec::new();
                 let parse_opts = ParseOptions {
-                    arena: self.arena,
+                    arena,
                     log: self.log(),
                     path: bun_paths::fs::Path::init(file_path_text),
                     loader,
@@ -2525,6 +2583,8 @@ impl<'a> Transpiler<'a> {
                 };
 
                 if !self.options.transform_only {
+                    let mut file_path = Fs::Path::init(file_path_text);
+                    file_path.pretty = pretty();
                     let origin = self.options.origin.url();
                     if !self.options.target.is_bun() {
                         crate::Linker::link::<false, false>(
@@ -2550,19 +2610,17 @@ impl<'a> Transpiler<'a> {
                 let buffer_writer = js_printer::BufferWriter::init();
                 let mut writer = js_printer::BufferPrinter::init(buffer_writer);
 
-                // Same `self.arena` that `parse_opts.arena` used to build
-                // `result.ast` above. (`bun build` is one-shot — `self.arena`
-                // here is `cli_arena()` and lives for the process.)
-                let print_arena: &Arena = self.arena;
                 let helpers = crate::inline_runtime::replace_runtime_import(
-                    print_arena,
+                    arena,
                     &self.options,
+                    runtime_cache,
                     &mut result,
                 )?;
                 info = no_bundle::FileInfo::for_js(
                     &self.options,
                     self.log(),
                     &result.source,
+                    loader,
                     &result.ast,
                 );
                 let format = match self.options.target {
@@ -2576,7 +2634,7 @@ impl<'a> Transpiler<'a> {
                 let ParseResult { ast, source, .. } = result;
                 self.print_with_source_map_maybe(
                     has_source_map,
-                    print_arena,
+                    arena,
                     ast,
                     &source,
                     &mut writer,
@@ -2596,7 +2654,7 @@ impl<'a> Transpiler<'a> {
                 let contents = match bun_sys::File::read_from(bun_sys::Fd::cwd(), file_path_text) {
                     Ok(contents) => contents,
                     Err(err) => {
-                        self.log_read_error(file_path.pretty, err.name());
+                        self.log_read_error(pretty(), err.name());
                         return Ok(None);
                     }
                 };
@@ -2616,7 +2674,7 @@ impl<'a> Transpiler<'a> {
                     loader,
                     file_path_text,
                     resolve_result.dirname_fd,
-                    file_path.pretty,
+                    pretty(),
                 ) {
                     Some(output) => (output_file.value, info) = output,
                     None => return Ok(None),
@@ -2631,7 +2689,7 @@ impl<'a> Transpiler<'a> {
             | options::Loader::Copy
             | options::Loader::Napi => {
                 if let Err(err) = self.build_copied_file_output(&mut output_file) {
-                    self.log_read_error(file_path.pretty, err.name());
+                    self.log_read_error(pretty(), err.name());
                     return Ok(None);
                 }
             }
@@ -2707,7 +2765,7 @@ impl<'a> Transpiler<'a> {
                 Some(template.content_hash(crate::ContentHasher::run(output)));
         }
 
-        let mut dest_path = Vec::new();
+        let mut dest_path = Vec::with_capacity(template.data.len() + rel_to_root.len());
         template
             .print(&mut dest_path, true)
             .expect("write to Vec<u8>");
@@ -2776,7 +2834,12 @@ impl<'a> Transpiler<'a> {
         if self.options.minify_syntax {
             sheet.mangle_rules(&extra);
         }
-        if let Err(e) = sheet.minify(alloc, &bun_css::MinifyOptions::default(), &extra) {
+        let targets = self.options.css_targets(self.options.target);
+        let minify_options = bun_css::MinifyOptions {
+            targets,
+            ..Default::default()
+        };
+        if let Err(e) = sheet.minify(alloc, &minify_options, &extra) {
             self.log().add_error_fmt(
                 None,
                 bun_ast::Loc::EMPTY,
@@ -2792,7 +2855,7 @@ impl<'a> Transpiler<'a> {
         let result = match sheet.to_css(
             alloc,
             &bun_css::PrinterOptions {
-                targets: bun_css::Targets::for_bundler_target(self.options.target),
+                targets,
                 minify: self.options.minify_whitespace,
                 legal_comments: self.options.legal_comments(),
                 line_limit: self.options.output.line_limit,

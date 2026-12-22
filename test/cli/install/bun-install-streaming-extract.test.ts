@@ -1804,6 +1804,21 @@ describe.concurrent("gzip trailer", () => {
     },
   );
 
+  // npm takes what is in the second layer for a damaged tar.
+  const withName = (gz: Buffer, name: string) =>
+    Buffer.concat([gz.subarray(0, 3), Buffer.from([8]), gz.subarray(4, 10), Buffer.from(`${name}\0`), gz.subarray(10)]);
+  const twice: [string, Buffer][] = [
+    ["", gzipSync(good)],
+    [" and a name there", gzipSync(withName(good, "stream-pkg.tar"))],
+  ];
+  test.each(twice.flatMap(([what, tgz]) => ([...paths, "buffered"] as const).map(path => [what, path, tgz] as const)))(
+    "a tarball with a second gzip layer%s fails the install (%s)",
+    async (_, path, tgz) => {
+      const [result] = await installStreamPkg(path, tgz);
+      expect(result).toMatchObject({ error: expect.any(String), installed: false, cached: 0, exitCode: 1 });
+    },
+  );
+
   // A server may send a plain tar: the package is one, or it is a .tgz labelled
   // `Content-Encoding: gzip`, which the HTTP client undoes. The hash is then that of the tar.
   const allPaths = [...paths, "buffered"] as const;

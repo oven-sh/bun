@@ -386,7 +386,12 @@ impl ShellSubprocess {
             }
             Stdio::Fd(_) | Stdio::Inherit | Stdio::Path(_) | Stdio::Ignore => {}
             Stdio::Ipc | Stdio::Capture => {}
-            Stdio::Pipe | Stdio::ReadableStream(_) | Stdio::SocketFd | Stdio::Dup2(_) => {
+            Stdio::Pipe
+            | Stdio::ReadableStream(_)
+            | Stdio::FileSlice(_)
+            | Stdio::OwnedFd(_)
+            | Stdio::SocketFd
+            | Stdio::Dup2(_) => {
                 unreachable!("the shell pipes stdin from a blob only")
             }
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -466,10 +471,7 @@ impl<'a> SpawnArgs<'a> {
             EventLoopHandle::Js { .. } => jsc::virtual_machine::VirtualMachine::get()
                 .env_loader()
                 .get(b"PATH"),
-            #[cfg(windows)]
-            EventLoopHandle::Mini(_) => interp.inherited_path(),
             // `fill_env` reads `PATH` from `export_env`.
-            #[cfg(not(windows))]
             EventLoopHandle::Mini(_) => None,
         };
         let mut out = SpawnArgs {
@@ -526,7 +528,7 @@ impl<'a> SpawnArgs<'a> {
             line[len] = 0;
             let line: &'a [u8] = line;
 
-            if key == b"PATH" {
+            if crate::shell::env_map::name_eql(key, b"PATH") {
                 self.path = &line[b"PATH=".len()..len];
             }
 

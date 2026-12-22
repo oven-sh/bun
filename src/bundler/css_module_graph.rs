@@ -8,6 +8,7 @@ use bun_core::strings::BOM;
 use crate::bun_css::css_modules::{
     ComposesGraph, ComposesVisitor, Config, ExportedName, scoped_name,
 };
+use crate::bun_css::css_parser::ErrorRecovery;
 use crate::bun_css::{BundlerStyleSheet, ParserOptions};
 use crate::bun_fs::{FileSystem, Path, PathResolverExt as _, as_interned_path};
 use crate::{Transpiler, generic_path_with_pretty_initialized};
@@ -26,15 +27,12 @@ pub trait Host {
     /// `path` is a file that a `composes` names.
     fn watch(&mut self, _path: &[u8]) {}
 
+    /// `path` is such a file, and it was there.
+    fn note_read(&mut self, _path: &[u8], _size: usize) {}
+
     /// For a process that loads a module many times: a path that isn't interned may be added to the `FilenameStore` each time.
     fn intern(&mut self, _path: &[u8]) -> Option<&'static [u8]> {
         None
-    }
-}
-
-impl Host for Transpiler<'static> {
-    fn transpiler(&mut self) -> &mut Transpiler<'static> {
-        self
     }
 }
 
@@ -112,7 +110,7 @@ impl<'a> CssModuleFile<'a> {
         file.source.contents = Cow::Borrowed(contents);
 
         let mut options = ParserOptions::default(Some(log));
-        options.error_recovery = true;
+        options.error_recovery = ErrorRecovery::All;
         options.filename = path.pretty;
         options.css_modules = Config::for_file(loader, path.pretty);
         match BundlerStyleSheet::parse_bundler(
@@ -127,7 +125,7 @@ impl<'a> CssModuleFile<'a> {
                 file.symbols = extra.symbols;
                 Ok(file)
             }
-            // With `error_recovery` on, the parser only fails when it runs out of stack.
+            // With `ErrorRecovery::All`, the parser only fails when it runs out of stack.
             Err(_) => Err(Failure::StackOverflow),
         }
     }
@@ -204,6 +202,7 @@ impl<'a> CssModuleGraph<'a> {
                         {
                             match read(path.text, log) {
                                 Some(contents) => {
+                                    host.note_read(path.text, contents.len());
                                     Some((loader, &*bump.alloc_slice_copy(&contents)))
                                 }
                                 None => continue,

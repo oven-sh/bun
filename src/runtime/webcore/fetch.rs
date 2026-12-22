@@ -131,6 +131,7 @@ pub(crate) fn s3_credentials_from_env(
         env.bucket.clone(),
         env.session_token.clone(),
         env.scheme,
+        env.endpoint_error.is_some(),
     )
 }
 
@@ -195,7 +196,7 @@ fn is_unbounded_pipe(body: &HTTPRequestBody) -> bool {
     let Some(blob::store::Data::File(file)) = body.store().map(|store| &store.data) else {
         return false;
     };
-    if cfg!(windows) || body.blob().size.get() != blob::MAX_SIZE {
+    if cfg!(windows) || blob::part_of_file(body.blob()).1 != blob::MAX_SIZE {
         return false;
     }
     // `stat`, not `open`: opening a FIFO blocks until it has a writer.
@@ -1175,8 +1176,7 @@ fn fetch_impl(
                         break 'use_sendfile;
                     };
 
-                    let original_size = body.blob().size.get();
-                    let blob_offset = body.blob().offset.get();
+                    let (blob_offset, original_size) = blob::part_of_file(body.blob());
 
                     // `http::SendFile` fields are `usize`; blob sizes/offsets
                     // are `blob::SizeType` (u64) — hence the `as usize` casts.
@@ -1210,8 +1210,7 @@ fn fetch_impl(
             }
 
             // TODO: make this async + lazy
-            let blob_offset = body.blob().offset.get();
-            let blob_size = body.blob().size.get();
+            let (blob_offset, blob_size) = blob::part_of_file(body.blob());
             let mut node_fs = node::fs::NodeFS::default();
             let rf_args = node::fs::args::ReadFile {
                 encoding: Encoding::Buffer,
@@ -1535,6 +1534,15 @@ impl S3StreamWrapper {
                 self.promise.resolve(global, response_js)?;
             }
             s3::S3UploadResult::Failure(err) => {
+                // A response can leave this machine, so it does not show what an environment variable holds.
+                let fixed = s3::Error::get_sign_error_code_and_message(
+                    bun_s3_signing::Error::InvalidEndpoint,
+                );
+                let message = if err.code == fixed.code {
+                    fixed.message
+                } else {
+                    err.message
+                };
                 let response = RefPtr::new(Response::init(
                     response::Init {
                         method: Method::PUT,
@@ -1543,7 +1551,7 @@ impl S3StreamWrapper {
                         ..Default::default()
                     },
                     Body::new(BodyValue::InternalBlob(InternalBlob::from_string_bytes(
-                        err.message.to_vec(),
+                        message.to_vec(),
                     ))),
                     self.url,
                     false,

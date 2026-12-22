@@ -116,6 +116,15 @@ impl From<crate::WriteError> for Error {
     }
 }
 
+impl From<ReadDataError> for Error {
+    fn from(e: ReadDataError) -> Self {
+        match e {
+            ReadDataError::Archive(e) => e.into(),
+            ReadDataError::Sys(e) => e.into(),
+        }
+    }
+}
+
 impl From<bun_sys::Error> for Error {
     fn from(e: bun_sys::Error) -> Self {
         Self::Sys(e.into())

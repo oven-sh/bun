@@ -37,6 +37,20 @@ fn gives_name(symbol: &symbol::Symbol) -> bool {
     symbol.kind.is_function() || symbol.kind == symbol::Kind::Class || symbol.names_its_value()
 }
 
+pub(crate) fn is_static_initializer(property: &G::Property) -> bool {
+    property.kind == G::PropertyKind::ClassStaticBlock
+        || (property.flags.contains(flags::Property::IsStatic) && property.value.is_none())
+}
+
+/// The first method of a class, if it comes after the member at `index` and can go before it.
+/// Methods are defined before any initializer runs, but computed keys are evaluated in order.
+pub(crate) fn method_to_move_before(properties: &[G::Property], index: usize) -> Option<usize> {
+    let is_computed = |it: &G::Property| it.flags.contains(flags::Property::IsComputed);
+    let first = properties.iter().position(|it| it.value.is_some())?;
+    let (method, skipped) = properties.get(index..=first)?.split_last()?;
+    (!is_computed(method) || !skipped.iter().any(is_computed)).then_some(first)
+}
+
 /// The function declarations of a scope share one helper. The minifier needs the shortest names for itself.
 fn is_better_unrenamed(symbol: &symbol::Symbol, functions_in_scope: usize) -> bool {
     let len = symbol.original_name.len();
@@ -334,7 +348,8 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
 
     /// A static member can read or replace the name before the class is complete.
     fn is_named_from_inside(&self, class: &G::Class) -> bool {
-        self.helper_in_reach().is_none()
+        self.is_in_function
+            || self.is_in_class
             || class.properties.iter().any(|it| {
                 it.kind == G::PropertyKind::ClassStaticBlock
                     || it.flags.contains(flags::Property::IsStatic)
@@ -381,9 +396,10 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
         (!class.properties.iter().any(defines_name)).then_some(name)
     }
 
-    /// The first member, so that static initializers see the name.
+    /// Goes before the static initializers, which can see the name, and no earlier: libraries read the first "(" of a class.
     #[cold]
     pub(crate) fn print_class_name_block(&mut self, class: &G::Class, name: &[u8]) {
+        self.print_semicolon_if_needed();
         self.print_indent();
         self.print_whitespacer(ws!(b"static { "));
         let may_define_name = |property: &G::Property| {

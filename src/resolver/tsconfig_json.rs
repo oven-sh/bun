@@ -135,6 +135,34 @@ pub(crate) enum JsxField {
 
 pub(crate) type JsxFieldSet = EnumSet<JsxField>;
 
+/// The JSX options that bunfig.toml, a `--jsx-*` flag or `Bun.build({ jsx })` states. The files of the project's
+/// tsconfig.json do not decide them.
+#[derive(Clone, Copy, Default)]
+pub struct StatedJsx {
+    pub(crate) fields: JsxFieldSet,
+    /// The tsconfig.json nearest to the working directory. `None` under `--tsconfig-override`.
+    pub(crate) project: Option<&'static TSConfigJSON>,
+}
+
+impl StatedJsx {
+    pub(crate) fn fields_of(user: &bun_options_types::schema::api::Jsx) -> JsxFieldSet {
+        use bun_options_types::schema::api::{JsxOrigin, JsxRuntime};
+        [
+            (JsxField::Factory, !user.factory.is_empty()),
+            (JsxField::Fragment, !user.fragment.is_empty()),
+            (JsxField::ImportSource, !user.import_source.is_empty()),
+            (JsxField::Runtime, user.runtime != JsxRuntime::_none),
+            (
+                JsxField::Development,
+                user.development_origin == JsxOrigin::Stated,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(field, is_stated)| is_stated.then_some(field))
+        .collect()
+    }
+}
+
 pub struct TSConfigJSON {
     pub(crate) abs_path: Box<[u8]>,
 
@@ -159,6 +187,8 @@ pub struct TSConfigJSON {
 
     pub jsx: options::jsx::Pragma,
     pub(crate) jsx_flags: JsxFieldSet,
+    /// This file and those it extends, each with the fields of `jsx_flags` that come from it.
+    pub(crate) jsx_files: Vec<(Box<[u8]>, JsxFieldSet)>,
 
     pub(crate) preserve_imports_not_used_as_values: Option<bool>,
 
@@ -185,12 +215,47 @@ impl Default for TSConfigJSON {
             paths: PathsMap::default(),
             jsx: options::jsx::Pragma::default(),
             jsx_flags: JsxFieldSet::empty(),
+            jsx_files: Vec::new(),
             preserve_imports_not_used_as_values: Some(false),
             emit_decorator_metadata: None,
             experimental_decorators: None,
             use_define_for_class_fields: None,
             has_compiler_options: false,
         }
+    }
+}
+
+impl PartialEq for TSConfigJSON {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            abs_path,
+            base_url,
+            base_url_for_paths,
+            extends,
+            paths,
+            jsx,
+            jsx_flags,
+            jsx_files,
+            preserve_imports_not_used_as_values,
+            emit_decorator_metadata,
+            experimental_decorators,
+            use_define_for_class_fields,
+            has_compiler_options,
+        } = self;
+        *abs_path == other.abs_path
+            && *base_url == other.base_url
+            && *base_url_for_paths == other.base_url_for_paths
+            && *extends == other.extends
+            && paths.keys() == other.paths.keys()
+            && paths.values() == other.paths.values()
+            && *jsx == other.jsx
+            && *jsx_flags == other.jsx_flags
+            && *jsx_files == other.jsx_files
+            && *preserve_imports_not_used_as_values == other.preserve_imports_not_used_as_values
+            && *emit_decorator_metadata == other.emit_decorator_metadata
+            && *experimental_decorators == other.experimental_decorators
+            && *use_define_for_class_fields == other.use_define_for_class_fields
+            && *has_compiler_options == other.has_compiler_options
     }
 }
 
@@ -231,6 +296,16 @@ impl TSConfigJSON {
             bun_core::scoped_log!(alloc, "destroy(TSConfigJSON) = {:p}", boxed.as_ref());
         }
         drop(boxed);
+    }
+
+    /// One name for a file, through whichever link its directory was reached.
+    pub(crate) fn name_jsx_files_by_real_path(&mut self) {
+        let mut buffer = bun_paths::path_buffer_pool::get();
+        for (file, _) in &mut self.jsx_files {
+            if let Ok(real) = bun_sys::realpath(&bun_paths::Path::from(&**file), &mut buffer) {
+                *file = real.into();
+            }
+        }
     }
 
     pub(crate) fn has_base_url(&self) -> bool {
@@ -299,26 +374,53 @@ impl TSConfigJSON {
     }
 
     pub fn merge_jsx(&self, current: options::jsx::Pragma) -> options::jsx::Pragma {
+        self.merge_jsx_fields(current, self.jsx_flags)
+    }
+
+    /// `merge_jsx`, where what a file of the project states gives way to `user`.
+    pub fn merge_jsx_under(
+        &self,
+        user: &StatedJsx,
+        current: options::jsx::Pragma,
+    ) -> options::jsx::Pragma {
+        let mut fields = self.jsx_flags;
+        if let Some(project) = user.project
+            && !fields.is_disjoint(user.fields)
+        {
+            for (file, of_file) in &self.jsx_files {
+                if project.jsx_files.iter().any(|(path, _)| path == file) {
+                    fields -= *of_file & user.fields;
+                }
+            }
+        }
+        self.merge_jsx_fields(current, fields)
+    }
+
+    fn merge_jsx_fields(
+        &self,
+        current: options::jsx::Pragma,
+        fields: JsxFieldSet,
+    ) -> options::jsx::Pragma {
         let mut out = current;
 
-        if self.jsx_flags.contains(JsxField::Factory) {
+        if fields.contains(JsxField::Factory) {
             out.factory = self.jsx.factory.clone();
         }
 
-        if self.jsx_flags.contains(JsxField::Fragment) {
+        if fields.contains(JsxField::Fragment) {
             out.fragment = self.jsx.fragment.clone();
         }
 
-        if self.jsx_flags.contains(JsxField::ImportSource) {
+        if fields.contains(JsxField::ImportSource) {
             out.import_source = self.jsx.import_source.clone();
             out.package_name.clone_from(&self.jsx.package_name);
         }
 
-        if self.jsx_flags.contains(JsxField::Runtime) {
+        if fields.contains(JsxField::Runtime) {
             out.runtime = self.jsx.runtime;
         }
 
-        if self.jsx_flags.contains(JsxField::Development) {
+        if fields.contains(JsxField::Development) {
             out.development = self.jsx.development;
         }
 
@@ -806,29 +908,20 @@ impl TSConfigJSON {
         source: &bun_ast::Source,
         loc: bun_ast::Loc,
     ) -> bool {
-        let c0: u8;
-        let c1: u8;
-        let c2: u8;
-        let n = text.len();
-
-        match n {
-            0 => {
+        let (c0, c1, c2) = match *text {
+            [] => {
                 return false;
             }
             // Relative "." or ".."
-            1 => {
-                return text[0] == b'.';
+            [c0] => {
+                return c0 == b'.';
             }
             // "..", ".\", "./"
-            2 => {
-                return text[0] == b'.' && (text[1] == b'.' || text[1] == b'\\' || text[1] == b'/');
+            [c0, c1] => {
+                return c0 == b'.' && (c1 == b'.' || c1 == b'\\' || c1 == b'/');
             }
-            _ => {
-                c0 = text[0];
-                c1 = text[1];
-                c2 = text[2];
-            }
-        }
+            [c0, c1, c2, ..] => (c0, c1, c2),
+        };
 
         // Relative "./" or "../" or ".\\" or "..\\"
         if c0 == b'.' && (portable::is_sep(c1) || (c1 == b'.' && portable::is_sep(c2))) {
@@ -864,4 +957,35 @@ impl TSConfigJSON {
 
     // `Box<TSConfigJSON>` drop handles cleanup: PathsMap has Drop, and Box
     // frees the allocation. No explicit Drop needed.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_field_tells_two_configs_apart() {
+        let changes: [fn(&mut TSConfigJSON); 13] = [
+            |it| it.abs_path = Box::from(*b"a"),
+            |it| it.base_url = Box::from(*b"a"),
+            |it| it.base_url_for_paths = Box::from(*b"a"),
+            |it| it.extends = Box::from(*b"a"),
+            |it| it.paths.put(Box::from(*b"a"), Vec::new()),
+            |it| it.jsx.factory = vec![Box::from(*b"h")].into_boxed_slice().into(),
+            |it| it.jsx_flags = JsxField::Factory.into(),
+            |it| it.jsx_files.push(Default::default()),
+            |it| it.preserve_imports_not_used_as_values = None,
+            |it| it.emit_decorator_metadata = Some(true),
+            |it| it.experimental_decorators = Some(true),
+            |it| it.use_define_for_class_fields = Some(true),
+            |it| it.has_compiler_options = true,
+        ];
+        for change in changes {
+            let (mut a, mut b) = (TSConfigJSON::default(), TSConfigJSON::default());
+            change(&mut a);
+            assert!(a != b);
+            change(&mut b);
+            assert!(a == b);
+        }
+    }
 }

@@ -151,6 +151,7 @@ pub struct PendingValue {
     pub(crate) content_type: Option<Box<blob::BlobContentType>>,
 
     pub(crate) action: Action,
+    pub(crate) is_being_cloned: bool,
 }
 
 // `Value` is pooled, and `ValueError` is its largest arm in a release build.
@@ -159,11 +160,11 @@ const _: () = assert!(size_of::<PendingValue>() < size_of::<ValueError>());
 /// Runs at most once, when the body resolves or fails. A function pointer lets `--trim` remove the callee.
 pub(crate) enum OnReceiveValue {
     RenderResponse(AnyRequestContextRef, fn(AnyRequestContextRef, &mut Value)),
-    WriteFile(
-        Box<WriteFileWaitFromLockedValueTask>,
-        fn(Box<WriteFileWaitFromLockedValueTask>, &mut Value) -> JsResult<()>,
-    ),
+    WriteFile(Box<WriteFileWaitFromLockedValueTask>, WriteFileThen),
 }
+
+pub(crate) type WriteFileThen =
+    fn(Box<WriteFileWaitFromLockedValueTask>, &mut Value) -> JsResult<()>;
 
 impl OnReceiveValue {
     fn call(self, value: &mut Value) {
@@ -255,6 +256,7 @@ impl PendingValue {
             facts: BodyFacts::empty(),
             content_type: None,
             action: Action::None,
+            is_being_cloned: false,
         }
     }
 
@@ -798,7 +800,7 @@ impl Value {
             Value::Empty => ReadableStream::empty(cx.global())?,
             Value::InternalBlob(_) | Value::Blob(_) | Value::WTFStringImpl(_) => {
                 let blob = self.use_();
-                blob.resolve_size();
+                blob.resolve_size_for_stream();
                 let blob_size = blob.size.get();
                 ReadableStream::from_blob_copy_ref(cx, &blob, blob_size)?
             }
@@ -839,7 +841,7 @@ impl Value {
             Value::Blob(_) => {
                 let stream = {
                     let blob = self.use_();
-                    blob.resolve_size();
+                    blob.resolve_size_for_stream();
                     if blob.needs_to_read_file() || blob.is_s3() {
                         let blob_size = blob.size.get();
                         let bytes = ReadableStream::from_blob_copy_ref(cx, &blob, blob_size)?;
@@ -1045,6 +1047,40 @@ impl Value {
             }
         }
         Ok(())
+    }
+
+    /// For a process to read. `None` if the bytes are at hand, or if there are none. Throws if the body was used or failed.
+    pub(crate) fn stream_unless_at_hand(
+        &mut self,
+        cx: &jsc::JsThread<'_>,
+    ) -> JsResult<Option<ReadableStream>> {
+        self.to_blob_if_possible();
+        let global = cx.global();
+        let used = |message: &str| {
+            Err(global
+                .err(jsc::ErrorCode::BODY_ALREADY_USED, format_args!("{message}"))
+                .throw())
+        };
+        match self {
+            // Starting a read can run script before the stream is locked.
+            Value::Locked(locked) if locked.has_consumer() || locked.is_being_cloned => {
+                return used("Body already used");
+            }
+            Value::Locked(_) => {}
+            Value::Used => return used("Body already used"),
+            Value::Error(err) => return Err(global.throw_value(err.to_js(global))),
+            _ => return Ok(None),
+        }
+        let stream = self.to_readable_stream(cx)?;
+        let Some(stream) = ReadableStream::from_js(stream, global)? else {
+            return Err(
+                global.throw_invalid_arguments(format_args!("Failed to create ReadableStream"))
+            );
+        };
+        if stream.is_disturbed(global) || stream.is_locked(global) {
+            return used("ReadableStream has already been used");
+        }
+        Ok(Some(stream))
     }
 
     pub(crate) fn use_(&mut self) -> Blob {
@@ -1368,7 +1404,7 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
             .and_then(ReadableStream::from_js_direct);
         let cloned = match self.get_body_value().stream_to_tee(cx, cached)? {
             None => self.get_body_value().dupe(cx.global()),
-            Some(readable) => match readable.tee(cx.global())? {
+            Some(readable) => match self.tee(readable, cx.global())? {
                 Some((ours, theirs)) => {
                     if let Value::Locked(locked) = self.get_body_value() {
                         locked.readable.set(ours, cx.global());
@@ -1385,6 +1421,22 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         }
         self.check_body_stream_ref(cx.global());
         Ok(cloned)
+    }
+
+    fn tee(
+        &self,
+        readable: ReadableStream,
+        global: &JSGlobalObject,
+    ) -> JsResult<Option<(ReadableStream, ReadableStream)>> {
+        let set_is_being_cloned = |to| {
+            if let Value::Locked(locked) = self.get_body_value() {
+                locked.is_being_cloned = to;
+            }
+        };
+        set_is_being_cloned(true);
+        let branches = readable.tee(global);
+        set_is_being_cloned(false);
+        branches
     }
 
     fn read_locked_body(

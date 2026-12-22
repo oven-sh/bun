@@ -4024,6 +4024,39 @@ pub fn statfs(path: &ZStr) -> Maybe<StatFS> {
     }
 }
 
+/// Whether the file system at `path` takes its times from the clock of this machine and tells each second apart.
+/// FAT and network drives don't. Nothing is assumed of others, such as FUSE.
+#[cfg(unix)]
+pub fn has_exact_times(path: &ZStr) -> bool {
+    let Ok(stat) = statfs(path) else {
+        return false;
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        const EXT: u32 = 0xEF53;
+        const XFS: u32 = 0x5846_5342;
+        const BTRFS: u32 = 0x9123_683E;
+        const ZFS: u32 = 0x2FC1_2FC1;
+        const F2FS: u32 = 0xF2F5_2010;
+        const BCACHEFS: u32 = 0xCA45_1A4E;
+        const TMPFS: u32 = 0x0102_1994;
+        const OVERLAYFS: u32 = 0x794C_7630;
+        matches!(
+            stat.f_type as u32,
+            EXT | XFS | BTRFS | ZFS | F2FS | BCACHEFS | TMPFS | OVERLAYFS
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        // SAFETY: the kernel ends the name with a NUL.
+        let name = unsafe { core::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) };
+        matches!(
+            name.to_bytes(),
+            b"apfs" | b"hfs" | b"ufs" | b"zfs" | b"tmpfs"
+        )
+    }
+}
+
 /// `bun.timespec` — re-exported from `bun_core` so `PosixStat.rs` can spell
 /// `crate::Timespec` (matching the `bun.timespec` namespacing).
 pub use bun_core::Timespec;
@@ -4658,7 +4691,7 @@ pub mod linux {
         }
     }
 
-    pub use super::linux_syscall::CopyOffsets;
+    pub use super::linux_syscall::{CopyOffsets, copy_file_range_from};
 
     /// `copy_file_range` raw syscall.
     #[inline]
@@ -4747,6 +4780,7 @@ pub mod darwin {
         pub const WRITE: i16 = libc::EVFILT_WRITE;
         pub const PROC: i16 = libc::EVFILT_PROC;
         pub const MACHPORT: i16 = libc::EVFILT_MACHPORT;
+        pub const USER: i16 = libc::EVFILT_USER;
         /// xnu-private filter used by libdispatch's `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`.
         /// Not in `<sys/event.h>` (only `<sys/event_private.h>`), so hard-code the value.
         pub const MEMORYSTATUS: i16 = -14;
@@ -4764,6 +4798,7 @@ pub mod darwin {
     /// kqueue fflags (Darwin).
     pub mod NOTE {
         pub const EXIT: u32 = libc::NOTE_EXIT;
+        pub const TRIGGER: u32 = libc::NOTE_TRIGGER;
         /// `EVFILT_MEMORYSTATUS` fflags (xnu `<sys/event_private.h>`). Values are
         /// ABI-stable; libdispatch depends on them for `DISPATCH_MEMORYPRESSURE_*`.
         pub const MEMORYSTATUS_PRESSURE_WARN: u32 = 0x00000002;
@@ -5387,7 +5422,18 @@ fn nt_clamp_prefix_len(nt: &[u16], vol_rel: &[u16]) -> Option<(usize, bool)> {
 /// `\??\C:\…`, dirfd-relative inputs resolve to absolute `\Device\…` names.
 #[cfg(windows)]
 pub fn normalize_path_windows(dir_fd: Fd, path: &[u16]) -> Maybe<bun_paths::OSPath> {
+    reject_empty_nt_name(path, Tag::open)?;
     normalize_path_windows_opts(dir_fd, path, NormalizePathWindowsOpts::default())
+}
+
+/// To NT an empty name is `RootDirectory` itself. To POSIX and Win32 it names nothing.
+#[cfg(windows)]
+#[inline]
+fn reject_empty_nt_name<C>(path: &[C], syscall: Tag) -> Maybe<()> {
+    if path.is_empty() {
+        return Err(Error::from_code(E::ENOENT, syscall));
+    }
+    Ok(())
 }
 
 /// Whether the `..` in `path` lead above where it starts. Nothing in it is a drive or a share.
@@ -5636,12 +5682,7 @@ pub(crate) fn open_dir_at_windows_nt_path(
     // NtCreateFile seems to not function on device paths. Since it is
     // absolute, it can just use CreateFileW.
     let p = path.as_slice();
-    if p.len() >= 4
-        && p[0] == b'\\' as u16
-        && p[1] == b'\\' as u16
-        && p[2] == b'.' as u16
-        && p[3] == b'\\' as u16
-    {
+    if p.starts_with(bun_core::w!("\\\\.\\")) {
         // `FILE_FLAG_OPEN_REPARSE_POINT` has the value of `FILE_OPEN_REPARSE_POINT`.
         if let Ok(fd) = open_windows_device_path(path, flags, w::OPEN_EXISTING, open_reparse) {
             let device = File::from_fd(fd);
@@ -5762,6 +5803,7 @@ pub fn long_path<C: bun_paths::PathUnit>(path: &[C], syscall: Tag) -> Maybe<bun_
 /// `path` for ntdll. A relative one stays relative.
 #[cfg(windows)]
 pub fn nt_path<C: bun_paths::PathUnit>(path: &[C], syscall: Tag) -> Maybe<bun_paths::OSPath> {
+    reject_empty_nt_name(path, syscall)?;
     os_path_with(path, syscall, bun_paths::OSPath::make_nt_path)
 }
 
@@ -5995,8 +6037,8 @@ fn nt_query_attributes_at(dir: Fd, mut path: &[u16]) -> Maybe<u32> {
     use bun_windows_sys::externs as w;
     // Trim leading `.\` — NtQueryAttributesFile expects relative paths
     // without it.
-    if path.len() > 2 && path[0] == b'.' as u16 && path[1] == b'\\' as u16 {
-        path = &path[2..];
+    if let Some(rest @ [_, ..]) = path.strip_prefix(bun_core::w!(".\\")) {
+        path = rest;
     }
     let path_len_bytes = (path.len() * 2) as u16;
     let mut nt_name = w::UNICODE_STRING {
@@ -8394,9 +8436,9 @@ mod normalize_path_windows_tests {
 
     /// pid-suffixed temp dir removed on drop (declare before handle guards so
     /// handles close first).
-    struct TempTree(std::path::PathBuf);
+    pub(crate) struct TempTree(pub(crate) std::path::PathBuf);
     impl TempTree {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let root = std::env::temp_dir().join(format!("bun_sys_{name}_{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();

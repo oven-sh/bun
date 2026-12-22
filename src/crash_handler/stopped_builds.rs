@@ -109,8 +109,6 @@ pub fn report_stopped_builds(describers: BuildDescribers) -> impl Drop {
         }
     }
     let _ = DESCRIBERS.set(describers);
-    // An assertion of the compiler that fails calls `abort()`.
-    crate::report_aborts();
     #[cfg(unix)]
     crate::draft::report_crashes_of_several_threads();
     if BUILDS_UNDER_WAY.fetch_add(1, Ordering::SeqCst) == 0 {

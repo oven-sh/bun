@@ -748,16 +748,22 @@ impl Checker<'_, '_> {
         }
         let (hir, bound) = (self.hir(file), self.bound(file));
         let statement = statement_of_alias_declaration(hir, decl);
+        let leads_to_alias = || {
+            (files.alias_links(sym).immediate_target).is_some_and(|it| files.is_non_local_alias(it))
+        };
         // FOR SPEED: nothing stops the check of such a declaration, which reports the same errors.
-        let has_phase_modifier = statement.is_some_and(|s| {
+        let may_have_invalid_clause = statement.is_some_and(|s| {
             matches!(hir[s].kind, StmtKind::Import(x)
-                if hir[x].type_only || hir[x].phase != ImportPhase::Evaluation)
+                if hir[x].phase != ImportPhase::Evaluation
+                    || hir[x].type_only
+                        && (hir.is_js() && (!hir.is_in_jsdoc(hir[s].start) || leads_to_alias())
+                            || self.grammar_error_of_import_clause(file, x).is_some()))
         });
         let is_checked = match statement {
             Some(s) => {
                 matches!(bound.parent_of_stmt(s), Parent::File)
                     && hir.import_attributes.is_empty()
-                    && !has_phase_modifier
+                    && !may_have_invalid_clause
             }
             // `checkWithStatement` doesn't check the body.
             None => !matches!(decl, Decl::Require(name) if hir.is_in_with(hir[name].pos)),
@@ -1212,7 +1218,11 @@ impl Checker<'_, '_> {
                 ImportPhase::Defer => return None,
                 ImportPhase::Source if has_named_bindings => 18112,
                 ImportPhase::Source if import.default.is_none() => 18111,
-                ImportPhase::Source if !kind.supports_source_phase_imports() => 18113,
+                ImportPhase::Source
+                    if !self.is_in_compile_build(file) && !kind.supports_source_phase_imports() =>
+                {
+                    18113
+                }
                 // `getEmitSyntaxForModuleSpecifierExpression`
                 ImportPhase::Source
                     if self.files().emit_syntax_of_import(file) == ResolutionMode::Require =>

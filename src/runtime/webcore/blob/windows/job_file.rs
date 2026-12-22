@@ -27,8 +27,12 @@ impl Target {
             PathOrFileDescriptor::Fd(fd) => Self::Fd(*fd),
             PathOrFileDescriptor::Path(original_path) => {
                 let mut buf = bun_paths::Path::new();
+                let path = match original_path.slice() {
+                    b"/dev/null" => bun_core::zstr!("\\\\.\\NUL"),
+                    _ => original_path.slice_z(&mut buf),
+                };
                 Self::Path {
-                    resolved_path: sys::windows::verbatim_path(original_path.slice_z(&mut buf)),
+                    resolved_path: sys::windows::verbatim_path(path),
                     original_path: original_path.slice().into(),
                 }
             }

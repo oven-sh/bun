@@ -870,7 +870,7 @@ test(
   isASAN ? 30_000 : 5_000,
 );
 
-test.concurrent("a body taken from under a pending text() unroots its promise", async () => {
+test.concurrent("a shell command does not take the body of a pending text(), whose promise is unrooted", async () => {
   await using proc = Bun.spawn({
     cmd: [
       bunExe(),
@@ -879,13 +879,17 @@ test.concurrent("a body taken from under a pending text() unroots its promise", 
       const { heapStats } = require("bun:jsc");
       const server = Bun.serve({
         port: 0,
-        fetch: () => new Response(new ReadableStream({ start: c => c.enqueue(new Uint8Array(1)) })),
+        fetch: () => new Response(new ReadableStream({ start: c => void (c.enqueue("ab"), (controller = c)) })),
       });
+      let controller;
       const rooted = () => heapStats().protectedObjectTypeCounts.Promise ?? 0;
       async function once() {
         const response = await fetch(server.url);
-        response.text();
-        await Bun.$\`\${process.execPath} --version < \${response}\`.quiet();
+        const text = response.text();
+        const refused = await Bun.$\`\${process.execPath} --version < \${response}\`.quiet().then(() => false, () => true);
+        controller.enqueue("cd");
+        controller.close();
+        if (!refused || (await text) !== "abcd") throw new Error("the command took the body");
       }
       await once();
       const before = rooted();

@@ -1015,6 +1015,7 @@ export class Store {
 export const cells = { cell() { const Cell = () => <td>{this.width}</td>; return Cell; } };
 export function Grid() { this.Cell = () => <td>{this.width}</td>; }
 it("renders", function () { const Wrapper = () => <Provider store={this.store} />; mount(<Wrapper />); });
+export const rows = [1, 2].map(function (item) { const Row = () => <tr>{this.label}{item}</tr>; return Row; }, labels);
 `,
       // Every `this` here is the one of the component.
       "component.jsx": `import { Component, memo } from "react";
@@ -1056,6 +1057,9 @@ export function Forms(props) {
   return <ul>{Children.map(props.children, function (child) { return this.props.f(child); }, this)}{[a, b, c, d]}</ul>;
 }
 export const Both = memo(forwardRef(function (props, ref) { this.setState({}); return createPortal(props.children, ref); }));
+export function Rows(props) {
+  return <ul>{props.items.map(function (item) { const Row = () => <li>{this.props.label}</li>; return <Row key={item} />; })}</ul>;
+}
 `,
     };
     const { native, eslint } = await inBothModes(files, rules);
@@ -1085,6 +1089,7 @@ export const Both = memo(forwardRef(function (props, ref) { this.setState({}); r
       "given.jsx:23:55 error react/no-this-in-sfc",
       "given.jsx:24:70 error react/no-this-in-sfc",
       "given.jsx:26:61 error react/no-set-state",
+      "given.jsx:28:72 error react/no-this-in-sfc",
     ];
     expect(native).toEqual(ofComponent);
     expect(eslint).toEqual([
@@ -1094,6 +1099,7 @@ export const Both = memo(forwardRef(function (props, ref) { this.setState({}); r
       "around.jsx:8:57 error react/no-this-in-sfc",
       "around.jsx:9:49 error react/no-this-in-sfc",
       "around.jsx:10:68 error react/no-this-in-sfc",
+      "around.jsx:11:73 error react/no-this-in-sfc",
       ...ofComponent,
       "own.jsx:4:57 error react/no-this-in-sfc",
       "own.jsx:5:31 error react/no-this-in-sfc",

@@ -236,6 +236,26 @@ fn is_children_method(callee: Expr<'_>) -> bool {
     }) && ast_utils::is_member_access_of_any(callee, &["map", "forEach"])
 }
 
+/// For the function `e` that is an argument of `call`: the argument that the call takes as the `this` of the function,
+/// if the call is one that says what the `this` is. That's an array method, `Array.from`, `Array.fromAsync`,
+/// `Reflect.apply` or `Children.map`. `None` for any other call, and `Some(None)` if the argument is left out.
+fn this_arg_of_callback<'a>(call: Call<'a>, e: Expr<'a>) -> Option<Option<Expr<'a>>> {
+    let (callee, args) = (call.callee(), call.args());
+    let (callback, this_arg) = if ast_utils::is_reflect_apply(callee) {
+        (0, 1)
+    } else if ast_utils::is_array_from_method(callee)
+        || ast_utils::is_array_from_async_method(callee)
+        || is_children_method(callee)
+    {
+        (1, 2)
+    } else if ast_utils::is_method_which_has_this_arg(callee) {
+        (0, 1)
+    } else {
+        return None;
+    };
+    (args.get(callback) == Some(e)).then(|| args.get(this_arg))
+}
+
 /// True if `func` is called with the `this` around it: `function () {}.bind(this)`, `.call(this)`, `.apply(this)`, or
 /// the `this` is the last argument of an array method, as in `items.map(function () {}, this)`.
 fn is_given_this_around(func: Func<'_>) -> bool {
@@ -255,35 +275,25 @@ fn is_given_this_around(func: Func<'_>) -> bool {
                     Some(ExprKind::Call(call)) if call.callee() == parent && is_this(call.args().first())
                 )
         }
-        ExprKind::Call(call) => {
-            let (callee, args) = (call.callee(), call.args());
-            let (callback, this_arg) = if ast_utils::is_reflect_apply(callee) {
-                (0, 1)
-            } else if ast_utils::is_array_from_method(callee)
-                || ast_utils::is_array_from_async_method(callee)
-                || is_children_method(callee)
-            {
-                (1, 2)
-            } else if ast_utils::is_method_which_has_this_arg(callee) {
-                (0, 1)
-            } else {
-                return false;
-            };
-            args.get(callback) == Some(e) && is_this(args.get(this_arg))
-        }
+        ExprKind::Call(call) => this_arg_of_callback(call, e).is_some_and(is_this),
         _ => false,
     }
 }
 
-/// True if `func` is an argument of a call: `it("renders", function () {})`.
-fn is_callback(func: Func<'_>) -> bool {
+/// True if `func` is an argument of a call that can give it any `this`: `it("renders", function () {})`. A call that
+/// says what the `this` is, like `items.map(function () {})`, only counts if it gives the function an object.
+fn is_callback_with_a_this(func: Func<'_>) -> bool {
     let Node::Expr(e) = func.owner() else {
         return false;
     };
-    matches!(
-        e.parent().as_expr().map(Expr::kind),
-        Some(ExprKind::Call(call) | ExprKind::New(call)) if call.callee() != e
-    )
+    match e.parent().as_expr().map(Expr::kind) {
+        Some(ExprKind::Call(call)) if call.callee() != e => match this_arg_of_callback(call, e) {
+            Some(this_arg) => this_arg.is_some_and(|it| !ast_utils::is_null_or_undefined(it)),
+            None => true,
+        },
+        Some(ExprKind::New(_)) => true,
+        _ => false,
+    }
 }
 
 /// True if `this` in `func` isn't the `this` of the code around it.
@@ -666,9 +676,9 @@ impl<'a> Components<'a> {
 
     /// For an arrow function inside `scope` that is a component: false if its `this` is an object that isn't a
     /// component, which is the `this` of a method, a class field, a static block or a constructor. So is the `this`
-    /// of a callback, like the function of a Mocha test: what calls it decides. At the top of the file and in a
-    /// function that is only called, like `function withLabel(Wrapped) { return props => .. }`, the `this` is
-    /// `undefined`, as it is in a component.
+    /// of a callback, like the function of a Mocha test: what calls it decides. At the top of the file, in a function
+    /// that is only called, like `function withLabel(Wrapped) { return props => .. }`, and in the callback of an
+    /// array method without a `thisArg`, the `this` is `undefined`, as it is in a component.
     fn is_this_of_component(&mut self, scope: Option<Scope<'a>>) -> bool {
         let Some(binder) = scope.and_then(|it| it.chain().find(|it| binds_this(*it))) else {
             return true;
@@ -678,7 +688,7 @@ impl<'a> Components<'a> {
             Node::Func(func) => {
                 self.is_passed_to_wrapper(node)
                     || self.get_stateless_component(node).is_some()
-                    || (!is_callback(func)
+                    || (!is_callback_with_a_this(func)
                         && ast_utils::is_default_this_binding_with(
                             func,
                             true,

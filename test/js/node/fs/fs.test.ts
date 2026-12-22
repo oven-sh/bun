@@ -914,6 +914,7 @@ it.skipIf(!hasFuse)("replaces a file on a mount of a bucket", async () => {
   });
   try {
     while (!existsSync(path("any")) && bucket.exitCode === null) await Bun.sleep(5);
+    expect(bucket.exitCode).toBeNull();
     for (const refuses of ["open", "write"]) {
       writeFileSync(path(refuses + "-sync"), "new");
       await promises.writeFile(path(refuses + "-async"), "new");
@@ -944,18 +945,28 @@ it.skipIf(!isLinux)("does not try again with O_TRUNC on other file systems", asy
     fcntl: { args: ["int", "int", "int"], returns: "int" },
   });
   const [MFD_ALLOW_SEALING, F_ADD_SEALS, F_SEAL_GROW, F_SEAL_WRITE] = [2, 1033, 4, 8];
-  const fd = libc.symbols.memfd_create(Buffer.from("sealed\0"), MFD_ALLOW_SEALING);
-  const path = `/proc/self/fd/${fd}`;
-  try {
+  const [cannotGrow, cannotChange] = [F_SEAL_GROW, F_SEAL_WRITE].map(seal => {
+    const fd = libc.symbols.memfd_create(Buffer.from("sealed\0"), MFD_ALLOW_SEALING);
     ftruncateSync(fd, 1 << 16);
-    expect(libc.symbols.fcntl(fd, F_ADD_SEALS, F_SEAL_GROW)).toBe(0);
-    expect(() => writeFileSync(path, Buffer.alloc(1 << 17))).toThrow("EPERM");
-    expect(fstatSync(fd).size).toBe(1 << 16);
-    expect(libc.symbols.fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE)).toBe(0);
+    expect(libc.symbols.fcntl(fd, F_ADD_SEALS, seal)).toBe(0);
+    return fd;
+  });
+  try {
+    const data = Buffer.alloc(1 << 17);
+    // With huge pages the kernel refuses all of it.
+    let fits = 0;
+    try {
+      fits = writeSync(cannotGrow, data);
+    } catch {}
+    expect(() => writeFileSync(`/proc/self/fd/${cannotGrow}`, data)).toThrow("EPERM");
+    expect(fstatSync(cannotGrow).size).toBe(fits);
+
+    const path = `/proc/self/fd/${cannotChange}`;
     await expect(Bun.write(path, "new")).rejects.toMatchObject({ code: "EPERM", syscall: "write", path });
-    expect(fstatSync(fd).size).toBe(1 << 16);
+    expect(fstatSync(cannotChange).size).toBe(1 << 16);
   } finally {
-    closeSync(fd);
+    closeSync(cannotGrow);
+    closeSync(cannotChange);
     libc.close();
   }
 });

@@ -4063,7 +4063,10 @@ pub fn may_want_o_trunc(err: &Error, path: &ZStr) -> bool {
     err.get_errno() == E::EPERM
         && statfs(path).is_ok_and(|stat| {
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            return stat.f_type as u32 == 0x6573_5546;
+            {
+                const FUSE: u32 = 0x6573_5546;
+                stat.f_type as u32 == FUSE
+            }
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             {
                 // SAFETY: the kernel ends the name with a NUL.

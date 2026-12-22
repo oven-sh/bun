@@ -6591,21 +6591,26 @@ impl NodeFS {
     ) -> Maybe<ret::WriteFile> {
         let flags = args.flag.as_int();
         // O_APPEND writes at EOF, so it keeps O_TRUNC. O_EXCL makes a new file.
-        if Self::replaces_file(args) && flags & (sys::O::APPEND | sys::O::EXCL) == 0 {
+        if let Some(path) = Self::replaced_file(args)
+            && flags & (sys::O::APPEND | sys::O::EXCL) == 0
+        {
             // Keeping the existing blocks allocated makes rewriting a large file cheaper.
             match Self::open_and_write_file(pathbuf, args, flags & !sys::O::TRUNC) {
                 // Some file systems only truncate in open().
                 Err(err) if err.syscall == sys::Tag::ftruncate => {}
-                Err(err) if sys::may_want_o_trunc(&err, args.file.path().slice_z(pathbuf)) => {}
+                Err(err) if sys::may_want_o_trunc(&err, path.slice_z(pathbuf)) => {}
                 result => return result,
             }
         }
         Self::open_and_write_file(pathbuf, args, flags)
     }
 
-    fn replaces_file(args: &args::WriteFile) -> bool {
-        args.flag.as_int() & sys::O::TRUNC != 0
-            && matches!(&args.file, PathOrFileDescriptor::Path(path) if !sys::is_name_of_descriptor(path.slice()))
+    fn replaced_file<'a, 'b>(args: &'a args::WriteFile<'b>) -> Option<&'a PathLike<'b>> {
+        let PathOrFileDescriptor::Path(path) = &args.file else {
+            return None;
+        };
+        (args.flag.as_int() & sys::O::TRUNC != 0 && !sys::is_name_of_descriptor(path.slice()))
+            .then_some(path)
     }
 
     fn open_and_write_file(
@@ -6639,11 +6644,11 @@ impl NodeFS {
         let mut buf = args.data.slice();
         let mut written: usize = 0;
 
-        let replaces = Self::replaces_file(args);
+        let replaced = Self::replaced_file(args);
 
         // A file that is mapped somewhere can be written but not cut, so find out before it is touched.
         #[cfg(windows)]
-        if replaces && sys::is_longer_than(file.fd(), buf.len() as u64) {
+        if replaced.is_some() && sys::is_longer_than(file.fd(), buf.len() as u64) {
             sys::ftruncate(file.fd(), buf.len() as i64)?;
         }
 
@@ -6692,7 +6697,9 @@ impl NodeFS {
                 // The cut would upload an empty file ahead of the second try.
                 Err(err)
                     if flags != args.flag.as_int()
-                        && sys::may_want_o_trunc(&err, args.file.path().slice_z(pathbuf)) =>
+                        && replaced.is_some_and(|path| {
+                            sys::may_want_o_trunc(&err, path.slice_z(pathbuf))
+                        }) =>
                 {
                     return Err(err);
                 }
@@ -6715,7 +6722,9 @@ impl NodeFS {
         // Resize only when the flags asked to truncate (the open above dropped
         // O_TRUNC): `r+` & co. overwrite in place, and Node never resizes a
         // descriptor it was handed.
-        if replaces && let Err(err) = sys::cut_to_length(file.fd(), written as u64) {
+        if replaced.is_some()
+            && let Err(err) = sys::cut_to_length(file.fd(), written as u64)
+        {
             write_err.get_or_insert_with(|| with_path_like(err, &args.file));
         }
 

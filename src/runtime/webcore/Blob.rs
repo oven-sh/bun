@@ -3899,7 +3899,10 @@ fn open_and_write_bytes(
     bytes: &[u8],
     flags: i32,
 ) -> ShortWrite {
-    let has_to_cut = !pathlike.is_fd() && flags & bun_sys::O::TRUNC == 0;
+    let path_to_cut = match pathlike {
+        PathOrFileDescriptor::Path(path) if flags & bun_sys::O::TRUNC == 0 => Some(path),
+        _ => None,
+    };
     let rejected = |err: bun_sys::Error| {
         let err_js = match pathlike {
             PathOrFileDescriptor::Fd(_) => err.to_js(global_this),
@@ -3908,8 +3911,9 @@ fn open_and_write_bytes(
         ShortWrite::Settled(JSPromise::rejected_promise(global_this, err_js).to_js())
     };
     let refused = |err: bun_sys::Error| {
-        let mut path = bun_paths::Path::new();
-        if has_to_cut && bun_sys::may_want_o_trunc(&err, pathlike.path().slice_z(&mut path)) {
+        if let Some(path) = path_to_cut
+            && bun_sys::may_want_o_trunc(&err, path.slice_z(&mut bun_paths::Path::new()))
+        {
             return open_and_write_bytes(global_this, pathlike, bytes, bun_sys::O::TRUNC);
         }
         rejected(err)
@@ -3958,7 +3962,8 @@ fn open_and_write_bytes(
 
     // we only truncate if it's a path
     // if it's a file descriptor, we assume they want manual control over that behavior
-    let has_old_tail = has_to_cut && bun_sys::cut_to_length(file.get(), written as u64).is_err();
+    let has_old_tail =
+        path_to_cut.is_some() && bun_sys::cut_to_length(file.get(), written as u64).is_err();
 
     if let Some(err) = write_err {
         return rejected(err);

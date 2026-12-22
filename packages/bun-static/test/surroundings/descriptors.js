@@ -1,5 +1,5 @@
-import { closeSync, openSync, readlinkSync, writeSync } from "node:fs";
 import { once } from "node:events";
+import { closeSync, openSync, readlinkSync, writeSync } from "node:fs";
 import { connect, createServer } from "node:net";
 
 const output = openSync(process.argv[2], "w");

@@ -9,12 +9,15 @@ use crate::linker_context_mod::LinkerOptionsMode;
 use crate::source_map::CompileResultsForSourceMap;
 use crate::{Chunk, Index, LinkerContext, options};
 
-/// Without the rule, the page still decides how a sheet in another encoding is read.
+/// Without the rule, the page still decides how a sheet in another encoding is read. In a `<style>` it always does.
 pub(crate) fn declares_utf8(
     c: &LinkerContext<'_, '_>,
     log: &bun_ast::Log,
     imports: &[CssImportOrder<'_>],
 ) -> bool {
+    if c.options.compile_mode.is_standalone_html() {
+        return false;
+    }
     let graph = c.parse_graph();
     let find = |encoding| {
         imports.iter().find_map(|import| match import.kind {

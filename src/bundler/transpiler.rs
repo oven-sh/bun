@@ -277,12 +277,17 @@ impl<'a> Transpiler<'a> {
         keep: impl FnOnce(Vec<u8>) -> &'e [u8],
     ) -> crate::Result<resolver::Result<'e>> {
         let top_level_dir = Fs::FileSystem::get().top_level_dir();
+        let is_of_framework = (self.resolver.opts.framework.as_ref())
+            .is_some_and(|it| it.built_in_modules.contains(entry_point));
         let first = match self.resolver.resolve_with_framework(
             top_level_dir,
             entry_point,
             bun_ast::ImportKind::EntryPointBuild,
         ) {
-            Ok(r) if !r.flags.is_external() && r.path_pair.primary.namespace != b"node" => {
+            Ok(r)
+                if !r.flags.is_external()
+                    && (is_of_framework || r.path_pair.primary.namespace != b"node") =>
+            {
                 return Ok(r);
             }
             // A data: URL whose MIME type is not code; there is no module in it.

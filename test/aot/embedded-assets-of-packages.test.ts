@@ -1,7 +1,8 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, dtUnknownReaddir, isLinux, isWindows, tempDir } from "harness";
-import { cpSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { without } from "./harness/capabilities";
 import { bothWays, bothWaysIn, plainAndBeside, run, say, warnings } from "./harness/embedded-files";
 import { describe, test } from "./supported";
 
@@ -147,21 +148,27 @@ for (const [label, load] of Object.entries(tool.loads)) say(label, load);
     120_000,
   );
 
-  test.skipIf(!dtUnknownReaddir.available)(
+  test.skipIf(!isLinux || !!without("C compiler"))(
     "a folder that a package reads from, where readdir reports no kinds",
     async () => {
       using dir = tempDir("aot-package-files-dt-unknown", {
         "app/node_modules/tool/package.json": `{ "name": "tool", "main": "index.cjs" }`,
         "app/node_modules/tool/index.cjs": `const fs = require("node:fs"), path = require("node:path");
 exports.font = name => fs.readFileSync(path.join(__dirname, "fonts", name), "utf8");
+exports.locked = name => fs.readFileSync(path.join(__dirname, "locked", name), "utf8");
 `,
         "app/node_modules/tool/fonts/a.flf": "a font",
-        "app/main.cjs": `console.log(require("tool").font(process.argv[2]));`,
+        "app/node_modules/tool/locked/b.flf": "",
+        "app/main.cjs": `const tool = require("tool");
+console.log(process.argv[3] ? tool.locked(process.argv[3]) : tool.font(process.argv[2]));`,
       });
       const [app, outfile] = [join(String(dir), "app"), join(String(dir), "built.exe")];
       const command = [bunExe(), "build", "--compile", "--aot", "./main.cjs", "--outfile", outfile];
-      const built = await run(app, command, await dtUnknownReaddir.env());
+      const [env, locked] = [await dtUnknownReaddir.env(), join(app, "node_modules/tool/locked")];
+      chmodSync(locked, 0o444);
+      const built = await run(app, command, env).finally(() => chmodSync(locked, 0o755));
       expect(built).toMatchObject({ stderr: expect.stringContaining(dtUnknownReaddir.marker), exitCode: 0 });
+      expect(built.stderr.includes(`This reads "node_modules/tool/locked"`)).toBe(!without("non-root user"));
       renameSync(app, join(String(dir), "moved-away"));
       expect(await run(String(dir), [outfile, "a.flf"])).toEqual({ stdout: "a font\n", stderr: "", exitCode: 0 });
     },

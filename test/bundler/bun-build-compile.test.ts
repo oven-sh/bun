@@ -2287,7 +2287,7 @@ export function inOther() {
 
   test.skipIf(!isLinux || !(Bun.which("cc") || Bun.which("clang") || Bun.which("gcc"))).each([
     ["022", 0o755, ""],
-    ["177", 0o600, "warn: failed to make app executable: EPERM\n"],
+    ["177", 0o600, 'warn: failed to make "app" executable: EPERM\n'],
   ])("where fchmod() is refused, the umask %s decides on the mode", async (umask, mode, warning) => {
     using dir = tempDir("build-compile-no-fchmod", {
       "app.js": "",

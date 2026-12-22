@@ -576,24 +576,26 @@ test.concurrent.each([
 
 const otherPlatform = isWindows ? "bun-linux-x64" : "bun-windows-x64";
 test.concurrent.each([
-  [true, `--target=${otherPlatform}`, undefined],
-  [false, `--target=${otherPlatform}`, "/tarball"],
-  [false, `--target=${otherPlatform}-v1.0.0`, undefined],
-  [false, "--compile-executable-path=other", undefined],
-])(
-  "--compile-exec-argv is checked only for a Bun with the same options: %p for %s %s",
-  async (isChecked, flag, tarball) => {
-    using server = Bun.serve({ port: 0, fetch: () => new Response(null, { status: 404 }) });
-    using dir = tempDir("compile-exec-argv-other-bun", { "entry.ts": "syntax error" });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "build", "--compile", flag, "--compile-exec-argv=-x", "entry.ts"],
-      cwd: String(dir),
-      env: { ...bunEnv, BUN_COMPILE_TARGET_TARBALL_URL: tarball && new URL(tarball, server.url).href },
-      stdout: "ignore",
-      stderr: "pipe",
-    });
-    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-    expect(stderr).toContain(isChecked ? "error: -x in --compile-exec-argv" : 'error: Expected ";" but found "error"');
-    expect(exitCode).toBe(1);
-  },
-);
+  ["checked for another platform", `--target=${otherPlatform}`, undefined],
+  ["not checked for a tarball", `--target=${otherPlatform}`, "/tarball"],
+  ...(process.arch === "x64"
+    ? [["not checked for a tarball of this platform", "--target=bun-baseline", "/tarball"]]
+    : []),
+  ["not checked for another version", `--target=${otherPlatform}-v1.0.0`, undefined],
+  ["not checked for another executable", "--compile-executable-path=other", undefined],
+])("--compile-exec-argv is %s", async (title, flag, tarball) => {
+  using server = Bun.serve({ port: 0, fetch: () => new Response(null, { status: 404 }) });
+  using dir = tempDir("compile-exec-argv-other-bun", { "entry.ts": "syntax error" });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "build", "--compile", flag, "--compile-exec-argv=-x", "entry.ts"],
+    cwd: String(dir),
+    env: { ...bunEnv, BUN_COMPILE_TARGET_TARBALL_URL: tarball && new URL(tarball, server.url).href },
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toContain(
+    title.startsWith("not") ? 'error: Expected ";" but found "error"' : "error: -x in --compile-exec-argv",
+  );
+  expect(exitCode).toBe(1);
+});

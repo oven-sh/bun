@@ -98,10 +98,14 @@ fn create_embedded_file(
     file: &SourceFile<'_>,
     log: &mut Log,
 ) -> Result<(OutputFile, Vec<u8>), Failed> {
-    let with_log = read_database_with_log(file.path, file.contents).map_err(|err| {
-        report_unreadable_database_log(&err, log);
-        Failed
-    })?;
+    let with_log = match read_database_with_log(file.path, file.contents) {
+        Ok(with_log) => with_log,
+        Err(_) if file.namespace != FILE_NAMESPACE => None,
+        Err(err) => {
+            report_unreadable_database_log(&err, log);
+            return Err(Failed);
+        }
+    };
     let file = &SourceFile {
         contents: with_log.as_deref().unwrap_or(file.contents),
         ..*file

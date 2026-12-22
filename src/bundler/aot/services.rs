@@ -349,7 +349,8 @@ fn list_folder(folder: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     let mut path = Path::from(folder);
     while let Some(entry) = entries.next().ok()? {
         let list = match entry.kind_in(directory.fd()) {
-            Ok(bun_sys::EntryKind::File) => &mut files,
+            // Listed, so that what fails to embed it warns.
+            Ok(bun_sys::EntryKind::File) | Err(_) => &mut files,
             Ok(bun_sys::EntryKind::Directory) => &mut folders,
             _ => continue,
         };

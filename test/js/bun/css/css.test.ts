@@ -8611,7 +8611,7 @@ describe("@charset", () => {
     });
   });
 
-  const label = (name: string) => `@charset "${name}" is left out. Save this file as UTF-8`;
+  const label = (name: string) => `@charset "${name}" is left out. Save this file as UTF-8, with @charset "UTF-8"`;
   const mixed = expect.stringMatching(
     /^@charset "UTF-8" is left out, since ".*a\.css" in the same output is not UTF-8$/,
   );
@@ -8619,10 +8619,17 @@ describe("@charset", () => {
     ['@charset "ISO-8859-1";', '.a{content:"cafe"}', []],
     ["", '/*! \xa9 */.a{content:"cafe"}', []],
     ['@charset "utf-8";', '/*! \xa9 */.a{content:"cafe"}', []],
+    ['@charset "ISO-8859-1";', '/*! \xa9 */.a{content:"cafe"}', []],
+    ['@charset " unicode-1-1-utf-8";', '.a{content:"\xc3\xa9"}', []],
+    // A browser ignores these rules.
+    ['/**/@charset "ISO-8859-1";', '.a{content:"\xc3\xa9"}', []],
+    ["@charset 'ISO-8859-1';", '.a{content:"\xc3\xa9"}', []],
+    ['@charset "nonsense";', '.a{content:"\xc3\xa9"}', []],
     ["", '.a{content:"caf\xe9"}', [mixed]],
     ['@charset "utf-8";', '.a{content:"caf\xe9"}', [label("utf-8"), mixed]],
     ['@charset "ISO-8859-1";', '.a{content:"caf\xe9"}', [label("ISO-8859-1"), mixed]],
     // These bytes are UTF-8 as well.
+    ['@charset "ISO-2022-JP";', ".a{--a:\x1b$B$3}", [label("ISO-2022-JP"), mixed]],
     ['@charset "GBK";', '.a{content:"\xcd\xa8"}', [label("GBK"), mixed]],
     ['@charset "GBK";', '@import "https://example.com/gbk.css";', [label("GBK"), mixed]],
   ])("says UTF-8 only if that garbles no other file: %s %j", async (charset, rules, warnings) => {

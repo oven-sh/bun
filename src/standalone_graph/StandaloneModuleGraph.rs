@@ -3347,7 +3347,7 @@ pub fn to_executable(
         {
             bun_core::warn!(
                 "failed to make {} executable: {}",
-                bstr::BStr::new(outfile),
+                bun_core::fmt::quote(outfile),
                 bstr::BStr::new(err.name())
             );
         }

@@ -124,7 +124,7 @@ impl CompileTarget {
 
     /// One version has one set of command line options on every platform.
     pub fn has_options_of_this_bun(&self) -> bool {
-        self.is_this_bun()
+        self.is_default()
             || (self.version.eql(CompileTarget::default().version)
                 && env_var::BUN_COMPILE_TARGET_TARBALL_URL.get().is_none())
     }

@@ -19,10 +19,16 @@ function bridge(roots, units, open) {
 
   const isTracing = process.env.BUN_STATIC_STATS === "requests";
   const [tracedPaths, printError] = [new Map(), console.error];
+  /** Any executable can be asked for this, so it has none of the program's data. The keys of an object may be data too. */
   function trace(name, values) {
     const kind = o =>
       isStatic(o) ? "static" : (tracedPaths.get(o) ?? (typeof o === "function" ? o.name : o.constructor?.name));
-    const parts = values.slice(0, 3).map(x => (Object(x) === x ? `<${kind(x)}>` : String(x).slice(0, 30)));
+    const hasMember =
+      /^(get|set|has|delete|change)$/.test(name) && (values[0] === process || tracedPaths.has(values[0]));
+    const nameAt = /^(original|reflect|format)$/.test(name) ? 0 : hasMember ? 1 : -1;
+    const show = (x, n) =>
+      Object(x) === x ? `<${kind(x)}>` : n === nameAt || x === null ? String(x).slice(0, 30) : typeof x;
+    const parts = values.slice(0, 3).map(show);
     printError(`request: ${name} ${parts.join(" ").replaceAll("\n", " ")}`);
   }
   function generalRequest(op, o, ...values) {

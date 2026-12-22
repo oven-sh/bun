@@ -1111,6 +1111,11 @@ BINDING(askPlugins) {
 BINDING(fulfill) { return downcast<JSC::JSPromise>(ARGUMENT(0))->fulfill(realm->vm(), ARGUMENT(1)), JSC::jsUndefined(); }
 // Likewise, `then` would read the promise's `constructor`.
 BINDING(handle) { return downcast<JSC::JSPromise>(ARGUMENT(0))->performPromiseThen(realm->vm(), realm, ARGUMENT(1), ARGUMENT(1), JSC::jsUndefined()), JSC::jsUndefined(); }
+// A transfer only copies a pinned buffer.
+BINDING(pinBuffer) {
+  auto* buffer = downcast<JSC::JSArrayBuffer>(ARGUMENT(0))->impl();
+  return ARGUMENT(1).isTrue() ? buffer->pin() : buffer->unpin(), JSC::jsUndefined();
+}
 BINDING(weight) { return JSC::jsNumber(BRIDGE.weight); }
 // The next collection may take the wrapper of this id although it is anchored. Returns whether it is.
 BINDING(loosen) {
@@ -1161,7 +1166,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   JSObject* binding = JSC::constructEmptyObject(realm);
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
-  X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorTied)
+  X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
   X(originOf) X(callThen) X(blankBeside)
 #undef X

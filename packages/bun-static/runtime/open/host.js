@@ -407,6 +407,8 @@ function serveObject(request, o, values) {
       return kindOf(o);
     case Op.CONTENTS:
       return contentsOf(o);
+    case Op.STAYS:
+      return staysAttached(o);
     case Op.DETACH:
       return detach(o, __mentions.wasm && !!o.$$latestOfMemory);
     case Op.SOURCE:

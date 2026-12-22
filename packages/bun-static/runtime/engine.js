@@ -1158,16 +1158,24 @@ function bridge(roots, units, open) {
     if (TESTS.has(f)) return f.call(likenessOf(self), isWrapper(args[0]) ? shellOf(args[0]).copy : args[0]);
     if (!MOVERS.has(f)) return Reflect.apply(f, self, INSPECTORS.has(f) ? unwrapped(args) : args);
     const buffer = f.name === "read" && ArrayBuffer.isView(args[0]) && args[0].buffer;
-    const result = Reflect.apply(f, self, args);
-    if (f !== structuredClone || !Array.isArray(args[1])) followTransfer(buffer ? [buffer] : args[1]);
-    return result;
+    const options = buffer ? [buffer] : (f !== structuredClone || !Array.isArray(args[1])) && args[1];
+    return followTransfer(options, f, self, args);
   }
   /** Whoever gets the bytes of a static buffer keeps them where they are. */
-  function followTransfer(options) {
+  function followTransfer(options, f, self, args) {
     const list = Array.isArray(options)
       ? options
       : Object(options) === options && (ownValue(options, "transfer") ?? ownValue(options, "transferList"));
-    if (open && Array.isArray(list)) for (const o of list) if (isStatic(o) && isDetached(o)) request(Op.DETACH, o);
+    if (!open || !Array.isArray(list)) return Reflect.apply(f, self, args);
+    const [moved, kept] = [[], []];
+    for (const o of list) if (isArrayBuffer(o) && isStatic(o)) (request(Op.STAYS, o) ? kept : moved).push(o);
+    for (const o of kept) binding.pinBuffer(o, true);
+    try {
+      return Reflect.apply(f, self, args);
+    } finally {
+      for (const o of kept) binding.pinBuffer(o, false);
+      for (const o of moved) if (isDetached(o)) request(Op.DETACH, o);
+    }
   }
 
   // Requests from the static program
@@ -1308,6 +1316,10 @@ function bridge(roots, units, open) {
     if (preload) args[1] = { ...args[1], preload: [preload].flat().map(fileOfWorker) };
     return [fileOfWorker(args[0]), ...args.slice(1)];
   }
+  function newWorker(F, args, target) {
+    if (open) (MOVERS.add(F.prototype.postMessage), addInspector(F.prototype.postMessage));
+    return followTransfer(args[1], Reflect.construct, undefined, [F, args, target]);
+  }
   const { group, groupEnd } = console;
   let consoleIndent = 0;
   const OPERATIONS = {
@@ -1368,14 +1380,12 @@ function bridge(roots, units, open) {
     new(F, ...args) {
       let { name } = F;
       if ((name === "Worker" || name === "Console") && !isOfHost(F, name)) name = "";
-      if (name === "Worker") args = forWorker(args);
+      if (name === "Worker") return newWorker(F, forWorker(args), F);
       if (name === "Console" && isWrapper(args[0]) && ownValue(args[0], "inspectOptions") instanceof Map)
         args = [{ ...args[0], inspectOptions: new Map(args[0].inspectOptions) }];
       if (EVALUATORS.has(F)) lendGlobals(...args);
       const made = new F(...(F === Response ? args.map(asBody) : F === Request ? args.map(withBody) : args));
       if (name === "Console") addInspector(made.table);
-      if (name === "Worker" && open)
-        (MOVERS.add(made.postMessage), addInspector(made.postMessage), followTransfer(args[1]));
       return made;
     },
     /** As "construct". It follows a plan for the copy of `data`. */
@@ -1394,8 +1404,7 @@ function bridge(roots, units, open) {
       const args = binding.followPlan(leaves);
       if (!args) return f;
       if (options !== undefined) args[1] = options;
-      const result = Reflect.apply(f, self, args);
-      return (followTransfer(args[1]), result);
+      return followTransfer(args[1], f, self, args);
     },
     get: (o, key) => o[key],
     set: (o, key, value) => void (o[key] = value),
@@ -1513,7 +1522,9 @@ function bridge(roots, units, open) {
         const made =
           target === F
             ? OPERATIONS.new(F, ...args)
-            : Reflect.construct(F, F.name === "Worker" && isOfHost(F, "Worker") ? forWorker(args) : args, target);
+            : F.name === "Worker" && isOfHost(F, "Worker")
+              ? newWorker(F, forWorker(args), target)
+              : Reflect.construct(F, args, target);
         // Static code takes it for a pointer. A new "CString" of "bun:ffi" is a string.
         return typeof made === "string" ? made : Object(made);
       },

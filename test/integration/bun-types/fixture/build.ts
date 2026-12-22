@@ -92,6 +92,7 @@ Bun.build({
           expectType(result.success).is<boolean>();
           expectType(result.outputs).is<Bun.BuildArtifact[]>();
           expectType(result.logs).is<Array<BuildMessage | ResolveMessage>>();
+          expectType(result.logs.some(log => log.level === "warn")).is<boolean>();
         });
 
         build.onBeforeParse(
@@ -125,3 +126,7 @@ async function callPlugin(onResolve: Bun.OnResolveCallback, onLoad: Bun.OnLoadCa
     loaded satisfies Bun.OnLoadResult;
   }
 }
+
+// The strings `Kind::string()` in src/ast/lib.rs returns.
+expectType<BuildMessage["level"]>().is<"error" | "warn" | "note" | "debug" | "verbose">();
+expectType<ResolveMessage["level"]>().is<"error" | "warn" | "note" | "debug" | "verbose">();

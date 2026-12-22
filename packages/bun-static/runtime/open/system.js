@@ -647,6 +647,7 @@ function restInEngine(isTimer) {
 /** A loop that has other work need not look for input again until then. */
 let quietUntil = 0;
 let hasPosted = false;
+/** Returns true if it is time for a rest. This frame has the time, half of which may spell an address and keep that cell for as long as the program waits. */
 function runTimers() {
   "use shared";
   while (yielded.length) SYSTEM.post($shift(yielded));
@@ -659,7 +660,7 @@ function runTimers() {
   const now = $c_sys_clock(1);
   SYSTEM_HOOKS.eachTurn?.(now);
   let timeout = immediates.length || hasTasks() ? 0 : timeouts.length ? $max($at(timeouts, 0).$$due - now, 0) : 2 ** 30;
-  if (timeout && !(timeout = $min(timeout, $c_sys_until_rest(now)))) rest();
+  if (timeout && !(timeout = $min(timeout, $c_sys_until_rest(now)))) return true;
   if (timeout && SYSTEM_HOOKS.nextTurn) timeout = $min(timeout, SYSTEM_HOOKS.nextTurn - now);
   if (!SYSTEM_HOOKS.poll) timeout && $c_sys_sleep(timeout);
   else if (timeout || now >= quietUntil)
@@ -694,7 +695,7 @@ let isInLoop = false;
 function drainJobs() {
   ((isInLoop = true), finishTopLevel(), finishTurn());
   do {
-    while (isBusy() && !engineLeads) runTimers();
+    while (isBusy() && !engineLeads) if (runTimers()) (rest(), finishTurn());
     if (!engineLeads) SYSTEM_HOOKS.takeSignals?.();
     if (!engineLeads && !isBusy() && !endAsFailed)
       ((hasBeenIdle = true), runReporting(() => SYSTEM_HOOKS.drained?.()), finishTurn());

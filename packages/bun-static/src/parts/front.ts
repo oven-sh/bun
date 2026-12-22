@@ -1,11 +1,13 @@
 // Takes a large program to lowered parts and a compiled prelude, on all cores. link.ts does the rest.
 
+import { findAddressings } from "../addresses";
 import { NAMES_VM } from "../library";
 import { statementsOf } from "../parse";
 import { PART_LINKS, SHORTCUTS } from "../runtime";
 import { originalNames } from "../scope";
 import { cutsOf } from "../skim";
 import { withoutGaps, type SystemLibrary } from "../system";
+import { ProgramText } from "../text";
 import { progress } from "../tools";
 import { annotations, checkApplied, checkBranded, fileAt, readAnnotations, useAnnotations } from "./annotations";
 import { CENSUS } from "./census";
@@ -205,6 +207,7 @@ export class Front {
     // Later the helpers would wait for these searches.
     const [hasSloppy, showsPrivate] = [source.includes('"use sloppy"'), source.includes("deepMatch")];
     const seesDeaths = ["WeakRef", "FinalizationRegistry"].some(name => source.includes(name, system.length));
+    const addressings = findAddressings(new ProgramText(source.slice(system.length))).map(at => at + system.length);
     this.hasTimeLimits = NAMES_VM.test(source.slice(system.length));
     this.outline = (await scanning) ?? (await this.#scan(withSystem([0, ...parsed()])))!;
     const { variables, treatments, ends, graph, modules, members, ...rest } = this.outline;
@@ -259,6 +262,7 @@ export class Front {
       explains: !!options.explain,
       showsPrivate,
       seesDeaths,
+      addressings,
       collects: /\b(gc(\?\.)?\(|fullGC\b|gcAndSweep\b)/.test(source.slice(system.length)),
       hasTimeLimits: this.hasTimeLimits,
     };

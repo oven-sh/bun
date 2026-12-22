@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { types } from "node:util";
 import vm from "node:vm";
+import { findAddressings, isHeld, shareHeld, usesFFI } from "./addresses";
 import { IMPORTS_STREAMS, LOADS_STREAMS } from "./bundle";
 import type { Unit } from "./engine";
 import { HOME, ownFile } from "./home";
@@ -50,7 +51,6 @@ import {
   privateMembers,
   resolve,
   says,
-  takesAddress,
   UNDECLARED,
   type Fn,
   type Node,
@@ -816,9 +816,12 @@ export class Snapshot {
     keepFunctionsOf(prelude.main, program.main);
     // A variable may be all that keeps the target of a weak reference.
     if (open && this.#mentions!.weak) for (const v of this.main.scope.vars.values()) v.captured = true;
-    // Likewise for bytes that native code uses. One that a loop sets would be slow as a global.
-    for (const v of !this.parts && this.usesFFI ? this.main.scope.vars.values() : [])
-      v.captured ||= !v.reassigned || v.refs.some(r => takesAddress(r.node.parent));
+    // Likewise for bytes that native code uses.
+    if (!this.parts && usesFFI(this.text)) {
+      this.addressings = findAddressings(this.text);
+      shareHeld(allFunctions, this.addressings);
+      for (const v of this.main.scope.vars.values()) v.captured ||= isHeld(v, this.addressings);
+    }
     this.forEngine = program.moved;
     this.signatures = new Signatures(open ? "" : signatures, this.main, source, this.realm);
     for (const f of this.closures.keys()) this.prototypes.add(Object.getOwnPropertyDescriptor(f, "prototype")?.value);
@@ -875,12 +878,8 @@ export class Snapshot {
       }
     return changed;
   }
-  /** Whether it may give addresses to native code. */
-  get usesFFI() {
-    return (
-      this.text.has(/\bbun:ffi\b|\bFFI\b/) && this.text.has(/\b(ptr|dlopen|linkSymbols|CFunction|JSCallback|cc)\b/)
-    );
-  }
+  /** See addresses.ts. */
+  addressings: number[] = [];
   #text?: ProgramText;
   get text() {
     if (this.parts) return this.parts.text;

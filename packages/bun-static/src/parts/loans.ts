@@ -10,6 +10,7 @@ const MAX_STEPS = 100_000;
 
 export function checkLoans(loans: Loan[]) {
   const prover = new Prover(() => undefined, false);
+  prover.allowsHolds = true;
   const broken = loans.flatMap(([id, parameter, number]) => {
     const [{ rule, sort }, summary] = [annotations!.rules[number], new Summary()];
     prover.limit = prover.steps + MAX_STEPS;

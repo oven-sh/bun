@@ -1,12 +1,12 @@
 // Syntax tree to register code. Parameter 0 is the closure, 1 is `this`, and the arguments follow.
 
+import { isHeld, isHeldOperand, isHeldWhileWaiting, needsHolds } from "./addresses";
 import { isMostlyStatic } from "./library";
 import { placeAt, Placer, places, START } from "./places";
 import type { Fn, Node, PrivateName, Scope, Var } from "./scope";
 import {
   afterSuper,
   awaitsIn,
-  boundNames,
   brandOf,
   children,
   contains,
@@ -18,11 +18,10 @@ import {
   needsCell,
   originalNames,
   privateMembers,
-  takesAddresses,
 } from "./scope";
 import { UNREACHED } from "./signatures";
 import type { Closure, Global, Key, Snapshot } from "./snapshot";
-import { liveRegisters, type RegBlock } from "./ssa";
+import { EMPTY, liveRegisters, type RegBlock } from "./ssa";
 import { isTable, tableOf } from "./tables";
 import { TYPEOF } from "./types";
 import { finerNodes, OFFENDER, QUOTES_ACCESS, QUOTES_IN, QUOTES_NOTHING, refusalOf } from "./wording";
@@ -47,6 +46,8 @@ export interface Code {
 /** As an argument count: the arguments come as one array. */
 export const SPREAD = -1;
 const MAX_EXPANSION = 12;
+/** How many held variables a coroutine takes across its suspensions, since its frame has to fit a cell. */
+const MAX_CARRIED = 64;
 export const NEEDS_SUPER =
   "'super()' must be called in derived constructor before accessing |this| or returning non-object.";
 
@@ -333,8 +334,13 @@ export class Lowering {
       );
     }
     if (coercesThis(fn)) this.coerceThis(given);
+    if (fn.shared || needsHolds(fn, this.addressings))
+      this.#holds = { slots: new Map(), staying: new Map(), carried: new Map() };
     if (fn.self) this.initialize(fn.self, this.self);
     this.bindThis();
+    if (this.#holds && fn.free.values().some(v => !this.isGlobal(v) && isHeld(v, this.addressings)))
+      this.holdValue(this.self, true);
+    for (const v of fn.shared ?? EMPTY) if (!this.isGlobal(v)) this.holdValue(this.holder(v.record ?? v), true);
     const body = () => this.scoped(fn.scope.parent!, () => this.scoped(fn.scope, run));
     const run = () => {
       if (!fn.parent) this.topLevel();
@@ -381,6 +387,7 @@ export class Lowering {
     this.#ifAwaited(() => this.end("ret", [this.promise]));
     this.end("ret", [n.async && !isCoroutine(fn) ? this.promise : this.const(undefined)]);
     this.placer.fixed = fn.prelude ? 0 : placeAt(n.start, START);
+    if (this.#holds?.carried.size) this.#dropUnsetHolds();
     if (this.suspensions.length) this.splitCoroutine();
     if (this.#hasAwaitedEntry) {
       const instrs = this.entry.instrs.map(i => (i.dst === this.isAwaited ? { ...i, x: true } : i));
@@ -507,6 +514,7 @@ export class Lowering {
   }
   move(dst: Reg, value: Reg) {
     this.emit("mov", [value], null, dst);
+    this.hold(dst);
     if (this.handling.handler) this.fallInto();
   }
   const(value: unknown) {
@@ -672,10 +680,59 @@ export class Lowering {
     this.leave(-1, exit, result);
   }
 
+  // Held variables. See DESIGN.md.
+
+  #holds?: {
+    /** The word of the stack for each such register. */
+    slots: Map<Reg, number>;
+    /** Those that outlast the suspensions in a scope, or all of them. */
+    staying: Map<Reg, Scope | undefined>;
+    /** Their uses behind suspensions. */
+    carried: Map<Reg, [RegBlock, Reg][]>;
+  };
+  #addHeld(r: Reg, v: Var) {
+    const { slots, staying } = this.#holds!;
+    slots.set(r, slots.size);
+    if (isHeldWhileWaiting(v, this.addressings)) staying.set(r, v.kind === "this" ? undefined : v.scope);
+  }
+  protected holdValue(r: Reg, stays = false) {
+    if (!this.#holds) return;
+    this.emitHold(r, this.#holds.slots.getOrInsert(r, this.#holds.slots.size));
+    if (stays) this.#holds.staying.set(r, undefined);
+  }
+  protected get addressings(): number[] {
+    return this.fn.prelude ? EMPTY : this.snapshot.addressings;
+  }
+  protected emitHold(r: Reg, slot: number) {
+    return this.emit("keep", [r], slot);
+  }
+  protected hold(r: Reg) {
+    if (this.#holds?.slots.has(r)) return this.emitHold(r, this.#holds.slots.get(r)!);
+  }
+  #holdAgain() {
+    const { staying, carried } = this.#holds!;
+    for (const [r, scope] of staying)
+      if ((!scope || this.scopes.includes(scope)) && (carried.has(r) || carried.size < MAX_CARRIED))
+        carried.getOrInsert(r, []).push([this.block, this.hold(r)!]);
+  }
+  /** A suspension can be reached before a variable is set, as when an error leads to a disposal. */
+  #dropUnsetHolds() {
+    const unset = liveRegisters(this.entry).get(this.entry)!;
+    for (const [r, uses] of this.#holds!.carried) {
+      if (!unset.has(r)) continue;
+      const { instrs } = this.entry;
+      if (this.isValue(r)) instrs.splice(-1, 0, { ...instrs.at(-1)!, op: "const", dst: r, args: [], x: undefined });
+      else for (const [b, use] of uses) b.instrs = b.instrs.filter(i => i.dst !== use);
+    }
+  }
+
   // Variables
 
   reg(v: Var): Reg {
-    if (!this.regs.has(v)) this.regs.set(v, this.nextReg++);
+    if (!this.regs.has(v)) {
+      if (this.#holds && isHeld(v, this.addressings)) this.#addHeld(this.nextReg, v);
+      this.regs.set(v, this.nextReg++);
+    }
     if (needsCell(v) || v.name === "%record") this.cells.add(this.regs.get(v)!);
     return this.regs.get(v)!;
   }
@@ -1216,9 +1273,10 @@ export class Lowering {
       )
         this.bind(target, regs[0], true);
       else if (spread) this.bind(target, this.helper("tail", regs[0], this.const(from)), true);
-      else if (v && !v.captured && !v.reassigned && (this.fn.prelude || v.refs.every(onlyRead)))
+      else if (v && !v.captured && !v.reassigned && (this.fn.prelude || v.refs.every(onlyRead))) {
         this.lists.set(v, regs.slice(from));
-      else this.bind(target, this.emit("array", regs.slice(from)), true);
+        for (const r of regs.slice(from)) this.holdValue(r, true);
+      } else this.bind(target, this.emit("array", regs.slice(from)), true);
     };
     const all = implicitVar(this.fn, "arguments");
     const isChanged = (n: Node) =>
@@ -1371,24 +1429,9 @@ export class Lowering {
     const isStep = async && generator && !isJob && this.#sharesJobs;
     if (async) this.emit("mov", [this.const(isJob)], null, this.isJob);
     for (const r of new Set(this.keptRegisters())) this.emit("not", [r], "keeps");
-    // Native code may use their bytes in the meantime, so these are not idle.
-    if (
-      async &&
-      this.suspensions.length > 1 &&
-      !this.fn.prelude &&
-      this.fn.parent &&
-      (this.fn.node.takesAddresses ??= takesAddresses(this.fn.node))
-    )
-      for (const r of new Set(this.parameterRegisters())) this.emit("not", [r]);
+    if (this.#holds) this.#holdAgain();
     if (isStep) (this.fallInto(), this.move(this.isJob, this.helper("takeStep")));
     return this.emit("mov", [this.sentValue]);
-  }
-  protected parameterRegisters() {
-    const { fn } = this;
-    const parameters: Node[] = fn.node.params.flatMap(boundNames).slice(0, 64);
-    return [implicitVar(fn, "this"), ...parameters.map(id => id.v)].flatMap(v =>
-      this.initialized.has(v) && !this.isGlobal(v) ? this.reg(v.record ?? v) : [],
-    );
   }
   /** What a suspension keeps, whether or not it is used again. */
   protected keptRegisters(): Reg[] {
@@ -2186,6 +2229,7 @@ export class Lowering {
     for (const { kind, rule } of expected) if (kind === UNREACHED && !this.chainExit) broken(rule);
     const value = isFunction(n) ? this.closure(n) : this.snapshot.units.has(n) ? this.runInEngine(n) : this.evaluate(n);
     for (const { kind, rule } of expected) this.if(this.emit("is", [value], kind), undefined, () => broken(rule));
+    if (this.#holds && isHeldOperand(n, this.addressings)) this.holdValue(value);
     this.node = outer;
     return value;
   }

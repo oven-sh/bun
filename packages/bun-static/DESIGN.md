@@ -1159,7 +1159,7 @@ Those objects may be most of the program's state, so the graph is first reduced 
 While the heaps are small, this happens much sooner, if a young collection leaves much in the tables. The size of what survives puts off the next one, so that tracing takes about a tenth of the elapsed time at most. After one that has freed little, the tables have to grow twice as much (`pace` in `runtime/engine.js`).
 A busy server gets several such pauses a second, so they are kept short: the program goes on a little between the young collection, the full one, and the engine's sweep.
 A wrapper that an addon has tied something to stays as long as its object (`anchor_wrapper`), so a closed program frees neither.
-A buffer that static code gives to `ptr` of `bun:ffi` stays while the caller's frame does, as in Bun (`keep_addressed`). The latest megabyte of small ones stays until the turn ends (`keep_recent_bytes`), and an async function that calls `ptr` keeps its parameters while it waits. With `bun:ffi`, an object of the program that may lead to bytes is no value and is not on the stack, so that it keeps them, and the constants of a module are global.
+A buffer that static code gives to `ptr` of `bun:ffi` stays while the caller's frame does, as in Bun (`keep_addressed`). The latest megabyte of small ones stays until the turn ends (`keep_recent_bytes`), and the functions that lead to `ptr` [hold their variables](#held-variables). With `bun:ffi`, an object of the program that may lead to bytes is no value and is not on the stack, so that it keeps them.
 With `node:vm`, a wrapper may hold a whole context, so the growth of the heap of the engine forces a collection too.
 Any code but Bun's own may make wrappers weak keys, or give them private fields. Once the engine gets some (`note_source`), those that it has tied so stay in the same way (`anchor_tied`). If there are too many, all stay, which takes about 500 bytes for each live object that has crossed.
 
@@ -1186,6 +1186,16 @@ For the same reason, a copy or a likeness has no prototype of the main realm whe
 
 The resolving functions of a thenable belong to the realm of its `then`. If that is another one, they are native functions of that realm, which pass the outcome to static code at once (`callThen`).
 The engine also binds the functions of another realm, since it does not find a realm past a wrapper. It does not where a bound value crosses as a copy, which would go stale (`sendBound`).
+
+### Held variables
+
+An address does not keep its buffer, and compiled code forgets a variable at its last use. So in a program with `bun:ffi`, the variables that may own such bytes stay until their function returns.
+
+- `src/addresses.ts` starts at `ptr` and at the native functions that take a pointer. It follows aliases, callers, methods, getters and the parameters that get such a function. Variables go by their scope, and properties by their name. The nearest callers come first, and a budget ends the search.
+- Such a function holds its parameters, its closure, the operands beside such a call, and the variables that statements link to one. Each store to those also goes to a word of the stack, which the collector scans. So it needs no way to a return. The function is not inlined. Those of a module are global.
+- A coroutine stores them again behind each suspension, which puts them in its frame. Fewer qualify for that (`isHeldWhileWaiting`).
+- A closure that may have an address also captures the variables of the closures beside it that take one (`shareHeld`).
+- Inference drops the stores of what cannot lead to bytes. A function that only makes such calls in tail position holds nothing, nor does a file with `owned` fields.
 
 ### What a request costs inference
 

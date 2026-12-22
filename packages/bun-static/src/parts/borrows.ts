@@ -208,6 +208,8 @@ export class Prover {
   #summaries = new Map<Body, Map<number, Summary[]> & { total?: number }>();
   steps = 0;
   limit = 0;
+  /** A held variable needs its value on the heap, but that breaks no annotation. */
+  allowsHolds = false;
   /** Their claims have been in a contradiction. */
   #contradicted = new Set<unknown>();
   #level = 0;
@@ -698,6 +700,7 @@ export class Walk {
         return this.#call(i, n, hold);
       case "next":
       case "runtime":
+        if (x === "hold") return this.prover.allowsHolds ? undefined : this.fail("held for native code");
         if (x === "cell") return this.add(dst, within(CELL, VARIABLES, hold));
         if (x === "listed") return this.add(dst, n ? within(ARRAY, ELEMENTS, hold) : hold);
         if (x === "argument_at") return this.add(dst, n ? hold : under(hold, ELEMENTS));

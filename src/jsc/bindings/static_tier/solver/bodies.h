@@ -355,7 +355,7 @@ class Reducer {
       case "declare"_w: return emit(Do::store, { values[a].operand, use(b) }, NONE), 0;
       case "at_run_time"_w: return bits(UNDEFINED);
       case "module"_w: return is_importing = false, 0;
-      case "step"_w: case "end_step"_w: case "use_function"_w: case "note_store"_w: case "uninitialized"_w: case "close"_w: return 0;
+      case "step"_w: case "end_step"_w: case "use_function"_w: case "note_store"_w: case "uninitialized"_w: case "close"_w: case "hold"_w: return 0;
       case "abandon"_w: return emit(Do::escape, { use(b) }), 0;
       case "cell"_w: return is_inert = true, make(Do::cell, { use(a) }, 1);
       case "record"_w: return is_inert = true, make(Do::cell, { { BITS, UNDEFINED } }, word_in(args[0]));

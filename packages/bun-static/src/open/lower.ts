@@ -15,6 +15,7 @@ import {
 } from "../lower";
 import { positionOfAwait } from "../places";
 import {
+  boundNames,
   contains,
   HIDDEN,
   isClass,
@@ -175,7 +176,10 @@ export class OpenLowering extends Lowering {
   protected override keptRegisters() {
     const { fn } = this;
     if (!fn.node.async || this.suspensions.length < 2 || !fn.parent || !this.seesDeaths) return [];
-    return this.parameterRegisters();
+    const parameters: Node[] = fn.node.params.flatMap(boundNames).slice(0, 64);
+    return [implicitVar(fn, "this"), ...parameters.map(id => id.v)].flatMap(v =>
+      this.initialized.has(v) && !this.isGlobal(v) ? this.reg(v.record ?? v) : [],
+    );
   }
   protected get seesDeaths(): boolean {
     return !this.fn.prelude && !!this.snapshot.realm.__mentions?.weak;

@@ -1524,6 +1524,8 @@ export class Emitter {
       case "keep":
       case "runtimeOnly":
         return;
+      case "hold":
+        return [a && this.share(a), store(place("i64", slot(`held ${i.x}`, 8), 0), a ? as(a, "V") : 0)];
       case "fold":
         return this.result(this.literal(i.x));
       case "freeze":
@@ -2305,11 +2307,12 @@ export class Emitter {
       body.push(blocks);
     }
     const isTopLevel = f.fn === this.plan.inference.snapshot.main;
+    const needsFrame = isTopLevel || isNever(f.result.type) || isRare(f) || this.plan.holders.has(f);
     return {
       name: nameOf(f),
       params: this.#params(f).flatMap(([n, rep]) => wordsOf(argument(n, rep))),
       body: seq(body),
-      inline: isTopLevel || isNever(f.result.type) || isRare(f) ? false : hasDirective(f.fn, "use inline") || undefined,
+      inline: needsFrame ? false : hasDirective(f.fn, "use inline") || undefined,
       hasTurns: f.blocks.some(b => this.#turns?.loops.has(b)),
       isHeavy: this.#turns?.isHeavy(f),
       mindsLitter: isTopLevel || (!f.fn.prelude && f.blocks.some(b => b.guarded)),

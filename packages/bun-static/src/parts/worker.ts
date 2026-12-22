@@ -2,6 +2,7 @@
 
 import { edenGC, fullGC } from "bun:jsc";
 import { appendFileSync, writeFileSync } from "node:fs";
+import { shareHeld } from "../addresses";
 import { constantsIn } from "../constants";
 import { directionOf } from "../direction";
 import { ownerOf, type FrameOwner } from "../frames";
@@ -121,6 +122,7 @@ export interface Setup {
   hasTimeLimits: boolean;
   showsPrivate: boolean;
   seesDeaths: boolean;
+  addressings: number[];
   collects: boolean;
   guesses: Guess[];
   explains: boolean;
@@ -341,10 +343,13 @@ function load(start: number, end: number) {
     hidden: new Set(),
     showsPrivate: setup.showsPrivate,
     seesDeaths: setup.seesDeaths,
+    // An owned struct cannot have a second reference.
+    addressings: hasOwnedFields(start, end) ? [] : setup.addressings,
     loans: [],
     applied: new Set(),
     branded: [],
   };
+  shareHeld(functions, part.addressings);
   return { program, main, part };
 }
 /** Some functions of a part. The cost says about how long they take to emit. */

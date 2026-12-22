@@ -170,6 +170,8 @@ export interface Part {
   showsPrivate: boolean;
   /** The program can tell when an object is collected. */
   seesDeaths: boolean;
+  /** See ../addresses.ts. */
+  addressings: number[];
   loans: Loan[];
   /** The indexes of the annotations that have applied to something, and the complements of those of its directives. */
   applied: Set<number>;
@@ -250,6 +252,13 @@ export class PartLowering extends OpenLowering {
   /** A handler sees the registers as they were at the throw. */
   override move(dst: Reg, value: Reg) {
     this.emit("mov", [value], null, dst);
+    this.hold(dst);
+  }
+  protected override get addressings() {
+    return this.part.addressings;
+  }
+  protected override emitHold(r: Reg, slot: number) {
+    return this.runtime("hold", r, this.word(slot));
   }
   override unsupported(what: string): Reg {
     throw new Error(`unsupported: ${what}\n  in ${this.fn.name || "<anonymous>"}`);
@@ -731,6 +740,7 @@ export class PartLowering extends OpenLowering {
       if (p.type !== "RestElement") this.bind(p, this.#incoming[n], true);
       else if (!this.#unlisted) this.bind(p.argument, this.#incoming[n], true);
     });
+    if (this.#unlisted) for (const r of [this.#unlisted.given, ...this.#unlisted.regs]) this.holdValue(r);
   }
   protected override argumentIn(_list: Reg, index: number) {
     return this.#incoming[index];

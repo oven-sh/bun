@@ -1,5 +1,6 @@
 // Decides, for each class, how its instances are represented and what frees them.
 
+import { usesFFI } from "./addresses";
 import {
   changesProtocol,
   Field,
@@ -288,9 +289,9 @@ export class Plan {
         }
     }
     this.#dropIdleStores();
+    if (!inference.snapshot.parts && usesFFI(inference.snapshot.text)) this.#findKeepers();
     for (const i of this.owner.keys()) if (i.op === "keep") i.args = [];
     for (const i of this.owner.keys()) if (i.op === "freeze" || (i.op === "attributes" && i.args[2])) this.#restrict(i);
-    if (!inference.snapshot.parts && inference.snapshot.usesFFI) this.#findKeepers();
     if (!options.without.includes("values")) this.#findValues();
     if (!options.without.includes("regions")) this.#findArenas();
   }
@@ -363,8 +364,19 @@ export class Plan {
   }
   /** These may hold bytes that native code has the address of. A value or an object on the stack loses a field that is not read again. */
   keepers = new Set<Class>();
+  /** The functions with held variables that may lead to bytes. */
+  holders = new Set<Instance>();
   #findKeepers() {
-    for (const c of this.#leadingTo(this.allocated.keys().filter(c => c.kind === "typed"))) {
+    const leads = this.#leadingTo(this.allocated.keys().filter(c => c.kind === "typed"));
+    const mayLead = ({ type }: Instr) => type.only === undefined && type.cls.some(c => leads.has(c));
+    for (const f of this.instances) {
+      const holds = f.instrs().filter(i => i.op === "keep" && typeof i.x === "number");
+      const slots = new Set(holds.flatMap(i => (mayLead(i.args[0]) ? i.x : [])));
+      // Any other value only replaces what the variable has had.
+      for (const i of holds) if (slots.has(i.x)) Object.assign(i, { op: "hold", args: i.args.filter(mayLead) });
+      if (slots.size) this.holders.add(f);
+    }
+    for (const c of leads) {
       const maker = this.owner.get(this.allocated.get(c)!);
       if (maker && !maker.fn.prelude && c.kind !== "function" && c.kind !== "cell") this.keepers.add(c);
     }
@@ -396,6 +408,7 @@ export class Plan {
     for (const i of this.owner.keys()) {
       check(i.type);
       if (i.op === "native" && i.x === "array_find") boxed(i.args[1].type);
+      if (i.op === "hold") for (const v of i.args) boxed(v.type);
       if (i.op === "hash" || i.op === "create") boxed(i.args[0].type);
       if (i.op === "seq" || i.op === "leq") boxed(T.equalPart(i.args[0].type, i.args[1].type));
     }

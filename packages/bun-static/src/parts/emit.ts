@@ -328,6 +328,7 @@ interface InlinedGenerator {
   /** By suspension. Those that keep the same register share its entry. */
   kept: { r: Reg; type: number; rep: Rep; variable: number }[][];
 }
+const isHold = ({ op, x }: RegInstr) => op === "runtime" && x === "hold";
 const makesCalls = (blocks: Block[]) => blocks.some(b => b.instrs.some(i => i.op === "call" || i.op === "new"));
 /** The operations whose operands a recording looks at. */
 const WATCHED = new Set("br not is seq leq binary lt le gt ge tonumber tostring next".split(" "));
@@ -590,6 +591,7 @@ export class PartEmitter {
       this.#parameters.push(...start.variables.map(variable => this.#line(`Get i ${variable}`)));
     }
     this.#planAppends();
+    this.#planHolds(blocks);
     this.#planScalars(blocks);
     if (flow.lowering.fn.name === PLANTED) this.#plantFaults();
     this.#line(`Jump ${this.#label(entry)}`);
@@ -988,6 +990,14 @@ export class PartEmitter {
       if (i.op === "call" || i.op === "new") return !!counts?.[b.id] || this.#heat(b);
       return !((i.op === "runtime" ? i.x : i.op) in FRAMED && this.#fitsFrame(site, b));
     });
+  }
+  /** The words of the held variables. */
+  #holds?: Line;
+  #planHolds(blocks: Block[]) {
+    let count = 0;
+    for (const b of blocks)
+      for (const i of b.instrs) if (isHold(i)) count = Math.max(count, this.flow.constants[i.args[1]]!.x + 1);
+    if (count) this.#holds = this.#line(`Slot ${8 * count}`);
   }
   #planAppends() {
     const { flow, counts } = this.#body;
@@ -3657,6 +3667,8 @@ export class PartEmitter {
     for (let body: Body | undefined = this.#body, depth = 0; body; body = body.call?.outer)
       if (idOf(body.flow.lowering.fn) === idOf(flow.lowering.fn) || ++depth > 6) return false;
     const instrs = flow.blocks.flatMap(b => b.instrs);
+    // Its variables would stay as long as this frame.
+    if (instrs.some(isHold)) return false;
     const callsTracer = (i: RegInstr) =>
       i.op === "call" &&
       i.x.known &&
@@ -4766,6 +4778,14 @@ export class PartEmitter {
       case "test":
         return this.#made(this.#test(i.x ?? i.op, ...args), "B");
       case "runtime":
+        if (isHold(i))
+          return void this.#store(
+            this.#as(a, "V"),
+            this.#holds!,
+            8 * b.constant,
+            CONTENTS,
+            this.#places.ofKey("%held"),
+          );
         // Whether the list has to be copied depends on the callee and on its receiver.
         if (i.x === "spread_alone") args.push(...this.#calleeOfSpread(i, instrs[position + 1]));
         return this.#made(i.x === "pattern" ? this.#pattern(i, args, instrs[position + 1]) : this.#runtime(i.x, args));

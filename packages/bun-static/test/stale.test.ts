@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { findAddressings } from "../src/addresses";
 import { readUnlinked } from "../src/stale";
+import { ProgramText } from "../src/text";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 
@@ -256,6 +258,44 @@ describe.concurrent.skipIf(!hasTier).each(["parts", "closed,parts", "inference"]
     expect(await outputOf(source)).toBe("0 true");
   }, 600_000);
 
+  test("a function that leads to it keeps its variables", async () => {
+    const path = join(import.meta.dir, "stale", "held.mjs");
+    expect(await outputOf(`import ${JSON.stringify(path)};`)).toBe("lost: none");
+  }, 600_000);
+
+  test.skipIf(isASAN)(
+    "a caller does not keep what has nothing to do with it",
+    async () => {
+      const source = `const small = make(8);
+      async function serve(gate) {
+        const body = make(4e6);
+        small[0] = body[process.argv.length];
+        const address = ptr(small);
+        await gate;
+        return read.u8(address);
+      }
+      function advance() {
+        const first = { next: null, bytes: make(1) };
+        let last = first;
+        first.bytes[0] = 2;
+        ptr(small);
+        for (let n = 0; n < 100; n++) ((last = last.next = { next: null, bytes: make(4e6) }), Bun.gc(true));
+        return process.memoryUsage.rss() + last.bytes[0] + (last.next ? 1 : 0);
+      }
+      const [all, { promise, resolve }] = [[], Promise.withResolvers()];
+      for (let n = 0; n < 100; n++) (all.push(serve(promise)), Bun.gc(true));
+      const input = make(2e8);
+      if (input[0] + input[1] !== 2) process.exit(1);
+      await new Promise(resolve => setImmediate(resolve));
+      // In parts, a module keeps all its variables.
+      const size = advance() - ${without === "inference" ? 2e8 : 0};
+      resolve();
+      console.log((await Promise.all(all)).length, size < 2e8);`;
+      expect(await outputOf(source)).toBe("100 true");
+    },
+    600_000,
+  );
+
   test("a new CString is a string", async () => {
     const source = `import { CString } from "bun:ffi";
       const text = new CString(ptr(make(2, 97)), 0, 2);
@@ -293,7 +333,8 @@ describe.concurrent.skipIf(!hasTier).each(["parts", "closed,parts", "inference"]
       class Request {
         body = make(1e5);
         async send() {
-          const address = Bun.FFI.ptr(this.body);
+          const { ptr: toPtr } = Bun.FFI;
+          const address = toPtr(this.body);
           await reuse();
           return read.u8(address, 63);
         }
@@ -304,6 +345,22 @@ describe.concurrent.skipIf(!hasTier).each(["parts", "closed,parts", "inference"]
     },
     600_000,
   );
+});
+
+test("the ways to an address are found through aliases and callers, and only with bun:ffi", () => {
+  const source = `const { ptr: where, dlopen } = Bun.FFI;
+const { symbols } = dlopen("", { fill: { args: ["buffer"] }, now: { args: [] } });
+function inner(a) { return where(a); }
+function outer(a) { return inner(a); }
+function native(a) { symbols.fill(a); }
+function scalar(a) { symbols.now(a); }
+function shadowed(a, where) { return where(a); }
+function alike(a) { return toPtr(a); }
+function idle(a) { outer(1); }`;
+  const namesIn = (text: string) =>
+    findAddressings(new ProgramText(text)).flatMap(end => /function (\w+).*$/.exec(text.slice(0, end))?.[1] ?? []);
+  expect(namesIn(source)).toEqual(["inner", "outer", "native"]);
+  expect(namesIn(source.replace("Bun.FFI", "other"))).toEqual([]);
 });
 
 test.concurrent.skipIf(!hasTier)(

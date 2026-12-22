@@ -114,7 +114,7 @@ pub enum ParseTaskStage<'a> {
 }
 
 /// What a module is compiled with, apart from its path and its text. A `ParseTask` takes these from one of two
-/// places: the resolver's result for the path of the module, or `BundleV2::settings_of_file_in_memory`.
+/// places: the resolver's result for the path of the module, or the options of the build for a file in memory.
 pub(crate) struct ModuleSettings {
     pub(crate) side_effects: bun_ast::SideEffects,
     pub(crate) module_type: options::ModuleType,

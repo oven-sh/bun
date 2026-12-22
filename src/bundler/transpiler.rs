@@ -607,10 +607,7 @@ impl<'a> Transpiler<'a> {
     /// on disk. No directory's tsconfig.json applies to it, but an override does.
     pub(crate) fn virtual_module_settings(
         &mut self,
-    ) -> (
-        options::jsx::Pragma,
-        bun_options_types::tsconfig::TSConfig,
-    ) {
+    ) -> (options::jsx::Pragma, bun_options_types::tsconfig::TSConfig) {
         let mut jsx = self.options.jsx.clone();
         let mut ts_config = Default::default();
         if let Some(Some(tsconfig)) = self.resolver.tsconfig_override() {

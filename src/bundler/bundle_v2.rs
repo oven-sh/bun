@@ -3173,7 +3173,8 @@ pub mod bv2_impl {
                 )
             {
                 let kind = ImportKind::EntryPointBuild;
-                if let Some(on_disk) = files_key_on_disk(file_map, &mut self.transpiler.resolver, key, kind)
+                if let Some(on_disk) =
+                    files_key_on_disk(file_map, &mut self.transpiler.resolver, key, kind)
                 {
                     let target = match on_disk.path_const() {
                         Some(path) => self.target_of_entry_point(path),
@@ -3226,7 +3227,8 @@ pub mod bv2_impl {
             if made.is_some() {
                 return EntryPointModule::New;
             }
-            let existing = path.and_then(|path| self.path_to_source_index_map(target).get_path(path));
+            let existing =
+                path.and_then(|path| self.path_to_source_index_map(target).get_path(path));
             existing.map_or(EntryPointModule::None, EntryPointModule::Existing)
         }
 
@@ -6398,6 +6400,7 @@ pub mod bv2_impl {
                 let bust_count = _resolver::Resolver::dir_cache_bust_count();
                 let resolve_result: _resolver::Result<'a> = 'inner: loop {
                     // The module that an onResolve callback named stands in for the resolver's answer.
+                    // For a key of `files` over a file on disk, the resolver has answered already.
                     let resolved = match (&mut ctx.plugin_answer, key_on_disk.take()) {
                         (PluginAnswer::Path(answer), _) => Ok(core::mem::take(&mut **answer)),
                         (_, Some(on_disk)) => Ok(on_disk),

@@ -3,8 +3,8 @@
 use bun_ast::{ImportKind, Log, SideEffects};
 use bun_resolver::{ExternalKind, Resolver};
 
-use crate::bundle_v2::{BundleV2, files_key_on_disk};
 use crate::bundle_v2::api::JSBundler::ResolveSuccess;
+use crate::bundle_v2::{BundleV2, files_key_on_disk};
 use crate::options::Target;
 use crate::resolve_import::{
     DISABLED_URL, can_ignore_suffix, is_unknown_builtin, split_file_url, split_suffix,

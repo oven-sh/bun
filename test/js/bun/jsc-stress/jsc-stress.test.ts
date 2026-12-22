@@ -100,6 +100,7 @@ const jsFixtures = [
   "ftl-shr-exception.js",
   "ftl-sub-exception.js",
   "ftl-xor-exception.js",
+  "ftl-try-catch-ic-stub-discarded-during-call.js",
   // FTL - Property access
   "ftl-reallocatepropertystorage.js",
   "ftl-checkin.js",
@@ -115,6 +116,9 @@ const jsFixtures = [
   "ftl-new-negative-array-size.js",
   "ftl-in-overflow.js",
   "ftl-repatching-ic-stub-call-and-return.js",
+  "ftl-global-cse-overrides-has-instance-cross-realm.js",
+  "arith-mod-power-of-two-negative-zero-from-numerator.js",
+  "b3-floating-point-diamond-to-select.js",
   // DFG
   "dfg-ssa-swap.js",
   "dfg-to-primitive-pass-symbol.js",
@@ -133,6 +137,21 @@ const jsFixtures = [
   "dfg-get-by-val-constant-symbol-key.js",
   "integer-range-optimization-constant-index-bounds.js",
   "phi-of-double-and-int32-used-only-by-bit-ops.js",
+  "dfg-constant-string-to-case.js",
+  "dfg-division-with-double-result-observed-only-in-llint.js",
+  "dfg-double-property-box-and-unbox.js",
+  "dfg-double-store-with-and-without-nan-purification.js",
+  "dfg-thread-safe-string-atom-optimizations.js",
+  "arithmetic-with-operands-predicted-int32-or-other.js",
+  "array-sort-inline-comparator-uses-int32-as-double.js",
+  "object-keys-fold-drops-object-check.js",
+  "reflect-own-keys-fold-drops-object-check.js",
+  "type-check-hoisting-array-check-contravened-by-other-callee.js",
+  "to-number-string-jit-contexts.js",
+  "to-number-string-jit-gc.js",
+  "string-char-code-at-non-string-this.js",
+  "string-char-code-at-substring-rope.js",
+  "string-equality-atom-constant.js",
   // Comparison
   "loose-equality-boolean-fast-path.js",
   "loose-equality-boolean-literal.js",
@@ -142,15 +161,42 @@ const jsFixtures = [
   "get-by-val-megamorphic-string-base.js",
   "array-profile-hole-store-that-converts-indexing-type.js",
   "put-by-val-nullish-base-before-to-property-key.js",
+  "array-access-with-int32-or-null-index.js",
+  "put-by-val-append-beyond-vector-length-sane-chain.js",
+  "put-by-val-direct-typed-array-out-of-bounds.js",
+  "handler-ic-indexed-string-load-and-in.js",
+  // Property access: inline caches
+  "data-ic-encoded-property-offset.js",
+  "put-by-id-replace-once-keeps-property-constant.js",
+  // for-in
+  "for-in-own-structure-mode-at-site-with-all-modes.js",
+  "for-in-own-structure-mode-at-site-with-multiple-modes.js",
+  "for-in-own-structure-mode-at-site-with-multiple-modes-structure-change.js",
+  "for-in-enumerator-by-val-dictionary-grows-under-same-structure-id.js",
+  "strength-reduction-has-own-property-keeps-object-check.js",
   // Strings of one character
   "string-from-char-code-non-latin1-single-character-cache.js",
   "array-indexof-cow-atom-strings-non-latin1-single-character.js",
   // Bytecode
   "bytecode-basic-block-successors.js",
   "bytecode-basic-block-successors-many-blocks.js",
+  "verify-scope-register-depth-try-break-continue.js",
+  "read-modify-assignment-result-into-base-local.js",
+  "read-modify-property-result-assigned-to-base.js",
+  "array-literal-elision-before-empty-spread.js",
+  "private-in-expression-info.js",
+  "direct-eval-cache-tagged-template-per-evaluation.js",
+  // LLInt
+  "llint-bitwise-operations-with-doubles.js",
   // Baseline
   "baseline-reuse-result-register-across-bytecodes.js",
   "baseline-reuse-result-register-scope-and-conversions.js",
+  "baseline-jit-bitop-double-operands.js",
+  "array-push-thunk.js",
+  "array-pop-thunk.js",
+  // Calls without a receiver: what the callee gets as `this`
+  "closure-variable-call-receiver.js",
+  "bare-call-receiver-with-scope.js",
   // Generators: the locals that live across a suspension
   "generator-save-restore-locals-many-locals.js",
   "generator-save-restore-locals-mixed-types.js",
@@ -159,6 +205,8 @@ const jsFixtures = [
   "generator-save-restore-locals-varying-live-sets.js",
   "generator-save-restore-locals-tier-up.js",
   "generator-save-restore-locals-tdz.js",
+  "generator-save-restore-locals-sparse.js",
+  "generator-save-restore-locals-wide-operands.js",
   // Generators: the frame slots of the generator that the locals are saved in
   "generator-frame-slots-double.js",
   "generator-frame-slots-large-frame.js",
@@ -177,6 +225,9 @@ const jsFixtures = [
   "loop-unrolling.js",
   "loop-unrolling-tuple-node-aliasing.js",
   "licm-no-pre-header.js",
+  "licm-butterfly-across-arrayify.js",
+  "put-stack-sinking-after-folding-inlined-frames.js",
+  "constant-folding-narrow-untyped-compare.js",
   // RegExp
   "regexp-greedy-group-in-tail-position.js",
   "regexp-greedy-group-with-minimum-can-match-empty.js",
@@ -190,18 +241,62 @@ const jsFixtures = [
   "regexp-substring-global-atom-cache-shared-result.js",
   "string-replace-leading-or-trailing-spaces-regexp.js",
   "string-split-rope-and-substring-subject.js",
+  "regexp-constructor-rope-pattern.js",
+  "regexp-test-direct-jit-call.js",
+  "regexp-direct-jit-call-edge-cases.js",
+  "regexp-direct-jit-call-recompile.js",
+  "regexp-direct-jit-call-recompile-constant-filter.js",
+  "regexp-direct-jit-call-write-barrier.js",
+  "regexp-eol-string-list-astral-u-flag.js",
+  "regexp-raredata-replacement.js",
+  "regexp-unicode-fixed-width-charclass-backtrack-index-restore.js",
+  "regexp-unicode-fixed-width-charclass-backtrack-index-restore-classes.js",
+  "regexp-unicode-fixed-width-charclass-backtrack-index-restore-lookbehind.js",
+  "string-replace-regexp-function-whole-match.js",
   // Builtins
   "function-prototype-call-not-called-as-a-method.js",
   "array-prototype-flat-trailing-holes-and-empty-arrays.js",
   "big-int-to-string-small.js",
   "typedarray-constructor-iterator-before-length.js",
+  "array-includes-string-search.js",
+  "array-indexof-object-long-arrays.js",
+  "array-join-contiguous-to-array-storage-during-to-string.js",
+  "array-prototype-flat-nested-undecided.js",
+  "json-stringify-double-array.js",
+  "string-split-cache-multiple-separators.js",
+  "string-trim-rope-and-substring.js",
+  "typed-array-from-int32-and-double-arrays.js",
+  "typed-array-set-different-element-types.js",
+  "typedarray-set-shared-overlap.js",
+  "typedarray-iterator-oob.js",
   "array-iterator-next-typed-array-detached-or-exhausted.js",
   "array-iterator-next-in-loop-entered-by-osr.js",
+  // Intl and Temporal
+  "intl-temporal-legacy-us-time-zones.js",
+  // Promise.allKeyed and Promise.allSettledKeyed
+  "promise-all-keyed.js",
+  "promise-all-keyed-having-a-bad-time.js",
+  "promise-all-keyed-disabled.js",
+  "promise-all-settled-keyed.js",
+  "promise-all-settled-keyed-having-a-bad-time.js",
+  "promise-all-settled-keyed-disabled.js",
+  // Garbage collection: what the end of a collection frees, and code that dies or is thrown away
+  "array-buffer-dead-buffers-freed-after-gc.js",
+  "retained-atomized-string-copies-destroyed-after-gc.js",
+  "gc-end-singleton-and-code-block-edges-die-in-eden.js",
+  "dead-optimized-caller-direct-call-unlink.js",
+  "cpp-to-js-call-jettison-running-callee.js",
+  // Tier-up: a large function is optimized once, after its profiles have stopped growing for long enough
+  "tier-up-large-dispatch-function-after-coverage-stops-growing.js",
   // Reoptimization: after a watchpoint fires, and after exits at the entry of optimized code
   "recompile-after-watchpoints-fire-one-after-another.js",
   "repeated-entry-exits-accumulate-baseline-time.js",
   // Parser
   "class-field-named-static-or-async-before-close-brace.js",
+  "arrow-function-without-parameters-syntax.js",
+  "class-static-block-labelled-break.js",
+  "object-spread-after-method-modifier-syntax-error.js",
+  "syntax-check-lone-identifier-operands.js",
 ];
 
 const wasmFixtures = [
@@ -217,6 +312,7 @@ const wasmFixtures = [
   "ipint-bbq-osr-check-try-implicit-slot-overlap2.js",
   "zero-clear-bbq-address.js",
   "tail-call-should-consume-stack-in-bbq.js",
+  "bbq-slow-path-spill-slot-must-fit-in-frame.js",
   // OMG
   "omg-recompile-from-two-bbq.js",
   "omg-osr-stack-slot-positioning.js",
@@ -224,12 +320,31 @@ const wasmFixtures = [
   "omg-tail-call-to-function-with-less-arguments.js",
   "omg-tail-call-clobber-scratch-register.js",
   "omg-osr-stack-check-2.js",
+  "rotate-left-by-constant.js",
+  "select-null-fallback.js",
+  "simd-any-true-all-true-branch.js",
   // JSPI
   "jspi-basic.js",
   "jspi-rejection.js",
   "jspi-resuspension.js",
   "jspi-exceptions-from-wasm.js",
   "jspi-exceptions-from-js.js",
+  // IPInt
+  "entry-gates-out-of-executable-memory.js",
+  "loop-block-type-encodings.js",
+  "tier-up-execution-cost-estimate.js",
+  // Function parser
+  "function-parser-dispatch-edges.js",
+  // Stack overflow in the prologue of a function
+  "prologue-stack-overflow-realm.js",
+  // Lazy parsing: with useWasmIPIntLazyParsing a function body is validated when the function is first called. Bun
+  // leaves the option off and validates when the module is compiled: the directives of these files turn it on
+  "lazy-parsing-invalid-body.js",
+  "lazy-parsing-compile-error-not-catchable.js",
+  "lazy-parsing-mixed-exception-proposals.js",
+  "lazy-parsing-omg-speculative-inlining.js",
+  "lazy-parsing-stack-overflow.js",
+  "wasm-eager-validate-option.js",
 ];
 
 const ffiFixturesDir = path.join(fixturesDir, "ffi");

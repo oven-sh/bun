@@ -128,6 +128,62 @@ describe("vm", () => {
       expect(result).toBe(2);
     });
 
+    test("a bare call of a function found on a context extension has the extension as `this`", () => {
+      const extension = {
+        getThis() {
+          return this;
+        },
+      };
+      expect(compileFunction("return getThis();", [], { contextExtensions: [extension] })()).toBe(extension);
+    });
+
+    test("the extension is `this` when the same source was compiled without extensions before", () => {
+      const extension = {
+        getThisAfterPlainCompile() {
+          return this;
+        },
+      };
+      const source = "return getThisAfterPlainCompile();";
+      compileFunction(source);
+      expect(compileFunction(source, [], { contextExtensions: [extension] })()).toBe(extension);
+    });
+
+    test("the extension is `this` when cachedData was produced without extensions", () => {
+      const extension = {
+        getThisFromCachedData() {
+          return this;
+        },
+      };
+      const source = "return getThisFromCachedData();";
+      const { cachedData } = compileFunction(source, [], { produceCachedData: true });
+      const fn = compileFunction(source, [], { cachedData, contextExtensions: [extension] });
+      expect(fn.cachedDataRejected).toBe(false);
+      expect(fn()).toBe(extension);
+    });
+
+    test("the extension is `this` in a nested function when cachedData is produced for a source that was compiled before", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const vm = require("node:vm");
+          const context = vm.createContext({});
+          const extension = { getThis() { return this; } };
+          const source = "return (function inner() { return getThis(); })();";
+          const options = { parsingContext: context, contextExtensions: [extension] };
+          vm.compileFunction(source, [], options);
+          const fn = vm.compileFunction(source, [], { ...options, produceCachedData: true });
+          console.log(fn() === extension);`,
+        ],
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toBe("");
+      expect(stdout).toBe("true\n");
+      expect(exitCode).toBe(0);
+    });
+
     // Security tests
     test("Template literal attack should not break out of sandbox", () => {
       const before = globalThis.hacked;

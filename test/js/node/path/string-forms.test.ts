@@ -297,6 +297,20 @@ describe.each(Object.entries(platforms))("path.%s", (_, p) => {
     );
   });
 
+  test("a String object among more operands than the list of converted ones holds inline", () => {
+    const parts = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+    const withObject: any[] = [...parts.slice(0, -1), new String("j")];
+    expect(p.join(...withObject)).toBe(p.join(...parts));
+    expect(p.resolve(...withObject)).toBe(p.resolve(...parts));
+    const throwing: any = Object.assign(new String("j"), {
+      toString() {
+        throw new Error("thrown by the tenth operand");
+      },
+    });
+    expect(() => p.join(...parts.slice(0, -1), throwing)).toThrow("thrown by the tenth operand");
+    expect(() => p.resolve(...parts.slice(0, -1), throwing)).toThrow("thrown by the tenth operand");
+  });
+
   test("the functions are named and counted as they were", () => {
     for (const name of [
       "basename",

@@ -464,16 +464,16 @@ function leaveTicks(isAmongJobs) {
 }
 /** Whether the engine has taken the lead in a job. The other jobs then come before the ticks. */
 let tookLeadInJob = false;
-function finishTurn(keepsRejections) {
+function finishTurn(keepsRejections, letsMailPass) {
   "use shared";
   const wasDraining = isDraining;
   try {
-    drainQueues(keepsRejections, wasDraining);
+    drainQueues(keepsRejections, wasDraining, letsMailPass);
   } finally {
     isDraining = wasDraining;
   }
 }
-function drainQueues(keepsRejections, wasDraining) {
+function drainQueues(keepsRejections, wasDraining, letsMailPass) {
   do {
     while (ticks.length && !engineLeads) ((hasTicked = isDraining = true), runTick());
     if (engineLeads) return leaveTicks(false);
@@ -483,6 +483,7 @@ function drainQueues(keepsRejections, wasDraining) {
     isInJob = outer;
     if (engineLeads) return ((tookLeadInJob = true), runJobsEarly(loaderJobs), leaveTicks(true));
     if (!ticks.length) isDraining = wasDraining;
+    if (hasMail && rejections.length && letsMailPass) rejectionsAwaitMail = true;
     for (
       let n = ticks.length || keepsRejections || rejectionsAwaitMail ? 0 : rejections.length;
       n > 0 && rejections.length && !engineLeads;
@@ -584,7 +585,7 @@ let hasMail = false;
 /** Whether "awaitsTimers" of mail.js may be set. */
 let hasEarlyMail = false;
 const hasTasks = () => tasks.length > 0 || hasMail;
-/** The message of an immediate may still handle its rejection, unless the entry is waiting. */
+/** A message may still handle them. Bun only reports them after its tasks, and also after each turn while the entry is waiting. */
 let rejectionsAwaitMail = false;
 /** As EventLoop::tick. */
 function runMail() {
@@ -653,11 +654,11 @@ function runImmediates() {
 }
 function finishEvent() {
   "use shared";
-  finishTurn();
+  finishTurn(false, !waitsForAnything());
   if (!hasKeys || engineLeads) return;
   // They do wait for a timeout that is due, as in Bun.
   if (timeouts.length && $at(timeouts, 0).$$due <= $c_sys_clock(1)) return;
-  (runImmediates(), finishTurn());
+  (runImmediates(), finishTurn(false, !waitsForAnything()));
 }
 let pollRound = 0;
 function pollOnce(onlyOfBatch) {
@@ -759,8 +760,9 @@ function runTimers() {
   if (engineLeads || !isBusy()) return;
   dueUntil = $c_sys_clock(1);
   if (hasDueTimeout() || (immediates.length && !quietUntil)) catchUp(false);
-  for (; !engineLeads && mayFireTimeout(); finishTurn(hasDueTimeout())) $at(timeouts, 0).$$fire();
-  finishTurn();
+  const letsMailPass = !waitsForAnything();
+  for (; !engineLeads && mayFireTimeout(); finishTurn(hasDueTimeout(), letsMailPass)) $at(timeouts, 0).$$fire();
+  finishTurn(false, letsMailPass);
   // The engine would begin with the immediates.
   if (engineLeads && hasDueTimeout())
     for (finishEngineTurn(tookLeadInJob); mayFireTimeout(); finishEngineTurn()) $at(timeouts, 0).$$fire();
@@ -784,14 +786,14 @@ const isBusy = () =>
 /** Until then the entry of the engine must not end, since a top level may yet await. */
 let isInLoop = false;
 function drainJobs() {
-  ((isInLoop = true), finishTopLevel(), finishTurn());
+  ((isInLoop = true), finishTopLevel(), finishTurn(false, true));
   do {
     while (isBusy() && !engineLeads) if (runTimers()) (rest(), finishTurn());
     if (!engineLeads) SYSTEM_HOOKS.takeSignals?.();
     if (engineLeads || isBusy() || endAsFailed) continue;
     // These are not referenced, and have missed their turn.
     while (immediates.length) $shift(immediates).$$stop(true);
-    ((hasBeenIdle = true), runReporting(() => SYSTEM_HOOKS.drained?.()), finishTurn());
+    ((hasBeenIdle = true), runReporting(() => SYSTEM_HOOKS.drained?.()), finishTurn(false, true));
   } while (isBusy() && !engineLeads);
   if (!engineLeads && topLevels > 0 && !endAsFailed)
     (SYSTEM_HOOKS.uncork?.(), reportUnsettled(!!SYSTEM_HOOKS.isQuiet?.()));

@@ -28,6 +28,7 @@ import { table, whole, type Drawn } from "./family";
 import { withFunctionsTheHostCouldCall } from "./host-callable-functions";
 import { erased, mutate, reprinted } from "./mutate";
 import { Random } from "./random";
+import { withStatementsOnOneLine } from "./statements-on-one-line";
 import { places, wrapFileInFunction } from "./wrap-file-in-function";
 import { withTheWorldOpen } from "./open-world-global-access";
 import { hideLoopTripCounts } from "./hide-loop-trip-counts";
@@ -606,14 +607,15 @@ function mutation(root: string, rejected: Set<string>): Source | undefined {
   const { paths: files, textOf } = singleFilePrograms(root);
   if (!files.length) return;
   const printed = new Map<string, string | undefined>();
-  // The program as it is (typed), or with types erased and printed one statement per line.
+  // The program with its types, or with types erased and printed one statement per line.
   const baseText = (path: string, typed: boolean) => {
     const key = `${path} ${typed}`;
     if (printed.has(key)) return printed.get(key);
     let text: string | undefined = textOf(path);
     if (text.length > 18_000 || differsByDesign.test(text)) text = undefined;
     try {
-      if (text !== undefined && !typed) text = erased(text, path.endsWith(".ts") ? "ts" : "js");
+      if (text !== undefined)
+        text = typed ? withStatementsOnOneLine(text, "ts") : erased(text, path.endsWith(".ts") ? "ts" : "js");
       // The transpiler lowers some syntax to helpers from Bun's own runtime module, which no program imports by hand.
       if (text?.includes('from "bun:wrap"')) text = undefined;
     } catch {

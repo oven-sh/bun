@@ -25,8 +25,6 @@ const isModule = (text: string) => /^\s*(?:import|export)\b|\bawait\b/m.test(tex
 const linesOf = (text: string) => text.split("\n");
 const isStatement = (line: string) =>
   /;\s*$/.test(line) && !/^\s*(?:\/\/|\*|import\b|export\b|return\b|break\b|continue\b)/.test(line);
-/** `});` and `.join();` end a statement that began above. */
-const isWholeStatement = (line: string) => isStatement(line) && !/^\s*[)\]}.:?]/.test(line);
 
 /**
  * The program without three habits that have a build keep so much of the library that nothing is missing any more. Each has hidden a method that was left out of the executable. `undefined` where the program has none of them.
@@ -195,7 +193,7 @@ const rewrites: Record<string, Rewrite> = {
   aLineTwice: (text, pick) => {
     const lines = linesOf(text);
     const at = lines.flatMap((line, index) =>
-      isWholeStatement(line) && !/^\s*(?:let|const|class|function)\b/.test(line) ? [index] : [],
+      isStatement(line) && !/^\s*(?:let|const|class|function)\b/.test(line) ? [index] : [],
     );
     if (!at.length) return undefined;
     const index = pick(at);
@@ -232,7 +230,7 @@ const rewrites: Record<string, Rewrite> = {
   aLineLess: (text, pick) => {
     const lines = linesOf(text);
     const at = lines.flatMap((line, index) =>
-      isWholeStatement(line) && !/^\s*(?:let|const|var|class|function)\b/.test(line) ? [index] : [],
+      isStatement(line) && !/^\s*(?:let|const|var|class|function)\b/.test(line) ? [index] : [],
     );
     if (!at.length) return undefined;
     const index = pick(at);
@@ -241,7 +239,7 @@ const rewrites: Record<string, Rewrite> = {
   twoLinesTheOtherWayRound: (text, pick) => {
     const lines = linesOf(text);
     const at = lines.flatMap((line, index) =>
-      isWholeStatement(line) && isWholeStatement(lines[index + 1] ?? "") ? [index] : [],
+      isStatement(line) && isStatement(lines[index + 1] ?? "") ? [index] : [],
     );
     if (!at.length) return undefined;
     const index = pick(at);
@@ -256,11 +254,9 @@ const rewrites: Record<string, Rewrite> = {
   },
   // Whoever prints a value uses it, and what is used is compiled otherwise: a print has hidden more than one death of the compiler. Without its prints a program can still stop the build, die or never end.
   nobodyLooksOn: text => {
-    const kept = text.replace(
-      /^([ \t]*)(?:printValue|console\.log)\((?:.*|(?:.*[([{])?\n(?:\1[ \t].*\n|\n)*\1[\]}]*)\);[ \t]*$\n?/gm,
-      "",
-    );
-    return kept === text ? undefined : kept;
+    const lines = linesOf(text);
+    const kept = lines.filter(line => !/^\s*(?:printValue|console\.log)\(.*\);\s*$/.test(line));
+    return kept.length < lines.length ? kept.join("\n") : undefined;
   },
   aNumberLooksOn: (text, pick) => {
     const grows = [...text.matchAll(/\b([A-Za-z_$][\w$]*) \+= [^;\n]*? \+ "[;,|.]";/g)].map(found => found[1]);

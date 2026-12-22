@@ -518,7 +518,7 @@ const rewrites: Record<string, Rewrite> = {
     const at = random.pick(found);
     const f = c.typed ? `(${program.tokens[at].text} as any)` : program.tokens[at].text;
     const close = program.partner[at + 1];
-    const list = source.slice(program.tokens[at + 1].end, program.tokens[close].start).replace(/,\s*$/, "");
+    const list = source.slice(program.tokens[at + 1].end, program.tokens[close].start);
     const more = list.trim() ? ", " + list : "";
     const extra = c.typed ? `(${random.pick(values)} as any)` : random.pick(values);
     const text = random.pick([
@@ -559,7 +559,7 @@ const rewrites: Record<string, Rewrite> = {
     const o = c.typed ? `(${program.tokens[at].text} as any)` : program.tokens[at].text;
     const m = program.tokens[at + 2].text;
     const close = program.partner[at + 3];
-    const list = source.slice(program.tokens[at + 3].end, program.tokens[close].start).replace(/,\s*$/, "");
+    const list = source.slice(program.tokens[at + 3].end, program.tokens[close].start);
     const more = list.trim() ? ", " + list : "";
     const extra = c.typed ? `(${random.pick(values)} as any)` : random.pick(values);
     const text = random.pick([
@@ -822,7 +822,7 @@ export function mutate(
   for (const binding of seen)
     text += `\nconsole.log("at the end ${binding.name} " + fuzzTry(() => fuzzText(${binding.name})));`;
   const needed = Object.keys(helpers).filter(name => new RegExp(`\\b${name}\\b`).test(text));
-  const imports = /^(?:import\b(?:.*\{\n[^}]*)?.*\n|\/\/.*\n|\s*\n)*/.exec(text)![0];
+  const imports = /^(?:import\b.*\n|\/\/.*\n|\s*\n)*/.exec(text)![0];
   text =
     imports +
     needed.map(name => (typed ? typedHelpers : helpers)[name]).join("\n") +

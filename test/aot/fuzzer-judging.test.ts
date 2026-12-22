@@ -25,8 +25,6 @@ import { withAnotherCall } from "./fuzz/another-call-of-what-the-program-holds";
 import { withFourCallers } from "./fuzz/four-callers";
 import { fuzz } from "./fuzz/fuzzer";
 import { setsThePrototypeOfABuiltIn } from "./fuzz/fuzzilli/what-the-page-declares";
-import { writeKin } from "./fuzz/fuzzilli/write-kin";
-import { mutate } from "./fuzz/mutate";
 import { withOwnCopies } from "./fuzz/own-copies";
 import { Random } from "./fuzz/random";
 import { reduceFiles, type Whole } from "./fuzz/reduce";
@@ -53,6 +51,7 @@ import {
   rewrittenSuffix,
   storedPrograms,
 } from "./fuzz/sources";
+import { withStatementsOnOneLine } from "./fuzz/statements-on-one-line";
 import { bunTypesFolder, typeChecker } from "./fuzz/type-check";
 
 const timeout = 300_000;
@@ -1207,79 +1206,49 @@ test("another call brings no import statement into a text that names what only a
   expect(written(`typeof module === "object"`).every(text => text.includes("try {\n  f("))).toBe(true);
 });
 
-const overSeveralLines = `import {
-  join,
-} from "node:path";
-function pair(a: unknown, b: unknown) {
-  return [a, b];
-}
-const kept = pair(
-  "first",
-  "second",
-);
-globalThis.other = 1;
-console.log(
-  join,
-);
-`;
-
-test("a call and an import over several lines are mutated", () => {
-  class OneArgumentMore extends Random {
-    pick<T>(items: readonly T[]): T {
-      return (
-        items.find(item => /^\(pair as any\)\(\s*"first",\s*"second",[\s,]*\(/.test(String(item))) ?? items.at(-1)!
-      );
-    }
-    chance() {
-      return false;
-    }
-  }
-  const mutant = mutate(overSeveralLines, new OneArgumentMore(1), true, { count: 1, only: ["call"] });
-  expect(mutant?.text).toMatch(/^import \{\n  join,\n\} from "node:path";\n/);
-  expect(mutant?.text).toMatch(/"first",\s*"second", \(/);
+const long = JSON.stringify(Buffer.alloc(200, "x").toString());
+test.each([
+  ["arguments", `f(\n  a,\n  [\n    b,\n  ],\n);\n`, `f(a, [b]);\n`],
+  ["an import", `import {\n  a,\n  b,\n} from ${long};\n`, `import { a, b } from ${long};\n`],
+  ["a hole at the end", `f([\n  1,\n  ,\n]);\nf([\n  ,\n]);\n`, `f([1, ,]);\nf([,]);\n`],
+  ["a chain", `f(${long})\n  .g()\n  ?.h();\n`, `f(${long}).g()?.h();\n`],
+  ["an operator", `const a =\n  ${long} +\n  b;\n`, `const a = ${long} + b;\n`],
+  ["a loop without braces", `for (;;)\n  f(${long});\n`, `for (;;) f(${long});\n`],
+  ["an else", `if (a) f();\nelse {\n  g();\n}\n`, `if (a) f(); else {\n  g();\n}\n`],
+  ["a short function", `a.b = function () {\n  c();\n  return 1;\n};\n`, `a.b = function () { c(); return 1; };\n`],
+  ["a long function", `f(\n  () => {\n    g(${long});\n  },\n  1,\n);\n`, `f(() => {\n    g(${long});\n  }, 1);\n`],
+  ["a declaration", `function f(\n  a,\n) {\n  g(\n    a,\n  );\n}\nf();\n`, `function f(a) {\n  g(a);\n}\nf();\n`],
+  [
+    "a comment",
+    `// a\nf(\n  a, // b\n  () => {\n    c();\n  },\n);\n`,
+    `// a\nf(a, // b\n  () => {\n    c();\n  });\n`,
+  ],
+  ["cases", `switch (a) {\n  case 1:\n    f();\n  default:\n    g();\n}\n`],
+  [
+    "a bracket too many among the tokens",
+    `if (a) /\\)/.test(b);\nf(c)\n  .d();\n`,
+    `if (a) /\\)/.test(b);\nf(c).d();\n`,
+  ],
+  ["a template", "f(`\n  a,\n`);\n"],
+  ["lines without semicolons", `f(() => {\n  a()\n  b()\n});\n`],
+  ["nothing but a comment", `// a\n`],
+])("statements on one line: %s", (_, text, joined = text) => {
+  expect(withStatementsOnOneLine(text, "js")).toBe(joined);
 });
 
-test("kin take a statement over several lines as a whole or leave it", () => {
-  const made = new Map<string, Set<string>>();
-  const random = new Random(1);
-  for (let turn = 0; turn < 300; turn++) {
-    const { text, changes } = writeKin(overSeveralLines, () => random.next() / 2 ** 32);
-    if (changes.length === 1) made.set(changes[0], (made.get(changes[0]) ?? new Set()).add(text));
-  }
-  expect([...made.get("nobodyLooksOn")!]).toEqual([overSeveralLines.slice(0, overSeveralLines.indexOf("console.log"))]);
-  expect([...made.get("aLineLess")!]).toEqual([overSeveralLines.replace("globalThis.other = 1;\n", "")]);
-  expect(made.has("twoLinesTheOtherWayRound")).toBe(false);
+test("a stored program is mutated with its statements on one line", async () => {
+  using folder = tempDir("aot-fuzzer-mutates-joined-lines", {
+    "a/p.ts": `const kept: number[] = [\n  1,\n  2,\n];\nconsole.log(\n  kept,\n);\n`,
+  });
+  const { mutation } = await allSources(String(folder), new Set());
+  const runner = standIn(() => {});
+  const bases = Array.from({ length: 8 }, (_, seed) => mutation(seed, runner)?.base);
+  expect(bases.find(base => base?.extension === "ts")?.text).toBe(
+    `const kept: number[] = [1, 2];\nconsole.log(kept);\n`,
+  );
 });
 
 test("a prototype that is set over several lines is seen", () => {
   expect(setsThePrototypeOfABuiltIn("Object.setPrototypeOf(\n  Array.prototype,\n  null,\n);\n")).toBe(true);
   expect(setsThePrototypeOfABuiltIn("class A {}\nObject.setPrototypeOf(\n  A.prototype,\n  null,\n);\n")).toBe(false);
-});
-
-test("the sweep near helpers changes each line of a helper and nothing beside it", async () => {
-  using folder = tempDir("aot-fuzzer-near-helpers", {
-    "stored/p.cjs": `if (1 === 1) {
-  var __require = 1 === 1;
-} else if (2 === 2) {
-  globalThis.kept = 3 === 3;
-}
-var __createBinding = Object.keys ? (function (o) {
-  // 4 === 4
-  return o === 5;
-}) : (function (o) {
-  return o === 6;
-});
-console.log(7 === 7);
-`,
-  });
-  await using sweep = Bun.spawn({
-    cmd: [bunExe(), join(import.meta.dir, "fuzz", "fuzzilli", "write-near-helper-sweep.ts"), "written"],
-    env: { ...bunEnv, SEED_ROOT: join(String(folder), "stored") },
-    cwd: String(folder),
-    stdout: "ignore",
-    stderr: "inherit",
-  });
-  expect(await sweep.exited).toBe(0);
-  const written = readdirSync(join(String(folder), "written")).sort();
-  expect(written.flatMap(name => /--line-(\d+)-/.exec(name)?.[1] ?? [])).toEqual(["2", "8", "10"]);
 });

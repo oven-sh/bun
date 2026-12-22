@@ -8,6 +8,8 @@
 //
 // The two runs spell the text of a function differently, and the driver passes over that. A program that prints the word "function", as `typeof` does, shows no such text.
 //
+// The driver passes over another name of a class where the program has a literal as a computed key. A row of a list begins like such a key and is none.
+//
 // A build can stop without naming a program, and then the driver looks for the program by halves. What the compiler says can depend on the company: of two programs that stop it,
 // one is reported among many and the other among few. A script stands in for such a compiler. The driver finds both, and the six programs beside them are judged.
 //
@@ -60,6 +62,12 @@ export {};
 const printsFunctionSource = `const printValue = console.log;
 const record = { method() { return 1; } };
 printValue("text", String(record.method));
+export {};
+`;
+const aNameChangesBeside = (line: string) => `const printValue = console.log;
+const beside: any = ${line};
+// @ts-ignore
+printValue("fault", typeof MARK === "number" ? class Two {} : class One {}, typeof beside);
 export {};
 `;
 
@@ -209,6 +217,40 @@ describe("compile/aot/the driver of generated programs", () => {
     expect(read("report.txt")).toContain("compiled: fault 2");
     expect(read("report.txt")).toContain("bun run:  fault 1");
     expect(read("program.ts")).toBe(aNumberChangesBesideAPrintedTypeof);
+    expect(run.exitCode).toBe(0);
+  }, 300_000);
+
+  test("passes over the name of a class beside a literal as a computed key, and not beside a row of a list", async () => {
+    const besideARow = aNameChangesBeside(`[\n  ["a", [1][0]!],\n  [1, 2],\n]`);
+    using folder = tempDir("aot-the-driver-knows-a-computed-key", {
+      "programs/p0.ts": besideARow,
+      "programs/p1.ts": aNameChangesBeside(`{\n  ["a, ]"]() {},\n}`),
+      "programs/p2.ts": aNameChangesBeside(`{\n  ["ab"[0]]: 1,\n}`),
+      "work/.keep": "",
+    });
+    const within = (name: string) => join(String(folder), name);
+    const run = await slot(() =>
+      spawned(
+        [
+          bunExe(),
+          join(import.meta.dir, "fuzz", "fuzzilli", "run-batch.ts"),
+          ...["--bun", bunExe(), "--programs", within("programs")],
+          ...["--work", within("work"), "--finds", within("finds")],
+          ...["--count", "3", "--group", "1", "--batches", "1"],
+          ...["--milliseconds", "5000"],
+          "--flags=--aot-threads=1 --define MARK=1",
+        ],
+        String(folder),
+        bunEnv,
+        240_000,
+      ),
+    );
+    expect(run.stdout).toContain(`"taken":3,`);
+    expect(run.stdout).toContain(`"documented difference":2`);
+    const kept = readdirSync(within("finds")).filter(name => !/^(?:counters-|index\.txt$)/.test(name));
+    expect(kept).toEqual([expect.stringMatching(/^stdout-[0-9a-f]{8}$/)]);
+    const [size] = readdirSync(within(join("finds", kept[0])));
+    expect(readFileSync(within(join("finds", kept[0], size, "program.ts")), "utf8")).toBe(besideARow);
     expect(run.exitCode).toBe(0);
   }, 300_000);
 

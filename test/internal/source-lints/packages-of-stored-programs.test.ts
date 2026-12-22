@@ -25,7 +25,7 @@ const plainNamesOfPackagesThatAreNotThere = [
 const scopeOfPackagesThatAreNotThere = "@made-up/";
 
 const asksByName =
-  /\b(?:require\s*\.resolve|import\.meta\s*\.resolve(?:Sync)?|Bun\.resolve(?:Sync)?|mock\s*\.module|jest\s*\.mock|vi\.mock)\(\s*(["'`])([^"'`\n$]+)\1/g;
+  /\b(?:require\s*\.resolve|import\.meta\s*\.resolve(?:Sync)?|Bun\s*\.resolve(?:Sync)?|mock\s*\.module|jest\s*\.mock|vi\s*\.mock)\(\s*(["'`])([^"'`\n$]+)\1/g;
 
 const transpilers = {
   js: new Bun.Transpiler({ loader: "js" }),
@@ -85,3 +85,11 @@ test("a stored program brings every package that it loads", () => {
   expect(programs.files).toBeGreaterThan(10_000);
   expect(projects.files).toBeGreaterThan(5_000);
 }, 120_000);
+
+test.each(["require.resolve", "import.meta.resolve", "Bun.resolve", "mock.module", "jest.mock", "vi.mock"])(
+  "the name is read off %s where the formatter has broken the line",
+  call => {
+    const text = `await ${call.replace(/\.\w+$/, "\n  $&")}(\n    "named",\n  )\n  .then();`;
+    expect(Array.from(text.matchAll(asksByName), match => match[2])).toEqual(["named"]);
+  },
+);

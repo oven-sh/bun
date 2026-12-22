@@ -34,6 +34,7 @@ import {
 import { dirname, extname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { withoutInstallingPackages } from "../../harness/without-installing-packages";
+import { withStatementsOnOneLine } from "../statements-on-one-line.ts";
 import {
   comesToTheEndOfTheStack,
   hearsWhatCodeFromStringsMayHear,
@@ -303,7 +304,10 @@ function drawKin() {
     const inFolder = pool.filter(name => name.split("/")[0] === folder);
     const name = inFolder[Math.floor(Math.random() * inFolder.length)];
     if (!existsSync(join(stored, name))) continue;
-    const text = readFileSync(join(stored, name), "utf8").replace(/^\/\* Output:\n[^]*?\*\/\n?/m, "");
+    const text = withStatementsOnOneLine(
+      readFileSync(join(stored, name), "utf8").replace(/^\/\* Output:\n[^]*?\*\/\n?/m, ""),
+      name.endsWith("ts") ? "ts" : "js",
+    );
     // An executable refuses stores on globals and built-ins, and a stored program about them says so in what it prints. Its kin would not.
     if (!standsAlone(text) || changesTheWorld.test(text)) continue;
     const kin = writeKin(text, Math.random);

@@ -2241,24 +2241,41 @@ impl CommandLineReporter {
 
     #[optimize(size)]
     fn write_snapshot_file(&self, test_file: &[u8]) {
-        let Err(err) = self.jest.with_snapshots(Snapshots::write_snapshot_file) else {
-            return;
-        };
-        let message = format!(
-            "Failed to write snapshots to {}: {}",
-            bun_fmt::quote(&err.path),
-            bstr::BStr::new(err.name())
-        );
-        self.jest.bun_test_root.on_before_print();
-        Output::err_generic("{}", (&message,));
-        (self.jest.unhandled_errors_between_tests).update(|errors| errors + 1);
-        if self.jest.reports_to_junit {
-            let failure = TestFailure {
-                message: message.into_bytes(),
-                ..Default::default()
-            };
-            self.record_unhandled_error(test_file, failure);
+        let failed_write = (self.jest.with_snapshots(Snapshots::write_snapshot_file))
+            .err()
+            .map(|err| {
+                format!(
+                    "Failed to write snapshots to {}: {}",
+                    bun_fmt::quote(&err.path),
+                    bstr::BStr::new(err.name())
+                )
+            });
+        for message in failed_write.into_iter().chain(self.take_failed_undos()) {
+            self.jest.bun_test_root.on_before_print();
+            Output::err_generic("{}", (&message,));
+            (self.jest.unhandled_errors_between_tests).update(|errors| errors + 1);
+            if self.jest.reports_to_junit {
+                let failure = TestFailure {
+                    message: message.into_bytes(),
+                    ..Default::default()
+                };
+                self.record_unhandled_error(test_file, failure);
+            }
         }
+    }
+
+    #[optimize(size)]
+    fn take_failed_undos(&self) -> impl Iterator<Item = String> {
+        (self.jest)
+            .with_snapshots(|snapshots| core::mem::take(&mut snapshots.failed_undos))
+            .into_iter()
+            .map(|err| {
+                format!(
+                    "Failed to undo the partial write to {}: {}",
+                    bun_fmt::quote(&err.path),
+                    bstr::BStr::new(err.name())
+                )
+            })
     }
 
     #[optimize(size)]
@@ -2270,6 +2287,9 @@ impl CommandLineReporter {
             });
         if !is_written {
             self.failed_to_write.set(true);
+        }
+        for message in self.take_failed_undos() {
+            Output::err_generic("{}", (&message,));
         }
     }
 

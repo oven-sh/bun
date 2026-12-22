@@ -1280,6 +1280,79 @@ describe.concurrent.each([[[]], [["--parallel=2"]]])("bun test %j fails if it ca
     expect(exitCode).toBe(1);
   });
 
+  const sealed = (seal: number) => ({
+    "sealed.js": `
+      import { dlopen } from "bun:ffi";
+      import { rmSync, symlinkSync, writeSync } from "fs";
+      const libc = dlopen(${JSON.stringify(libcPathForDlopen())}, {
+        memfd_create: { args: ["ptr", "u32"], returns: "int" },
+        fcntl: { args: ["int", "int", "int"], returns: "int" },
+      });
+      const [MFD_ALLOW_SEALING, F_ADD_SEALS] = [2, 1033];
+      export default (path, text) => {
+        const fd = libc.symbols.memfd_create(Buffer.from("sealed\\0"), MFD_ALLOW_SEALING);
+        writeSync(fd, text);
+        libc.symbols.fcntl(fd, F_ADD_SEALS, ${seal});
+        rmSync(path, { force: true });
+        symlinkSync("/proc/self/fd/" + fd, path);
+      };
+    `,
+  });
+  const [F_SEAL_SHRINK, F_SEAL_WRITE] = [2, 8];
+
+  test.skipIf(!isLinux).each([
+    [F_SEAL_SHRINK, "EFBIG", [`Failed to undo the partial write to "<dir>/__snapshots__/a.test.js.snap": EPERM`]],
+    [F_SEAL_WRITE, "EPERM", []],
+  ])("all of a .snap file, and says if it is not as it was (%#)", async (seal, code, notUndone) => {
+    const { stderr, exitCode } = await run({
+      "a.test.js": `import large from "./large.js"; import seal from "./sealed.js";
+        seal("__snapshots__/a.test.js.snap", ${JSON.stringify(header)});
+        test("a", () => expect(large).toMatchSnapshot());`,
+      "__snapshots__/keep": "",
+      ...tooLarge(),
+      ...sealed(seal),
+    });
+    expect(stderr.match(/Failed to .*/g)).toEqual([
+      `Failed to write snapshots to "<dir>/__snapshots__/a.test.js.snap": ${code}`,
+      ...notUndone,
+    ]);
+    expect(exitCode).toBe(1);
+  });
+
+  test.skipIf(!isLinux)("all of a file snapshot that is not as it was, though the test expects the error", async () => {
+    const { stderr, left, exitCode } = await run(
+      {
+        "a.test.js": `import { expect, test } from "vitest";
+          import large from "./large.js"; import seal from "./sealed.js";
+          seal("a.txt", "old");
+          test.fails("a", () => expect(large).toMatchFileSnapshot("a.txt"));`,
+        ...tooLarge(),
+        ...sealed(F_SEAL_SHRINK),
+      },
+      ["-u", "--reporter=junit", "--reporter-outfile=junit.xml"],
+      ["junit.xml"],
+    );
+    expect(stderr).toContain(`error: Failed to undo the partial write to "<dir>/a.txt": EPERM`);
+    expect(stderr).toContain(" 0 fail\n 1 error\n");
+    expect(left["junit.xml"]).toContain(`message="Failed to undo the partial write to `);
+    expect(exitCode).toBe(1);
+  });
+
+  test.skipIf(!isLinux)("all of an inline snapshot, and says that the test file is not as it was", async () => {
+    const { stderr, exitCode } = await run({
+      "a.test.js": `import large from "./large.js"; import seal from "./sealed.js";
+        seal(__filename, require("fs").readFileSync(__filename));
+        test("a", () => expect(large).toMatchInlineSnapshot());`,
+      ...tooLarge(),
+      ...sealed(F_SEAL_SHRINK),
+    });
+    expect(stderr.match(/Failed to .*/g)).toEqual([
+      "Failed to update inline snapshot: Write file error: EFBIG",
+      `Failed to undo the partial write to "<dir>/a.test.js": EPERM`,
+    ]);
+    expect(exitCode).toBe(1);
+  });
+
   test.skipIf(isWindows)("all of an inline snapshot, and leaves the test file as it was", async () => {
     const files = {
       "a.test.js": `import large from "./large.js"; test("a", () => expect(large).toMatchInlineSnapshot());`,

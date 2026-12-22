@@ -110,6 +110,8 @@ pub(crate) struct Snapshots {
     snapshot_dir_path: Option<&'static [u8]>,
     inline_snapshots_to_write: IndexMap<FileId, InlineSnapshotsOfFile>,
     pub(crate) last_error_snapshot_name: Option<Box<[u8]>>,
+    /// Files that a failed write left damaged. The reporter has yet to say so.
+    pub(crate) failed_undos: Vec<bun_sys::Error>,
 }
 
 // Re-export the TSV-mandated container name so the field type matches verbatim.
@@ -129,6 +131,7 @@ impl Snapshots {
             _current_file: None,
             snapshot_dir_path: None,
             inline_snapshots_to_write: IndexMap::new(),
+            failed_undos: Vec::new(),
             last_error_snapshot_name: None,
         }
     }
@@ -210,7 +213,13 @@ pub(crate) struct File {
 
 /// Puts `old` back if that fails. A file that is cut short no longer parses.
 #[optimize(size)]
-fn replace_contents(file: &bun_sys::File, old: &[u8], new: &[u8]) -> bun_sys::Result<()> {
+fn replace_contents(
+    file: &bun_sys::File,
+    path: &[u8],
+    old: &[u8],
+    new: &[u8],
+    failed_undos: &mut Vec<bun_sys::Error>,
+) -> bun_sys::Result<()> {
     if old == new {
         return Ok(());
     }
@@ -219,22 +228,32 @@ fn replace_contents(file: &bun_sys::File, old: &[u8], new: &[u8]) -> bun_sys::Re
         written = bun_sys::ftruncate(file.handle, new.len() as i64);
     }
     written.inspect_err(|_| {
-        let _ = bun_sys::ftruncate(file.handle, old.len() as i64);
-        let _ = file.pwrite_all(old, 0);
+        let cut = bun_sys::ftruncate(file.handle, old.len() as i64);
+        let put_back = file.pwrite_all(old, 0);
+        // These also fail where there is nothing to undo.
+        if let Err(err) = cut.and(put_back)
+            && !file.seek_to(0).and_then(|()| file.read_to_end()).is_ok_and(|now| now == old)
+        {
+            failed_undos.push(err.with_path(path));
+        }
     })
 }
 
 #[optimize(size)]
-fn replace_file(path: &[u8], new: &[u8]) -> bun_sys::Result<()> {
+fn replace_file(path: &[u8], new: &[u8], failed_undos: &mut Vec<bun_sys::Error>) -> bun_sys::Result<()> {
     let flags = bun_sys::O::RDWR | bun_sys::O::CREAT;
     if let Ok(file) = bun_sys::File::make_open(path, flags | bun_sys::O::EXCL, 0o644) {
         // The next run would take what is left for the snapshot.
         return file.write_all(new).inspect_err(|_| {
-            let _ = bun_sys::unlink(&Path::from(path));
+            if let Err(err) = bun_sys::unlink(&Path::from(path))
+                && err.get_errno() != bun_sys::Errno::ENOENT
+            {
+                failed_undos.push(err.with_path(path));
+            }
         });
     }
     let file = bun_sys::File::openat(bun_sys::Fd::cwd(), path, flags, 0o644)?;
-    replace_contents(&file, &file.read_to_end()?, new)
+    replace_contents(&file, path, &file.read_to_end()?, new, failed_undos)
 }
 
 #[optimize(size)]
@@ -657,7 +676,7 @@ impl Snapshots {
             None => {}
         }
 
-        match replace_file(path, received) {
+        match replace_file(path, received, &mut self.failed_undos) {
             Ok(()) => {
                 self.added += 1;
                 FileOutcome::Written
@@ -670,21 +689,23 @@ impl Snapshots {
     #[optimize(size)]
     pub(crate) fn write_snapshot_file(&mut self) -> bun_sys::Result<()> {
         let Some(file) = self._current_file.take() else { return Ok(()) };
+        let path: &[u8] = &snapshot_file_path(file.test_file);
         let result = match &file.file {
-            Some(file) => file.read_to_end().and_then(|old| replace_contents(file, &old, &self.file_buf)),
+            Some(file) => (file.read_to_end())
+                .and_then(|old| replace_contents(file, path, &old, &self.file_buf, &mut self.failed_undos)),
             None if file.dirty => self.write_sorted(&file),
             None => Ok(()),
         };
         self.file_buf = Vec::new();
         self.values.clear();
         self.counts.clear();
-        result.map_err(|err| err.with_path(&snapshot_file_path(file.test_file)))
+        result.map_err(|err| err.with_path(path))
     }
 
     /// jest-snapshot's `saveSnapshotFile`.
     #[cold]
     #[optimize(size)]
-    fn write_sorted(&self, file: &File) -> bun_sys::Result<()> {
+    fn write_sorted(&mut self, file: &File) -> bun_sys::Result<()> {
         let path: &ZStr = &snapshot_file_path(file.test_file);
         if self.values.is_empty() {
             return match bun_sys::unlink(path) {
@@ -711,7 +732,7 @@ impl Snapshots {
             write_backtick_string(&mut contents, &self.values.values()[i].value);
             contents.extend_from_slice(b";\n");
         }
-        replace_file(path.as_bytes(), &contents)
+        replace_file(path.as_bytes(), &contents, &mut self.failed_undos)
     }
 
     pub(crate) fn add_inline_snapshot_to_write(
@@ -1073,7 +1094,7 @@ impl Snapshots {
             }
 
             // 4. write out result_text to the file
-            if let Err(e) = replace_contents(&file, &file_text, &result_text) {
+            if let Err(e) = replace_contents(&file, test_file_path, &file_text, &result_text, &mut self.failed_undos) {
                 log.add_error_fmt(
                     &source,
                     bun_ast::Loc { start: 0 },

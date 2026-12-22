@@ -59,6 +59,8 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     ["ids", "--without inference"],
     ["plugins", "--without parts"],
     ["plugins", "--without inference"],
+    ["subscribers", "--without parts"],
+    ["subscribers", "--without inference"],
     ["plain", "--without parts --check"],
     ["plain", "--without inference --check"],
     ["wrapped-console", "--without parts"],

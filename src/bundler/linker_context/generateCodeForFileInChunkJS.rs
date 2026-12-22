@@ -1143,10 +1143,8 @@ fn parts_used_early(c: &LinkerContext, id: usize) -> Vec<bool> {
     used_early.collect()
 }
 
-/// A script can declare the name of a function again, a module cannot. esbuild prints the syntax error.
 /// "function f() {} var f = 1, g = 2; function f() {}" => "var g; f = 1, g = 2; function f() {}"
-///
-/// This is after tree shaking, because the `var` has to stay if the function is gone.
+/// esbuild prints the syntax error. After tree shaking, because the `var` stays if the function is gone.
 #[cold]
 fn declare_functions_once(c: &LinkerContext, stmts: &mut Vec<Stmt>, arena: &Bump) {
     let (symbols, last_function) = (&c.graph.symbols, &c.last_function_of_name);

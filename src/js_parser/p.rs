@@ -4397,7 +4397,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let name_hash = Scope::get_member_hash(name);
         let member = self.module_scope().get_member_with_hash(name, name_hash)?;
         let symbol = &self.symbols[member.ref_.inner_index() as usize];
-        (symbol.kind == js_ast::symbol::Kind::Hoisted).then_some(member.ref_)
+        // "function __dirname() {} var __dirname": the function replaces the parameter.
+        let is_function_too = self.has_top_level_function_merged_with_var
+            && (self.symbols.iter()).any(|it| {
+                it.kind.is_function()
+                    && it.has_link()
+                    && js_ast::symbol::follow_symbols(&self.symbols, it.link.get()) == member.ref_
+            });
+        (symbol.kind == js_ast::symbol::Kind::Hoisted && !is_function_too).then_some(member.ref_)
     }
 
     /// Declare an ambient symbol resolvable BY NAME via [`Self::find_symbol`]

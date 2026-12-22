@@ -932,7 +932,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if p.is_jsx_enabled() {
             // Use NextInsideJSXElement() instead of Next() so we parse "<<" as "<"
             p.lexer.next_inside_jsx_element()?;
+            // "for (var a = <b c={'x' in o} />; ; )"
+            let old_allow_in = core::mem::replace(&mut p.allow_in, true);
             let element = p.parse_jsx_element(loc)?;
+            p.allow_in = old_allow_in;
 
             // The call to parseJSXElement() above doesn't consume the last
             // TGreaterThan because the caller knows what Next() function to call.

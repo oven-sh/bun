@@ -84,7 +84,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // @(Expression) — parenthesized, any expression allowed
         if p.lexer.token == T::TOpenParen {
             p.lexer.next()?;
+            // "for (var a = @('x' in o ? b : c) class {}; ; )"
+            let old_allow_in = core::mem::replace(&mut p.allow_in, true);
             let expr = p.parse_expr(Level::Lowest)?;
+            p.allow_in = old_allow_in;
             p.lexer.expect(T::TCloseParen)?;
             return Ok(expr);
         }

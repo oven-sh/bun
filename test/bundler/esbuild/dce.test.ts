@@ -2227,6 +2227,21 @@ describe("bundler", () => {
       run: { stdout: "fallback" },
     });
   }
+  for (const format of ["esm", "cjs"] as const) {
+    itBundled("dce/FunctionAndVarWithNameOfCommonJSParameter/" + format, {
+      files: {
+        "/entry.js": /* js */ `
+          function __dirname() { return 1 } function __filename() { return 2 } function require() { return 3 }
+          console.log(__dirname(), __filename(), require());
+          var __dirname, __filename = 4, require;
+          console.log(__filename);
+        `,
+      },
+      format,
+      outfile: format === "esm" ? "/out.mjs" : "/out.cjs",
+      run: { stdout: "1 2 3\n4" },
+    });
+  }
   itBundled("dce/TopLevelVarOutlivesUnusedFunctionOfItsName", {
     files: {
       "/entry.js": /* js */ `

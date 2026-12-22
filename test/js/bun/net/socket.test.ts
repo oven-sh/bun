@@ -450,8 +450,15 @@ describe.concurrent("socket", () => {
     expect(exitCode).toBe(0);
   });
 
-  // The garbage collector's timers would wake the event loop too.
-  const noGCEnv = { ...bunEnv, BUN_GC_TIMER_DISABLE: "1", BUN_JSC_useGC: "0" };
+  // The garbage collector's timers would wake the event loop too. The engine arms its own by how much the process has
+  // allocated, also where no collection runs: a little more at the start brings one in front of the timer of a test.
+  const noGCEnv = {
+    ...bunEnv,
+    BUN_GC_TIMER_DISABLE: "1",
+    BUN_JSC_useGC: "0",
+    BUN_JSC_percentCPUPerMBForEdenTimer: "0",
+    BUN_JSC_percentCPUPerMBForFullTimer: "0",
+  };
 
   it.concurrent.each([
     ["thrown by a task", `require("fs").stat(".", () => { throw new Error("oops"); })`],

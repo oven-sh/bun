@@ -1,5 +1,8 @@
 // @bun
 //@ defaultNoEagerRun
+//@ requireOptions("--useConcurrentJIT=false")
+// The line above is Bun's. The file asks how often a function was optimized again, and that depends on when a
+// concurrent compile ends: on a slow machine one more exit is taken before the code that the file expects is there.
 
 function shouldBe(actual, expected) {
     if (actual !== expected)

@@ -3,25 +3,24 @@ import { bunEnv, bunExe, tempDir } from "harness";
 import { rmSync } from "node:fs";
 import path from "node:path";
 
-// Coverage for the WebKit 21abe01638 sync. Twenty-five cases pin a difference between the old and the new
-// JavaScriptCore: the order of the own keys of the built-ins, JSON.stringify() of a BigInt object, equals of
-// wasm:js-string for null and a string, a WebAssembly module that gets no executable memory for its entry gates,
-// set() of a typed array through two buffer objects of one shared memory, eval and arguments as the target of a
-// for-in or for-of in strict code, compiled iterators of a typed array that is out of bounds, `this` of an async
-// arrow function behind the await that closes an iterator, a spread behind `*` or `async` in an object literal, a
-// break with a label in a class static block, a shorthand name in an assignment pattern that a closure reaches, a
-// local whose string concatenation throws, the options of WebAssembly.validate(), the TypeError of `#name in value`,
-// Object.hasOwn() in a for-in loop over a string, a folded Object.keys() of a value that is no object, a WebAssembly
-// function with deeply nested try blocks, FTL code for the properties that a dictionary got later, the stack of the
-// RangeError of a WebAssembly function, join() of an array whose storage a toString() replaced, instanceof in code
-// of two realms, the receiver of a built-in that is called by the name of a variable, the answer of the function
-// that settles the last element of a promise combinator, and what the inspector says of a function and of a row of
-// console.table().
-// The last five pin what had to stay the same where the sync meets Bun's fork: a WebAssembly module is validated when
-// it is compiled, a function has one name, one text and one stack frame from the bytecode cache and from the source,
-// threads that share the engine's one table of names and one registry of symbols each read back their own, the
-// built-ins that are written with private names work in every thread, and the collector takes a registered symbol
-// that nothing holds.
+// Coverage for the WebKit 21abe01638 sync. Twenty-four cases pin a difference between the old and the new
+// JavaScriptCore: JSON.stringify() of a BigInt object, equals of wasm:js-string for null and a string, a WebAssembly
+// module that gets no executable memory for its entry gates, set() of a typed array through two buffer objects of one
+// shared memory, eval and arguments as the target of a for-in or for-of in strict code, compiled iterators of a typed
+// array that is out of bounds, `this` of an async arrow function behind the await that closes an iterator, a spread
+// behind `*` or `async` in an object literal, a break with a label in a class static block, a shorthand name in an
+// assignment pattern that a closure reaches, a local whose string concatenation throws, the options of
+// WebAssembly.validate(), the TypeError of `#name in value`, Object.hasOwn() in a for-in loop over a string, a folded
+// Object.keys() of a value that is no object, a WebAssembly function with deeply nested try blocks, FTL code for the
+// properties that a dictionary got later, the stack of the RangeError of a WebAssembly function, join() of an array
+// whose storage a toString() replaced, instanceof in code of two realms, the receiver of a built-in that is called by
+// the name of a variable, the answer of the function that settles the last element of a promise combinator, and what
+// the inspector says of a function and of a row of console.table().
+// The last six pin what had to stay the same where the sync meets Bun's fork: the built-ins make their methods when
+// they are made themselves, so that a read moves no own key, a WebAssembly module is validated when it is compiled, a
+// function has one name, one text and one stack frame from the bytecode cache and from the source, threads that share
+// the engine's one table of names and one registry of symbols each read back their own, the built-ins that are written
+// with private names work in every thread, and the collector takes a registered symbol that nothing holds.
 // Upstream's own tests of what the sync changed in the engine alone are fixtures of test/js/bun/jsc-stress.
 
 async function run(cmd: string[], options: { cwd?: string; env?: Record<string, string> } = {}) {
@@ -187,45 +186,6 @@ const modulesThatDoNotValidate = `
 `;
 
 describe.concurrent("WebKit 21abe01638 upgrade", () => {
-  // The own keys of a built-in begin with the properties of its static table, in the order of the table. Behind them
-  // come the ones that the engine defines when it sets the object up. Methods of Array, Promise, Number, Object, RegExp
-  // and String.prototype went from the second kind to the first, and so changed their place (fe29e6680e).
-  test("the own keys of the built-ins come in the order of their tables", async () => {
-    const body = `
-      const order = (object, names) => Object.getOwnPropertyNames(object).filter(name => names.includes(name));
-      return {
-        Array: order(Array, ["from", "fromAsync", "isArray", "of", "length", "name", "prototype"]),
-        Promise: order(Promise, ["any", "try", "withResolvers", "prototype"]),
-        Number: order(Number, ["isFinite", "isInteger", "isNaN", "prototype", "parseFloat"]),
-        Object: order(Object, ["fromEntries", "hasOwn", "groupBy", "length", "prototype"]),
-        RegExp: order(RegExp, ["$9", "escape", "length", "prototype"]),
-        "String.prototype": order(String.prototype, ["length", "toString", "at", "toWellFormed", "anchor", "sup", "substring", "trimStart", "constructor"]),
-      };
-    `;
-    expect(await evaluate(body)).toEqual({
-      result: {
-        Array: ["from", "fromAsync", "isArray", "of", "length", "name", "prototype"],
-        Promise: ["any", "try", "withResolvers", "prototype"],
-        Number: ["isFinite", "isInteger", "isNaN", "prototype", "parseFloat"],
-        Object: ["fromEntries", "hasOwn", "groupBy", "length", "prototype"],
-        RegExp: ["$9", "escape", "length", "prototype"],
-        "String.prototype": [
-          "length",
-          "toString",
-          "at",
-          "toWellFormed",
-          "anchor",
-          "sup",
-          "substring",
-          "trimStart",
-          "constructor",
-        ],
-      },
-      stderr: "",
-      exitCode: 0,
-    });
-  });
-
   // The fast path of JSON.stringify() takes an object whose prototype is Object.prototype for a plain one, and wrote
   // a BigInt object with that prototype as {}. It leaves a BigInt object to the general path now, which throws. A
   // key that is a symbol no longer sends the whole value to the general path (4585d8f854).
@@ -954,7 +914,7 @@ describe.concurrent("WebKit 21abe01638 upgrade", () => {
   // A WebAssembly function that has no stack left for its frame throws a RangeError before it is entered. The
   // error's stack began with that function all the same. It begins with the caller now, as for a JavaScript function
   // (d588287881). Each function is called at each of the lowest 257 depths of a recursion, and the first frame of
-  // each error is noted: the stub between JavaScript and WebAssembly is a frame of its own.
+  // each error is noted. A debug build of Bun also shows the stub between JavaScript and WebAssembly as a frame.
   test("the RangeError of a WebAssembly function that has no stack left begins at its caller", async () => {
     const body = `
       ${wasm}
@@ -1010,7 +970,7 @@ describe.concurrent("WebKit 21abe01638 upgrade", () => {
       const named = index => ofTrap.stack[0].replace("3", index);
       const firstIs = (errors, name) => errors.filter(error => first(error) === name).length;
       return {
-        ofTrap: ofTrap.stack.slice(0, 2),
+        ofTrap: ofTrap.stack[0],
         overflows: [ofBig.length > 0, ofWide.length > 0],
         // $sink and wide have no code that throws: they are the first frame only for an error of their entry.
         sinkIsFirst: firstIs(ofBig, named(0)),
@@ -1021,7 +981,7 @@ describe.concurrent("WebKit 21abe01638 upgrade", () => {
     `;
     expect(await evaluate(body)).toEqual({
       result: {
-        ofTrap: [".wasm-function[3]", "wasm-stub"],
+        ofTrap: ".wasm-function[3]",
         overflows: [true, true],
         sinkIsFirst: 0,
         wideIsFirst: 0,
@@ -1337,6 +1297,48 @@ describe.concurrent("WebKit 21abe01638 upgrade", () => {
   });
 
   // The cases from here on pin what had to stay the same.
+
+  // Upstream now adds 40 methods of Array, Number, Object, Promise, RegExp and String.prototype to their object at the
+  // first read (fe29e6680e), so a method that a program has read comes behind the keys that were there before. Bun's
+  // fork still makes them with the object: the own keys keep the places they had, whatever was read.
+  test("the own keys of the built-ins keep their places, whatever a program has read", async () => {
+    const body = `
+      const read = [Array.isArray, Array.of, Array.fromAsync, Number.isInteger, Object.hasOwn, Object.groupBy, Promise.try, RegExp.escape, "".toWellFormed, "".at, "".toString];
+      const order = (object, names) => Object.getOwnPropertyNames(object).filter(name => names.includes(name));
+      return {
+        read: read.map(method => typeof method).join(),
+        Array: order(Array, ["from", "fromAsync", "isArray", "of", "length", "name", "prototype"]),
+        Promise: order(Promise, ["any", "try", "withResolvers", "prototype"]),
+        Number: order(Number, ["isFinite", "isInteger", "isNaN", "prototype", "parseFloat"]),
+        Object: order(Object, ["fromEntries", "hasOwn", "groupBy", "length", "prototype"]),
+        RegExp: order(RegExp, ["$9", "escape", "length", "prototype"]),
+        "String.prototype": order(String.prototype, ["length", "toString", "at", "toWellFormed", "anchor", "sup", "substring", "trimStart", "constructor"]),
+      };
+    `;
+    expect(await evaluate(body)).toEqual({
+      result: {
+        read: new Array(11).fill("function").join(),
+        Array: ["from", "length", "name", "prototype", "of", "isArray", "fromAsync"],
+        Promise: ["any", "withResolvers", "prototype", "try"],
+        Number: ["isFinite", "isNaN", "prototype", "parseFloat", "isInteger"],
+        Object: ["fromEntries", "length", "prototype", "hasOwn", "groupBy"],
+        RegExp: ["$9", "length", "prototype", "escape"],
+        "String.prototype": [
+          "length",
+          "anchor",
+          "sup",
+          "toString",
+          "at",
+          "substring",
+          "trimStart",
+          "toWellFormed",
+          "constructor",
+        ],
+      },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 
   // Upstream makes a WebAssembly module without reading the bodies of its functions, and reports what is wrong in a
   // body when that function is first called: a body that does not validate, or the second of the two ways to catch

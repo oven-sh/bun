@@ -584,12 +584,13 @@ describe.concurrent("the heap of ArrayBuffer bytes", () => {
         bytesInACellAndInABlock: [domainOf(new Uint8Array(8)), domainOf(new Uint8Array(1001))],
       }));
     `;
+    // A string of one Latin-1 character is a static string of the engine, in no domain. The first length gives it.
     await expectWithAndWithoutLimit(
       script,
       prints({
-        parsed: [5],
+        parsed: [-1, 5],
         wide: [5],
-        decoded: [5],
+        decoded: [-1, 5],
         butterflies: [6, 6],
         cells: [7, 7, 7],
         bytesInACellAndInABlock: [3, 1],

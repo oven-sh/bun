@@ -5,12 +5,15 @@ It runs before JavaScriptCore starts. `bun compile` does not call it yet.
 
 [DESIGN.md](DESIGN.md) explains how it works. [DEVELOPING.md](DEVELOPING.md) has how to build, test and measure it, and the open work.
 
-It needs Linux with glibc, and a Bun built from this checkout. `bun` below is that build.
+It needs Linux with glibc on x64 or ARM64, and a Bun built from this checkout. `bun` below is that build.
 
 ```sh
-bun run build:release   # in the repository's root
+# In the repository's root. Without --trimmable, each executable has all of Bun.
+bun run build:release --trimmable=on
+export PATH=$PWD/build/release:$PATH
+cd packages/bun-static
 bun install
-bun run build           # optional: it makes the builds of programs faster
+bun run build # optional: it makes the builds of programs faster
 bun cli.ts app.ts -o app --explain
 ```
 
@@ -39,7 +42,7 @@ Otherwise it is **open**: its types are inferred as for a closed one, and only s
 | One of the aborts under [Limits](#limits)                                                                      | **Nowhere: exit code 70**         |
 
 `--strict` allows only a closed program without the engine, so the first four are build errors, or aborts where they depend on the input.
-`--allow-traps` turns most of those errors into aborts. `BUN_STATIC_STATS=1` prints when the engine starts, and the stages of a build. `BUN_STATIC_STATS=requests` prints each trip to the engine.
+`--allow-traps` turns most of those errors into aborts. `BUN_STATIC_STATS=1` prints when the engine starts, and the stages of a build. `BUN_STATIC_STATS=requests` prints each trip to the engine, with names, source positions and the types of its values.
 Neither tier loads `.env` or `bunfig.toml`. The build follows `[define]` and `[loader]` of the `bunfig.toml` in its working directory. It ignores `jsx*`, `macros`, `external` and `[serve.static]` there, with a warning. Bun applies the file to the compiler's own sources too. If that stops the compiler, as `".ts" = "tsx"` does, start it with `bun --config=/dev/null`.
 
 An object of the engine is a handle in static code (`runtime/host.js`). A static object is a `Proxy` in the engine
@@ -236,9 +239,11 @@ Breaking the rule gives a wrong value and no error. A build with `--verify-prebu
 a declaration whose value differs from that of the build, that is read too early, or that only throws or exits at run time, or appends to the file that `BUN_STATIC_MISMATCHES` names. Run the tests
 against one. It does not compare prototypes, symbols, or what a declaration stores in the object of an earlier one. `assumed.txt` lists the objects that declarations of other modules have used. A function that says `"use run time"`
 leaves each declaration that calls it to run time.
+Verifying misses a side effect that a declaration only has at run time, such as calling a listener that was added then. An executable that does not verify skips that effect.
 
 A sealed build with `--record` compares in the same way, and a build with its profile leaves the declarations that differed to run time.
-That only covers what the recorded runs do.
+That only covers what the recorded runs do. A recording that was made without `--sealed` has compared nothing, and the build does not say so.
+The differences are in `<profile>.mismatches`, so keep the files beside a recording with it. A saved profile needs none of them.
 
 A profile also has the patterns that its runs made with `new RegExp` and used, as well as all those of more than 8,192 characters, and the build compiles those like literals. That
 needs no `--sealed`. Their text ends up in the executable, and in a saved profile, so do not record with private input.
@@ -359,6 +364,8 @@ those keys, or `@function` for the arrays, closures and empty objects made in it
 `--explain`, and the error when inference gives up, list where types first mix. For a program in parts, add `--without parts`.
 
 ## Results
+
+These are from earlier versions, and have not been measured again.
 
 Against `bun compile` of the same build, on x64 without LTO, signatures or `--assume-env`. **Open programs are slower than AOT, and save memory only if the engine does not start.** When this was measured, a program of up to 1.5 MB that could not be closed was always open.
 
@@ -634,8 +641,9 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - The name of a property that was sliced from a longer string keeps all of that alive, in parts only if that string is under 8 KB, much of it becomes names, or the name has over 256 characters. With inference, so does a part of a `URL`, and a finished generator keeps the last value that it yielded.
 - A string that keeps doubling is copied each time, and takes up to 1.8 GB before it throws. An array whose `length` is set to as much as 2^27 takes 8 bytes for each hole. Either can fill the heap where Bun needs next to nothing.
 - Generic code that mixes the types of unrelated objects can keep the closed attempt running for a minute. `--without closed` and `--without inference` skip it.
-- One thread. The heap has at most 2.8 GB, and very large buffers can only count on 2.3 GB. Embedded files may take about 570 MB. A program does not start under a `ulimit -v` of 4 GB. The code and the data from the build are at fixed addresses, and the stack and the heap have [far less ASLR](DESIGN.md#mitigations) than usual. Unless the program is in parts, numbers that were chosen to collide make a `Map` or a `Set` take quadratic time.
+- One thread. The heap has at most 2.8 GB, and very large buffers can only count on 2.3 GB. Embedded files may take about 570 MB. With less than 6 GB of `ulimit -v` or 12 GB of `ulimit -d`, a program may not start, or may abort when the engine does. The code and the data from the build are at fixed addresses, and the stack and the heap have [far less ASLR](DESIGN.md#mitigations) than usual. Unless the program is in parts, numbers that were chosen to collide make a `Map` or a `Set` take quadratic time.
   There is room for a few million live symbols. One that has reached the engine stays live.
+- **Do not strip an executable.** After `llvm-strip` or `patchelf`, it does not start. Neither does it on a kernel with pages of 64 KB.
 
 In a program that is open or in parts:
 
@@ -676,6 +684,7 @@ Known bugs:
   [test/fuzzers/builtins/known.ts](test/fuzzers/builtins/known.ts) has the other corners in which built-ins differ.
 - `test/test262.ts` lists the tests that give a wrong answer.
 - A closed program ignores a store to a constructor's `prototype` under a key in a variable that the build does not know.
+- A closed program may take a function with a name like `hasOwn` for a test of own keys. If that also accepts inherited ones, as `Reflect.has` does, the read that it guards may miss a member of `Object.prototype`.
 - The build refuses a function that keeps more than about 1,000 values across a suspension, or captures that many from the head of a loop.
 - Bun's bundler takes exponential time for modules that all `export *` from each other, and with sixteen the build does not end.
 - Without the linker, a top-level `let` may lack its dead zone if it is declared beside another, by a pattern or without a value, and so may a class. The checks would double the time of a loop over such variables. A function in a sloppy block is hoisted as Bun's bundler does it, and one that the bundler has renamed may keep its number.

@@ -89,24 +89,22 @@ pub(crate) fn parse_header(b: &[u8]) -> Result<Header, codecs::Error> {
         // BITMAPV3INFOHEADER (56) is the first header with an alpha mask.
         if ih_size >= 56 {
             let bits_of_pixel = u32::MAX >> (32 - bpp);
-            h.a_mask = u32::from_le_bytes(bytes_at(b, 66)) & bits_of_pixel;
-        }
-    }
-    // BITFIELDS masks come from the file; reject anything that isn't a
-    // single ≤8-bit-wide aligned run before `shift_width` casts the
-    // popcount into u5 (and `to8` multiplies by 255 in u32). 5/6-bit masks
-    // are real (565 BMPs); >8-bit are nonsense for an 8-bit-per-channel out.
-    for m in [h.r_mask, h.g_mask, h.b_mask, h.a_mask] {
-        if m != 0 {
-            // Contiguous-run check: m >> ctz(m) must be 2^k - 1. The +1 wraps
-            // for the all-ones mask we're rejecting, hence `wrapping_add`.
-            let run = m >> m.trailing_zeros();
-            if (run & run.wrapping_add(1)) != 0 || m.count_ones() > 8 {
-                return Err(codecs::Error::DecodeFailed);
+            let a_mask = u32::from_le_bytes(bytes_at(b, 66)) & bits_of_pixel;
+            if is_channel(a_mask) {
+                h.a_mask = a_mask;
             }
         }
     }
+    if ![h.r_mask, h.g_mask, h.b_mask].into_iter().all(is_channel) {
+        return Err(codecs::Error::DecodeFailed);
+    }
     Ok(h)
+}
+
+/// One run of at most 8 bits, or none: `to8` multiplies by 255 in a u32.
+fn is_channel(mask: u32) -> bool {
+    let (shift, width) = shift_width(mask);
+    width <= 8 && mask >> shift == (1 << width) - 1
 }
 
 /// One contiguous run of bits in `mask` → (right-shift, bit-width).

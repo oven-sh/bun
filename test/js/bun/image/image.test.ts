@@ -1629,6 +1629,10 @@ describe("decode-only formats (BMP / TIFF / GIF)", () => {
     { headerSize: 56, bpp: 32, alphaMask: 0xff000000, pixel: 0x001e140a, alpha: 0 },
     { headerSize: 56, bpp: 32, alphaMask: 0xf0000000, pixel: 0x401e140a, alpha: 68 },
     { headerSize: 56, bpp: 32, alphaMask: 0, pixel: 0x401e140a, alpha: 255 },
+    { headerSize: 56, bpp: 32, alphaMask: 0xa5000000, pixel: 0x401e140a, alpha: 255 },
+    { headerSize: 56, bpp: 32, alphaMask: 0xffffffff, pixel: 0x401e140a, alpha: 255 },
+    { headerSize: 108, bpp: 32, alphaMask: 0xa5000000, pixel: 0x401e140a, alpha: 255 },
+    { headerSize: 108, bpp: 32, alphaMask: 0xffffffff, pixel: 0x401e140a, alpha: 255 },
     { headerSize: 64, bpp: 32, alphaMask: 0xff000000, pixel: 0x401e140a, alpha: 64 },
     { headerSize: 108, bpp: 32, alphaMask: 0xff000000, pixel: 0x401e140a, alpha: 64 },
     { headerSize: 124, bpp: 32, alphaMask: 0xff000000, pixel: 0x401e140a, alpha: 64 },
@@ -1650,12 +1654,6 @@ describe("decode-only formats (BMP / TIFF / GIF)", () => {
     const bmp = makeBitfieldsBmp(headerSize, 24, [0x03f000, 0x000fc0, 0x00003f, 0xfc0000], 0x57f000);
     const { data } = decodePngRaw(await new Bun.Image(bmp).png().bytes());
     expect([...data]).toEqual([255, 0, 0, 85]);
-  });
-
-  test.each([56, 108])("BMP with a %d-byte header rejects an alpha mask with a gap", async headerSize => {
-    Bun.Image.backend = "bun";
-    const bmp = makeBitfieldsBmp(headerSize, 32, [...rgbMasks, 0xa5000000], 0x401e140a);
-    await expect(new Bun.Image(bmp).png().bytes()).rejects.toThrow(/decode failed/);
   });
 
   test.each([52, 55, 56])("BMP that ends with its %d-byte header has metadata and no pixels", async headerSize => {

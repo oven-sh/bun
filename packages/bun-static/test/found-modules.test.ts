@@ -106,6 +106,34 @@ describe.skipIf(!hasTier)("a computed name without an extension", () => {
   }
 });
 
+describe.skipIf(!hasTier)("the paths of a file that only an eval spells", () => {
+  const asks = `${ATTEMPT} attempt(() => eval("__dirname")); attempt(() => eval('__filename + "!"'));`;
+  const packages = {
+    "node_modules/a/index.js": `${asks} exports.a = 1;`,
+    "node_modules/b/index.js": `"use strict"; ${asks} module.exports = 2;`,
+    "node_modules/c/index.js": `${asks} export const module = 3;`,
+  };
+  const imports = `import "a"; import "b"; import "c";`;
+  agrees("not in a package of modules", {
+    "main.js": 'console.log(eval("typeof __dirname"), "require");',
+    "package.json": '{ "type": "module" }',
+  });
+  agrees("a package does not take itself for the entry", {
+    "main.mjs": 'import tool from "tool"; console.log(tool);',
+    "node_modules/tool/index.js":
+      'try { if (require.main === require.cache[eval("__filename")]) console.log("main"); } catch {} module.exports = 1;',
+  });
+  for (const flags of [[], PARTS, ["--sealed"]]) {
+    agrees("in the entry", { "main.cjs": `${asks} exports.a = 1;` }, ...flags);
+    agrees("in packages", { "main.mjs": imports, ...packages }, ...flags);
+    agrees(
+      "with the linker",
+      { "main.mjs": `import "./own.cjs"; ${imports}`, "own.cjs": `${asks} exports.a = 1;`, ...packages },
+      ...flags,
+    );
+  }
+});
+
 describe.skipIf(!hasTier)("found by the tests of Bun", () => {
   for (const flags of [[], PARTS, ["--sealed"]])
     agrees(

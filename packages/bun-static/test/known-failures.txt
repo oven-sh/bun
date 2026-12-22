@@ -194,7 +194,6 @@ texts-evaluated-in-turn/names-of-contexts.cjs
 texts-evaluated-in-turn/top-level-loops.cjs
 texts-evaluated-in-turn/traces-of-heirs-of-errors.cjs
 variables-that-evals-store-into/functions-and-views.cjs
-what-lies-around-a-direct-eval/a-variable-that-text-declares-hides-a-name-of-the-file.cjs
 
 # Not fixed: frames, columns and wording of errors. Cause read from the differences, without a minimal repro. Cosmetic.
 classes-that-babel-writes/heirs-of-unexpected-parents.cjs
@@ -350,8 +349,7 @@ known-helpers/getters-copied-to-entry-exports.cjs
 module-loaders/a-choice-of-library-modules-goes-to-the-function-stored-for-the-loader.cjs
 names-for-the-transpiler-alone/require-behind-a-comma.cjs
 
-# Not fixed: direct eval also sees the variables of other files, and may miss __filename. Cause read from the differences. A program with eval in several files could hit it.
-commonjs-wrapper-kept/eval-names-wrapper-arguments/main.cjs
+# Not fixed: direct eval also sees the variables of other files. Cause read from the differences. A program with eval in several files could hit it.
 what-lies-around-a-direct-eval/text-in-two-files/main.mjs
 
 # Not fixed: it needs the further entries of its header, which test/corpus.ts does not pass.

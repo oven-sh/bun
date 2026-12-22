@@ -5,7 +5,7 @@ import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, normalize, resolve } from "node:path";
 import { GIVEN_DEFINES, GIVEN_LOADERS } from "./bunfig";
-import { exportsOf, homeOf, metaOf, packageOf, virtualPath } from "./loader";
+import { exportsOf, homeOf, isInModulePackage, metaOf, packageOf, virtualPath } from "./loader";
 import { reach, resolveName } from "./modules/graph";
 import { mentions, statementsOf } from "./parse";
 import { boundNames, children, type Node } from "./scope";
@@ -239,6 +239,9 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
   const imported = new Set<string>();
   /** The members of `require` that are read under another name. */
   const aliased = new Set<string>();
+  /** The paths of a CommonJS file that the text of an `eval` asks for. They are only declared if code mentions them. */
+  const evaluated = new Set<string>();
+  let isModule = /\.m[jt]s$/.test(path) || (!/\.c[jt]s$/.test(path) && isInModulePackage(path));
   let isDeclared = false;
   let hiddenImports = "";
   /** A package hides such a pattern from bundlers, since few programs need its files. So one has to spell a file or their directory. */
@@ -360,6 +363,8 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
     }
     if (n.callee?.name === "eval" && n.arguments[0]?.value === "require")
       use("require", p.callee === n && p.arguments[0], [n.start, n.end, "__requireValue()"]);
+    if (n.callee?.name === "eval" && /Literal$/.test(n.arguments[0]?.type))
+      for (const [name] of text(n.arguments[0]).matchAll(/\b__(dir|file)name\b/g)) evaluated.add(name);
     const first = startsThread(n, path, source) && n.arguments[0];
     if (first && !/^(Literal|Spread)/.test(first.type))
       use("worker", first, [first.start, first.start, "__workerOwn("], [first.end, first.end, ")"]);
@@ -389,6 +394,7 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
   }
   const matters = mentions(source, /\b(require|module|import|__dirname|__filename)\b|Worker\(|readFile|readdir/g);
   for (const s of statementsOf(source)) {
+    isModule ||= /^(Import|Export)/.test(s.type);
     isDeclared ||= (s.declarations ?? s.specifiers ?? [s]).some((d: Node) =>
       boundNames(d.id ?? d.local).some(id => id.name === "require"),
     );
@@ -496,6 +502,10 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
   }
   if (added) added += keyFunction(virtual);
   added += hiddenImports;
+  // This is how ncc asks whether a file is the entry. The cache lacks the file, and an error is better than a wrong answer.
+  if (evaluated.size && source.includes("require.cache[eval(")) evaluated.delete("__filename");
+  if (evaluated.size && !isModule && (/\.c[jt]s$/.test(path) || /\b(exports|require)\b/.test(source)))
+    added += `function __evaluatedPaths() { return [${[...evaluated]}]; }\n`;
   if (edits.some(edit => edit[2] === "__withRequire(module)")) {
     const load = added.includes("function __requireOwn") ? "__requireOwn" : "require";
     added += `function __withRequire(mod) { mod.require = name => ${load}(name); return mod; }\n`;

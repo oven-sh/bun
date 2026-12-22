@@ -135,7 +135,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         block(self, outer)
     }
 
-    /// `this.name = name`, if the function is also a variable of the line: no `let`, `const` or class has that name.
+    /// `void (this.name = name)`, if the function is also a variable of the line: no `let`, `const` or class has that name.
     pub(crate) fn store_block_function_of_repl(&mut self, name: js_ast::LocRef) -> Option<Stmt> {
         let ref_ = *self.hoisted_ref_for_sloppy_mode_block_fn.get(&name.ref_)?;
         self.block_functions_of_repl
@@ -163,6 +163,14 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                 op: js_ast::OpCode::BinAssign,
                 left,
                 right,
+            },
+            name.loc,
+        );
+        let value = self.new_expr(
+            E::Unary {
+                op: js_ast::OpCode::UnVoid,
+                value,
+                flags: Default::default(),
             },
             name.loc,
         );
@@ -798,7 +806,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     /// Wrap the last expression in return { value: expr }
     fn repl_wrap_last_expression_with_return<'bump>(
         &mut self,
-        inner_stmts: &mut BumpVec<'bump, Stmt>,
+        inner_stmts: &mut [Stmt],
         bump: &'bump Bump,
     ) {
         if !inner_stmts.is_empty() {
@@ -836,6 +844,10 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                             },
                             last_stmt.loc,
                         );
+                        break;
+                    }
+                    StmtData::SBlock(block) => {
+                        self.repl_wrap_last_expression_with_return(block.stmts.slice_mut(), bump);
                         break;
                     }
                     _ => break,

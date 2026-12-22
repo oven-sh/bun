@@ -1602,6 +1602,70 @@ describe("decode-only formats (BMP / TIFF / GIF)", () => {
     expect([...data.subarray(4, 8)]).toEqual([0, 255, 0, 255]);
   });
 
+  // One pixel. All four masks are in the file, also where the header ends before the last one.
+  function makeBitfieldsBmp(headerSize: number, bpp: 24 | 32, masks: number[], pixel: number) {
+    const pixelOffset = Math.max(14 + headerSize, 70);
+    const bmp = Buffer.alloc(pixelOffset + 4);
+    bmp.write("BM");
+    bmp.writeUInt32LE(bmp.length, 2);
+    bmp.writeUInt32LE(pixelOffset, 10);
+    bmp.writeUInt32LE(headerSize, 14);
+    bmp.writeInt32LE(1, 18); // width
+    bmp.writeInt32LE(1, 22); // height
+    bmp.writeUInt16LE(1, 26); // planes
+    bmp.writeUInt16LE(bpp, 28);
+    bmp.writeUInt32LE(3, 30); // BI_BITFIELDS
+    masks.forEach((mask, i) => bmp.writeUInt32LE(mask, 54 + i * 4));
+    bmp.writeUIntLE(pixel, pixelOffset, bpp / 8);
+    return bmp;
+  }
+  const rgbMasks = [0x00ff0000, 0x0000ff00, 0x000000ff];
+
+  test.each([
+    { headerSize: 40, bpp: 32, alphaMask: 0xff000000, pixel: 0x401e140a, alpha: 255 },
+    { headerSize: 52, bpp: 32, alphaMask: 0xff000000, pixel: 0x401e140a, alpha: 255 },
+    { headerSize: 55, bpp: 32, alphaMask: 0xff000000, pixel: 0x401e140a, alpha: 255 },
+    { headerSize: 56, bpp: 32, alphaMask: 0xff000000, pixel: 0x401e140a, alpha: 64 },
+    { headerSize: 56, bpp: 32, alphaMask: 0xff000000, pixel: 0x001e140a, alpha: 0 },
+    { headerSize: 56, bpp: 32, alphaMask: 0xf0000000, pixel: 0x401e140a, alpha: 68 },
+    { headerSize: 56, bpp: 32, alphaMask: 0, pixel: 0x401e140a, alpha: 255 },
+    { headerSize: 64, bpp: 32, alphaMask: 0xff000000, pixel: 0x401e140a, alpha: 64 },
+    { headerSize: 108, bpp: 32, alphaMask: 0xff000000, pixel: 0x401e140a, alpha: 64 },
+    { headerSize: 124, bpp: 32, alphaMask: 0xff000000, pixel: 0x401e140a, alpha: 64 },
+    { headerSize: 56, bpp: 24, alphaMask: 0xff000000, pixel: 0x1e140a, alpha: 255 },
+    { headerSize: 108, bpp: 24, alphaMask: 0xff000000, pixel: 0x1e140a, alpha: 255 },
+    { headerSize: 124, bpp: 24, alphaMask: 0xff000000, pixel: 0x1e140a, alpha: 255 },
+  ] as const)(
+    "BMP BI_BITFIELDS, $headerSize-byte header, $bpp-bit, alpha mask $alphaMask: alpha is $alpha",
+    async ({ headerSize, bpp, alphaMask, pixel, alpha }) => {
+      Bun.Image.backend = "bun";
+      const bmp = makeBitfieldsBmp(headerSize, bpp, [...rgbMasks, alphaMask], pixel);
+      const { data } = decodePngRaw(await new Bun.Image(bmp).png().bytes());
+      expect([...data]).toEqual([30, 20, 10, alpha]);
+    },
+  );
+
+  test.each([56, 108])("BMP 24-bit with a %d-byte header keeps an alpha mask inside its 24 bits", async headerSize => {
+    Bun.Image.backend = "bun";
+    const bmp = makeBitfieldsBmp(headerSize, 24, [0x03f000, 0x000fc0, 0x00003f, 0xfc0000], 0x57f000);
+    const { data } = decodePngRaw(await new Bun.Image(bmp).png().bytes());
+    expect([...data]).toEqual([255, 0, 0, 85]);
+  });
+
+  test.each([56, 108])("BMP with a %d-byte header rejects an alpha mask with a gap", async headerSize => {
+    Bun.Image.backend = "bun";
+    const bmp = makeBitfieldsBmp(headerSize, 32, [...rgbMasks, 0xa5000000], 0x401e140a);
+    await expect(new Bun.Image(bmp).png().bytes()).rejects.toThrow(/decode failed/);
+  });
+
+  test.each([52, 55, 56])("BMP that ends with its %d-byte header has metadata and no pixels", async headerSize => {
+    Bun.Image.backend = "bun";
+    const whole = makeBitfieldsBmp(headerSize, 32, [...rgbMasks, 0xff000000], 0x401e140a);
+    const cut = new Uint8Array(whole.subarray(0, 14 + headerSize));
+    expect(await new Bun.Image(cut).metadata()).toEqual({ width: 1, height: 1, format: "bmp" });
+    await expect(new Bun.Image(cut).png().bytes()).rejects.toThrow(/decode failed/);
+  });
+
   test("static BMP decoder rejects truncated pixel data (no OOB read)", async () => {
     // ImageIO/WIC tolerate a short last row, so force the static path. Copy
     // (`.slice`, not `.subarray`) so the Image source can't see past the

@@ -15,7 +15,7 @@ interface Frame {
   /** The operand of the last `atFrame`. */
   at?: number;
 }
-const [SHORT, CALLED_ONCE] = [30, 1500];
+const [TINY, SHORT, CALLED_ONCE] = [8, 30, 1500];
 const MAX_LINES = 20000;
 const LINES_PER_SIZE = 6;
 const rare = (block: number) => -Math.abs(block);
@@ -136,6 +136,8 @@ export function linearize(
 
   const indices = new Map([...new Set([...first, ...roots])].map((name, n) => [name, n]));
   const callees = new Map<string, Set<string>>();
+  /** Tiny ones that have turned out to be long. Calls that cost nothing still take lines, and multiply with each level. */
+  const sprawling = new Set<Procedure>();
   function procedure(root: Procedure) {
     const slots: Line[] = [];
     const lines: Line[] = [];
@@ -199,14 +201,16 @@ export function linearize(
       if (
         inlines(callee) &&
         !litters &&
-        (sizes.get(callee)! < 8 || (!cold && lines.length + omitted < lastLineFor(callee)))
+        (sizes.get(callee)! < TINY ? !sprawling.has(callee) : !cold && lines.length + omitted < lastLineFor(callee))
       ) {
         const outer = frame;
+        const start = lines.length;
         const exit = { block: blocks++, results: results.map(numberOf), threw: variables++ };
         frame = { numbers: new Map(), bound: new Map(callee.params.map((p, at) => [p, args[at]])), exit, outer };
         frame.at = -4 + (outer.at! & 1);
         frame.hasTurns = outer.hasTurns || callee.hasTurns;
         value(callee.body);
+        if (sizes.get(callee)! < TINY && lines.length - start > MAX_LINES) sprawling.add(callee);
         frame = outer;
         lastExit = exit;
         leave(["Oops"]);

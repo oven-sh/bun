@@ -43,6 +43,18 @@ for (const list of ["changes", "stays-closed"])
       if (list === "stays-closed") expect(report).not.toContain("dynamic");
     });
 
+slow("functions that cost nothing are not inlined without end", async () => {
+  const [file, exe] = [join(directory, "levels.mjs"), join(directory, "levels")];
+  const level = (_: unknown, n: number) => `function f${n + 1}(x) { return f${n}(f${n}(x)); }\n`;
+  const levels = Array.from({ length: 26 }, level).join("");
+  await Bun.write(file, `function f0(x) { return x; }\n${levels}console.log(f26(process.argv.length));`);
+  await using build = Bun.spawn([process.execPath, join(import.meta.dir, "../cli.ts"), file, "-o", exe], {
+    timeout: 120_000,
+  });
+  expect(await build.stdout.text()).not.toContain("dynamic");
+  expect(await build.exited).toBe(0);
+  expect(await $`${exe}`.text()).toBe("2\n");
+});
 slow("a variable of using is constant", async () => {
   const file = join(directory, "using.mjs");
   await Bun.write(

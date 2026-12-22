@@ -89,6 +89,18 @@ describe.skipIf(!hasTier)("small programs", () => {
     expect([...needy, ...modest].filter(source => needsSystemLibrary(source, library))).toEqual(needy);
   });
 
+  test.concurrent("a computed require does not need the system library", async () => {
+    using directory = tempDir("bun-static-small", {
+      "main.cjs": `for (const name of ["./a.cjs", "./b.cjs"]) console.log(require(name));`,
+      "a.cjs": "module.exports = 1;",
+      "b.cjs": "module.exports = 2;",
+    });
+    const [main, exe] = [join(`${directory}`, "main.cjs"), join(`${directory}`, "main")];
+    const built = await run([process.execPath, join(import.meta.dir, "../cli.ts"), main, "-o", exe]);
+    expect(built.stdout).not.toContain("compiled in parts");
+    expect(await run([exe])).toMatchObject({ stdout: "1\n2\n", exitCode: 0 });
+  });
+
   test.concurrent.skipIf(isASAN || !!process.env.BUN_STATIC_STRESS)("buffers that are hardly written to", async () => {
     await compare(
       String.raw`import { readFileSync } from "node:fs";

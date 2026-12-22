@@ -706,7 +706,7 @@ var __require = import.meta.require;
 /** The places on the disk that `createRequire` was given. */
 var __elsewhere = new Map();
 /** The engine's `require` for one of them. Making it starts the engine. */
-var __requireAt = from => (__elsewhere.get(from).require ??= __module("module").createRequire(from));
+var __requireAt = from => __elsewhere.get(from)();
 function __findForm(name, from, kind, type = "") {
   const n = __find(name, from, kind);
   // What is asked for as data never runs.
@@ -801,7 +801,9 @@ function __createLoader(url) {
   const path = String(url);
   if (path[0] !== "/" && !path.startsWith("file:")) return __module("module").createRequire(url);
   const from = __pathOf(path.endsWith("/") ? path + "noop.js" : path, "");
-  if (__isOnDisk(from)) __elsewhere.set(from, { require: undefined });
+  // Naming the module in `__requireAt` would give the system library to any program with a computed `require`.
+  let made;
+  if (__isOnDisk(from)) __elsewhere.set(from, () => (made ??= __module("module").createRequire(from)));
   return new __Module(from).require;
 }
 function __importName(from, gated, name, options) {

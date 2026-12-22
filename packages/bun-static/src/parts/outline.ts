@@ -22,7 +22,7 @@ export type TopLevel = { at: number; isConst: boolean; isLexical: boolean; onlyI
   | { kind: "lazy"; id: number; after?: Progress; takes?: "exports" | "member" | "state" }
   /** The bundler's wrapper of one. Its number is 0 if running it does nothing. */
   | { kind: "module"; number: number; imports: number; hasCode: boolean }
-  /** "isUnread" is for a `syncedImport` that waits for its first use. */
+  /** "isUnread" is for a `syncedImport` that waits for its first use. Those of one member all use the variable "storedAs". */
   | {
       kind: "variable";
       isChecked: boolean;
@@ -30,6 +30,7 @@ export type TopLevel = { at: number; isConst: boolean; isLexical: boolean; onlyI
       initial?: number;
       isAssigned?: boolean;
       isUnread?: boolean;
+      storedAs?: string;
     }
 );
 /** What becomes of a declarator or a statement that does not run when the program starts. */
@@ -142,7 +143,7 @@ export function outliner(system?: SystemLibrary) {
   const lazyAt = (start: number) => ({ kind: "lazy", id: idAt(start, INITIALIZER) }) as const;
   const keepsImports = (module: string) =>
     system?.modules.includes(module.replace(/^(node:)?/, "node:")) && !isOfPrelude(module);
-  const synced: [name: string, module: string, member: string][] = [];
+  const synced: [name: string, module: string, member: string, start: number, declarator: number][] = [];
   const listeners = {
     declare,
     synced: (...what: (typeof synced)[0]) => void synced.push(what),
@@ -271,7 +272,15 @@ export function outliner(system?: SystemLibrary) {
   }
   function finish() {
     settleModules();
-    for (const [name, module, member] of synced) {
+    const firstNames = new Map<string, string>();
+    for (const [name, module, member, start, declarator] of synced) {
+      const first = firstNames.getOrInsert(`${module} ${member}`, name);
+      if (first !== name) {
+        variables.set(name, Object.assign(variables.get(first)!, { storedAs: first }));
+        treatments.set(declarator, "dropped").set(start, "dropped");
+        mentions.set(hashOfName(first), 0).set(hashOfName(name), 0);
+        continue;
+      }
       if (assignedMembers.has(member) && !keepsImports(module)) continue;
       if (!keepsImports(module)) found.members.push([module, member]);
       Object.assign(variables.get(name)!, { isUnread: true });

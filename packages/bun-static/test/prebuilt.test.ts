@@ -49,6 +49,42 @@ const SETTINGS = `
 
 // An executable that is not at a fixed address keeps nothing from the build.
 describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build evaluates", () => {
+  test("syncBuiltinESMExports only leaves the declarations that use a named import", async () => {
+    const files = Array.from({ length: 30 }, (_, n) => [
+      `m${n}.js`,
+      `import { basename } from "node:path";
+      import { twice } from "./twice.js";
+      export const table${n} = new Map([[1, twice(${n})]]), early${n} = basename("/a/b");
+      export const show = () => [table${n}.get(1), early${n}, basename("/a/c")].join();`,
+    ]);
+    using directory = tempDir("bun-static-prebuilt", {
+      ...Object.fromEntries(files),
+      "twice.js": "export const twice = n => 2 * n;",
+      "main.js": `import { syncBuiltinESMExports } from "node:module";
+        import path from "node:path";
+        async function main() {
+          const loaded = [];
+          for (const load of [${files.map(([name]) => `() => import("./${name}")`)}]) {
+            const count = loaded.push(await load());
+            path[process.argv[9] ?? "basename"] = () => count;
+            if (count % 3 === 0) syncBuiltinESMExports();
+            console.log(loaded[0].show(), loaded.at(-1).show());
+          }
+        }
+        main();`,
+    });
+    await build(directory, ...SEALED);
+    await agrees(directory);
+    const names = Object.keys(await left(directory));
+    expect(names).toContain("early7");
+    expect(names.filter(name => /^(table|twice)/.test(name))).toEqual([]);
+    // All imports of a member have one variable.
+    const reasons = Object.entries(await left(directory)).filter(([name]) => name.startsWith("early"));
+    expect(new Set(reasons.map(([, reason]) => reason)).size).toBe(1);
+    await build(directory, "--without", "linker,inference");
+    await agrees(directory);
+  });
+
   test("modules run in Bun's order from any root, around cycles and after a failure", async () => {
     let seed = 7;
     const below = (n: number) => (seed = (seed * 48271) % 2147483647) % n;

@@ -354,13 +354,13 @@ export function scan(source: string, from: number, to: number, impostors: string
     const before = previous?.declarations?.at(-1);
     if (later) tell("bare", later.left.name, false);
     const { left, right } = (call && syncedImport(call)) || {};
-    if (left) tell("synced", left.name, right.object.arguments[0].value, right.property.name);
+    if (left) tell("synced", left.name, right.object.arguments[0].value, right.property.name, start, before.start);
     if (s.type === "FunctionDeclaration") tell("function", s.id.name, calleeOf(s), claimant.claimOf(s));
     else if (s.declarations?.[0].id.name === UNDECLARED)
       for (const { id } of s.declarations) (declare(id.name, "var", id), tell("undeclared", id.name));
     else if (s.declarations) for (const d of s.declarations) declarator(d, s.kind);
     else if (!later || !noteImport(later.left.name, s, later.right, before)) {
-      noteRunning(s);
+      if (!left) noteRunning(s);
       visit(s, true);
       if (isClass(s)) declare(s.id.name, "let", s);
       if (isHoistedClass(s)) tell("hoisted", s.id.name, start);

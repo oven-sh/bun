@@ -416,8 +416,10 @@ export class PartLowering extends OpenLowering {
       return [this.const(new Link(name)), 0];
     };
     if (top?.kind === "lazy") return at("G" + top.id);
-    if (top?.kind === "variable")
-      return at(top.initial ? "F" + top.initial : (top.isChecked || this.#isWatched(v) ? "G" : "g") + v.name);
+    if (top?.kind === "variable") {
+      const name = top.storedAs ?? v.name;
+      return at(top.initial ? "F" + top.initial : (top.isChecked || this.#isWatched(v) ? "G" : "g") + name);
+    }
     if (this.isGlobal(v))
       return at(
         (this.#isChecked(v) || this.#isWatched(v) ? "G" : "g") +
@@ -524,7 +526,8 @@ export class PartLowering extends OpenLowering {
     }
     if (top?.isChecked ?? this.#isChecked(v)) this.if(this.#isHole(value), () => this.#uninitialized(id));
     if (top?.isUnread && !id.written) {
-      const first = () => (this.helper("runImporter", this.const(v.name)), this.emit("load", [at[0]], at[1]));
+      const name = top.storedAs ?? v.name;
+      const first = () => (this.helper("runImporter", this.const(name)), this.emit("load", [at[0]], at[1]));
       return this.if(this.is(value, "undefined"), first, () => value);
     }
     return value;
@@ -847,6 +850,7 @@ export class PartLowering extends OpenLowering {
     const { parent, node, scope } = this.fn;
     const { operator, left, callee } = n.expression ?? {};
     if (this.part.isSystem || callee?.name === "__later") return callee ? UNRELATED : DECLARATION;
+    if (callee && syncedImport(n.expression)) return UNRELATED;
     if (node.async || n.kind?.includes("using") || (parent && scope.vars.values().some(v => v.refs.length)))
       return UNTRIED;
     if (n.declarations && !n.declarations[0].init) return UNRELATED;

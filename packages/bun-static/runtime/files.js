@@ -408,6 +408,43 @@ for (const [name, [takes, run]] of Object.entries({ ...FILE_FUNCTIONS, ...SYNCHR
     return forward(call, undefined, file, ...rest);
   };
 }
+/** For a server. `take` makes the value from the first result of a native. `inEngine` settles the promise if the file is unusual. */
+function readOnThread(promise, path, encoding, take, inEngine) {
+  const offer = isWellFormed(path) && nativeNumber(Native.fileOfferRead, path, encoding);
+  if (!offer) return inEngine();
+  const settled = (_, number) => {
+    if (!number) return void inEngine();
+    const size = callNative(Native.fileTakeRead, numberOnly(number)) ? $c_native_take_number(1) : 0;
+    // A large file must not stay until the engine collects the follower, or until the next call of a native.
+    const release = () =>
+      void (size > 4096 && ((follower.$$onSettled = undefined), callNative(Native.fileTakeRead, 0)));
+    let value;
+    try {
+      if (number === ENOENT) throwFileError(ENOENT, "open", path);
+      if (size > HUGE) needRoom(size + 16);
+      value = take();
+    } catch (error) {
+      if (__open) noteNativeRejection(promise, error);
+      return (release(), settleNow(promise, false, error));
+    }
+    // As in followInEngine.
+    if ((release(), __open)) settleNow(promise, true, value);
+    else ($store(promise, "value", value), settleNow(promise, true));
+  };
+  const follower = sendFollower(hostOnly(engine("offered", offer)), settled, false);
+  return promise;
+}
+function takeBytesOfFile() {
+  const bytes = $typed("Buffer", $c_native_take_number(1) >>> 0);
+  return ($c_native_take_bytes(0, bytes), bytes);
+}
+function readForServer(readFile, path, encoding) {
+  const promise = newPromise();
+  const take = () => (encoding == null ? takeBytesOfFile() : textOnly($c_native_take_text(0)));
+  const narrow = x => (encoding == null ? ownBytes(x) : textOnly(x));
+  const inEngine = () => followInEngine(promise, hostOnly(forward(readFile, undefined, path, encoding)), narrow, false);
+  return readOnThread(promise, path, encoding == null ? "buffer" : textOnly(encoding), take, inEngine);
+}
 // Until the engine leads, there is no other input to wait for, so these do the work at once and only answer later.
 const mayBlock = path =>
   typeof path !== "string" ||
@@ -419,6 +456,9 @@ for (const [name, [takes, run]] of Object.entries(FILE_FUNCTIONS)) {
   HOST[`node:fs/promises.${name}`] = function call(path, ...rest) {
     "use list";
     if (($runtimeOnly(), engineLeads || !takes(path, ...rest) || (opens && mayBlock(path)))) {
+      if (__mixed && !__open && name === "readFile" && isOnDisk(path) && engineLeads && $c_host_is_serving())
+        if ((rest[0] == null || typeof rest[0] === "string" || $is(rest[0], "object")) && hasOnlyEncoding(rest[0]))
+          return readForServer(call, textOnly(path), encodingIn(rest[0]));
       const promise = fallBack(call, undefined, path, ...rest);
       if (__open && (name !== "readFile" || rest.length)) return promise;
       return followInEngine(newPromise(), hostOnly(promise), x => narrow(x, rest[0]), false);

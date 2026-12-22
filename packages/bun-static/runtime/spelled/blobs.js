@@ -61,13 +61,8 @@ function readCached(path) {
   const bytes = $typed("Buffer", $min(sizeOfFile(fd), 2 ** 20) >>> 0);
   if ($c_sys_read_cached(fd, bytes)) return bytes;
 }
-/** They would last until both collectors have run. */
-function freeBytesOfEngine(view) {
-  const buffer = hostOnly(engine("get", view, "buffer"));
-  const transfer = hostOnly(engine("get", buffer, "transfer"));
-  if (transfer) engine("call", transfer, buffer, 0);
-}
-const reader = (isForText, convert) =>
+/** The second function, if any, makes the same of a text in ASCII as the first would of its bytes. */
+const reader = (convert, convertText) =>
   function read() {
     if (($runtimeOnly(), $is(this, "host") || !$is(this, "object"))) return forward(read, this);
     const file = this.$$file ?? badReceiver();
@@ -75,18 +70,15 @@ const reader = (isForText, convert) =>
     const isServing = engineLeads && $c_host_is_serving();
     const promise = newPromise();
     const bytes = typeof file !== "string" ? undefined : isServing ? readCached(file) : readSmall(file);
-    const take = x => {
-      const copy = ownBytes(x, isForText);
-      if (isServing && $is(copy, "typed") && copy.length >= 2 ** 16 && isPlainPath(file))
-        freeBytesOfEngine(hostOnly(x));
-      return convert(copy);
+    const narrow = x => convert(ownBytes(x, !!convertText));
+    const inEngine = () => followInEngine(promise, hostOnly(onBytes(readBytes, this)), narrow, false);
+    const take = () => {
+      const text = $c_native_take_text(0);
+      return convertText && text ? convertText(text) : convert(takeBytesOfFile());
     };
-    const inEngine = () => followInEngine(promise, hostOnly(onBytes(readBytes, this)), take, false);
-    if (
-      typeof file === "string" &&
-      !bytes &&
-      (isServing || !isPlainPath(file) || $c_sys_status(-1, file, 1) !== ENOENT)
-    )
+    if (isServing && !bytes && isPlainPath(file))
+      return readOnThread(promise, textOnly(file), convertText ? "text" : "buffer", take, inEngine);
+    if (typeof file === "string" && !bytes && (!isPlainPath(file) || $c_sys_status(-1, file, 1) !== ENOENT))
       return inEngine();
     const finish = () => {
       if (file === 0 && (engineLeads || timeouts.length + immediates.length > 0)) return void inEngine();
@@ -108,19 +100,22 @@ const textOf = bytes =>
       ? bytes.toString("utf16le", 2)
       : bytes.toString("utf8", bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0),
   );
-const readBytes = reader(false, bytes => new Uint8Array(bytes.buffer));
+const readBytes = reader(bytes => new Uint8Array(bytes.buffer));
 
 if (__mixed) {
   classOfFiles = () => Blob;
   provide("Blob.prototype", {
     bytes: readBytes,
-    arrayBuffer: reader(false, bytes => bytes.buffer),
-    text: reader(true, textOf),
-    json: reader(true, bytes => {
-      const text = textOf(bytes);
-      if (!text && bytes[0] !== 0xff) throw new SyntaxError("Unexpected end of JSON input");
-      return JSON.parse(text);
-    }),
+    arrayBuffer: reader(bytes => bytes.buffer),
+    text: reader(textOf, text => text),
+    json: reader(
+      bytes => {
+        const text = textOf(bytes);
+        if (!text && bytes[0] !== 0xff) throw new SyntaxError("Unexpected end of JSON input");
+        return JSON.parse(text);
+      },
+      text => JSON.parse(text),
+    ),
     exists: function exists() {
       const file = ($runtimeOnly(), fileIn(this));
       if (typeof file !== "string" || !isPlainPath(file))

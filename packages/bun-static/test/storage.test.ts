@@ -541,7 +541,11 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     expect(await run([output])).toMatchObject({ stdout: "true\n", stderr: "", exitCode: 0 });
   });
 
-  testOfMemory("a closed server does not keep the files that it has read", async () => {
+  testOfMemory.each([
+    'Bun.file("file").text()',
+    'fs.promises.readFile("file")',
+    'fs.promises.readFile("file", "utf8")',
+  ])("a closed server does not keep what %s has read", async read => {
     using directory = tempDir("bun-static-storage", {
       "main.mjs": `import fs from "node:fs";
         ${IN_TMPFS}
@@ -550,7 +554,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         fs.writeFileSync("file", "x".repeat(9e5));
         const before = peak();
         let total = 0;
-        for (let n = 0; n < 1000; n++) total += (await Bun.file("file").text()).length;
+        for (let n = 0; n < 1000; n++) total += (await ${read}).length;
         console.log(total, peak() - before);
         server.stop();`,
     });

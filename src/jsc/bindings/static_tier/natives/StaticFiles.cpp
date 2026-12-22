@@ -3,7 +3,10 @@
 
 #ifdef HAS_STATIC_TIER
 
+#include "EventLoopTaskNoContext.h"
 #include "headers-handwritten.h"
+#include <JavaScriptCore/JSPromise.h>
+#include <JavaScriptCore/StrongInlines.h>
 #include <fcntl.h>
 #include <sys/inotify.h>
 #include <sys/prctl.h>
@@ -13,6 +16,7 @@
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <wtf/SIMDUTF.h>
+#include <wtf/SetForScope.h>
 #if CPU(X86_64)
 #include <cpuid.h>
 #endif
@@ -167,6 +171,57 @@ extern "C" bool Bun__StaticFiles__readExactly(List* reply, int fd, size_t size, 
     else
         reply->emplace_back(Block { { bytes.data(), [storage = std::move(storage)](uint8_t*) {} }, size });
     return true;
+}
+
+// A server that is not in parts reads on the threads of the engine, like its other calls. But the bytes stay out of the engine's heap.
+
+struct Contents {
+    // Undefined if the engine has to read the file.
+    Value value;
+    int error = 0;
+};
+static Contents contentsOf(std::string path, const String& encoding)
+{
+    struct stat s;
+    if (syscall(SYS_newfstatat, AT_FDCWD, path.c_str(), &s, 0))
+        return { {}, -errno };
+    if (!S_ISREG(s.st_mode) || static_cast<size_t>(s.st_size) > maxLength / 2)
+        return {};
+    SetForScope scope(worksForServer, true);
+    List reply = std::get<List>(fileJob(encoding == "text"_s ? "readPart" : "readFile", { 0, {}, byteCast<uint8_t>(std::span(path)) }, { 0, encoding, {} }, 0, -1, 0, 0).held);
+    return { reply.size() == 2 ? std::move(reply[0]) : Value() };
+}
+extern "C" void ConcurrentCppTask__createAndRun(JSC::JSGlobalObject*, EventLoopTaskNoContext*);
+// Offers a promise of a number for fileTakeRead, or of -ENOENT. Either number is 0 if the engine has to read the file.
+static uint64_t fileOfferRead(std::string path, StringView encoding)
+{
+    if (path.empty() || path.size() >= 1024 || path.contains('\0') || !Bun__StaticFiles__isOnlyOnDisk({ path.data(), path.size() }))
+        return 0;
+    return offer([path = std::move(path), encoding = encoding.toString()](JSC::JSGlobalObject* realm) mutable -> JSC::JSValue {
+        using Promise = JSC::Strong<JSC::JSPromise>;
+        auto* promise = JSC::JSPromise::create(realm->vm(), realm->promiseStructure());
+        auto id = Handles<Promise>::add(std::make_unique<Promise>(realm->vm(), promise));
+        auto context = defaultGlobalObject(realm)->scriptExecutionContext()->identifier();
+        auto run = [path = std::move(path), encoding = std::move(encoding), id, context] {
+            WebCore::ScriptExecutionContext::postTaskTo(context, [id, contents = std::make_unique<Contents>(contentsOf(path, encoding))](auto& context) mutable {
+                double number = contents->error == -ENOENT ? -ENOENT : 0;
+                if (contents->value.held.index())
+                    number = Handles<Contents>::add(std::move(contents));
+                Handles<Promise>::all().extract(id).mapped()->get()->fulfill(context.globalObject()->vm(), JSC::jsNumber(number));
+            });
+        };
+        return ConcurrentCppTask__createAndRun(realm, new EventLoopTaskNoContext(std::move(run))), promise;
+    });
+}
+// The text or the bytes, and the room that they take.
+static List fileTakeRead(uint64_t number)
+{
+    List reply;
+    if (auto found = Handles<Contents>::all().extract(number)) {
+        auto& value = reply.emplace_back(std::move(found.mapped()->value));
+        reply.emplace_back(value.bytes() ? value.bytes()->size() : std::get<String>(value.held).sizeInBytes());
+    }
+    return reply;
 }
 
 // A thread costs several times as much as most calls, so it only gets those that can wait for something other than a local disk.
@@ -457,7 +512,7 @@ static void notifierRemove(int fd, int watch) { inotify_rm_watch(fd, watch); }
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(fileJob), STATIC_NATIVE(fileCall), STATIC_NATIVE(fileTry), STATIC_NATIVE(fileIsAtHand), STATIC_NATIVE(fileIsDone), STATIC_NATIVE(fileDuplicate), STATIC_NATIVE(fileSkip),
-        STATIC_NATIVE(notifierOpen), STATIC_NATIVE(notifierAdd), STATIC_NATIVE(notifierRemove) };
+        STATIC_NATIVE(notifierOpen), STATIC_NATIVE(notifierAdd), STATIC_NATIVE(notifierRemove), STATIC_NATIVE(fileOfferRead), STATIC_NATIVE(fileTakeRead) };
     return natives;
 }
 

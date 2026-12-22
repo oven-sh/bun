@@ -1552,6 +1552,7 @@ function bridge(roots, units, open) {
         reason =>
           isTooLong(reason) ? refuseLength(follower) : request(Op.SETTLED, follower, false, withStack(reason)),
       ),
+    offered: id => binding.offered(id),
     iteratesElements: o => o[Symbol.iterator] === Uint8Array.prototype.values,
     iteratorOf: (o, method = o[Symbol.iterator]) =>
       (Array.isArray(o) ? method === Array.prototype.values : method === Uint8Array.prototype.values && isPlainView(o))
@@ -1688,7 +1689,6 @@ function bridge(roots, units, open) {
       describeResponse: binding.describeResponse,
       pairsInLines: text => text.split("\0").map(line => line.split("\n")),
       amend: (o, ...list) => void binding.amend(o, list),
-      offered: id => binding.offered(id),
       bytesInMemory: blob => Bun.peek(new Blob([blob]).bytes()),
       giveNative: (file, name, list) => binding.native(file + ":" + name)([...list]),
       /** A call of the wrapper itself is slower, and has a frame that would show in the stacks of errors. */

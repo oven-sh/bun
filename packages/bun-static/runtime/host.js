@@ -305,7 +305,7 @@ function sendFollower(handle, settled, isGift) {
   "use shared";
   const follower = $create(null);
   follower.$$onSettled = settled;
-  engine("watch", handle, follower, isGift);
+  return (engine("watch", handle, follower, isGift), follower);
 }
 /** Where a function of the engine leads, past bound functions and the proxies of other realms. */
 const Origin = { MAIN: 0, FOREIGN: 1, STATIC: 2 };

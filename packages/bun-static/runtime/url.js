@@ -40,8 +40,8 @@ function hrefOf(url) {
   return (url.$$href = $c_url_part(href, SEARCH, 1, textOfQuery(query)));
 }
 function changeURL(url, href) {
+  if (url.$$query) replaceQuery(url.$$query, $c_url_part(href, SEARCH, 0, ""));
   url.$$href = href;
-  if (url.$$query) parseQuery(url.$$query, $c_url_part(href, SEARCH, 0, ""));
 }
 provideClass(
   "URL",
@@ -145,9 +145,13 @@ function newPairs() {
   return [];
 }
 const pairsOf = query => query.$$pairs ?? badReceiver();
+function pushPair(pairs, name, text) {
+  "use shared";
+  $push(pairs, { name, text });
+}
 function addPair(query, name, text) {
   "use shared";
-  $push(pairsOf(query), { name, text });
+  pushPair(pairsOf(query), name, text);
   query.$$isChanged = true;
 }
 function sequenceOnly(x) {
@@ -167,15 +171,22 @@ function needRoomForPairs(count) {
   "use rare";
   isHeapNearlyFull() ? throwTooLong() : needRoom($min(16 * count, 2 ** 32 - 1));
 }
-function parseQuery(query, text) {
+function parseQuery(pairs, text) {
   "use shared";
-  $truncate(pairsOf(query), 0);
   let count = 0;
   for (const part of text.slice(+text.startsWith("?")).split("&")) {
     if (part && !(++count & 16383)) needRoomForPairs(count);
     const at = part.includes("=") ? part.indexOf("=") : part.length;
-    if (part) addPair(query, decodeForm(part.slice(0, at)), decodeForm(part.slice(at + 1)));
+    if (part) pushPair(pairs, decodeForm(part.slice(0, at)), decodeForm(part.slice(at + 1)));
   }
+}
+/** If the heap has no room, it stays as it is. */
+function replaceQuery(query, text) {
+  "use shared";
+  const [pairs, fresh] = [pairsOf(query), newPairs()];
+  parseQuery(fresh, text);
+  $truncate(pairs, 0);
+  for (let i = 0; i < fresh.length; i++) $push(pairs, $at(fresh, i));
   query.$$isChanged = false;
 }
 function textOfQuery(query) {
@@ -217,7 +228,7 @@ provideClass(
     this.$$isCopied = true;
     this.$$isChanged = false;
     this.$$pairs = newPairs();
-    if (!$is(source, "object")) parseQuery(this, wellFormed(source));
+    if (!$is(source, "object")) parseQuery(pairsOf(this), wellFormed(source));
     else if (source[Symbol.iterator] == null)
       for (const key of namesOf(source, false)) addPair(this, wellFormed(key), wellFormed(ownValue(source, key)));
     else

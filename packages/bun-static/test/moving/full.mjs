@@ -282,12 +282,16 @@ const cases = {
   },
   "queries without room"() {
     const text = Buffer.alloc(8 * MB, "a&").toString();
+    const url = new URL("http://a/?b=c");
+    const { searchParams } = url;
     leave(160);
     refuses(
       () => new URLSearchParams(text),
       () => new URL("http://a/?" + text).searchParams,
+      () => (url.search = text),
     );
     ballast.fill(null);
+    assert(url.search === "?b=c" && searchParams.size === 1);
     assert.equal(new URLSearchParams(text).size, 4 * MB);
   },
   async "forms without room"() {

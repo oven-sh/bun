@@ -321,14 +321,16 @@ class Timer {
       markTimer(this, TimerIs.POSTPONED, false);
       if (left > 0) return this.$$moveToEngine(left);
     }
-    if (!timerHas(this, TimerIs.REPEATING)) this.$$stop(true);
+    const repeats = timerHas(this, TimerIs.REPEATING);
+    if (!repeats) this.$$stop(timerHas(this, TimerIs.EXACT));
     else if (timerHas(this, TimerIs.LAST)) this.$$stop(false);
     else if (!timerHas(this, TimerIs.EXACT)) (this.$$stop(false), this.$$start());
     this.$$timerState = (this.$$timerState & ~TimerIs.REFRESHED) | TimerIs.FIRING;
     try {
       callTimer(this);
     } finally {
-      // The callback may have cleared or refreshed it.
+      // The callback may have cleared or refreshed it, or set its "_repeat" to null.
+      if (repeats && !timerHas(this, TimerIs.REPEATING | TimerIs.REFRESHED)) this.$$stop(false);
       if (timerHas(this, TimerIs.FIRING) && !timerHas(this, TimerIs.WAITING)) numberedTimers.delete(this.$$number);
       markTimer(this, TimerIs.FIRING, false);
       if (this.$$delay < 0) ((this.$$callback = undefined), (this.$$timerContext = undefined));
@@ -444,6 +446,8 @@ class Timeout extends Timer {
     return timerHas(this, TimerIs.REPEATING) ? this.$$delay : null;
   }
   set _repeat(delay) {
+    // The engine's interval has to be stopped when it fires next.
+    if (delay == null && timerHas(this, TimerIs.REPEATING)) markTimer(this, TimerIs.EXACT, false);
     markTimer(this, TimerIs.REPEATING, delay != null);
     if (timerHas(this, TimerIs.LAST)) return;
     if (timerHas(this, TimerIs.REPEATING)) this._idleTimeout = delay;
@@ -462,11 +466,15 @@ class Timeout extends Timer {
   }
   refresh() {
     if (isHeirOfTimer(this)) return this;
-    if (
-      timerHas(this, TimerIs.LAST | TimerIs.FIRING) &&
-      (timerHas(this, TimerIs.LAST) || (hasRestarted(this) && this.$$givenDue !== this.$$due))
-    )
-      return (markTimer(this, TimerIs.REFRESHED, true), this);
+    if (timerHas(this, TimerIs.LAST | TimerIs.FIRING)) {
+      if (timerHas(this, TimerIs.LAST)) return this;
+      if (timerHas(this, TimerIs.REPEATING)) markTimer(this, TimerIs.REFRESHED, true);
+      if (hasRestarted(this) && this.$$givenDue !== this.$$due) {
+        // An interval of the engine starts again without a new "$$due".
+        if (engineLeads && timerHas(this, TimerIs.MOVED)) this.$$due = $c_sys_clock(1) + this.$$delay;
+        return this;
+      }
+    }
     // A watchdog is refreshed far more often than it is due, so the engine only hears of it then.
     if (
       engineLeads &&

@@ -685,6 +685,8 @@ If the program needs the library for more than child processes and signals, none
 A program that could be closed has more to lose, so it only gets the library if `Trips` finds two things outside of packages. Each run seems to make a server or to use another API of the engine, since no condition is in the way.
 And each loop, recursion or repeated callback calls the engine on every turn, other than a `for await` or a loop over the arguments.
 With such a server, a function that is only reached by way of the engine, as a handler is, may also have plain loops and callbacks. Those do not nest, call none of the program's functions or classes, and have no arithmetic but `++` and `--`.
+Failing that, a server still gets the library if that has each API of the engine that it uses, and nothing in the whole source computes (`lightServer`). A cycle by way of the engine, as many an asynchronous handler is in, is no recursion there.
+Its loops may only await their items, go over constants that are written out, delete some entries, or be plain and read records that reach the engine. Other long loops take up to six times as long in parts, and a server that starts the engine anyway takes more memory there.
 `--strict`, `--without parts`, a signature file and a use of `noHeap` keep a program closed.
 
 - **The kernel maps 64 KB around each page that is read.** So the image has the variables together, and the symbols too. Behind the other objects come the members of built-ins that only the engine has, and the paths by which that knows them.

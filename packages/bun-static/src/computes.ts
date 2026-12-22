@@ -1,9 +1,12 @@
 // Whether a program gains more from inference than from the system library. See "Small programs" in DESIGN.md.
 
-import type { Instance } from "./infer";
+import { sentClasses } from "./engine";
+import type { Class, Instance } from "./infer";
+import { parse } from "./parse";
 import { targets, type Plan } from "./plan";
-import { isFunction, type Node } from "./scope";
+import { children, isFunction, type Node } from "./scope";
 import type { Instr } from "./ssa";
+import type { SystemLibrary } from "./system";
 import { NUMBER } from "./types";
 
 /** Programs that are faster open have about none, and applications half or more. */
@@ -73,6 +76,10 @@ export function mostlyComputes(plan: Plan, mayNeedLibraryOften: boolean) {
 /** Whether a file is the entry, or its default export the options of a server (`SERVE` in loader.ts). */
 const HOLDS_IN_ENTRY = /^true$|\.main\b|\.stop !== "function"$/;
 const STARTS_SERVER = /\b(serve|createServer)\d*$/;
+const LISTENS = /\b(serve|createServer|Bun\.listen)\d*$/;
+/** A server with one of these may be the engine's in any case. */
+const OPTIONS_OF_ENGINE = /\b(tls|http[123]) *[:,}\n]/;
+const REPEATS = /^(forEach|map|flatMap|filter|reduce|find|some|every|sort|toSorted|groupBy)/;
 /** Other than `++`, `--` and sums of strings. */
 const isArithmetic = ({ node, type }: Instr) =>
   /^([-*/%^&|]|\*\*|<<|>>>?)=?$/.test(node?.operator) ||
@@ -95,7 +102,22 @@ function isMethodOfData({ property, computed }: Node) {
   const types = [String, Number, Array, Buffer, DataView, Date, Map, Set];
   return computed || (property && property.name !== "write" && types.some(type => property.name in type.prototype));
 }
-function reachedFrom(first: Instance[], next: (f: Instance) => Instance[]) {
+const unwrapped = (n: Node) => (n?.type === "BlockStatement" && n.body.length === 1 ? n.body[0] : n);
+const nameOfMember = (n: Node): string => (n?.callee ?? n)?.property?.name ?? "";
+/** Whether a loop goes over constants that are written out, or only deletes some entries, as those that have expired. */
+function isChore(list: Node, body: Node) {
+  if (list.elements?.every((n: Node) => n?.type === "Literal")) return true;
+  const { consequent, alternate } = unwrapped(body) ?? {};
+  return !alternate && nameOfMember(unwrapped(consequent)?.expression) === "delete";
+}
+function repeatsWork(n: Node) {
+  if (isLoop(n)) return n.type !== "ForOfStatement" || !(n.await || isChore(n.right, n.body));
+  const name = n.callee ? nameOfMember(n) : "";
+  if (name === "from") return n.callee.object.name !== "Buffer";
+  return REPEATS.test(name) && !isChore(n.callee.object, n.arguments[0]?.body);
+}
+const workIn = (n: Node) => [...reachedFrom([n], children)].filter(repeatsWork);
+function reachedFrom<T>(first: T[], next: (from: T) => T[]) {
   const all = new Set(first);
   for (const f of all) for (const other of next(f)) all.add(other);
   return all;
@@ -132,23 +154,57 @@ export class Trips {
   #textOf = ({ start, end }: Node) => this.#source.slice(start, end);
 
   /** One that each run seems to get to. */
-  #certainAmong(instrs: Instr[]) {
+  #certainAmong(instrs: Instr[], callsIn = this.#regularIn) {
     const regular = instrs.filter(i => this.#isRegular(i));
     if (!regular.length) return;
     // Not by way of jobs and timers, which do not tell under what condition they were made.
-    const called = reachedFrom([this.plan.inference.roots.main], f => this.#regularIn(f).flatMap(this.#callees));
+    const called = reachedFrom([this.plan.inference.roots.main], f => callsIn(f).flatMap(this.#callees));
     return regular.find(i => called.has(this.plan.owner.get(i)!));
   }
+  #usesIn = (i: Instr) => i.arms.filter(arm => this.#helpers.has(arm.target?.fn) && !arm.type.cls.some(c => c.host));
   /** Of an API of the engine. */
   certainUse() {
-    const isUse = (i: Instr) =>
-      i.arms.some(arm => this.#helpers.has(arm.target?.fn) && !arm.type.cls.some(c => c.host));
-    return this.#certainAmong(this.#own.filter(isUse));
+    return this.#certainAmong(this.#own.filter(i => this.#usesIn(i).length));
   }
   /** The call that makes it. */
   certainServer() {
     const startsServer = (i: Instr) => this.#callsEngine(i) && STARTS_SERVER.test(this.#textOf(i.node.callee));
     return this.#certainAmong(this.#own.filter(startsServer));
+  }
+
+  /** The call that makes a server which has nothing to gain from inference, not even in a package or during the build. */
+  lightServer(library: () => SystemLibrary) {
+    const listens = (i: Instr) => this.#callsEngine(i) && LISTENS.test(this.#textOf(i.node.callee));
+    // An asynchronous function calls its own body. That call has the position of the last statement, even in a branch.
+    const startsOf = (f: Instance) => f.instrs().filter(i => targets(i).some(({ fn }) => fn.node === f.fn.node));
+    const server = this.#certainAmong(this.#own.filter(listens), f => [...this.#regularIn(f), ...startsOf(f)]);
+    if (!server || OPTIONS_OF_ENGINE.test(this.#source)) return;
+    const sent = new Set(sentClasses(this.plan, "exposed"));
+    if (!workIn(parse(this.#source)).every(n => this.#searches(n, sent))) return;
+
+    const { modules, members } = library();
+    const provided = new Set([...modules, ...members]);
+    if (!writtenIn(this.plan).some(i => this.#recurs(i) || this.#usesOtherThan(provided, i))) return server;
+  }
+  #writtenCallees = (i: Instr) => this.#callees(i).filter(f => !f.fn.prelude);
+  /** Not just by way of the engine, which is inferred to call any handler. */
+  #recurs = (i: Instr) =>
+    this.plan.recursions.has(i) && this.#below(this.#writtenCallees(i)).has(this.plan.owner.get(i)!);
+  #usesOtherThan(provided: Set<string>, i: Instr) {
+    const { paths } = this.plan.inference.snapshot;
+    const used = this.#usesIn(i).flatMap(arm => arm.type.cls.map(c => paths.get(c.singleton)?.map(String) ?? []));
+    return used.some(([root, , key = nameOfMember(i.node)]) => !provided.has(root) && !provided.has(`${root}.${key}`));
+  }
+  /** Whether a loop or a callback is plain, and reads records that the engine sees. Their fields may hold anything. */
+  #searches(n: Node, sent: Set<Class>) {
+    const { body, left, params } = n.arguments?.[0] ?? n;
+    const item = params?.length === 1 ? params[0].name : left?.declarations?.[0].id.name;
+    if (!item || workIn(body).length) return false;
+    const inside = this.#own.filter(({ node }) => node.start >= body.start && node.end <= body.end);
+    return (
+      inside.some(i => i.op === "get" && i.node.object?.name === item && i.args[0].type.cls.some(c => sent.has(c))) &&
+      !inside.some(i => (isArithmetic(i) && i.node.type !== "UnaryExpression") || this.#writtenCallees(i).length)
+    );
   }
 
   /** The functions in which the program seems to make a trip on each call. */

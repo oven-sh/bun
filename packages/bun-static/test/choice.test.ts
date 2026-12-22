@@ -37,6 +37,15 @@ const LINES = `require("node:readline").createInterface({ input: require("node:f
   .on("line", line => (pairs[0].x += parseFloat(line))).on("close", () => console.log(pairs[0].x));`;
 const serving = (value: string, first = "") =>
   `Bun.serve({ port: 0, fetch(request) { ${first} return Response.json(${value}); } }).stop();`;
+const answering = (value: string) => `Bun.serve({ port: 0, async fetch(request) {
+  if (request.method !== "POST") return new Response("ok");
+  const body = await request.json();
+  return Response.json(${value});
+} }).stop();`;
+const RECORDS = "const records = [{ id: n }, { id: 1 }];";
+const SETTINGS = `for (const name of ["A", "B"]) if (process.env[name] === "?") console.log(name);`;
+const sweeping = (step: string) => `const seen = new Map([[n, { at: n }]]);
+setInterval(() => { for (const [key, entry] of seen) { ${step} if (Date.now() - entry.at > 9) seen.delete(key); } }, 9).unref();`;
 const CLOSED = /^\d+ functions;/;
 const MANY = Array.from({ length: 1100 }, (_, k) => `v${k}`);
 const LONG_TEXT = `console.log("${"x".repeat(100_000)}".slice(-n));`;
@@ -179,6 +188,15 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
       ["with a callback", serving("process.argv.map(word => word.length)")],
       ["with a loop", serving("0", "for (const word of process.argv.slice(n)) if (word === request.url) return;")],
       ["a list", serving("text", `let text = ""; for (let k = 0; k < n; k++) text += "<li>" + k;`)],
+      ["with an asynchronous handler", answering("body")],
+      ["records that it looks up", RECORDS + answering("records.find(record => record.id === +body.id)")],
+      ["and deletes old entries", sweeping("") + serving("seen.size")],
+      ["after a loop over constants", SETTINGS + serving("n")],
+      ["with Bun.listen", `${SETTINGS} Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } }).stop();`],
+      [
+        "in an asynchronous function",
+        `async function main() { await n; ${serving("n")} if (n > 9) console.log(n); } main();`,
+      ],
       [
         "with node:http",
         `import { createServer } from "node:http";
@@ -288,6 +306,16 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
       `const lengths = () => process.argv.map(word => word.length); console.log(lengths().length); ${serving("lengths()")}`,
       [],
     ],
+    ...Object.entries({
+      "a recursion": `const f = k => (k < 2 ? k : f(k - 1) + f(k - 2)); ${answering("f(+body.id)")}`,
+      "a search of records that it keeps to itself":
+        RECORDS + answering("records.some(record => record.id === body.id)"),
+      "arithmetic on records": RECORDS + answering("records.filter(record => record.id * n > 2)"),
+      "a table": `const table = Array.from({ length: 9 }, (_, k) => k * k); ${answering("table[n]")}`,
+      "entries that a timer changes": sweeping("entry.at *= n;") + answering("seen.size"),
+      "what only the engine has": answering("new Bun.Transpiler().transformSync(body.code)"),
+    }).map(([what, source]): [string, string, string[]] => [`that answers with ${what}`, source, []]),
+    ["that answers and asks for it", answering("body"), ["--without", "parts"]],
     ["that may serve", `if (n > 9) ${serving("n")}`, []],
     ["whose default export is no server", `export default { n }; if (n > 9) fetch("data:,");`, []],
     ["that may start a child process", RARE_CHILD, []],

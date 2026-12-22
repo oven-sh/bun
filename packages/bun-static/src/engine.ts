@@ -56,7 +56,7 @@ function isEnumerated(key: Node) {
   return false;
 }
 
-function sentClasses({ inference: { objects, snapshot } }: Plan, table: string) {
+export function sentClasses({ inference: { objects, snapshot } }: Plan, table: string) {
   return (
     objects.get(snapshot.properties(snapshot.prelude(table)).get(HIDDEN + "values")!.value)?.elements.type.cls ?? []
   );

@@ -291,11 +291,12 @@ async function releaseAttempts() {
 /** From the catalog of build.ts, if there is one. */
 const wholeLibrary = ({ without }: CompileOptions) => systemLibrary(undefined, { without });
 /** Why a program that could be closed is better off with the system library, provided that this has what it uses. */
-function reasonForSystem(source: string, plan: Plan) {
+function reasonForSystem(source: string, plan: Plan, options: CompileOptions) {
   if (plan.errors.length || USES_NO_HEAP.test(source)) return;
   const trips = new Trips(plan);
-  const use = trips.certainUse() ?? trips.certainServer();
-  if (!use || trips.leaveRoomToCompute()) return;
+  let use = trips.certainUse() ?? trips.certainServer();
+  if (!use || trips.leaveRoomToCompute()) use = trips.lightServer(() => wholeLibrary(options));
+  if (!use) return;
   return `a host API that would start the engine\n  in ${locate(plan, plan.inference.snapshot.source, use)}`;
 }
 /** The plan of a program that is better off open, although it may then start the engine. */
@@ -384,7 +385,7 @@ export async function compileProgram(entry: string, signatures: string, options:
       const bundle = await flatten(entry, false, { ...options, script }, made);
       options.origins = bundle.origins;
       let plan = planClosed(bundle.source, signatures, options);
-      forSystem = wantsClosed ? undefined : reasonForSystem(bundle.source, plan);
+      forSystem = wantsClosed ? undefined : reasonForSystem(bundle.source, plan, options);
       if (forSystem && !needsSystemLibrary(bundle.source, wholeLibrary(options))) {
         forSystem = undefined;
         // That may have made a snapshot, and only the latest one can be compiled.

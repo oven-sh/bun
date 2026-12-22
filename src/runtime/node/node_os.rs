@@ -525,15 +525,19 @@ mod _impl {
     }
 
     pub(crate) fn homedir(cx: &mut JsScope<'_>) -> JsResult<BunString> {
-        Ok(BunString::clone_utf8(&homedir_bytes(cx.global())?))
+        let home = native_homedir(cx.global())?;
+        #[cfg(windows)]
+        return Ok(BunString::clone_utf16(&home));
+        #[cfg(not(windows))]
+        Ok(BunString::clone_utf8(&home))
     }
 
-    fn homedir_bytes(global: &JSGlobalObject) -> JsResult<Vec<u8>> {
+    fn native_homedir(global: &JSGlobalObject) -> JsResult<Vec<bun_core::OSPathChar>> {
         // In Node.js, this is a wrapper around uv_os_homedir.
         #[cfg(windows)]
         {
             return match windows::home_directory() {
-                Ok(home) => Ok(bun_core::strings::wtf16_to_wtf8(&home)),
+                Ok(home) => Ok(home),
                 Err(errno) => Err(global.throw_value(
                     bun_sys::Error::from_code(errno, bun_sys::Tag::uv_os_homedir).to_js(global),
                 )),
@@ -1045,7 +1049,9 @@ mod _impl {
             return Ok(result);
         }
 
-        let home = homedir_bytes(global_this)?;
+        let home = native_homedir(global_this)?;
+        #[cfg(windows)]
+        let home = bun_core::strings::wtf16_to_wtf8(&home);
         let username = env_var::USER.get().unwrap_or(b"unknown");
         let result = JSValue::create_empty_object(global_this, 5);
 

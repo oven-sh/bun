@@ -75,7 +75,7 @@ it.skipIf(!isWindows)("homedir follows process.env.USERPROFILE", async () => {
         }
       };
       const longPath = "C:\\\\" + Buffer.alloc(1000, "x");
-      const results = ["C:\\\\\\u4e16\\u{1f30d}\\\\", longPath, "abc", "\\u4e16", "ab", ""].map(value => {
+      const results = ["C:\\\\\\u4e16\\u{1f30d}\\\\", "C:\\\\\\ud800", longPath, "abc", "\\u4e16", "ab", ""].map(value => {
         process.env.USERPROFILE = value;
         return getHomedir() === value ? "same" : getHomedir();
       });
@@ -87,7 +87,7 @@ it.skipIf(!isWindows)("homedir follows process.env.USERPROFILE", async () => {
   ]);
   expect(result).toSpawn();
   const ENOENT = { code: "ENOENT", errno: -4058, syscall: "uv_os_homedir" };
-  expect(JSON.parse(result.stdout)).toEqual(["same", "same", "same", "same", ENOENT, ENOENT, true]);
+  expect(JSON.parse(result.stdout)).toEqual(["same", "same", "same", "same", "same", ENOENT, ENOENT, true]);
 });
 
 it("tmpdir", () => {

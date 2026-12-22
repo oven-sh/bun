@@ -45,6 +45,8 @@ log(Bun.inspect(element("p", { children: child })), Bun.inspect(element("p", { c
 show(() => Buffer.prototype.readInt8.call(undefined));
 show(() => Buffer.prototype.writeInt8.call({}, 1));
 show(() => Buffer.from(new Boolean(true)));
+for (const far of [{ 200000: Buffer.from("b") }, { length: 1e6 }])
+  show(() => Buffer.concat(Object.assign([Buffer.from("a")], far)).length);
 const detached = new ArrayBuffer(1);
 show(() => (detached.transfer(), isUtf8(detached)));
 show(() => Buffer.from({ buffer: vm.runInNewContext("new ArrayBuffer(1)") }).length);

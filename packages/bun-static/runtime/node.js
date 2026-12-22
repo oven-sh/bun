@@ -229,7 +229,12 @@ Object.assign(HOST.Buffer, {
 function itemsOnce(list) {
   "use rare";
   const items = [];
-  for (let i = 0, { length } = list; i < length; i++) $push(items, list[i]);
+  for (let i = 0, length = lengthOfAny(list); i < length; i++) {
+    const item = list[i];
+    $push(items, item);
+    // It is an error, and billions may follow.
+    if (item === undefined) break;
+  }
   return items;
 }
 const isPosition = (x, limit) => x === null || (typeof x === "number" && x >= 0 && x <= limit);

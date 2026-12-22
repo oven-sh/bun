@@ -317,8 +317,12 @@ HOST["node:util.inspect"] = Object.assign(function inspect(x, ...rest) {
     if (typeof depth === "number" && typeof width === "number" && width > 0 && !options.colors && !options.showHidden)
       text = inspected(x, depth, width);
   }
+  // The engine cannot call what it is only shown.
+  if (namesCallbacks && (typeof options?.sorted === "function" || typeof options?.stylize === "function"))
+    return textOnly(fallBack(inspect, undefined, x, ...rest));
   return text ?? textOnly(onBytes(inspect, undefined, x, ...rest));
 }, HOST["node:util.inspect"]);
+const namesCallbacks = !__open && __spells(/\b(sorted|stylize)\b/);
 
 const printsJSON = __spells(/%j/);
 function converted(letter, x) {

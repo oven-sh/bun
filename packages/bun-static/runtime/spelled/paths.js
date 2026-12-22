@@ -46,9 +46,10 @@ provide("node:url", {
       !$is(url, "remote") && url instanceof URL && url.href.startsWith("file:///")
         ? textOnly(url.pathname).split("%20").join(" ")
         : "%";
-    return options === undefined && !path.includes("%")
-      ? path
-      : textOnly(onBytes(fileURLToPath, undefined, given, options));
+    if (options === undefined && !path.includes("%")) return path;
+    // An error keeps its input, which a closed program only shows.
+    const input = !__open && !$is(given, "remote") && given instanceof URL ? textOnly(given.href) : given;
+    return textOnly(onBytes(fileURLToPath, undefined, input, options));
   },
   pathToFileURL: function pathToFileURL(path, options) {
     const whole =

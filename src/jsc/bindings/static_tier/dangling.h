@@ -100,6 +100,8 @@ struct DanglingSearch {
       while (at + 8 < to && !hits_of(__builtin_elementwise_min(((Words*)at)[0] - low, ((Words*)at)[1] - low) < size)) at += 8;
       // These have no barrier, so what they have left over may have been freed.
       if ((u64)at - program.results < program.results_size || (u64)at == parts.thrown) continue;
+      // The image says where it has numbers, such as the hash of a constructor's name.
+      if (*at - low < size && kind_of_word((P)at) == NO_REFERENCE) continue;
       if (*at - low < size && (at[1] & INT32_MAX) - 0x3c000000 >= 0x8000000 && (*at >= dangling.heap || !at[1] || !is_dropped(*at)) && !is_foreign(at)) root = at, add(*at);
     }
   }

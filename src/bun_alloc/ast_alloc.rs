@@ -379,7 +379,7 @@ pub fn ast_box<T>(value: T) -> AstBox<T> {
 
 use crate::alloc_result;
 
-#[inline(always)]
+#[inline(never)]
 fn heap_alloc(layout: Layout) -> *mut u8 {
     let Some(state) = active_state() else {
         // Global fallback (no AST scope active). `mi_malloc` tolerates

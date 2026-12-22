@@ -337,7 +337,8 @@ macro_rules! thread_local_ast_store {
                 }
             }
 
-            #[inline]
+            // A copy for each place that makes a node adds up in the binary.
+            #[inline(never)]
             pub fn append<T: $crate::new_store::StoredIn<Backing>>(
                 value: T,
             ) -> $crate::StoreRef<T> {

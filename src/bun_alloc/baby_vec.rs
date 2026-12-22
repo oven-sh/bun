@@ -86,7 +86,7 @@ impl<'a, T> ArenaVec<'a, T> {
     }
 
     /// The finished list of an AST node. Where possible it moves next to the nodes, and its buffer is reused.
-    #[inline]
+    #[inline(never)]
     pub fn into_node_list(self) -> &'a mut [T]
     where
         T: Copy,

@@ -66,7 +66,7 @@ bun --check src/index.ts
   </Step>
 </Steps>
 
-You don't need a `tsconfig.json`. Without one, `bun check` uses [default compiler options](#without-a-tsconfigjson) and includes `@types/bun` if you have installed it.
+You don't need a `tsconfig.json`. Without one, `bun check` uses [default compiler options](#without-a-tsconfigjson) and includes `@types/bun`. If you have not installed `@types/bun`, it uses [the copy that is built into Bun](#without-a-tsconfigjson).
 
 You don't need the `typescript` package either. The declarations of `Array`, `Promise`, the DOM, and the rest of TypeScript's `lib.*.d.ts` files are built into Bun.
 
@@ -275,6 +275,32 @@ Bun uses the compiler options that [`bun init`](/runtime/templating/init) writes
   "skipLibCheck": true
 }
 ```
+
+`types` is `["bun"]`. If `@types/bun` is not installed, `bun check` reads the copy that is built into Bun, with the `@types/node` it depends on. The copy matches the version of Bun that runs the check. So a directory of `.ts` files needs nothing else:
+
+```bash terminal icon="terminal"
+echo 'console.log(Bun.version);' > index.ts
+bun check index.ts
+```
+
+```txt
+note: Checked with the type definitions built into Bun. For your editor to have them, run: bun add -d @types/bun
+✓ No type errors in 1 file [5.12ms]
+```
+
+`bun --check`, `bun test --check`, and `bun build --check` do the same. Your editor does not read the built-in copy, so install `@types/bun` for it.
+
+The built-in copy is not used if:
+
+- a `tsconfig.json` applies to the file. `tsc` has no built-in copy, and the project is checked as `tsc` checks it. An empty `tsconfig.json` is enough to turn the built-in copy off.
+- `@types/bun` or `bun-types` is in a `node_modules` directory above the file, or a `package.json` above the file lists one of them. `bun install` decides which types that project has.
+- you pass `--types` or `--typeRoots`.
+
+If the project has its own `node_modules/@types/node`, that package is used in place of the built-in `@types/node`.
+
+[`bun build --dts`](/bundler#dts) and [`bun lint`](/lint) read installed types only. A declaration file that you publish can only name types that its project has installed.
+
+A file that passed without Bun's types can report an error with them. Examples are a `// @ts-expect-error` above `console.log`, and your own declaration of a global that Bun also declares.
 
 ## Incremental checks
 
@@ -603,7 +629,7 @@ Type 'string' is not assignable to type 'number'.
 
 ### Cannot find name 'console', 'Bun', or module 'bun:test'
 
-Bun's type declarations are missing. Install them, then add `"bun"` to `types` in `tsconfig.json`.
+Bun's type declarations are missing. A project with a `tsconfig.json` gets them only from an installed package. Install them, then add `"bun"` to `types` in `tsconfig.json`.
 
 ```bash terminal icon="terminal"
 bun add -d @types/bun
@@ -794,6 +820,7 @@ These differences are intentional:
 - **Configuration files that extend each other in a circle** get TS18000 from both tools. `bun check -b` gives each project the options and the TS18000 text it has when you check it alone. In `tsc -b` both depend on which project is read first, and `tsc -b` can hang there.
 - **A project on a network share is checked.** `tsc` reports TS5116 for every network path, so it refuses each file of a project in `\\server\share`. `bun check` checks that project. It may only name paths on `\\server`, and a path on any other server is still TS5116.
 - **The `lib.*.d.ts` files are built in.** An error or a declaration in one of them has a path such as `bundled:///libs/lib.dom.d.ts`, which is not a file on your disk.
+- **Without a `tsconfig.json`, `@types/bun` is built in.** If the package is not installed, `bun check` [reads its own copy](#without-a-tsconfigjson) and reports what it reports with the package installed. A file of that copy has a path such as `/$bun/packages/node_modules/bun-types/bun.d.ts`, which is not a file on your disk. An error in such a file comes before the errors in your files, and `--pretty` shows its line without the comment above it.
 - **A note tells you when dependencies are missing.** If an import fails because a package in `package.json` is not installed, `bun check` adds a line that names the `package.json` and says how to run `bun install` for it.
 - **A note tells you when type checking did not run.** If a syntax error or an invalid option stops the check, `bun check` adds a line that says [how many files it did not check](#stopped-before-type-checking). It also says so if `noCheck` is on.
 - **Language service plugins do not load.** `bun check` ignores the `plugins` compiler option.

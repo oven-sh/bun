@@ -967,6 +967,12 @@ pub struct Options {
     pub build_files: crate::program::BuildFiles,
     /// Where `/// <reference types>` and an entry of `types` are looked up that are found nowhere else. It is none of `typeRoots`.
     pub type_root_of_last_resort: Option<Vec<u8>>,
+    /// The `node_modules/@types` that has Bun's types as the executable holds them (`Host::is_file` answers for it), for a
+    /// project that has not installed them. The project is checked as one that has: the packages count as installed in a
+    /// `node_modules` above every directory. So this is the last of `effective_type_roots`, and its `node_modules` is the
+    /// last that an import is looked up in. `type_root_of_last_resort` is another thing: it also excuses what a build
+    /// cannot know.
+    pub embedded_type_root: Option<Vec<u8>>,
     /// The project has Bun's types installed and its `types` don't name them, so `tsc` doesn't read them. A build does.
     pub names_bun_types_by_itself: bool,
     /// The file that "aot" names counts only where the package has no TypeScript or declaration file without it.
@@ -1116,6 +1122,12 @@ impl Options {
         self.libs.iter().any(|l| l == b"dom")
     }
 
+    /// The directory whose `node_modules` has the `embedded_type_root`.
+    pub fn directory_of_embedded_packages(&self) -> Option<&[u8]> {
+        let root = self.embedded_type_root.as_deref()?;
+        root.strip_suffix(b"/node_modules/@types")
+    }
+
     /// `GetEffectiveTypeRoots`: `typeRoots`, or else the `node_modules/@types` of the project
     /// directory and of each of its ancestor directories.
     pub fn effective_type_roots(&self) -> Vec<Vec<u8>> {
@@ -1124,6 +1136,7 @@ impl Options {
         }
         ancestors(&self.base_dir)
             .map(|dir| join(dir, b"node_modules/@types"))
+            .chain(self.embedded_type_root.clone())
             .collect()
     }
 
@@ -4779,7 +4792,21 @@ impl<'h> Resolver<'h> {
     /// `loadModuleFromNearestNodeModulesDirectoryWorker`: in each `node_modules` from `from_dir` up
     /// through its ancestors, the package and then, for types, its `@types`.
     fn node_modules_once(&self, spec: &[u8], from_dir: &[u8], look: Look) -> Found {
-        for dir in ancestors(from_dir).filter(|dir| !dir.ends_with(b"/node_modules")) {
+        // An install puts `@types/bun` and what it needs in the `node_modules` of the project. The packages that the
+        // executable holds count as installed there: a file of theirs looks in its own package, then above the project.
+        // Their `node_modules` is the last one that every file looks in.
+        let embedded = self.options.directory_of_embedded_packages();
+        let package =
+            embedded.and_then(|dir| from_dir.strip_prefix(dir)?.strip_prefix(b"/node_modules/"));
+        let outside_package = package.map(|below| from_dir.len() - below.len());
+        let own = ancestors(from_dir)
+            .take_while(|dir| outside_package.is_none_or(|end| dir.len() >= end));
+        let of_project = outside_package.map(|_| ancestors(&self.options.base_dir));
+        let dirs = own.chain(of_project.into_iter().flatten());
+        for dir in dirs
+            .filter(|dir| !dir.ends_with(b"/node_modules"))
+            .chain(embedded)
+        {
             let modules = inside(dir, b"node_modules");
             if !self.is_dir(&modules) {
                 look.trace(6148, &[Arg::Path(&modules)]);

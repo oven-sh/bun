@@ -1,5 +1,5 @@
-// Without `@types/bun`, TypeScript knows neither `console` nor the module "bun", and `bun check` says so. A build goes on with the
-// declarations that Bun brings along. They hold no program to what its project has not installed: where a program does not fit them,
+// Without `@types/bun`, TypeScript knows neither `console` nor the module "bun", and `bun check` says so where a tsconfig.json or
+// `typeRoots` has it read what is installed. A build goes on with the declarations that Bun brings along. They hold no program to what its project has not installed: where a program does not fit them,
 // what Bun provides is of type `any`. The executable does what `bun run` does. Every other type error stops the build as always.
 import { afterAll, expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir, tempDirWithBunTypes } from "harness";
@@ -777,7 +777,10 @@ describe("without Bun's type declarations a build goes on where a program uses",
           using dir = tempDir("aot-missing-bun-types", files);
           const cwd = String(dir);
           if (checkSays.length) {
-            expect(await check(cwd)).toMatchObject({ errors: checkSays, exitCode: 1 });
+            expect(await check(cwd, "--typeRoots", "installed")).toMatchObject({ errors: checkSays, exitCode: 1 });
+            // Without a tsconfig.json, `bun check` alone reads the declarations that Bun brings along as if they were installed, and holds the program to them.
+            const heldToThem = what === "a global that is no class, as a type" ? ["TS2709"] : [];
+            expect(await check(cwd)).toMatchObject({ errors: heldToThem, exitCode: heldToThem.length ? 1 : 0 });
             expect((await check(cwd, "--aot")).exitCode).toBe(0);
           }
           const expected = { stdout: prints, exitCode: 0, signal: null };

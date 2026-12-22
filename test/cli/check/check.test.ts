@@ -3666,7 +3666,8 @@ a.ts(4,7): error TS2322: Type '(typeof C)["a b"]' is not assignable to type 'num
       ]);
       expect(all.stdout).toBe("");
       expect(oneFile.stdout).toBe(`a.ts(2,18): error TS2304: Cannot find name 'elsewhere'.`);
-      const own = listed.stdout.split("\n").filter(line => !line.startsWith("bundled:///libs/lib."));
+      // Besides TypeScript's library, Bun's types as the executable holds them.
+      const own = listed.stdout.split("\n").filter(line => !/^(bundled:\/\/\/libs\/lib\.|\/\$bun\/)/.test(line));
       expect(own.map(line => line.replace(/^\S*\//, ""))).toEqual(["imported.ts", "a.ts"]);
     });
 
@@ -4083,7 +4084,8 @@ export const a: number[] = [file, one, two];
         scripts/build.ts(1,19): error TS7006: Parameter 'x' implicitly has an 'any' type."
       `);
       expect(stderr).toMatchInlineSnapshot(`
-        "Found 2 errors in 2 files, checked 5 files across 5 projects [time]
+        "note: Checked with the type definitions built into Bun. For your editor to have them, run: bun add -d @types/bun
+        Found 2 errors in 2 files, checked 5 files across 5 projects [time]
 
           1  packages/strict/index.ts:3
           1  scripts/build.ts:1"

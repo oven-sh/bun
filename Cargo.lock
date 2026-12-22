@@ -1665,6 +1665,7 @@ dependencies = [
  "bun_boringssl",
  "bun_boringssl_sys",
  "bun_brotli",
+ "bun_builtin_sources",
  "bun_bundler",
  "bun_bundler_jsc",
  "bun_bunfig",

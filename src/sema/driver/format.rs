@@ -62,6 +62,10 @@ fn display_path(path: &[u8], style: &Style) -> BString {
 
 /// `ConvertToRelativePath`
 fn relative_path(path: &[u8], from: &[u8], style: &Style) -> BString {
+    // No directory on disk leads to a file that the executable holds.
+    if crate::host::is_embedded(path) {
+        return path.into();
+    }
     get_relative_path_from_directory(from, path, style.case_sensitivity).into()
 }
 
@@ -785,6 +789,12 @@ pub fn write_summary(out: &mut Vec<u8>, report: &Report, style: &Style) {
                 "<blue>note<r><d>:<r> Bun's type definitions (console, fetch, Bun, bun:test) are not installed. Run: <cyan>bun add -d @types/bun<r>\n"
             );
         }
+    } else if report.uses_embedded_bun_types && !is_listed {
+        pretty!(
+            out,
+            style.color,
+            "<blue>note<r><d>:<r> Checked with the type definitions built into Bun. For your editor to have them, run: <cyan>bun add -d @types/bun<r>\n"
+        );
     }
     if report.follows_references {
         pretty!(

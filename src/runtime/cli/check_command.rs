@@ -20,7 +20,7 @@ use bun_paths::Path;
 use bun_sema::resolve::CaseSensitivity;
 use bun_sema_driver::format::{self, Layout, Style};
 use bun_sema_driver::host::{
-    AlreadyRead, BeforeRead, ContentMappers, Provided, check_entry_point_dirs,
+    AlreadyRead, BeforeRead, ContentMappers, EmbeddedTypes, Provided, check_entry_point_dirs,
 };
 use bun_sema_driver::{
     Category, CommandLine, CompilerOption, Diagnostic, FlagError, PlanOptions, Progress,
@@ -471,9 +471,21 @@ fn run_quietly<R>(
     provided: Provided,
     then: impl FnOnce(Report) -> R,
 ) -> R {
-    let request = request(cwd, project, paths, compiler_options, threads, progress);
+    let mut request = request(cwd, project, paths, compiler_options, threads, progress);
+    // Not in `request`, which is also for what writes declaration files: a declaration that is published can only name
+    // types that its project has installed, and none that this executable alone holds.
+    request.plan_options.embedded_types = Some(EMBEDDED_TYPES);
     bun_sema_driver::check_provided_then(&request, with_pages(cwd, provided), then)
 }
+
+/// `@types/bun` and what it refers to, as the executable holds them.
+const EMBEDDED_TYPES: EmbeddedTypes = EmbeddedTypes {
+    type_root: bun_builtin_sources::TYPE_ROOT,
+    is_file: bun_builtin_sources::type_packages::is_file,
+    is_dir: bun_builtin_sources::type_packages::is_dir,
+    read: bun_builtin_sources::type_packages::read,
+    entries: bun_builtin_sources::type_packages::entries,
+};
 
 /// Returns `provided` with `Provided::scripts_of_page` set.
 fn with_pages(cwd: &[u8], provided: Provided) -> Provided {

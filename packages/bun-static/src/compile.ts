@@ -191,6 +191,15 @@ const caveatsOfParts = (options: CompileOptions) => [
   ...(refusesSystem(options) ? ["there is no system library"] : []),
   ...(options.rules && !options.sealed ? [IGNORED_RULES] : []),
 ];
+/** The profile only has the names of these variables, which an edit of any file may change. */
+function caveatsOfProfile(unsteady: string[]) {
+  if (!unsteady.length) return [];
+  const names = unsteady.slice(0, 10).join(", ") + (unsteady.length > 10 ? ` and ${unsteady.length - 10} more` : "");
+  return [
+    `${names} had another value in a run of the profile than during the build, and may be wrong after an edit or with another profile. ` +
+      `Compute that in a function that says "use run time", or build with --without snapshot`,
+  ];
+}
 /** The program's own objects are all dynamic, and none of it runs during the build. */
 async function compileInParts(bundle: Bundle, program: string, options: CompileOptions, system?: SystemLibrary) {
   const again = () =>
@@ -225,7 +234,7 @@ async function tryInParts(bundle: Bundle, program: string, options: CompileOptio
     ...bundle,
     image,
     engine,
-    caveats: [...caveatsOfParts(options), ...caveats],
+    caveats: [...caveatsOfParts(options), ...caveatsOfProfile([...(toPrebuild?.unsteady ?? [])]), ...caveats],
     summary,
     toPrebuild,
     emitter: undefined,

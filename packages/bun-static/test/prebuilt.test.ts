@@ -21,9 +21,11 @@ async function build(directory: string, ...flags: string[]) {
     "--keep",
     join(`${directory}`, "kept"),
   ];
-  expect(
-    await run([bunExe(), join(import.meta.dir, "../cli.ts"), ...paths, ...flags], { COLOR: "of the build" }),
-  ).toMatchObject({ exitCode: 0 });
+  const result = await run([bunExe(), join(import.meta.dir, "../cli.ts"), ...paths, ...flags], {
+    COLOR: "of the build",
+  });
+  expect(result).toMatchObject({ exitCode: 0 });
+  return result.stderr;
 }
 /** With Bun, in two environments. */
 async function agrees(directory: string) {
@@ -518,7 +520,8 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
       ["--profile", profile, "--save-profile", saved],
       ["--profile", saved],
     ]) {
-      await build(directory, ...CARELESS, ...flags);
+      const stderr = await build(directory, ...CARELESS, ...flags);
+      expect(stderr.includes("warning: label had another value")).toBe(flags[0] === "--profile");
       await agrees(directory);
     }
     expect(await left(directory)).toMatchObject({

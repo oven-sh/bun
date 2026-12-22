@@ -6596,21 +6596,16 @@ impl NodeFS {
             match Self::open_and_write_file(pathbuf, args, flags & !sys::O::TRUNC) {
                 // Some file systems only truncate in open().
                 Err(err) if err.syscall == sys::Tag::ftruncate => {}
-                Err(err) if Self::may_want_o_trunc(&err) => {}
+                Err(err) if sys::may_want_o_trunc(&err, args.file.path().slice_z(pathbuf)) => {}
                 result => return result,
             }
         }
         Self::open_and_write_file(pathbuf, args, flags)
     }
 
-    /// A mount of a bucket only writes to what was truncated.
-    fn may_want_o_trunc(err: &sys::Error) -> bool {
-        cfg!(unix) && err.get_errno() == E::EPERM
-    }
-
     fn replaces_file(args: &args::WriteFile) -> bool {
         args.flag.as_int() & sys::O::TRUNC != 0
-            && matches!(&args.file, PathOrFileDescriptor::Path(path) if !sys::opens_as_copy_of_descriptor(path.slice()))
+            && matches!(&args.file, PathOrFileDescriptor::Path(path) if !sys::is_name_of_descriptor(path.slice()))
     }
 
     fn open_and_write_file(
@@ -6695,7 +6690,10 @@ impl NodeFS {
         while !buf.is_empty() {
             match sys::write(file.fd(), buf) {
                 // The cut would upload an empty file ahead of the second try.
-                Err(err) if flags != args.flag.as_int() && Self::may_want_o_trunc(&err) => {
+                Err(err)
+                    if flags != args.flag.as_int()
+                        && sys::may_want_o_trunc(&err, args.file.path().slice_z(pathbuf)) =>
+                {
                     return Err(err);
                 }
                 Err(err) => {

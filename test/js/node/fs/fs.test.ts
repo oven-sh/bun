@@ -905,58 +905,63 @@ it.skipIf(!isLinux).each([
 
 const hasFuse = isLinux && Bun.spawnSync({ cmd: ["sh", "-c", "python3 -c 'import fuse'"], stderr: "ignore" }).success;
 
-it.skipIf(!hasFuse)(
-  "replaces a file on a mount of a bucket",
-  async () => {
-    using dir = tempDir("write-on-bucket", {});
-    const path = (name: string) => join(String(dir), name);
-    await using bucket = Bun.spawn({
-      cmd: ["python3", join(import.meta.dir, "fuse-bucket.py"), "-f", "-s", "-o", "atomic_o_trunc", String(dir)],
-      stderr: "inherit",
-    });
-    try {
-      while (!existsSync(path("any")) && bucket.exitCode === null) await Bun.sleep(5);
-      for (const refuses of ["open", "write"]) {
-        writeFileSync(path(refuses + "-sync"), "new");
-        await promises.writeFile(path(refuses + "-async"), "new");
-        await Bun.write(path(refuses + "-bun"), "new");
-        expect(() => writeFileSync(path(refuses + "-kept"), "new", { flag: "r+" })).toThrow("EPERM");
-      }
-    } finally {
-      await Bun.spawn({ cmd: ["fusermount", "-u", String(dir)] }).exited;
+it.skipIf(!hasFuse)("replaces a file on a mount of a bucket", async () => {
+  using dir = tempDir("write-on-bucket", {});
+  const path = (name: string) => join(String(dir), name);
+  await using bucket = Bun.spawn({
+    cmd: ["python3", join(import.meta.dir, "fuse-bucket.py"), "-f", "-s", "-o", "atomic_o_trunc", String(dir)],
+    stderr: "inherit",
+  });
+  try {
+    while (!existsSync(path("any")) && bucket.exitCode === null) await Bun.sleep(5);
+    for (const refuses of ["open", "write"]) {
+      writeFileSync(path(refuses + "-sync"), "new");
+      await promises.writeFile(path(refuses + "-async"), "new");
+      await Bun.write(path(refuses + "-bun"), "new");
+      expect(() => writeFileSync(path(refuses + "-kept"), "new", { flag: "r+" })).toThrow("EPERM");
     }
-    expect(await bucket.stdout.text()).toMatchInlineSnapshot(`
-      "/open-sync b'new'
-      /open-async b'new'
-      /open-bun b'new'
-      /write-sync b'new'
-      /write-async b'new'
-      /write-bun b'new'
-      "
-    `);
-  },
-  // The first start of python3 can take seconds.
-  15_000,
-);
+    expect(() => writeFileSync(path("never-sync"), "new")).toThrow("EPERM");
+    await expect(Bun.write(path("never-bun"), "new")).rejects.toMatchObject({ code: "EPERM", path: path("never-bun") });
+  } finally {
+    await Bun.spawn({ cmd: ["fusermount", "-u", String(dir)] }).exited;
+  }
+  expect(await bucket.stdout.text()).toMatchInlineSnapshot(`
+    "/open-sync b'new'
+    /open-async b'new'
+    /open-bun b'new'
+    /write-sync b'new'
+    /write-async b'new'
+    /write-bun b'new'
+    /never-sync b''
+    /never-bun b''
+    "
+  `);
+});
 
-it.skipIf(!isLinux)("a file that refuses every write is not left with room that was made for it", async () => {
+it.skipIf(!isLinux)("does not try again with O_TRUNC on other file systems", async () => {
   const libc = dlopen(libcPathForDlopen(), {
     memfd_create: { args: ["ptr", "u32"], returns: "int" },
     fcntl: { args: ["int", "int", "int"], returns: "int" },
   });
-  const [MFD_ALLOW_SEALING, F_ADD_SEALS, F_SEAL_WRITE] = [2, 1033, 8];
+  const [MFD_ALLOW_SEALING, F_ADD_SEALS, F_SEAL_GROW, F_SEAL_WRITE] = [2, 1033, 4, 8];
   const fd = libc.symbols.memfd_create(Buffer.from("sealed\0"), MFD_ALLOW_SEALING);
   const path = `/proc/self/fd/${fd}`;
   try {
+    ftruncateSync(fd, 1 << 16);
+    expect(libc.symbols.fcntl(fd, F_ADD_SEALS, F_SEAL_GROW)).toBe(0);
+    expect(() => writeFileSync(path, Buffer.alloc(1 << 17))).toThrow("EPERM");
+    expect(fstatSync(fd).size).toBe(1 << 16);
     expect(libc.symbols.fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE)).toBe(0);
-    expect(() => writeFileSync(path, Buffer.alloc(3 << 20))).toThrow("EPERM");
-    expect(fstatSync(fd).size).toBe(0);
-    await expect(Bun.write(path, Buffer.alloc(2000))).rejects.toMatchObject({ code: "EPERM", syscall: "write", path });
-    expect(fstatSync(fd).size).toBe(0);
+    await expect(Bun.write(path, "new")).rejects.toMatchObject({ code: "EPERM", syscall: "write", path });
+    expect(fstatSync(fd).size).toBe(1 << 16);
   } finally {
     closeSync(fd);
     libc.close();
   }
+});
+
+it.skipIf(!isMacOS)("an empty Bun.write() to /dev/fd fails if the descriptor is not open", async () => {
+  await expect(Bun.write("/dev/fd/9999", new Blob([]))).rejects.toMatchObject({ syscall: "open" });
 });
 
 // There these paths give a copy of the descriptor, which O_TRUNC does not cut.

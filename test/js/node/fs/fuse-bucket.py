@@ -1,6 +1,6 @@
 # A mount of a bucket. A file is uploaded whole, so it can only be written once it was truncated.
 # Mountpoint for Amazon S3 says so in open(), as for /open-*. rclone says so in write().
-# Prints each upload.
+# /never-* refuses every write. Prints each upload.
 import errno, os, stat
 import fuse
 
@@ -39,7 +39,7 @@ class Bucket(fuse.Fuse):
                 upload.data = b""
 
     def write(self, path, data, offset, upload):
-        if upload.data is None:
+        if upload.data is None or path.startswith("/never-"):
             return -errno.EPERM
         upload.data += data
         return len(data)

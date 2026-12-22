@@ -2996,29 +2996,29 @@ fn write_file_with_empty_source_to_destination(
     match &destination_store.data {
         store::Data::File(file) => {
             // Writing zero bytes to a caller-supplied fd is a no-op; don't truncate it.
-            let path = match &file.pathlike {
-                PathOrFileDescriptor::Path(path)
-                    if !bun_sys::opens_as_copy_of_descriptor(path.slice()) =>
-                {
-                    path
-                }
-                _ => {
-                    return Ok(JSPromise::resolved_promise_value(
-                        cx.global(),
-                        JSValue::js_number(0.0),
-                    ));
-                }
+            let PathOrFileDescriptor::Path(path) = &file.pathlike else {
+                return Ok(JSPromise::resolved_promise_value(
+                    cx.global(),
+                    JSValue::js_number(0.0),
+                ));
             };
             // TODO: make this async
             let mut node_fs = node::fs::NodeFS::default();
-            let mut result = node_fs.truncate(
-                &node::fs::args::Truncate {
-                    path: file.pathlike.clone(),
-                    len: 0,
-                    flags: bun_sys::O::CREAT,
-                },
-                node::fs::Flavor::Sync,
-            );
+            let mut result = if bun_sys::is_name_of_descriptor(path.slice()) {
+                Err(bun_sys::Error::from_code(
+                    bun_sys::E::ENOTSUP,
+                    bun_sys::Tag::truncate,
+                ))
+            } else {
+                node_fs.truncate(
+                    &node::fs::args::Truncate {
+                        path: file.pathlike.clone(),
+                        len: 0,
+                        flags: bun_sys::O::CREAT,
+                    },
+                    node::fs::Flavor::Sync,
+                )
+            };
 
             if let bun_sys::Result::Err(ref mut err) = result {
                 // truncate might return EPERM when the parent directory doesn't exist
@@ -3883,7 +3883,7 @@ fn write_bytes_to_file_fast(
     bytes: &[u8],
 ) -> ShortWrite {
     let flags = match pathlike {
-        PathOrFileDescriptor::Path(path) if bun_sys::opens_as_copy_of_descriptor(path.slice()) => {
+        PathOrFileDescriptor::Path(path) if bun_sys::is_name_of_descriptor(path.slice()) => {
             bun_sys::O::TRUNC
         }
         // Writing over the old bytes and cutting the rest is faster.
@@ -3907,12 +3907,12 @@ fn open_and_write_bytes(
         };
         ShortWrite::Settled(JSPromise::rejected_promise(global_this, err_js).to_js())
     };
-    // A mount of a bucket only writes to what was truncated.
-    let refused = |err: bun_sys::Error| match err.get_errno() {
-        bun_sys::E::EPERM if has_to_cut => {
-            open_and_write_bytes(global_this, pathlike, bytes, bun_sys::O::TRUNC)
+    let refused = |err: bun_sys::Error| {
+        let mut path = bun_paths::Path::new();
+        if has_to_cut && bun_sys::may_want_o_trunc(&err, pathlike.path().slice_z(&mut path)) {
+            return open_and_write_bytes(global_this, pathlike, bytes, bun_sys::O::TRUNC);
         }
-        _ => rejected(err),
+        rejected(err)
     };
     let file = match pathlike {
         PathOrFileDescriptor::Fd(fd) => JobFd::Borrowed(*fd),

@@ -231,6 +231,9 @@ function bridge(roots, units, open) {
     const [root, ...steps] = JSON.parse(path);
     // By now, a global may be the system library's version, which is asking for this one.
     let o = firstValues.get(globalThis)?.get(root) ?? loaded(root, roots.get(root)());
+    // `process` only inherits from EventEmitter once that has been loaded.
+    if (open && root === "process" && steps[0]?.[0] === "prototype" && steps[1]?.[0] === "prototype")
+      require("node:events");
     for (const [how, name] of steps) {
       const key = name?.symbol
         ? (Symbol[name.symbol.slice("Symbol.".length)] ??

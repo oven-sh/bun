@@ -1131,8 +1131,8 @@ export class Snapshot {
       if (real === crypto && this.words.has("subtle") && copiesLazyMembers && !this.text.has("rypto.subtle = "))
         Object.defineProperty(out, "subtle", { value: mirror(crypto.subtle, "crypto.subtle"), configurable: true });
       const base = callable && Object.getPrototypeOf(real);
-      if (base?.prototype && !counterparts.has(base.prototype) && !this.builtins.has(base.prototype))
-        Object.setPrototypeOf(out, mirror(base, `${path}.__proto__`));
+      const extendsHost = base?.prototype && !counterparts.has(base.prototype) && !this.builtins.has(base.prototype);
+      if (extendsHost) Object.setPrototypeOf(out, mirror(base, `${path}.__proto__`));
       // Bun.$ does not inherit from Function.prototype.
       if (this.parts && path === "Bun.$") Object.setPrototypeOf(out, mirror(base, `${path}.__proto__`));
       const extendsBytes = real === Buffer && !!this.parts;
@@ -1143,7 +1143,7 @@ export class Snapshot {
       for (
         let o = real;
         o &&
-        !((variant || extendsBytes) && o === base) &&
+        !((variant || extendsBytes || (extendsHost && this.parts)) && o === base) &&
         (o === real || callable || !this.open) &&
         o !== Uint8Array.prototype &&
         o !== Object.prototype &&

@@ -10,8 +10,15 @@ const CUSTOM = Symbol.for("nodejs.util.inspect.custom");
 $provide("NodeUtilTypesModule.cpp:jsFunctionIsMapIterator", isMapIterator);
 $provide("NodeUtilTypesModule.cpp:jsFunctionIsSetIterator", isSetIterator);
 $provide("node_util_binding.bind.ts:extractedSplitNewLinesFastPathStringsOnly", text => text.split(/(?<=\n)/));
+/** Without a key for each element. */
+function fewKeys(o) {
+  const kind = $prelude.kindToPrint(o);
+  if (kind !== "Array" && (kind !== "View" || $prelude.wordsOf(o))) return Reflect.ownKeys(o);
+  const keys = $prelude.addedKeys(o).sort((a, b) => (typeof a === "symbol") - (typeof b === "symbol"));
+  return kind === "Array" ? ["length", ...keys.filter(key => key !== "length")] : keys;
+}
 $provide("UtilInspect.cpp:jsFunctionGetOwnNonIndexProperties", (o, isListedOnly) =>
-  Reflect.ownKeys(o).filter(
+  (Array.isArray(o) && o.length < 16 ? Reflect.ownKeys(o) : fewKeys(o)).filter(
     key =>
       (typeof key === "symbol" || `${key >>> 0}` !== key || key === "4294967295") &&
       (!isListedOnly || Object.prototype.propertyIsEnumerable.call(o, key)),
@@ -40,8 +47,9 @@ module.exports = {
   SafeSet: Set,
   MapPrototypeGetSize: getter(Map.prototype, "size"),
   SetPrototypeGetSize: getter(Set.prototype, "size"),
-  TypedArrayPrototypeGetLength: x => x.length,
-  TypedArrayPrototypeGetSymbolToStringTag: x => x[Symbol.toStringTag],
+  TypedArrayPrototypeGetLength: x => Reflect.get(Int8Array.prototype, "length", x),
+  TypedArrayPrototypeGetSymbolToStringTag: x =>
+    $prelude.wordsOf(x) ? x[Symbol.toStringTag] : Reflect.get(Int8Array.prototype, Symbol.toStringTag, x),
   ...{
     Int8Array,
     Uint8Array,

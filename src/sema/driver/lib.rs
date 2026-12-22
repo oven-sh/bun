@@ -1484,6 +1484,9 @@ pub struct PlanOptions {
     /// Only the files of a program that are in `Request::paths` are checked, not what they import. The types of their
     /// imports are computed on demand, as in an editor.
     pub checks_only_requested_paths: bool,
+    /// Checks on one thread, however many load the program. Threads that check at the same time evaluate many of the same
+    /// types, so this takes less work, and it pays if the other threads have something else to do.
+    pub checks_on_one_thread: bool,
     /// `--no-follow-imports`: like `checks_only_requested_paths`, and each file gets the errors that a check of its whole
     /// project reports in it. So every root file is loaded, a page leads nowhere, and a file that the project doesn't have
     /// isn't added to it but is an error, like a directory.
@@ -1978,6 +1981,11 @@ pub struct Request<'a> {
     /// still alive. This is how to read the type of every expression. A discarded task's files are rechecked, so this
     /// can be called more than once for a file, and the last call counts.
     pub after_file: Option<&'a (dyn Fn(&mut bun_sema::check::Checker<'_, '_>, FileId) + Sync)>,
+    /// Called once a file's visit is committed: from then on [`Request::after_file`] isn't called for it again.
+    pub after_commit: Option<&'a (dyn Fn(&Files<'_>, FileId) + Sync)>,
+    /// Called with the path of each file of `paths` that belongs to a project whose configuration has no errors. If it
+    /// returns false, the file isn't checked, and a project without any other file isn't loaded.
+    pub needs_program: Option<&'a (dyn Fn(&[u8], CaseSensitivity) -> bool + Sync)>,
     /// Called with the loaded program, before any of it is checked.
     #[cfg(test)]
     pub loaded: Option<&'a (dyn Fn(&Program) + Sync)>,
@@ -3385,6 +3393,14 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
             files.retain(|it| !in_directories.contains(&*to_path(it, case_sensitivity)));
         }
     }
+    if let Some(needs_program) = request.needs_program {
+        for (owner, extent, files) in &mut by_project {
+            let project = (owner.as_ref()).and_then(|it| projects.load(disk, request, it));
+            if *extent == Extent::Project && project.is_some_and(|it| it.errors.is_empty()) {
+                files.retain(|it| needs_program(it, case_sensitivity));
+            }
+        }
+    }
     let runs_concurrently = request.plan_options.memory != 0 && disk.threads() > 1;
     if !(runs_concurrently && by_project.len() > disk.threads()) {
         by_project.retain(|it| fallback_project.is_none() || it.0 != fallback_project);
@@ -3393,7 +3409,7 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
     by_project.retain(|it| !it.2.is_empty() && !(only_globals && it.0.is_none()));
     let is_rejected =
         request.plan_options.reports_only_requested_paths && !report.diagnostics.is_empty();
-    if by_project.is_empty() && (only_globals || is_rejected) {
+    if by_project.is_empty() && (only_globals || is_rejected || request.needs_program.is_some()) {
         return report;
     }
     if by_project.is_empty() {
@@ -6442,6 +6458,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         };
         let workers = match round {
             Round::Last => 1,
+            Round::Parallel if request.plan_options.checks_on_one_thread => 1,
             Round::Parallel => threads.min(files.len()).max(1),
         };
         let to_infer = (to_infer.zip(visited_ahead))
@@ -6966,6 +6983,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     }
                 }
                 let done = files_done.fetch_add(1, Ordering::Release) + 1;
+                if let Some(after_commit) = request.after_commit {
+                    after_commit(program.files, file);
+                }
                 if let Some(note) = note_cycles_entered {
                     note(file, checker.take_cycles_entered());
                 }

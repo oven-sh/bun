@@ -131,6 +131,7 @@ use bun_sema::node::{Kind, Node as RawNode, NodeData};
 use bun_sema::program::FileId;
 use bun_sema::types::{SigId, TypeId};
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A query's result when there are no types.
 trait Absent {
@@ -321,7 +322,7 @@ queries! {
 }
 
 /// The results for a file that isn't part of a checked program.
-struct NoTypes;
+pub struct NoTypes;
 impl Queries<'_> for NoTypes {}
 
 /// The type checker, right after it has checked the file. Passed to [`File::new`].
@@ -329,6 +330,8 @@ pub struct Checker<'a> {
     queries: RefCell<&'a mut dyn Queries<'a>>,
     options: CompilerOptions,
     file: FileId,
+    /// [`Checker::standing_in`]
+    is_asked: Option<&'a AtomicBool>,
 }
 
 impl<'a> Checker<'a> {
@@ -337,6 +340,25 @@ impl<'a> Checker<'a> {
             options: queries.compiler_options(),
             file: queries.current_file(),
             queries: RefCell::new(queries),
+            is_asked: None,
+        }
+    }
+
+    /// Stands in for the type checker, to find out whether a file's rules need it. The rules run as they do with types,
+    /// and `is_asked` becomes true once one of them asks for something, such as a type or a compiler option. If none does,
+    /// their reports are those they'd have with types.
+    pub fn standing_in(nothing: &'a mut NoTypes, is_asked: &'a AtomicBool) -> Self {
+        Checker {
+            options: CompilerOptions::default(),
+            file: FileId(0),
+            queries: RefCell::new(nothing),
+            is_asked: Some(is_asked),
+        }
+    }
+
+    fn note_asked(&self) {
+        if let Some(is_asked) = self.is_asked {
+            is_asked.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -358,11 +380,10 @@ impl<'a> File<'a> {
     /// Runs a query against the type checker.
     #[inline]
     pub(crate) fn query<R>(&self, ask: impl FnOnce(&mut dyn Queries<'a>) -> R) -> R {
-        match self
-            .types
-            .as_ref()
-            .map(|checker| checker.queries.try_borrow_mut())
-        {
+        match self.types.as_ref().map(|checker| {
+            checker.note_asked();
+            checker.queries.try_borrow_mut()
+        }) {
             Some(Ok(mut queries)) => ask(&mut **queries),
             _ => ask(&mut NoTypes),
         }
@@ -411,7 +432,10 @@ impl<'a> Types<'a> {
         self.file
             .types
             .as_ref()
-            .map(|checker| checker.options)
+            .map(|checker| {
+                checker.note_asked();
+                checker.options
+            })
             .unwrap_or_default()
     }
 

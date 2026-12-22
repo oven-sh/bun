@@ -1726,6 +1726,7 @@ dependencies = [
  "bun_jsc",
  "bun_lint",
  "bun_lint_driver",
+ "bun_lint_lanes",
  "bun_lsquic_sys",
  "bun_md",
  "bun_node_path",

@@ -3,6 +3,7 @@
 use super::engine::{Engine, Vm, Work};
 use super::rules::{About, Configured, FileSettings, Plugin, Rule, Schema};
 use super::types::{NodeKind, Types};
+use super::units::Units;
 use super::wire::{self, ask, call, result};
 use super::{ast, calls, directives, layouts, reports, schema, scopes, tokens};
 use crate::ast::File;
@@ -15,7 +16,6 @@ use crate::options::Json;
 use crate::rule::Kind;
 use crate::selector::Selector;
 use bun_core::printer::json_stringify;
-use bun_core::strings::Utf16OffsetTable;
 use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use core::cell::RefCell;
@@ -39,6 +39,7 @@ pub struct Report {
     pub end: Option<(u32, u32)>,
     pub fix: Option<Fix>,
     pub suggestions: Vec<Suggested>,
+    pub reported_on: Option<crate::linter::ReportedOn>,
 }
 
 /// An element of ESLint's `suggestions`.
@@ -272,6 +273,8 @@ struct RunOptions<'h> {
     types: Option<&'h Types>,
     /// What [`ask::WANTED_TYPE`] says is added to it.
     kinds_without_types: &'h Guarded<Vec<NodeKind>>,
+    /// True if the rules are only created, and no listener is called.
+    only_creates: bool,
 }
 
 const PLUGIN_PROTOCOL_ERROR: &[u8] =
@@ -343,8 +346,8 @@ impl<'e> Host<'e> {
     }
 
     /// [`Engine::expect`]
-    pub fn expect(&self, files: usize, size: u64, most: usize) {
-        self.engine.expect(files, size, most);
+    pub fn expect(&self, files: usize, size: u64, typed: usize, most: usize) {
+        self.engine.expect(files, size, typed, most);
     }
 
     /// Announces rules that are going to run. Returns true if their modules leave memory to spare.
@@ -404,6 +407,11 @@ impl<'e> Host<'e> {
         self.engine.work_off(work, meanwhile)
     }
 
+    /// [`Engine::wake`]
+    pub fn wake(&self) {
+        self.engine.wake();
+    }
+
     /// [`Engine::realms_that_fit`]
     pub fn realms_that_fit(&self) -> usize {
         self.engine.realms_that_fit()
@@ -443,6 +451,11 @@ impl<'e> Host<'e> {
     /// True if a rule gets types from `file`'s `parserServices`, provided the file is linted with types.
     pub(crate) fn hands_out_types(file: &File) -> bool {
         is_typescript_estree(file)
+    }
+
+    /// True if `thrown`, a rule's thrown message, asks for parser services that the host doesn't provide.
+    pub fn asks_for_parser_services(thrown: &[u8]) -> bool {
+        type_request(thrown).is_some()
     }
 
     /// True if `thrown`, the message of an error that `rule` threw, means the rule needs types. From then on the rule
@@ -644,11 +657,14 @@ impl<'e> Host<'e> {
             return Arc::clone(&known.plugin);
         }
         let numbering = (state.plugins.len() as u32, state.rules);
-        let plugin = Arc::new(plugin_from_description(
-            described,
-            numbering,
-            needs_config_file,
-        ));
+        let mut plugin = plugin_from_description(described, numbering, needs_config_file);
+        // `[{ module, export }, null, prefix]` for a plugin a config has imported.
+        let located = crate::json::parse(&location).and_then(|it| {
+            let module = it.as_array()?.first()?.get(b"module")?.as_str()?;
+            Some(Box::from(module))
+        });
+        plugin.module = plugin.module.or(located);
+        let plugin = Arc::new(plugin);
         let first_rule = state.rules;
         state.rules += plugin.rules.len() as u32;
         state.plugins.push(Loaded {
@@ -822,19 +838,9 @@ impl<'e> Host<'e> {
                 physical_path_len,
                 types: types.as_ref(),
                 kinds_without_types: &kinds_without_types,
+                only_creates: false,
             };
-            let size = file.text().len();
-            let mut outcome = Err(Failure::from(PLUGIN_PROTOCOL_ERROR.to_vec()));
-            if self.engine.thread_has_realm() {
-                (self.engine).with_vm_here(size, &mut |vm| {
-                    outcome = self.run_in(vm, file, &run_options)
-                })?;
-            } else if let Some(parse_again) = parse_again {
-                self.engine.with_vm(size, &mut |vm| {
-                    parse_again(&mut |file| outcome = self.run_in(vm, file, &run_options));
-                })?;
-            }
-            outcome
+            self.run_once(file, &run_options, parse_again)
         };
         let mut outcome = Err(Failure::from(PLUGIN_PROTOCOL_ERROR.to_vec()));
         // A rule that wants the type of a new kind of node gets a stand-in, and what the rules did doesn't count: they
@@ -852,6 +858,76 @@ impl<'e> Host<'e> {
         Ok(reports)
     }
 
+    /// Runs the rules `enabled` on `file`, a Svelte component, once and without types: a rule that reads parser
+    /// services the component lacks here throws ([`Host::asks_for_parser_services`]), and no rule's request for types
+    /// is remembered, so the type state of a rule that also runs on other files stays as those files leave it.
+    pub fn run_on_component<'a>(
+        &self,
+        file: &'a File<'a>,
+        settings: &FileSettings,
+        enabled: &[&Configured],
+        parse_again: Option<&ParseAgain>,
+    ) -> Result<Vec<Report>, Failure> {
+        self.run_without_types(file, settings, enabled, false, parse_again)
+    }
+
+    /// Creates the rules `enabled` for `file`, in order, as ESLint does before it lints a file, and calls none of their
+    /// listeners. The first rule's throw is the failure. Like [`Host::run_on_component`], it runs once and without
+    /// types.
+    pub fn create_on_block<'a>(
+        &self,
+        file: &'a File<'a>,
+        settings: &FileSettings,
+        enabled: &[&Configured],
+        parse_again: Option<&ParseAgain>,
+    ) -> Result<(), Failure> {
+        self.run_without_types(file, settings, enabled, true, parse_again)
+            .map(drop)
+    }
+
+    fn run_without_types<'a>(
+        &self,
+        file: &'a File<'a>,
+        settings: &FileSettings,
+        enabled: &[&Configured],
+        only_creates: bool,
+        parse_again: Option<&ParseAgain>,
+    ) -> Result<Vec<Report>, Failure> {
+        let kinds_without_types = Guarded::new(Vec::new());
+        let run_options = RunOptions {
+            settings,
+            enabled,
+            wants_fixes: true,
+            physical_path_len: None,
+            types: None,
+            kinds_without_types: &kinds_without_types,
+            only_creates,
+        };
+        let (reports, used) = self.run_once(file, &run_options, parse_again)?;
+        scopes::mark_used(file, used.into_iter());
+        Ok(reports)
+    }
+
+    /// One call of a VM. Returns the reports and the indices of the variables that rules marked as used.
+    fn run_once<'a>(
+        &self,
+        file: &'a File<'a>,
+        run_options: &RunOptions,
+        parse_again: Option<&ParseAgain>,
+    ) -> Result<(Vec<Report>, Vec<u32>), Failure> {
+        let size = file.text().len();
+        let mut outcome = Err(Failure::from(PLUGIN_PROTOCOL_ERROR.to_vec()));
+        if self.engine.thread_has_realm() {
+            (self.engine)
+                .with_vm_here(size, &mut |vm| outcome = self.run_in(vm, file, run_options))?;
+        } else if let Some(parse_again) = parse_again {
+            self.engine.with_vm(size, &mut |vm| {
+                parse_again(&mut |file| outcome = self.run_in(vm, file, run_options));
+            })?;
+        }
+        outcome
+    }
+
     /// Returns the reports and the indices of the variables that rules marked as used.
     fn run_in<'a>(
         &self,
@@ -866,9 +942,12 @@ impl<'e> Host<'e> {
             physical_path_len,
             types,
             kinds_without_types,
+            only_creates,
         } = *run_options;
-        let text = file.text();
-        let offsets = Utf16OffsetTable::without_bom(text);
+        // Rules see a component as svelte-eslint-parser presents it.
+        let component = file.svelte();
+        let text = component.map_or_else(|| file.text(), |it| it.text());
+        let offsets = Units::of(file);
         let has_bom = text.starts_with(b"\xEF\xBB\xBF");
         let path = file.path();
         let plugins = Self::plugins_to_load(enabled);
@@ -884,7 +963,9 @@ impl<'e> Host<'e> {
             | (u32::from(ast::shortens_nodes(file)) << 8)
             | (u32::from(types.is_some()) << 9)
             | (u32::from(file.language().eslint_major < 10) << 10)
-            | (u32::from(crate::estree::has_start_end(file)) << 11);
+            | (u32::from(crate::estree::has_start_end(file)) << 11)
+            | (u32::from(component.is_some()) << 12)
+            | (u32::from(only_creates) << 13);
         wire::words(
             &mut message,
             &[
@@ -1216,6 +1297,7 @@ fn plugin_from_description(
                 ),
             ])
         }),
+        module: (described.get(b"file").and_then(Json::as_str)).map(Into::into),
         id: (described.get(b"id").and_then(Json::as_str)).map(Into::into),
         has_no_plugin_properties: described.get(b"hasNothing").and_then(Json::as_bool)
             == Some(true),

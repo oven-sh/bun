@@ -46,6 +46,7 @@ struct LintSourceCodeState {
         visitor.append(scopeManager);
         visitor.append(parserOptions);
         visitor.append(typedServices);
+        visitor.append(styleServicesOfSvelte);
         visitor.append(scopeManagerOfOxlint);
         visitor.append(lines);
         visitor.append(lineStartIndices);
@@ -80,6 +81,8 @@ struct LintSourceCodeState {
     JSC::WriteBarrier<JSC::JSObject> scopeManager;
     JSC::WriteBarrier<JSC::JSObject> parserOptions;
     JSC::WriteBarrier<JSC::JSObject> typedServices;
+    // Returns svelte-eslint-parser's style services for the current component, or `null` if the project has none to give.
+    JSC::WriteBarrier<JSC::JSObject> styleServicesOfSvelte;
     // oxlint's `sourceCode.scopeManager`, which is one object for all files. To read it analyzes nothing.
     JSC::WriteBarrier<JSC::JSObject> scopeManagerOfOxlint;
 

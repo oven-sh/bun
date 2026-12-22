@@ -59,12 +59,41 @@ pub trait Work: Sync {
     /// left.
     fn heavy(&self) -> bool;
 
-    /// Lints one of the other files. `realm` is the number of the calling thread's realm. Returns `false` once none are
-    /// left.
+    /// True if a typed file hasn't been taken yet: one for which ESLint's parser can create a TypeScript program, and
+    /// which isn't a [`HEAVY`] file. Each realm in which it does keeps its own programs, so only a few do: [`Lanes`].
+    fn has_typed(&self) -> bool {
+        false
+    }
+
+    /// Lints one of the typed files. The [lanes](Lanes)' threads call it before [`Work::light`], which takes them on the
+    /// other threads. Returns `false` once none is left.
+    fn typed(&self) -> bool {
+        false
+    }
+
+    /// Lints one of the other files, or a typed one once the files that need a realm are handed out: ESLint's part of it
+    /// then runs on a lane ([`Engine::with_lane`]). `realm` is the number of the calling thread's realm. Returns `false`
+    /// once none are left.
     fn light(&self, realm: usize) -> bool;
 
     /// True if one of the other files that needs a realm hasn't been taken yet.
     fn needs_realms(&self) -> bool;
+
+    /// True while all typed files that are left are held back, although [`Work::has_typed`] counts them: the lanes stay kept
+    /// for them and lint other files. A thread that finds none waits for [`Engine::wake`], and [`Work::light`] returns `true`.
+    fn holds_typed(&self) -> bool {
+        false
+    }
+
+    /// True if one of the files that need no realm hasn't been taken yet. Only [`Work::light`] takes them.
+    fn has_plain(&self) -> bool {
+        false
+    }
+
+    /// The most realms there may be for now. The first one is always started.
+    fn most_realms(&self) -> usize {
+        usize::MAX
+    }
 
     /// True if the calls for one file may alternate with those for the next, so two other threads can do
     /// what isn't JavaScript for `realm`.
@@ -75,7 +104,22 @@ pub trait Work: Sync {
     /// Does all the remaining work on the calling thread.
     fn finish_here(&self) {
         while self.heavy() {}
+        while self.typed() {}
         while self.light(0) {}
+    }
+}
+
+/// The realms in which ESLint's parser can create TypeScript programs: see [`Engine::expect`].
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct Lanes {
+    /// How many there may be, the first realm among them. At least 1: if not even one fits into the realm memory budget,
+    /// the first realm is one anyway.
+    pub admitted: usize,
+}
+
+impl Default for Lanes {
+    fn default() -> Lanes {
+        Lanes { admitted: 1 }
     }
 }
 
@@ -97,10 +141,20 @@ pub trait Engine: Sync {
         then: &mut (dyn FnMut(&mut dyn Vm) + Send),
     ) -> Result<(), Vec<u8>>;
 
+    /// Like [`Engine::with_vm`], but with the realm of a [lane](Lanes), for a call that can create a TypeScript program.
+    fn with_lane(
+        &self,
+        size: usize,
+        then: &mut (dyn FnMut(&mut dyn Vm) + Send),
+    ) -> Result<(), Vec<u8>>;
+
     /// Makes every thread with a realm process `work` until nothing is left, starting as many such threads as the files
     /// justify. Calls `meanwhile` on the calling thread and returns when both are done. `Err` means no such thread
     /// could be started, so only `meanwhile` ran.
     fn work_off(&self, work: &dyn Work, meanwhile: &mut dyn FnMut()) -> Result<(), Vec<u8>>;
+
+    /// Announces that a typed file is no longer held back ([`Work::holds_typed`]). `meanwhile` calls it.
+    fn wake(&self);
 
     /// How many realms there's memory for, whatever they load.
     fn realms_that_fit(&self) -> usize;
@@ -108,9 +162,10 @@ pub trait Engine: Sync {
     /// How many threads are busy with [`Engine::work_off`].
     fn busy(&self) -> usize;
 
-    /// Announces how many files will need a realm, their total size, and the maximum number of realms. It isn't called
-    /// if finding that out takes a realm.
-    fn expect(&self, _files: usize, _size: u64, _most: usize) {}
+    /// Announces how many files will need a realm, the total size of those that are neither [`HEAVY`] nor typed, how
+    /// many are typed ([`Work::typed`]), and the maximum number of realms. It isn't called if finding that out takes a
+    /// realm. Decides the [`Lanes`] too.
+    fn expect(&self, _files: usize, _size: u64, _typed: usize, _most: usize) {}
 
     /// Announces the files that realms are going to import. `has_room_for_bytecode`: there's memory to spare for that.
     fn expect_modules(&self, _paths: Vec<Vec<u8>>, _has_room_for_bytecode: bool) {}
@@ -241,8 +296,8 @@ impl Demand {
     /// Compares how much sooner the run would end with what the realm costs. It's based on all the files of the run,
     /// not on the remaining ones, because how many remain when a thread happens to ask depends on timing.
     ///
-    /// `busy_with_heavy` is how many of the `realms` are busy with [`HEAVY`] files, which aren't counted among these
-    /// files.
+    /// `busy_with_heavy` is how many of the `realms` are busy with [`HEAVY`] or typed files, which aren't counted among
+    /// these files.
     pub fn is_worth_another(&self, realms: usize, busy_with_heavy: usize) -> bool {
         let left = self.0.lock();
         if realms == 0 || realms >= left.most {

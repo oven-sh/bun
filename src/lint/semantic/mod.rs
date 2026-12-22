@@ -491,6 +491,12 @@ impl<'a> Symbol<'a> {
             || (self.file.view()).is_some_and(|view| self.is_marked_used_by(view))
     }
 
+    /// [`Self::is_marked_used`] without the file's view, which marks a declaration, not a variable.
+    #[inline]
+    pub(crate) fn is_marked_used_without_view(self) -> bool {
+        self.has_mark(MARKED_USED)
+    }
+
     fn is_marked_used_by(self, view: &crate::ast::view::View) -> bool {
         let first = self.declarations().next().and_then(|it| it.name_span());
         first.is_some_and(|it| view.marks_used(it.start))

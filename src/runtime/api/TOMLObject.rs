@@ -2,16 +2,17 @@ use bun_collections::HashMap;
 use bun_collections::smallvec::SmallVec;
 use bun_core::StackCheck;
 use bun_core::String as BunString;
-use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope};
+use bun_jsc::bindgen::{JsBytes, JsHeap, JsLocal, JsScope};
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsError, JsResult, TemporalType, wtf};
 use bun_parsers::toml::TOML;
 
-pub(crate) fn parse(heap: &JsHeap<'_>, input: &[u8]) -> JsResult<JSValue> {
+pub(crate) fn parse<'a>(heap: &JsHeap<'a>, input: JsBytes<'a>) -> JsResult<JSValue> {
     // SAFETY: parsing runs no JavaScript. Nor does making the result: its keys are strings, its properties are defined
     // and not set, and a date or a time is `Temporal.*.from` of a primitive string, which looks nothing up. What throws
     // returns without reading `input` again.
     let global = unsafe { heap.global() };
-    super::with_text_format_source(global, input, b"input.toml", |arena, log, source| {
+    let input = super::text_format_bytes(global, heap, input)?;
+    super::with_text_format_source(global, &input, b"input.toml", |arena, log, source| {
         let root =
             match TOML::parse(source, log, arena, false) {
                 Ok(v) => v,

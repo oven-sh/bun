@@ -48,6 +48,8 @@ struct Bridge {
   // See anchor_tied. Each new wrapper adds to the credit.
   B may_tie { false };
   i64 anchor_credit { ANCHOR_CREDIT };
+  // The weak maps of engine.js whose entries a new copy gets again.
+  JSC::JSCell* own_tables[4] {};
   // Decoding a message can lead to another, which starts behind it.
   WTF::Vector<Item> outgoing, incoming;
   u64 start { 0 }, taken { 0 }, jobs { 0 }, ticks { 0 }, flags { 0 };
@@ -251,7 +253,7 @@ static i64 each_weak_key(auto visit) {
   };
   constexpr auto IF_MADE = JSC::SubspaceAccess::Concurrently;
   each(heap.weakObjectRefSpace<IF_MADE>(), [&](JSC::JSCell* cell) { if (auto* target = target_of(static_cast<JSC::JSWeakObjectRef*>(cell))) visit(target); });
-  each(heap.weakMapSpace<IF_MADE>(), [&](JSC::JSCell* cell) { read_table(static_cast<JSC::JSWeakMap*>(cell), 2); });
+  each(heap.weakMapSpace<IF_MADE>(), [&](JSC::JSCell* cell) { if (!std::ranges::count(BRIDGE.own_tables, cell)) read_table(static_cast<JSC::JSWeakMap*>(cell), 2); });
   each(heap.weakSetSpace<IF_MADE>(), [&](JSC::JSCell* cell) { read_table(static_cast<JSC::JSWeakSet*>(cell), 1); });
   each(heap.finalizationRegistrySpace<IF_MADE>(), [&](JSC::JSCell* cell) {
     auto* registry = static_cast<JSC::JSFinalizationRegistry*>(cell);
@@ -263,13 +265,14 @@ static i64 each_weak_key(auto visit) {
   });
   return MAX_WEAK_KEYS - left;
 }
-// Code may tie something to a wrapper, as a weak key or as the private field of a subclass. Once there is such code, all wrappers are held between the bridge's own collections.
+// Code may tie something to a wrapper, as a weak key or as the private field of a subclass. Once there is any but Bun's own, all wrappers are held between the bridge's own collections.
 // This comes before each of those, so that it only takes the others. If they cannot be told apart cheaply, all stay as long as their objects.
 RARE void anchor_tied(void) {
   if (!BRIDGE.may_tie || BRIDGE.keeps_wrappers) return;
   i64 before = BRIDGE.anchored.size();
-  // A private field changes the structure. A copy may own a key, such as its buffer.
-  for (auto& entry : BRIDGE.wrappers.values()) if (JSObject* o = entry.object.get(); o && (!handler_of(o) || o->structure()->didTransition())) anchor_wrapper(o);
+  // A private field changes the structure. Another copy may own a key, such as the `searchParams` of a URL. The buffer of a view has its own entry.
+  auto owns_no_key = [](JSC::JSType type) { return JSC::isTypedArrayTypeIncludingDataView(type) || type == JSC::ArrayBufferType || type == JSC::JSDateType || type == JSC::JSPromiseType; };
+  for (auto& entry : BRIDGE.wrappers.values()) if (JSObject* o = entry.object.get(); o && (!(handler_of(o) || owns_no_key(o->type())) || o->structure()->didTransition())) anchor_wrapper(o);
   i64 keys = each_weak_key([](JSC::JSCell* key) {
     // It may be a likeness.
     if (JSValue id = key->isObject() ? static_id(JSC::asObject(key)) : JSC::jsUndefined(); id.isNumber())
@@ -1077,17 +1080,18 @@ BINDING(wasmMemory) { return real_wasm_memory(realm, ARGUMENT(0).asNumber()); }
 BINDING(expectRealms) { return JSC::AOT::setStaticStackLimit(realm->vm(), state.stack_limit), BRIDGE.has_realms = true, StaticTierGuard::install(realm->vm(), realm, PART(Traps), PART(Inherited)), JSC::jsUndefined(); }
 BINDING(countReparenting) { return JSC::jsNumber(++StaticTierGuard::reparentings); }
 // See anchor_tied.
-OUTLINE void note_source(StringView text) {
-  if (BRIDGE.keeps_wrappers || BRIDGE.may_tie) return;
-  if (text.contains("WeakMap"_s) || text.contains("WeakSet"_s) || (text.contains(".#"_s) && text.contains("extends"_s))) BRIDGE.may_tie = true, hold_all();
-}
+OUTLINE void note_source(void) { if (!BRIDGE.keeps_wrappers && !std::exchange(BRIDGE.may_tie, true)) hold_all(); }
 // Returns whether wrappers outlast the engine's own collections.
 BINDING(anchorTied) { return anchor_tied(), JSC::jsBoolean(BRIDGE.keeps_wrappers || BRIDGE.may_tie); }
-BINDING(watchSources) { return noteSource = note_source, JSC::jsUndefined(); }
+// Takes `own_tables`, which have to stay alive.
+BINDING(watchSources) {
+  for (u32 n = 0; n < std::size(BRIDGE.own_tables); n++) BRIDGE.own_tables[n] = ARGUMENT(n).asCell();
+  return noteSource = note_source, JSC::jsUndefined();
+}
 BINDING(keepsWrappers) { return JSC::jsBoolean(BRIDGE.keeps_wrappers); }
-// Takes whether wrappers have to stay, or the text.
+// Takes whether all wrappers have to stay.
 BINDING(expectCode) {
-  if (ARGUMENT(0).isString()) note_source(ARGUMENT(0).getString(realm));
+  note_source();
   if (BRIDGE.runs_code = true; ARGUMENT(0).isTrue() && !std::exchange(BRIDGE.keeps_wrappers, true)) hold_all();
   return JSC::jsUndefined();
 }

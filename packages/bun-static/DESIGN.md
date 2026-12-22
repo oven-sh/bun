@@ -1161,7 +1161,7 @@ A busy server gets several such pauses a second, so they are kept short: the pro
 A wrapper that an addon has tied something to stays as long as its object (`anchor_wrapper`), so a closed program frees neither.
 A buffer that static code gives to `ptr` of `bun:ffi` stays while the caller's frame does, as in Bun (`keep_addressed`). The latest megabyte of small ones stays until the turn ends (`keep_recent_bytes`), and an async function that calls `ptr` keeps its parameters while it waits. With `bun:ffi`, an object of the program that may lead to bytes is no value and is not on the stack, so that it keeps them, and the constants of a module are global.
 With `node:vm`, a wrapper may hold a whole context, so the growth of the heap of the engine forces a collection too.
-Once the engine gets code that may make wrappers weak keys, or give them private fields (`note_source`), those that it has tied so stay in the same way (`anchor_tied`). If there are too many, all stay, which takes about 500 bytes for each live object that has crossed.
+Any code but Bun's own may make wrappers weak keys, or give them private fields. Once the engine gets some (`note_source`), those that it has tied so stay in the same way (`anchor_tied`). If there are too many, all stay, which takes about 500 bytes for each live object that has crossed.
 
 Static code runs its own jobs, ticks and timers until the first request that is more than an `ask`. From then on the engine runs the event loop, with an entry of its own for each static job, tick and timer.
 While it has no other microtasks, static jobs run one after another without a switch.

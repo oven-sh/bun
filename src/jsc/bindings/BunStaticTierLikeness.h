@@ -25,7 +25,7 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__peek(JSC::JSObject*, JSC::Encode
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue);
 
 // Has to come before the text of a module runs.
-extern "C" void Bun__StaticTier__noteSource(const WTF::String* text, const WTF::String* url);
+extern "C" void Bun__StaticTier__noteSource();
 
 // For the buffer of a WebAssembly.Memory of the static tier, one with the same bytes that its growth does not detach. Otherwise empty.
 extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuffer*);

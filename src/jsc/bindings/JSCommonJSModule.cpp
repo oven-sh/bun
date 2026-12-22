@@ -70,6 +70,7 @@
 #include <JavaScriptCore/JSMapInlines.h>
 #include <JavaScriptCore/GetterSetter.h>
 #include "ZigSourceProvider.h"
+#include "BunStaticTierLikeness.h"
 #include <JavaScriptCore/FunctionPrototype.h>
 #include "JSCommonJSModule.h"
 #include <wtf/Scope.h>
@@ -1046,6 +1047,7 @@ JSC_DEFINE_HOST_FUNCTION(functionJSCommonJSModule_compile, (JSGlobalObject * glo
         wrappedString = makeString(commonJSDefaultWrapperStart, sourceString, "\n"_s, commonJSDefaultWrapperEnd);
     }
 
+    Bun__StaticTier__noteSource();
     moduleObject->sourceCode = makeSource(
         WTF::move(wrappedString),
         SourceOrigin(URL::fileURLWithFileSystemPath(filenameString)),

@@ -120,6 +120,13 @@ test.concurrent.skipIf(!hasTier).each([PARTS, OPEN])(
       "map.cjs": `exports.default = ${keyed("Map")};`,
       "set.mjs": `export default ${keyed("Set")};`,
       "text.txt": `/* bun:jsc */ return ${keyed("Map")};`,
+      "computed.cjs": `exports.default = ${keyed("Map").replace("WeakMap", 'globalThis[["Weak", "Map"].join("")]')};`,
+      "refs.txt": `/* bun:jsc */ const refs = [];
+        return Base => [(o = new Base()) => (refs.length < 5000 && (o.id = refs.push(new WeakRef(o)) - 1), o), o => refs[o.id].deref() === o];`,
+      "brand.mjs": `export default Base => {
+        class Derived extends Base { #brand; static has = o => #brand in o; }
+        return [() => new Derived(), Derived.has];
+      };`,
       "fields.mjs": `export default Base => {
         class Derived extends Base { #value = 1; static has = o => #value in o && o.#value; }
         return [() => new Derived(), Derived.has];
@@ -144,6 +151,36 @@ test.concurrent.skipIf(!hasTier).each([PARTS, OPEN])(
     await build(cwd, "main.mjs", flag, "--allow-code-from-disk");
     for (const name in plugins)
       expect(name + (await run(cwd, "./main", join(`${cwd}`, name)))).toBe(name + "5000 true\n");
+  },
+  600_000,
+);
+
+test.concurrent.skipIf(!hasTier).each(["moved", "embedded", "compiled"] as const)(
+  "the private fields of %s code stay",
+  async kind => {
+    const derive =
+      "function derive(Base) { return class extends Base { #x = 1; static has = o => #x in o && o.#x; }; }";
+    const loads = {
+      moved: derive,
+      embedded: `import path from "./derive.mjs" with { type: "file" };
+        const { derive } = await import(process.argv[9] ?? path);`,
+      compiled: `import Module from "node:module";
+        const made = new Module("/derive.js");
+        made._compile("exports.derive = ${derive}", "/derive.js");
+        const { derive } = made.exports;`,
+    };
+    using cwd = tempDir("bun-static-release", {
+      "derive.mjs": `export ${derive}`,
+      "rules.sig": "aot derive",
+      "main.mjs": `${loads[kind]}
+        const Derived = process.argv.length && derive(class {});
+        const kept = Array.from({ length: 5000 }, () => new Derived());
+        await new Promise(resolve => setImmediate(resolve));
+        Bun.gc(true);
+        console.log(kept.filter(o => Derived.has(o)).length);`,
+    });
+    await build(cwd, "main.mjs", kind === "moved" ? "--signatures=rules.sig" : "--allow-code-from-disk");
+    expect(await run(cwd, "./main")).toBe("5000\n");
   },
   600_000,
 );

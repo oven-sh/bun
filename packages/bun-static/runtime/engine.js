@@ -132,6 +132,8 @@ function bridge(roots, units, open) {
   /** Through these modules the program can run such code, or replace a built-in, and no request tells. */
   const RUNS_CODE = /^(node:|bun:)?(vm|module|repl|inspector|test|ffi)\b/;
   function expectModule(name) {
+    // AOT may have compiled an embedded script, so that the engine gets no text.
+    if (typeof name === "string" && /\/\$bunfs\/.*\.[cm]?[jt]sx?$/.test(name)) binding.expectCode(false);
     if (typeof name !== "string" || !(/^(node:|bun:|bun$)/.test(name) || roots.has(`node:${name}`))) nameAll();
   }
   /** Returns whether it has a mark. */
@@ -1107,7 +1109,7 @@ function bridge(roots, units, open) {
       if (typeof text === "string") {
         // That is how text is kept from the global variables.
         if (tamed.size && /\bwith\s*\(/.test(text)) refuseTaming();
-        (unread.push(text), binding.expectCode(text));
+        (unread.push(text), binding.expectCode(false));
       }
     if (!staticGlobals.size) return void (unread.length > 256 && (unread = unread.slice(-128)));
     for (const text of unread.splice(0))
@@ -1930,7 +1932,7 @@ function bridge(roots, units, open) {
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow, pace,
     likenessOf, optionOf, isOrdinary, reclaim, giveBack, update, expectRealms, identify, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
     SERIALIZERS, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
-  if (open) binding.watchSources();
+  if (open) binding.watchSources(copyIds, originals, times, decorations);
   if (open && units.length) binding.expectCode(false);
   const isWaiting = binding.run();
   if (isWaiting) return new Promise(resolve => (OPERATIONS.endTopLevel = resolve));

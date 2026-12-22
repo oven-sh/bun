@@ -20,7 +20,7 @@ use bun_paths::Path;
 use bun_sema::resolve::CaseSensitivity;
 use bun_sema_driver::format::{self, Layout, Style};
 use bun_sema_driver::host::{
-    AlreadyRead, BeforeRead, ContentMappers, Provided, check_entry_point_dirs,
+    AlreadyRead, BeforeRead, ContentMappers, EmbeddedTypes, Provided, check_entry_point_dirs,
 };
 use bun_sema_driver::{
     Category, CommandLine, CompilerOption, Diagnostic, FlagError, PlanOptions, Progress,
@@ -471,9 +471,21 @@ fn run_quietly<R>(
     provided: Provided,
     then: impl FnOnce(Report) -> R,
 ) -> R {
-    let request = request(cwd, project, paths, compiler_options, threads, progress);
+    let mut request = request(cwd, project, paths, compiler_options, threads, progress);
+    // Not in `request`, which is also for what writes declaration files: a declaration that is published can only name
+    // types that its project has installed, and none that this executable alone holds.
+    request.plan_options.embedded_types = Some(EMBEDDED_TYPES);
     bun_sema_driver::check_provided_then(&request, with_pages(cwd, provided), then)
 }
+
+/// `@types/bun` and what it refers to, as the executable holds them.
+const EMBEDDED_TYPES: EmbeddedTypes = EmbeddedTypes {
+    type_root: bun_builtin_sources::TYPE_ROOT,
+    is_file: bun_builtin_sources::type_packages::is_file,
+    is_dir: bun_builtin_sources::type_packages::is_dir,
+    read: bun_builtin_sources::type_packages::read,
+    entries: bun_builtin_sources::type_packages::entries,
+};
 
 /// Returns `provided` with `Provided::scripts_of_page` set.
 fn with_pages(cwd: &[u8], provided: Provided) -> Provided {
@@ -951,6 +963,18 @@ fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, build: Build) -> bo
         true => run(cwd, tsconfig, &paths, &[], 0, provided, then),
         false => run_quietly(cwd, tsconfig, &paths, &[], 0, None, provided, then),
     };
+    // The log has no summary, where `bun check` says this. So the first error says it, of which it can be the cause.
+    let mut note_of_first_error = (report.uses_embedded_bun_types).then(|| bun_ast::Data {
+        text: std::borrow::Cow::Owned(
+            [
+                format::USES_EMBEDDED_BUN_TYPES,
+                format::HOW_TO_CHECK_WITHOUT_EMBEDDED_BUN_TYPES,
+            ]
+            .concat()
+            .into_bytes(),
+        ),
+        ..Default::default()
+    });
     for reported in &report.diagnostics {
         let kind = match reported.category {
             Category::Error => bun_ast::Kind::Err,
@@ -961,11 +985,13 @@ fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, build: Build) -> bo
             bun_ast::Kind::Err => log.errors.update(|n| n + 1),
             _ => log.warnings.update(|n| n + 1),
         }
+        let related = reported.related.iter().map(log_data_of);
+        let note = note_of_first_error.take_if(|_| kind == bun_ast::Kind::Err);
         log.add_msg(bun_ast::Msg {
             kind,
             data: log_data_of(reported),
             metadata: format::metadata_of(reported),
-            notes: reported.related.iter().map(log_data_of).collect(),
+            notes: related.chain(note).collect(),
             ..Default::default()
         });
     }

@@ -324,36 +324,130 @@ impl Archive {
     pub fn read(name: &[u8]) -> Option<Vec<u8>> {
         let records = records();
         let found = records.binary_search_by(|record| name_of(record).cmp(name));
-        let numbers = &records[found.ok()?][1 + NAME_LEN..];
-        let archive = archive();
-        let files = &archive[4 + u32_at(archive)..];
-        let frame = &files[u32_at(numbers)..][..u32_at(&numbers[4..])];
-        // One more than the id of the module whose evaluated text the file follows on.
-        match u32_at(&numbers[8..]).checked_sub(1) {
+        let (frame, follows_on) = frame_of(&records[found.ok()?]);
+        match follows_on.checked_sub(1) {
             None => bun_zstd::decompress_alloc(frame).ok(),
             Some(module) => {
                 bun_zstd::decompress_alloc_with_prefix(frame, evaluated_text(module as u32)?).ok()
             }
         }
     }
+}
 
-    pub fn has(name: &[u8]) -> bool {
-        records()
-            .binary_search_by(|record| name_of(record).cmp(name))
-            .is_ok()
+/// The archive holds the packages that declare Bun's types as an install lays them out: `@types/bun`, `bun-types` and what
+/// they refer to. Their paths begin with this one, which no disk has.
+pub const TYPE_PACKAGES: &[u8] = b"/$bun/packages/node_modules/";
+const TYPE_PACKAGES_IN_ARCHIVE: &[u8] = b"types/";
+/// The type root that has `@types/bun`.
+pub const TYPE_ROOT: &[u8] = b"/$bun/packages/node_modules/@types";
+
+/// The files of `TYPE_PACKAGES`, by their paths. None of them follows on the evaluated text of a module, so an executable
+/// that keeps these and not `Archive::read` does not keep those texts.
+pub mod type_packages {
+    use super::{TYPE_PACKAGES, TYPE_PACKAGES_IN_ARCHIVE as IN_ARCHIVE};
+    use super::{frame_of, name_of, records};
+    use std::cmp::Ordering;
+
+    type Record = [u8; super::RECORD_LEN];
+
+    /// How `name` sorts against `parts` put together, and whether it begins with them.
+    fn against(name: &[u8], parts: &[&[u8]]) -> (Ordering, bool) {
+        let mut rest = name;
+        for part in parts {
+            let shared = rest.len().min(part.len());
+            match rest[..shared].cmp(&part[..shared]) {
+                Ordering::Equal if shared < part.len() => return (Ordering::Less, false),
+                Ordering::Equal => rest = &rest[shared..],
+                unequal => return (unequal, false),
+            }
+        }
+        let order = match rest.is_empty() {
+            true => Ordering::Equal,
+            false => Ordering::Greater,
+        };
+        (order, true)
     }
 
-    /// Sorted.
-    pub fn names_that_begin_with(prefix: &[u8]) -> impl Iterator<Item = &'static [u8]> {
+    fn record_of(path: &[u8]) -> Option<&'static Record> {
+        let name = [IN_ARCHIVE, path.strip_prefix(TYPE_PACKAGES)?];
         let records = records();
-        let first = records.partition_point(|record| name_of(record) < prefix);
-        let names = records[first..].iter().map(name_of);
-        names.take_while(move |name| name.starts_with(prefix))
+        let found = records.binary_search_by(|record| against(name_of(record), &name).0);
+        Some(&records[found.ok()?])
+    }
+
+    /// The records of what the directory at `path` holds, however deep, and the length of the directory's name in them.
+    fn records_below(path: &[u8]) -> (&'static [Record], usize) {
+        let below: [&[u8]; 2] = match path.strip_prefix(TYPE_PACKAGES) {
+            Some(below) => [below, b"/"],
+            None if path == &TYPE_PACKAGES[..TYPE_PACKAGES.len() - 1] => [b"", b""],
+            None => return (&[], 0),
+        };
+        let directory = [IN_ARCHIVE, below[0], below[1]];
+        let records = records();
+        let first = records
+            .partition_point(|record| against(name_of(record), &directory).0 == Ordering::Less);
+        let records = &records[first..];
+        let count = records.partition_point(|record| against(name_of(record), &directory).1);
+        let name_len = IN_ARCHIVE.len() + below[0].len() + below[1].len();
+        (&records[..count], name_len)
+    }
+
+    pub fn is_file(path: &[u8]) -> bool {
+        record_of(path).is_some()
+    }
+
+    pub fn is_dir(path: &[u8]) -> bool {
+        !records_below(path).0.is_empty()
+    }
+
+    pub fn read(path: &[u8]) -> Option<Vec<u8>> {
+        let (frame, 0) = frame_of(record_of(path)?) else {
+            return None;
+        };
+        bun_zstd::decompress_alloc(frame).ok()
+    }
+
+    /// Every file of the packages, with its path.
+    pub fn read_all() -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
+        let (records, root) = records_below(&TYPE_PACKAGES[..TYPE_PACKAGES.len() - 1]);
+        records.iter().filter_map(move |record| {
+            let path = [TYPE_PACKAGES, &name_of(record)[root..]].concat();
+            let (frame, 0) = frame_of(record) else {
+                return None;
+            };
+            Some((path, bun_zstd::decompress_alloc(frame).ok()?))
+        })
+    }
+
+    /// The names of the files and of the directories that the directory at `path` holds. Each list is sorted.
+    pub fn entries(path: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let (mut files, mut directories): (Vec<Vec<u8>>, Vec<Vec<u8>>) = Default::default();
+        let (records, directory) = records_below(path);
+        for record in records {
+            let rest = &name_of(record)[directory..];
+            match bun_core::strings::index_of_char_usize(rest, b'/') {
+                None => files.push(rest.to_vec()),
+                Some(end) if directories.last().is_none_or(|last| last != &rest[..end]) => {
+                    directories.push(rest[..end].to_vec());
+                }
+                Some(_) => {}
+            }
+        }
+        (files, directories)
     }
 }
 
+/// The bytes of a file in the archive, and one more than the id of the module whose evaluated text the file follows on.
+fn frame_of(record: &[u8; RECORD_LEN]) -> (&'static [u8], usize) {
+    let numbers = &record[1 + NAME_LEN..];
+    let archive = archive();
+    let files = &archive[4 + u32_at(archive)..];
+    let frame = &files[u32_at(numbers)..][..u32_at(&numbers[4..])];
+    (frame, u32_at(&numbers[8..]))
+}
+
 fn u32_at(bytes: &[u8]) -> usize {
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize
+    u32::from_le_bytes(bun_core::bytes_at(bytes, 0)) as usize
 }
 
 fn records() -> &'static [[u8; RECORD_LEN]] {
@@ -567,6 +661,63 @@ mod tests {
         assert_eq!(
             wrap.and_then(|id| archive.path(id)),
             Some(&b"/$bun/js/runtime.out.js"[..])
+        );
+    }
+
+    #[test]
+    fn holds_the_type_packages_as_an_install_lays_them_out() {
+        use type_packages::{entries, is_dir, is_file, read, read_all};
+        let path = |below: &str| [TYPE_PACKAGES, below.as_bytes()].concat();
+        for file in [
+            "@types/bun/package.json",
+            "@types/bun/index.d.ts",
+            "@types/node/package.json",
+            "@types/node/LICENSE",
+            "@types/node/fs/promises.d.ts",
+            "bun-types/index.d.ts",
+            "undici-types/index.d.ts",
+            "undici-types/LICENSE",
+        ] {
+            let path = path(file);
+            assert!(is_file(&path) && !is_dir(&path), "{file}");
+            assert!(read(&path).is_some_and(|text| !text.is_empty()), "{file}");
+        }
+        for directory in [TYPE_ROOT, &TYPE_PACKAGES[..TYPE_PACKAGES.len() - 1]] {
+            assert!(is_dir(directory) && !is_file(directory));
+            assert_eq!(read(directory), None);
+        }
+        assert_eq!(
+            entries(TYPE_ROOT),
+            (vec![], vec![b"bun".to_vec(), b"node".to_vec()])
+        );
+        let (files, directories) = entries(&path("@types/node/fs"));
+        assert!(files.contains(&b"promises.d.ts".to_vec()) && directories.is_empty());
+        for nothing in [
+            &b"/$bun"[..],
+            b"/$bun/packages",
+            b"/$bun/packages/node_modules/",
+            b"/$bun/packages/node_modules/@types/",
+            b"/$bun/packages/node_modules/@types/bu",
+            b"/$bun/packages/node_modules/bun-types/node_modules",
+            b"/$bun/js",
+            b"/types/@types/bun",
+            b"",
+        ] {
+            assert!(
+                !is_dir(nothing) && !is_file(nothing),
+                "{}",
+                nothing.escape_ascii()
+            );
+            assert_eq!(entries(nothing), (vec![], vec![]));
+        }
+        let names = records().iter().map(name_of);
+        let names = names.filter(|name| name.starts_with(TYPE_PACKAGES_IN_ARCHIVE));
+        let all: Vec<(Vec<u8>, Vec<u8>)> = read_all().collect();
+        assert_eq!(all.len(), names.count());
+        let bun = path("@types/bun/index.d.ts");
+        assert!(
+            all.iter()
+                .any(|file| file.0 == bun && read(&bun).as_ref() == Some(&file.1))
         );
     }
 

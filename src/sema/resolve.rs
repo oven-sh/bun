@@ -967,6 +967,17 @@ pub struct Options {
     pub build_files: crate::program::BuildFiles,
     /// Where `/// <reference types>` and an entry of `types` are looked up that are found nowhere else. It is none of `typeRoots`.
     pub type_root_of_last_resort: Option<Vec<u8>>,
+    /// The `node_modules/@types` that has Bun's types as the executable holds them (`Host::is_file` answers for it), for a
+    /// project that has not installed them. The project is checked as one that has: the packages count as installed in a
+    /// `node_modules` above every directory. So this is the last of `effective_type_roots`, and its `node_modules` is the
+    /// last that an import is looked up in. The program has no other copy of `@types/bun` or `bun-types`: a file in a
+    /// package that has installed one finds this one. `type_root_of_last_resort` is another thing: it also excuses what a
+    /// build cannot know.
+    pub embedded_type_root: Option<Vec<u8>>,
+    /// Without a configuration file, the project of a file is where the file is: the directories of the root files and above
+    /// them that have a `node_modules` and are not above `base_dir`. Their `node_modules/@types` are among the
+    /// `effective_type_roots`, behind the ones above `base_dir`.
+    pub directories_of_files_with_packages: Vec<Vec<u8>>,
     /// The project has Bun's types installed and its `types` don't name them, so `tsc` doesn't read them. A build does.
     pub names_bun_types_by_itself: bool,
     /// The file that "aot" names counts only where the package has no TypeScript or declaration file without it.
@@ -1116,14 +1127,52 @@ impl Options {
         self.libs.iter().any(|l| l == b"dom")
     }
 
+    /// The directory whose `node_modules` has the `embedded_type_root`.
+    pub fn directory_of_embedded_packages(&self) -> Option<&[u8]> {
+        let root = self.embedded_type_root.as_deref()?;
+        root.strip_suffix(b"/node_modules/@types")
+    }
+
     /// `GetEffectiveTypeRoots`: `typeRoots`, or else the `node_modules/@types` of the project
     /// directory and of each of its ancestor directories.
     pub fn effective_type_roots(&self) -> Vec<Vec<u8>> {
         if let Some(roots) = &self.type_roots {
             return roots.clone();
         }
-        ancestors(&self.base_dir)
+        self.directories_of_type_roots()
             .map(|dir| join(dir, b"node_modules/@types"))
+            .chain(self.embedded_type_root.clone())
+            .collect()
+    }
+
+    /// The directories whose `node_modules/@types` are type roots where the project states no `typeRoots`.
+    fn directories_of_type_roots(&self) -> impl Iterator<Item = &[u8]> {
+        let of_files = self.directories_of_files_with_packages.iter();
+        ancestors(&self.base_dir).chain(of_files.map(Vec::as_slice))
+    }
+
+    /// `effective_type_roots` for a `/// <reference types="name">` in the file at `from`. A file on disk is in the project
+    /// of the directories above it, so the `directories_of_files_with_packages` that are not above it are not its type
+    /// roots: a check of two packages has both, and each has its own versions. An entry of `types` and a file of the
+    /// embedded packages are in no directory of a project, and have all of them. So has every file for the packages that
+    /// Bun's types refer to, which the program then has one copy of: the one that Bun's types find.
+    fn type_roots_of_reference_in(&self, from: &[u8], name: &[u8]) -> Vec<Vec<u8>> {
+        let is_in_embedded_package = self.directory_of_embedded_packages().is_some_and(|dir| {
+            let below = from.strip_prefix(dir);
+            below.is_some_and(|below| below.starts_with(b"/node_modules/"))
+        });
+        let is_on_disk =
+            get_base_file_name(from) != INFERRED_TYPES_CONTAINING_FILE && !is_in_embedded_package;
+        let is_of_bun_types = matches!(name, b"bun" | b"node");
+        if !is_on_disk || is_of_bun_types || self.directories_of_files_with_packages.is_empty() {
+            return self.effective_type_roots();
+        }
+        let of_files = self.directories_of_files_with_packages.iter();
+        let above_file = of_files.filter(|dir| contains_path(dir, from, self.case_sensitivity));
+        ancestors(&self.base_dir)
+            .chain(above_file.map(Vec::as_slice))
+            .map(|dir| join(dir, b"node_modules/@types"))
+            .chain(self.embedded_type_root.clone())
             .collect()
     }
 
@@ -3946,7 +3995,7 @@ impl<'h> Resolver<'h> {
         let from_config = self.options.type_roots.is_some();
         let roots = match &self.options.type_roots {
             Some(roots) => Cow::Borrowed(roots.as_slice()),
-            None => Cow::Owned(self.options.effective_type_roots()),
+            None => Cow::Owned(self.options.type_roots_of_reference_in(from, name)),
         };
         if tracer.is_some() {
             let displayed_roots: Vec<Cow<'_, [u8]>> =
@@ -4779,17 +4828,39 @@ impl<'h> Resolver<'h> {
     /// `loadModuleFromNearestNodeModulesDirectoryWorker`: in each `node_modules` from `from_dir` up
     /// through its ancestors, the package and then, for types, its `@types`.
     fn node_modules_once(&self, spec: &[u8], from_dir: &[u8], look: Look) -> Found {
-        for dir in ancestors(from_dir).filter(|dir| !dir.ends_with(b"/node_modules")) {
+        // An install puts `@types/bun` and what it needs in the `node_modules` of the project. The packages that the
+        // executable holds count as installed there: a file of theirs looks in its own package, then where the project has
+        // its type roots. Their `node_modules` is the last one that every file looks in.
+        let embedded = self.options.directory_of_embedded_packages();
+        let package =
+            embedded.and_then(|dir| from_dir.strip_prefix(dir)?.strip_prefix(b"/node_modules/"));
+        let outside_package = package.map(|below| from_dir.len() - below.len());
+        let own = ancestors(from_dir)
+            .take_while(|dir| outside_package.is_none_or(|end| dir.len() >= end));
+        let of_project = outside_package.map(|_| self.options.directories_of_type_roots());
+        let dirs = own.chain(of_project.into_iter().flatten());
+        // One program has one copy of Bun's types. A package that a file of the program imports can have installed
+        // another, which the project itself has not.
+        let (name, _) = split_package_name(spec);
+        let is_only_embedded = |dir: &[u8], names: &[&[u8]]| {
+            embedded.is_some_and(|embedded| embedded != dir) && names.contains(&name)
+        };
+        for dir in dirs
+            .filter(|dir| !dir.ends_with(b"/node_modules"))
+            .chain(embedded)
+        {
             let modules = inside(dir, b"node_modules");
             if !self.is_dir(&modules) {
                 look.trace(6148, &[Arg::Path(&modules)]);
                 continue;
             }
-            match self.in_modules(&modules, spec, look) {
-                Found::No => {}
-                found => return found,
+            if !is_only_embedded(dir, &[b"bun-types", b"@types/bun"]) {
+                match self.in_modules(&modules, spec, look) {
+                    Found::No => {}
+                    found => return found,
+                }
             }
-            if !look.declarations {
+            if !look.declarations || is_only_embedded(dir, &[b"bun"]) {
                 continue;
             }
             let types = [modules.as_slice(), b"/@types"].concat();

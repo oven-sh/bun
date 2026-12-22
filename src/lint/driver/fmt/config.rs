@@ -1742,7 +1742,7 @@ impl<'c> Configs<'c> {
         for directory in missing.into_iter().rev() {
             let entries = fs::list(directory).map_or_else(
                 // Its files can be opened by name if it only lacks the permission to read.
-                |_| fs::entries_named(directory, NAMES.iter().chain(&OTHER_NAMES)),
+                || fs::entries_named(directory, NAMES.iter().chain(&OTHER_NAMES)),
                 |it| it.entries,
             );
             let found = match &above {

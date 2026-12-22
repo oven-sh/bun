@@ -70,8 +70,8 @@ async function lint(files: Record<string, string>, args: string[] = ["."], optio
     stdout: "pipe",
     stderr: "pipe",
   });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  options.after?.(String(dir));
+  const ended = Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const [stdout, stderr, exitCode] = await ended.finally(() => options.after?.(String(dir)));
   // If a run fails or crashes, the assertion that fails is often about something else, so print the real cause.
   if (exitCode !== 0 && exitCode !== 1) console.error(`bun lint ${args.join(" ")}: exit code ${exitCode}\n${stderr}`);
   type Result = { filePath: string; messages: { ruleId: string | null; line?: number; column?: number }[] };
@@ -7605,7 +7605,7 @@ describe.skipIf(isWindows || process.getuid?.() === 0).concurrent("a file that c
   });
 
   test("takes no longer for each package.json above it that can't be read either", async () => {
-    const names = Array.from({ length: 40 }, (_, depth) => "a/".repeat(depth) + "package.json");
+    const names = Array.from({ length: 40 }, (_, depth) => Buffer.alloc(2 * depth, "a/") + "package.json");
     const all = { ...Object.fromEntries(names.map(name => [name, "{}"])), "b.js": "export {};\n" };
     const { exitCode } = await lint(all, ["."], { before: dir => names.forEach(name => locking(name)(dir)) });
     expect(exitCode).toBe(0);
@@ -7618,32 +7618,65 @@ describe.skipIf(isWindows || process.getuid?.() === 0).concurrent("a directory t
     before: (dir: string) => chmodSync(join(dir, "locked"), mode),
     after: (dir: string) => chmodSync(join(dir, "locked"), 0o755),
   });
-  const refused = "EACCES: permission denied, scandir '<dir>/locked'";
+  const warning = "warn: Skipped a directory: EACCES: permission denied, scandir '<dir>/locked'";
   const oxlintrc = JSON.stringify({ ...noVar, categories: { correctness: "off" } });
+  const warnings = (stderr: string) => stderr.split("\n").filter(it => it.includes("EACCES"));
 
-  // ESLint 10.12.0 and 8.57.1 throw the same error.
+  // ESLint 10.12.0 and 8.57.1 throw, and oxlint 1.87.0 skips it without a word.
   test.each([
     ["eslint.config.js", `export default [${JSON.stringify(noVar)}];`],
     [".eslintrc.json", rc(noVar)],
-  ])("ends the run unless it's ignored: %s", async (name, text) => {
-    const all = { ...files, [name]: text };
-    const { problems, stderr, exitCode } = await lint(all, ["."], withMode(0));
-    expect(stderr).toBe(`error: ${refused}`);
-    expect({ problems, exitCode }).toEqual({ problems: [], exitCode: 2 });
-    const ignored = await lint(all, ["--ignore-pattern", "locked/", "."], withMode(0));
-    expect(ignored.stderr).not.toContain("EACCES");
-    expect(ignored.problems).toContain("a.js:1:1 no-var");
-  });
-
-  // oxlint 1.87.0 skips it without a word.
-  test.each([
     [".oxlintrc.json", oxlintrc],
     ["bunfig.toml", `[lint.rules]\n"no-var" = "error"\n`],
-  ])("is skipped with a warning: %s", async (name, text) => {
-    const { problems, stderr, exitCode } = await lint({ ...files, [name]: text }, ["."], withMode(0));
-    expect(stderr).toContain(`warn: Skipped a directory: ${refused}`);
-    expect(problems).toContain("a.js:1:1 no-var");
-    expect(exitCode).toBe(1);
+  ])("is skipped with a warning, unless it's left out: %s", async (name, text) => {
+    const all = { ...files, [name]: text };
+    const runs = await Promise.all(
+      [
+        ["."],
+        ["**/*.js"],
+        ["--no-error-on-unmatched-pattern", ".", "locked"],
+        ["--ignore-pattern", "locked/", "."],
+        [".", "!locked"],
+      ].map(args => lint(all, args, withMode(0))),
+    );
+    expect(runs.map(it => warnings(it.stderr))).toEqual([[warning], [warning], [warning], [], []]);
+    for (const it of runs) expect(it.problems).toContain("a.js:1:1 no-var");
+    expect(runs.map(it => it.exitCode)).toEqual([1, 1, 1, 1, 1]);
+  });
+
+  test("doesn't fail a run that has no problems", async () => {
+    const all = { ...files, "eslint.config.js": "export default [{}];" };
+    const { problems, stderr, exitCode } = await lint(all, ["--max-warnings=0", "."], withMode(0));
+    expect({ problems, warnings: warnings(stderr), exitCode }).toEqual({
+      problems: [],
+      warnings: [warning],
+      exitCode: 0,
+    });
+  });
+
+  test("explains why a pattern matches nothing", async () => {
+    const all = { ...files, "eslint.config.js": "export default [{}];" };
+    const { stderr, exitCode } = await lint(all, ["locked/*.js"], withMode(0o311));
+    expect(warnings(stderr)).toEqual([warning]);
+    expect(stderr).toContain('No files matching the pattern "locked/*.js" were found.');
+    expect(exitCode).toBe(2);
+  });
+
+  test("is reported in order", async () => {
+    const names = ["a", "b/c", "d", "e/f/g", "h"];
+    const all = { "i.js": "export {};\n", ...Object.fromEntries(names.map(it => [`${it}/j.js`, code])) };
+    const { stderr, exitCode } = await lint(all, ["."], {
+      before: dir => names.forEach(it => chmodSync(join(dir, it), 0)),
+      after: dir => names.forEach(it => chmodSync(join(dir, it), 0o755)),
+    });
+    expect(warnings(stderr)).toEqual(names.map(it => warning.replace("locked", it)));
+    expect(exitCode).toBe(0);
+  });
+
+  test("is among the notes of --doctor", async () => {
+    const { stdout, stderr, exitCode } = await lint(files, ["--doctor"], withMode(0));
+    expect(stdout).toContain(warning.slice("warn: ".length));
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
   });
 
   test("has its name escaped", async () => {
@@ -7659,7 +7692,7 @@ describe.skipIf(isWindows || process.getuid?.() === 0).concurrent("a directory t
   test("is skipped with a warning by import/no-unused-modules", async () => {
     const all = { ...files, ".eslintrc.json": unusedExports({}), "c.js": "export const c = 1;\n" };
     const { problems, stderr } = await lint(all, ["c.js"], withMode(0));
-    expect(stderr).toContain(`warn: Skipped a directory: ${refused}`);
+    expect(warnings(stderr)).toEqual([warning]);
     expect(problems).toEqual(["c.js:1:1 import/no-unused-modules"]);
   });
 
@@ -7687,7 +7720,8 @@ describe.skipIf(!isLinux || !Bun.which("cc")).concurrent("a listing that fails",
       va_start(args, number);
       for (int i = 0; i < 6; i++) a[i] = va_arg(args, long);
       va_end(args);
-      if (number == SYS_getdents64 && faccessat(a[0], "fails.js", F_OK, 0) == 0) {
+      static int calls;
+      if (number == SYS_getdents64 && faccessat(a[0], "fails.js", F_OK, 0) == 0 && calls++ >= atoi(getenv("AFTER"))) {
         errno = atoi(getenv("ERRNO"));
         return -1;
       }
@@ -7695,21 +7729,24 @@ describe.skipIf(!isLinux || !Bun.which("cc")).concurrent("a listing that fails",
       return next(number, a[0], a[1], a[2], a[3], a[4], a[5]);
     }`;
 
+  // Both commands exit with 1 if they get to `fails.js`.
   test.each([
-    ["lint", "EMFILE", "error: EMFILE: too many open files", 2],
-    ["fmt", "EMFILE", "error: EMFILE: too many open files", 2],
-    ["lint", "ENOMEM", "error: ENOMEM: not enough memory", 2],
-    ["fmt", "ENOMEM", "error: ENOMEM: not enough memory", 2],
-    ["lint", "EIO", "warn: Skipped a directory: EIO: i/o error", 0],
-    ["fmt", "EIO", "warn: Skipped a directory: EIO: i/o error", 0],
-  ] as const)("bun %s, with %s", async (subcommand, errno, message, expected) => {
-    using dir = tempDir("bun-lint-listing", { "shim.c": shim, "a.js": "export {};\n", "sub/fails.js": "" });
+    ["lint", "EMFILE", 0, "error: EMFILE: too many open files", 2],
+    ["fmt", "EMFILE", 0, "error: EMFILE: too many open files", 2],
+    ["lint", "ENOMEM", 1, "error: ENOMEM: not enough memory", 2],
+    ["fmt", "ENOMEM", 1, "error: ENOMEM: not enough memory", 2],
+    ["lint", "EIO", 0, "warn: Skipped a directory: EIO: i/o error", 0],
+    ["fmt", "EIO", 0, "warn: Skipped a directory: EIO: i/o error", 0],
+    ["lint", "EIO", 1, "warn: Skipped a directory: EIO: i/o error", 1],
+    ["fmt", "EIO", 1, "warn: Skipped a directory: EIO: i/o error", 1],
+  ] as const)("bun %s, with %s after %d reads", async (subcommand, errno, after, message, expected) => {
+    using dir = tempDir("bun-lint-listing", { "shim.c": shim, "a.js": "export {};\n", "sub/fails.js": "debugger\n" });
     const cwd = String(dir);
     expect(await spawn({ cmd: ["cc", "-shared", "-fPIC", "-o", "shim.so", "shim.c", "-ldl"], cwd }).exited).toBe(0);
     const LD_PRELOAD = [join(cwd, "shim.so"), env.LD_PRELOAD].filter(Boolean).join(":");
     await using proc = spawn({
-      cmd: [bunExe(), subcommand],
-      env: { ...env, LD_PRELOAD, ERRNO: String(constants.errno[errno]) },
+      cmd: [bunExe(), subcommand, ...(subcommand === "fmt" ? ["--check"] : [])],
+      env: { ...env, LD_PRELOAD, ERRNO: String(constants.errno[errno]), AFTER: String(after) },
       cwd,
       stdout: "ignore",
       stderr: "pipe",

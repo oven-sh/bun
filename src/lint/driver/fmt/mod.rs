@@ -18,7 +18,7 @@ pub(crate) use files::Exclusions;
 
 use crate::doctor::{Modules, watching};
 use crate::run::{Environment, Fatal, Outcome, Pool};
-use crate::{embedded, fs, git, paths};
+use crate::{fs, git, paths};
 use bstr::BStr;
 use bun_collections::index_sort::sort_slice_by;
 use bun_core::env_var::feature_flag;
@@ -1310,7 +1310,7 @@ impl Run<'_> {
         } else if self.options.list_different {
             return;
         } else if self.options.check && different == 0 {
-            if !self.has_skipped_files && self.out.exit_code == 0 {
+            if !self.has_skipped_files {
                 self.log(b"All matched files use the correct format.");
             }
         } else if self.options.check {
@@ -1988,23 +1988,7 @@ impl Run<'_> {
         let refused = ignored.refused.get_mut();
         sort_slice_by(&mut refused[..], Ord::cmp);
         refused.dedup();
-        for it in refused.drain(..) {
-            let is_needed = match &only {
-                // These print no errors about files.
-                _ if options.list_files || self.modules.is_some() => false,
-                Some(only) => only.has_any_in(&it.directory, |name| {
-                    files::language_of(name) == Language::Supported
-                        || files::is_toml(name)
-                        || embedded::has_scripts(name)
-                }),
-                // oxfmt goes on without it.
-                None => configs.conventions() == Conventions::Prettier,
-            };
-            match is_needed {
-                true => expanded.push(Expanded::Error(it.message)),
-                false => self.warn(&it.warning()),
-            }
-        }
+        refused.iter().for_each(|it| self.warn(it));
         if let Some(only) = &only {
             expanded.retain(|it| match it {
                 Expanded::File(target) => only.has(&target.path),

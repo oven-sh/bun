@@ -354,48 +354,23 @@ describe.concurrent.each(commands)("bun %s", command => {
     },
   );
 
-  test.skipIf(isWindows || isRoot)("a directory that can't be listed is an error if it has a staged file", async () => {
-    using repo = await repository({});
-    const { root } = repo;
-    for (const name of ["a.js", "locked/b.js"]) write(root, name, tidy);
-    const refused = `EACCES: permission denied, scandir '${join(root, "locked")}'`;
-    const staging = async (name: string) => {
-      await git(root, "add", name);
-      chmodSync(join(root, "locked"), 0o311);
-      const { stderr, exitCode } = await bun(root, [command, "--staged"]);
-      chmodSync(join(root, "locked"), 0o755);
-      return { stderr, exitCode };
-    };
-    expect(await staging("a.js")).toEqual({
-      stderr: expect.stringContaining(`warn: Skipped a directory: ${refused}`),
-      exitCode: 0,
-    });
-    expect(await staging("locked/b.js")).toEqual({
-      stderr: expect.stringContaining(`error: ${refused}`),
-      exitCode: 2,
-    });
-  });
-
   test.skipIf(isWindows || isRoot).each([
-    ["logo.png", 0, 0],
-    ["README.md", 0, 2],
-    ["a.toml", 0, 2],
-    ["Pipfile", 0, 2],
-    ["a.vue", 2, 2],
-  ])("a directory that can't be listed is an error by the name of what's staged: %s", async (name, lint, fmt) => {
-    using repo = await repository({});
+    ["--staged", 0, "."],
+    ["--staged", 0o311, "."],
+    ["--staged", 0, "a.js"],
+    ["--changed", 0, "."],
+    ["--changed", 0o311, "."],
+  ])("a directory that can't be listed is skipped with a warning: %s, mode %d, git add %s", async (flag, mode, add) => {
+    using repo = await repository({ "c.js": tidy });
     const { root } = repo;
-    write(root, "a.js", tidy);
-    write(root, `locked/${name}`, "");
-    await git(root, "add", "locked");
-    chmodSync(join(root, "locked"), 0);
-    const { stderr, exitCode } = await bun(root, [command, "--staged"]).finally(() =>
-      chmodSync(join(root, "locked"), 0o755),
-    );
-    const expected = command === "lint" ? lint : fmt;
-    const start = expected === 0 ? "warn: Skipped a directory" : "error";
-    expect(stderr).toStartWith(`${start}: EACCES: permission denied, scandir '${join(root, "locked")}'\n`);
-    expect(exitCode).toBe(expected);
+    const locked = join(root, "locked");
+    for (const name of ["a.js", "locked/b.js"]) write(root, name, before);
+    await git(root, "add", add);
+    chmodSync(locked, mode);
+    const { stderr, exitCode } = await bun(root, [...writing[command], flag]).finally(() => chmodSync(locked, 0o755));
+    expect(stderr).toStartWith(`warn: Skipped a directory: EACCES: permission denied, scandir '${locked}'\n`);
+    expect([read(root, "a.js"), read(root, "locked/b.js")]).toEqual([after[command], before]);
+    expect(exitCode).toBe(0);
   });
 
   test.skipIf(isWindows || isRoot)("a staged file in a directory that can't be searched is reported", async () => {
@@ -1042,20 +1017,6 @@ test.concurrent("bun fmt --staged doesn't count a file it skips", async () => {
   expect(stdout).toBe("whole.js\n");
   expect(stderr).toContain("Formatted 1 file, 1 unchanged ");
   expect(stderr).toContain("partly.js has both staged and unstaged changes, so it was not formatted\n");
-  expect(exitCode).toBe(2);
-});
-
-test.skipIf(isWindows || isRoot).concurrent("bun fmt --check --staged has no praise after an error", async () => {
-  using repo = await repository({ ".oxfmtrc.json": "{}\n" });
-  const locked = join(repo.root, "locked");
-  for (const name of ["a.js", "locked/b.js"]) write(repo.root, name, tidy);
-  await git(repo.root, "add", "-A");
-  chmodSync(locked, 0);
-  const { stdout, stderr, exitCode } = await bun(repo.root, ["fmt", "--check", "--staged"]).finally(() =>
-    chmodSync(locked, 0o755),
-  );
-  expect(stdout).toMatch(/^Checking formatting\.\.\.\n\nFinished in \d+ms on 1 files /);
-  expect(stderr).toBe(`error: EACCES: permission denied, scandir '${locked}'\n`);
   expect(exitCode).toBe(2);
 });
 

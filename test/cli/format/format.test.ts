@@ -95,8 +95,8 @@ async function format(files: Record<string, string>, args: string[], options: Op
     stdout: "pipe",
     stderr: "pipe",
   });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  options.after?.(String(dir));
+  const ended = Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const [stdout, stderr, exitCode] = await ended.finally(() => options.after?.(String(dir)));
   const read = (name: string) =>
     existsSync(join(String(dir), name)) ? readFileSync(join(String(dir), name), "utf8") : null;
   return {
@@ -6085,25 +6085,50 @@ exports.format = async text => "by Prettier";
       after: (dir: string) => chmodSync(join(dir, "locked"), 0o755),
       reads: Object.keys(files),
     };
-    const refused = "EACCES: permission denied, scandir '<dir>/locked'";
+    const warning = "warn: Skipped a directory: EACCES: permission denied, scandir '<dir>/locked'";
 
     // Prettier 3.9.9 exits with 2, and oxfmt 0.72.0 skips it without a word.
-    test.each<[Record<string, string>, string, number]>([
-      [{ ".prettierrc": "{}\n" }, `error: ${refused}`, 2],
-      [{ ".prettierrc": "{}\n", ".prettierignore": "locked\n" }, "", 0],
-      [{ ".oxfmtrc.json": "{}\n" }, `warn: Skipped a directory: ${refused}`, 0],
-      [{ ".oxfmtrc.json": '{ "ignorePatterns": ["locked"] }\n' }, "", 0],
-      [{}, `warn: Skipped a directory: ${refused}`, 0],
-    ])("a directory: %j", async (configuration, stderr, exitCode) => {
-      const result = await format({ ...files, ...configuration }, ["--log-level=warn"], options);
+    test.each<[Record<string, string>, string[], string]>([
+      [{}, [], warning],
+      [{ ".oxfmtrc.json": "{}\n" }, [], warning],
+      [{ ".oxfmtrc.json": '{ "ignorePatterns": ["locked"] }\n' }, [], ""],
+      [{ ".prettierrc": "{}\n" }, [], warning],
+      [{ ".prettierrc": "{}\n" }, ["**/*.js"], warning],
+      [{ ".prettierrc": "{}\n" }, [".", "**/*.js"], warning],
+      [{ ".prettierrc": "{}\n" }, ["*.js"], ""],
+      [{ ".prettierrc": "{}\n" }, [".", "!locked"], ""],
+      [{ ".prettierrc": "{}\n", ".gitignore": "locked/*\n" }, [], warning],
+      [{ ".prettierrc": "{}\n", ".prettierignore": "locked\n" }, [], ""],
+    ])("a directory is skipped with a warning, unless it's left out: %j %j", async (configuration, args, stderr) => {
+      const result = await format({ ...files, ...configuration }, ["--log-level=warn", ...args], options);
       expect(result.stderr).toBe(stderr);
       expect(result.files).toEqual({ "a.js": formatted, "locked/b.js": ugly });
-      expect(result.exitCode).toBe(exitCode);
+      expect(result.exitCode).toBe(0);
+    });
+
+    test("a directory that a pattern starts in", async () => {
+      const result = await format({ ...files, ".prettierrc": "{}\n" }, ["locked/*.js"], {
+        ...options,
+        before: dir => chmodSync(join(dir, "locked"), 0o311),
+      });
+      expect(result.stderr).toStartWith(`${warning}\nerror: No files matching the pattern were found: "locked/*.js".`);
+      expect(result.exitCode).toBe(2);
+    });
+
+    test("the warnings about several directories are in order", async () => {
+      const names = ["a", "b/c", "d", "e/f/g", "h"];
+      const all = { "i.js": formatted, ...Object.fromEntries(names.map(it => [`${it}/j.js`, ugly])) };
+      const result = await format(all, ["--log-level=warn"], {
+        before: dir => names.forEach(it => chmodSync(join(dir, it), 0)),
+        after: dir => names.forEach(it => chmodSync(join(dir, it), 0o755)),
+      });
+      expect(result.stderr.split("\n")).toEqual(names.map(it => warning.replace("locked", it)));
+      expect(result.exitCode).toBe(0);
     });
 
     test.each(["--list-files", "--doctor"])("a directory, with %s", async flag => {
       const result = await format({ ...files, ".prettierrc": "{}\n" }, [flag], options);
-      expect([result.stderr, result.exitCode]).toEqual([`warn: Skipped a directory: ${refused}`, 0]);
+      expect([result.stderr, result.exitCode]).toEqual([warning, 0]);
     });
 
     test.each([

@@ -59,11 +59,6 @@ fn kind_of(lang: &[u8]) -> Option<ScriptKind> {
     }
 }
 
-/// True if the file is called like a script or a component.
-pub(crate) fn has_scripts(name: &[u8]) -> bool {
-    ScriptKind::from_file_name(name).is_some() || Framework::of(name).is_some()
-}
-
 /// `find_script_closing_angle`: the distance from `from` to the `>` that ends the tag. Earlier `>`s can appear in a
 /// string, between braces or after a `<`.
 fn closing_angle(text: &[u8], from: usize) -> Option<usize> {

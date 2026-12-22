@@ -249,51 +249,49 @@ impl Listing {
     }
 }
 
-/// Why [`list`] failed, with the message that Node's `readdir` throws.
-pub(crate) enum Unlisted {
-    /// It was removed after it was found.
-    Gone,
-    /// The process ran out of file descriptors or memory, which says nothing about the directory.
-    OutOfResources(Vec<u8>),
-    Refused(Refused),
+/// Lists the directory at `path`. `None` if it can't be listed.
+pub(crate) fn list(path: &[u8]) -> Option<Listing> {
+    list_until_error(path).0
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Refused {
-    pub(crate) directory: Vec<u8>,
-    pub(crate) message: Vec<u8>,
-}
-
-impl Refused {
-    pub(crate) fn warning(&self) -> Vec<u8> {
-        [b"Skipped a directory: ", &self.message[..]].concat()
+/// [`list`] for a search, which has to tell what it leaves out. `Err` is the message that ends the run.
+pub(crate) fn list_or_warn(
+    path: &[u8],
+    warn: &dyn Fn(Vec<u8>),
+) -> Result<Option<Listing>, Vec<u8>> {
+    use bun_sys::E;
+    let (listing, error) = list_until_error(path);
+    let Some(error) = error else {
+        return Ok(listing);
+    };
+    // What Node's `readdir` throws.
+    let (code, label) = (error.uv_code_label()).unwrap_or(("UNKNOWN", "unknown error"));
+    let (code, label) = (code.as_bytes(), label.as_bytes());
+    let shown = paths::escaped(&paths::to_native(path.to_vec()));
+    let message = [code, b": ", label, b", scandir '", &shown, b"'"].concat();
+    match error.get_errno() {
+        // It was removed after it was found.
+        E::ENOENT | E::ENOTDIR => {}
+        E::EMFILE | E::ENFILE | E::ENOMEM => return Err(message),
+        // ESLint and Prettier fail, but it's often a volume that belongs to another user.
+        _ => warn([b"Skipped a directory: ", &message[..]].concat()),
     }
+    Ok(listing)
 }
 
-impl Unlisted {
-    pub(crate) fn of(error: &bun_sys::Error, path: &[u8]) -> Unlisted {
-        use bun_sys::E;
-        let (code, label) = (error.uv_code_label()).unwrap_or(("UNKNOWN", "unknown error"));
-        let (code, label) = (code.as_bytes(), label.as_bytes());
-        let shown = paths::escaped(&paths::to_native(path.to_vec()));
-        let message = [code, b": ", label, b", scandir '", &shown, b"'"].concat();
-        match error.get_errno() {
-            E::ENOENT | E::ENOTDIR => Unlisted::Gone,
-            E::EMFILE | E::ENFILE | E::ENOMEM => Unlisted::OutOfResources(message),
-            _ => Unlisted::Refused(Refused {
-                directory: path.to_vec(),
-                message,
-            }),
-        }
-    }
-}
-
-/// Lists the directory at `path`.
-pub(crate) fn list(path: &[u8]) -> bun_sys::Result<Listing> {
-    let directory = bun_sys::Dir::from_fd(bun_sys::open_dir_absolute(path)?);
+fn list_until_error(path: &[u8]) -> (Option<Listing>, Option<bun_sys::Error>) {
+    let directory = match bun_sys::open_dir_absolute(path) {
+        Ok(fd) => bun_sys::Dir::from_fd(fd),
+        Err(error) => return (None, Some(error)),
+    };
     let mut found = Vec::new();
     let mut entries = bun_sys::iterate_dir(directory.fd());
-    while let Some(entry) = entries.next()? {
+    let error = loop {
+        let entry = match entries.next() {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break None,
+            Err(error) => break Some(error),
+        };
         let name = entry.name.slice_u8();
         let kind = match entry.kind() {
             // This file system doesn't report the kind along with the name.
@@ -311,11 +309,12 @@ pub(crate) fn list(path: &[u8]) -> bun_sys::Result<Listing> {
             name: name.to_vec(),
             kind,
         });
-    }
-    Ok(Listing {
+    };
+    let listing = Listing {
         directory,
         entries: found,
-    })
+    };
+    (Some(listing), error)
 }
 
 /// The entries of the directory at `path` that have one of `names`.

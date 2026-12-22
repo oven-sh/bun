@@ -4,7 +4,6 @@
 use super::Finished;
 use super::cli::Options;
 use super::config::{Configs, Conventions, Scope, oxc_glob, prettier_glob};
-use crate::fs::{Refused, Unlisted};
 use crate::gitignore::{self, Chain, GitIgnores, IgnoreSyntax, Like};
 use crate::run::{Fatal, Pool};
 use crate::walk::{AwaitTurn, Worker, walk_and_work};
@@ -486,8 +485,8 @@ pub(crate) struct Ignored {
     cwd: Vec<u8>,
     /// Set when a search skips a matching file, or a directory it would enter, because of an ignore file.
     skipped_a_match: AtomicBool,
-    /// The directories that a search couldn't list.
-    pub(crate) refused: Guarded<Vec<Refused>>,
+    /// The warnings about directories that a search couldn't list.
+    pub(crate) refused: Guarded<Vec<Vec<u8>>>,
 }
 
 impl Ignored {
@@ -703,18 +702,14 @@ fn search(
         })
     };
     let visit = |directory: &Directory, await_turn: AwaitTurn<'_>| {
-        let mut listing = match fs::list(&directory.path) {
-            Ok(listing) => listing,
-            Err(error) => {
-                match Unlisted::of(&error, &directory.path) {
-                    Unlisted::OutOfResources(why) => return Err(Fatal(why)),
-                    Unlisted::Refused(it) if !directory.is_ignored_by_configuration => {
-                        ignored.refused.lock().push(it);
-                    }
-                    Unlisted::Refused(_) | Unlisted::Gone => {}
-                }
-                return Ok(Default::default());
+        let warn_later = |warning| {
+            if !directory.is_ignored_by_configuration {
+                ignored.refused.lock().push(warning);
             }
+        };
+        let Some(mut listing) = fs::list_or_warn(&directory.path, &warn_later).map_err(Fatal)?
+        else {
+            return Ok(Default::default());
         };
         let entries = std::mem::take(&mut listing.entries);
         let scope = match directory.is_first {

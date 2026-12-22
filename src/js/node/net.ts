@@ -1865,7 +1865,6 @@ function Socket(options?): void {
 
   this[khandlers] = SocketHandlers;
   this[kDestroyOnRead] = false;
-  this[kHeldReads] = undefined;
   this[kBytesRead] = 0;
   this[kBytesWritten] = undefined;
   this[kLastBytesSent] = 0;
@@ -4239,7 +4238,7 @@ function normalizeArgs(args: unknown[]): [options: Record<PropertyKey, any>, cb:
 
 // Called when creating new Socket, or when re-using a closed Socket
 function initSocketHandle(self) {
-  self[kHeldReads] = undefined;
+  if (self[kHeldReads] !== undefined) self[kHeldReads] = undefined;
   self._undestroy();
   self._sockname = null;
   self[kclosed] = false;

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c40edabbde04f8ca0f7ccc19b9ffed0397d366eb5e3517662a1daba8027b6ee4.
+// Written against that file with the SHA-256 242b3a6ee23123ccbebfe7b1a4a8744281c77c1c09266166a17a3b99e072eb24.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -2254,7 +2254,6 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
 
   this[khandlers] = SocketHandlers;
   this[kDestroyOnRead] = false;
-  this[kHeldReads] = undefined;
   this[kBytesRead] = 0;
   this[kBytesWritten] = undefined;
   this[kLastBytesSent] = 0;
@@ -4733,7 +4732,7 @@ function normalizeArgs(args: unknown[]): [options: ConnectOptions, cb: (() => vo
 
 // Called when creating new Socket, or when re-using a closed Socket
 function initSocketHandle(self: $Node.Socket) {
-  self[kHeldReads] = undefined;
+  if (self[kHeldReads] !== undefined) self[kHeldReads] = undefined;
   self._undestroy();
   self._sockname = null;
   self[kclosed] = false;

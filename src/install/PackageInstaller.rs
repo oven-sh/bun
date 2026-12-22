@@ -1440,6 +1440,8 @@ impl PackageInstaller<'_> {
             return;
         };
         let name = manager.lockfile.packages.items_name()[package_id];
+        // Also without a package.json, which a lookup in the cache takes for a miss.
+        manager.set_preinstall_state(package_id, crate::PreinstallState::Done);
 
         // If a newly computed integrity hash is available (e.g. for a GitHub
         // tarball) and the lockfile doesn't already have one, persist it so

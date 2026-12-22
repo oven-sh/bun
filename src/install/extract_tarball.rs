@@ -382,7 +382,7 @@ impl ExtractTarball {
                     }
                     let mut skipped_header = SkippedHeader(false);
 
-                    let _ = Archiver::extract_to_dir(
+                    let file_count = Archiver::extract_to_dir(
                         tgz_bytes,
                         extract_destination.fd(),
                         None,
@@ -398,6 +398,16 @@ impl ExtractTarball {
                         },
                     )?;
 
+                    if file_count == 0 {
+                        log.add_warning_fmt(
+                            None,
+                            bun_ast::Loc::EMPTY,
+                            format_args!(
+                                "The tarball for \"{}\" has no files below its top folder",
+                                bun_fmt::for_terminal(bstr::BStr::new(name)),
+                            ),
+                        );
+                    }
                     if skipped_header.0 {
                         self.warn_about_skipped_header(log);
                     }

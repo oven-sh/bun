@@ -43,8 +43,8 @@ fn ures_getSize(bundle: Option<&UResourceBundle>) -> i32 {
     bundle.map_or(0, |bundle| ffi::to_int32(bundle.get_size()))
 }
 
-/// `bundle` is null or the result of `ures_getNextResource`. The result of `ures_getByKey` has its key only if files
-/// may replace the linked data.
+/// `bundle` is null, or the result of `ures_getNextResource` for an item that is not an alias. The result of
+/// `ures_getByKey` and the target of an alias have their key only if files may replace the linked data.
 #[capi]
 fn ures_getKey(bundle: Option<&UResourceBundle>) -> *const c_char {
     let key = bundle.and_then(UResourceBundle::get_data_key);

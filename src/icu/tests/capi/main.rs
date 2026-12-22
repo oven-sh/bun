@@ -430,16 +430,37 @@ fn names_and_variants() {
 }
 
 #[test]
-fn a_variant_that_is_too_long_is_refused() {
+fn a_variant_has_at_most_179_bytes() {
     set_up();
-    let id = std::ffi::CString::new(format!("en_US{}", "_ABCDEFGH".repeat(21))).unwrap();
-    let mut buffer = Vec::<u8>::with_capacity(256);
-    let (id, to) = (id.as_ptr(), buffer.as_mut_ptr());
-    // SAFETY: as above.
-    unsafe {
-        let name = with_status(|status| uloc_getName(id, to, 256, status));
-        let variant = with_status(|status| uloc_getVariant(id, to, 256, status));
-        assert_eq!([name, variant], [(0, ILLEGAL_ARGUMENT); 2]);
+    // 179 bytes, and one more.
+    let longest = "_ABCDEFGH".repeat(20);
+    for (variants, expected) in [
+        (longest.clone(), Ok(&longest[1..])),
+        (format!("{longest}I"), Err(ILLEGAL_ARGUMENT)),
+        (
+            format!("{}_ABCDEFG_I", "_ABCDEFGH".repeat(19)),
+            Err(ILLEGAL_ARGUMENT),
+        ),
+    ] {
+        let id = std::ffi::CString::new(format!("en_US{variants}")).unwrap();
+        let mut buffer = Vec::<u8>::with_capacity(256);
+        let (id_pointer, to) = (id.as_ptr(), buffer.as_mut_ptr());
+        // SAFETY: as above.
+        unsafe {
+            let read = |length: i32, status| match status {
+                0 => Ok(std::slice::from_raw_parts(to, length as usize).to_vec()),
+                status => Err((length, status)),
+            };
+            let (length, status) = with_status(|status| uloc_getName(id_pointer, to, 256, status));
+            let name = read(length, status);
+            let (length, status) =
+                with_status(|status| uloc_getVariant(id_pointer, to, 256, status));
+            let variant = read(length, status);
+            let expected_name = expected.map(|_| id.as_bytes().to_vec());
+            let expected_variant = expected.map(|variant| variant.as_bytes().to_vec());
+            assert_eq!(name, expected_name.map_err(|status| (0, status)));
+            assert_eq!(variant, expected_variant.map_err(|status| (0, status)));
+        }
     }
 }
 
@@ -575,6 +596,15 @@ fn a_bundle_that_is_null_or_missing() {
             opened => Ok(opened),
         }
     });
+    // A package and a missing name are not supported.
+    for (path, name) in [
+        (c"icudt79l-curr".as_ptr(), c"metadata".as_ptr()),
+        (null(), null()),
+    ] {
+        // SAFETY: as above.
+        let opened = unsafe { with_status(|status| ures_openDirect(path, name, status)) };
+        assert_eq!(opened, (null_mut(), UNSUPPORTED));
+    }
 }
 
 /// Runs all tests again in a process that has `ICU_DATA`. There each call opens a bundle that none has opened.

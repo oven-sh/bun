@@ -49,6 +49,27 @@ const [OPEN, PARTS] = [
 ];
 const ATTEMPT = "function attempt(f) { try { console.log(f()); } catch (error) { console.log(error.name); } }";
 
+describe.skipIf(!hasTier)("found by the corpus of AOT", () => {
+  const HIDDEN = `async function load() {
+      console.log((await eval('import("modern")')).default, (await (0, eval)(\`import('./a.mjs')\`)).default)
+      await new Function("return import(\\"./b.mjs\\");")().then(b => console.log(b.default))
+      Function(
+        'return import("./c.mjs")'
+      ).call().then(c => console.log(c.default))
+    }
+    if (process.argv[9]) eval('import("./broken.mjs")'), eval('import("missing")');
+    load();`;
+  for (const home of ["", "node_modules/old/"])
+    agrees(`an import in a constant text of ${home}index.cjs`, {
+      "main.cjs": `require("${home ? "old" : "."}/index.cjs");`,
+      [home + "index.cjs"]: HIDDEN,
+      ...Object.fromEntries([..."abc"].map(name => [`${home}${name}.mjs`, `export default "${name}";`])),
+      [home + "broken.mjs"]: "export default = ;",
+      "node_modules/modern/package.json": '{ "exports": { "import": "./index.mjs" } }',
+      "node_modules/modern/index.mjs": "export default 1;",
+    });
+});
+
 describe.skipIf(!hasTier)("found by the tests of Bun", () => {
   for (const flags of [[], PARTS, ["--sealed"]])
     agrees(

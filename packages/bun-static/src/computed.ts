@@ -12,7 +12,7 @@ import { boundNames, children, type Node } from "./scope";
 import { applyEdits, prune, resolveAlone, type Edit } from "./sloppy";
 
 export const COMPUTES =
-  /\b__(dir|file)name\b|\b(require|import)\((?!\s*["'][^"']*["']\s*[,)]|\))|\brequire\.(resolve|call)\b|require(?<=(?:[(,=:>]|return) ?require)\s*[,;)}]|\beval\(["']require["']\)|\bmeta\.(url|dir|resolve\()|\bmodule\.(id|filename|path)\b|\bnew [\w.]*Worker\(|\(module,(?<=[rR]equire\w*\)?\(module,)|\(module, ?["']/;
+  /\b__(dir|file)name\b|\b(require|import)\((?!\s*["'][^"']*["']\s*[,)]|\))|\brequire\.(resolve|call)\b|require(?<=(?:[(,=:>]|return) ?require)\s*[,;)}]|\beval\(["']require["']\)|\bmeta\.(url|dir|resolve\()|\bmodule\.(id|filename|path)\b|\bnew [\w.]*Worker\(|\(module,(?<=[rR]equire\w*\)?\(module,)|\(module, ?["']|import\((?<=\(\s*["'`](?:return )?import\()["']/;
 /** Unlike a relative path, one that starts so does not depend on the working directory. */
 const BESIDE = "./.";
 const HIDDEN_IMPORT = /^(new )?Function\(\s*.(\w+).,\s*.return import\(\2\);?.,?\s*\)$/;
@@ -63,6 +63,17 @@ const fallbackFunction = (
 function nameOfCall({ callee }: Node): string {
   callee = callee?.expressions?.at(-1) ?? callee;
   return (callee?.property ?? callee)?.name ?? "";
+}
+
+/** The name in `eval('import("name")')` or `Function('return import("name")')`. */
+function nameInText(n: Node, source: string) {
+  const [callee, [first, second]] = [n.callee.expressions?.at(-1) ?? n.callee, n.arguments];
+  if (!/^(eval|Function)$/.test(callee.name) || callee.v || !first || second) return;
+  if (n.callee.expressions?.some((e: Node) => e !== callee && e.type !== "Literal")) return;
+  const code = first.quasis?.length === 1 ? first.quasis[0].value.cooked : first.value;
+  const found = /^(return )?import\((["'])([\w@#./-]+)\2\);?$/.exec(code);
+  if (!found || /\b(class|function|const|let|var|import|as) (eval|Function)\b/.test(source)) return;
+  if (found[1] ? callee.name === "Function" : callee.name === "eval" && n.type === "CallExpression") return found[3];
 }
 
 const pathsIn = (source: string) =>
@@ -229,6 +240,7 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
   /** The members of `require` that are read under another name. */
   const aliased = new Set<string>();
   let isDeclared = false;
+  let hiddenImports = "";
   /** A package hides such a pattern from bundlers, since few programs need its files. So one has to spell a file or their directory. */
   function followAlias({ parent }: Node) {
     const name = (parent.id ?? parent.left)?.name;
@@ -338,6 +350,13 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
       if (isLinked) edits.push([n.start, n.end, "(name => import(name))"]);
       const calls = p.id?.name ? source.matchAll(RegExp(`\\b${RegExp.escape(p.id.name)}\\(["'](.+?)["']\\)`, "g")) : [];
       for (const [, name] of calls) passed.push(name);
+    }
+    const hidden = n.callee && nameInText(n, source);
+    const target = hidden && !isBuiltin(hidden) && resolveName(hidden, path);
+    if (target && CODE.test(target) && admits(target, false)) {
+      const name = `__importAt${n.start}`;
+      hiddenImports += `function ${name}() { return import("${hidden}"); }\n`;
+      edits.push([n.start, n.end, ` ${name}${nameOfCall(n) === "eval" ? "()" : " "}${text(n).replace(/.+/g, "")}`]);
     }
     if (n.callee?.name === "eval" && n.arguments[0]?.value === "require")
       use("require", p.callee === n && p.arguments[0], [n.start, n.end, "__requireValue()"]);
@@ -476,6 +495,7 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
     added += `function __requireValue() { if (!__requireOwn.resolve) { __requireOwn.resolve = (name, options) => options ? require.resolve(name, options) : ${resolver}(name); ${getters.join("")} } return __requireOwn; }\n`;
   }
   if (added) added += keyFunction(virtual);
+  added += hiddenImports;
   if (edits.some(edit => edit[2] === "__withRequire(module)")) {
     const load = added.includes("function __requireOwn") ? "__requireOwn" : "require";
     added += `function __withRequire(mod) { mod.require = name => ${load}(name); return mod; }\n`;

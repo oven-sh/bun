@@ -39,6 +39,7 @@ async function expectOutput(text: string, stdout: string, variables = {}) {
     expect(await run(cmd, variables)).toMatchObject({ stdout, stderr: "", exitCode: 0 });
 }
 
+const testOfMemory = test.skipIf(isASAN || !!process.env.BUN_STATIC_TARGET);
 const testOfThreads = test.skipIf(!existsSync("/proc/thread-self/io"));
 const READS_ON_LOOP = `import fs from "node:fs";
   const readByThisThread = () => parseInt(fs.readFileSync("/proc/thread-self/io", "utf8").slice("rchar:".length));
@@ -337,6 +338,25 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     const built = await run([bunExe(), cli, `${output}.mjs`, "-o", output, "--without", without]);
     expect((built.stdout + built.stderr).includes("some objects are dynamic")).toBe(without !== "parts");
     expect(await run([output])).toMatchObject({ stdout: "false 131072\nENOENT\ntrue\n", stderr: "", exitCode: 0 });
+  });
+
+  testOfMemory("a closed server does not keep the files that it has read", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `import fs from "node:fs";
+        const peak = () => parseInt(fs.readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1]) / 1024;
+        const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+        fs.writeFileSync("file", "x".repeat(9e5));
+        const before = peak();
+        let total = 0;
+        for (let n = 0; n < 1000; n++) total += (await Bun.file("file").text()).length;
+        console.log(total, peak() - before);
+        server.stop();`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    await run([bunExe(), cli, `${output}.mjs`, "-o", output, "--without", "parts"]);
+    const [total, megabytes] = (await run([output], { UV_THREADPOOL_SIZE: "2" })).stdout.split(" ").map(Number);
+    expect(total).toBe(9e8);
+    expect(megabytes).toBeLessThan(25);
   });
 
   testOfThreads("calls go to threads in a worker whose primary listens for it", async () => {

@@ -53,6 +53,12 @@ function readSmall(path) {
       return withFile(path, 0, "open", readAll);
   } catch {}
 }
+/** They would last until both collectors have run. */
+function freeBytesOfEngine(view) {
+  const buffer = hostOnly(engine("get", view, "buffer"));
+  const transfer = hostOnly(engine("get", buffer, "transfer"));
+  if (transfer) engine("call", transfer, buffer, 0);
+}
 const reader = (isForText, convert) =>
   function read() {
     if (($runtimeOnly(), $is(this, "host") || !$is(this, "object"))) return forward(read, this);
@@ -60,8 +66,13 @@ const reader = (isForText, convert) =>
     // All the clients of a server would wait for a slow disk.
     const needsThread = engineLeads && $c_host_is_serving();
     const [promise, bytes] = [newPromise(), typeof file === "string" && !needsThread ? readSmall(file) : undefined];
-    const inEngine = () =>
-      followInEngine(promise, hostOnly(onBytes(readBytes, this)), x => convert(ownBytes(x, isForText)), false);
+    const take = x => {
+      const copy = ownBytes(x, isForText);
+      if (needsThread && $is(copy, "typed") && copy.length >= 2 ** 16 && isPlainPath(file))
+        freeBytesOfEngine(hostOnly(x));
+      return convert(copy);
+    };
+    const inEngine = () => followInEngine(promise, hostOnly(onBytes(readBytes, this)), take, false);
     if (
       typeof file === "string" &&
       !bytes &&

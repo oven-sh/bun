@@ -95,18 +95,37 @@ const THIS_DIRECTORY =
 const BESIDE =
   /^(?:new URL\((["'])(.+?)\1, *import\.meta\.url\)(?:\.href)?|(["'])(\..+?)\3|[\w.]*(?:join|resolve)\((?:__dirname|import\.meta\.dir\w*), *(["'])(.+?)\5\))$/;
 
+const TAKES_REQUIRE = /\} ?= ?import\.meta(?![.\w])(?<=\brequire\s*(,[^{}]*)?\} ?= ?import\.meta)/;
+const namesCode = (name: unknown) => typeof name === "string" && /^[\w@.#][^:]*$/.test(name) && !isBuiltin(name);
+/** The variable for `import.meta.require`, as Bun's bundler writes one, if it loads more than built-in modules. */
+function holderOfRequire(source: string) {
+  const name = /import\.meta\.require(?![\w.(])(?<=([\w$]+) ?= ?import\.meta\.require)/.exec(source)?.[1];
+  const calls = name && source.matchAll(RegExp(`(?<![\\w$.])${RegExp.escape(name)}\\(["']([^"']+)["']\\)`, "g"));
+  if (calls && calls.some(([, wanted]) => namesCode(wanted))) return name;
+}
+const hidesImports = (source: string) =>
+  HIDES_IMPORTS.test(source) || TAKES_REQUIRE.test(source) || !!holderOfRequire(source);
+
 /** Spells out the imports that the bundler would not see. */
 function revealImports(path: string, source: string, workers: string[], entry: string, isLinked: boolean) {
   // A package may be the output of a bundler, which has renamed `createRequire` or calls it in another chunk.
   const maker = packageOf(path) && /\bcreateRequire as ([\w$]+)/.exec(source)?.[1];
   const importsRequire = packageOf(path) && /^import \{[^}]*\b__require\s*(,[^}]*)?\} from ["']\./m.test(source);
-  if (!maker && !importsRequire && !/createRequire\)?\(|meta\.require\(|\bWorker\(/.test(source)) return source;
+  const holder = !isLinked && holderOfRequire(source);
+  const takesRequire =
+    TAKES_REQUIRE.test(source) && !OWN_REQUIRE.test(source) && !/\bexport ?\{[^}]*\brequire\b/.test(source);
+  const hasOtherName = maker || importsRequire || holder || takesRequire;
+  if (!hasOtherName && !/createRequire\)?\(|meta\.require\(|\bWorker\(/.test(source)) return source;
+  const text = (n: Node) => source.slice(n.start, n.end);
+  const isHolder = (n: Node) => n.init && holder && n.id?.name === holder && text(n.init) === "import.meta.require";
+  const edits: Edit[] = [];
   const all: Node[] = [];
   const starts: number[] = [];
   const collect = (n: Node) => {
     const first = n.source ?? n.arguments?.[0];
     if (
       n.init?.callee?.end - n.init?.start >= "createRequire".length ||
+      isHolder(n) ||
       (maker && (n.init ?? n).callee?.name === maker) ||
       (first &&
         (n.type !== "CallExpression" ||
@@ -122,8 +141,10 @@ function revealImports(path: string, source: string, workers: string[], entry: s
     if (s.type === "ExportNamedDeclaration" && !s.source && !s.declaration?.id) exports.push(s);
     starts.push(s.start);
     collect(s);
+    for (const { id, init } of (takesRequire && s.declarations) || [])
+      for (const p of (init?.meta && id.properties) || [])
+        if (text(p) === "require") edits.push([p.start, p.end, "require: __takenRequire"]);
   }
-  const text = (n: Node) => source.slice(n.start, n.end);
   const makesRequire = (n?: Node) =>
     n?.type === "CallExpression" &&
     n.arguments.length === 1 &&
@@ -132,7 +153,7 @@ function revealImports(path: string, source: string, workers: string[], entry: s
         text(n.callee),
       )) &&
     (THIS_FILE.test(text(n.arguments[0])) || THIS_DIRECTORY.test(text(n.arguments[0])));
-  const edits: Edit[] = [];
+  const declaresRequire = (n: Node) => n.type === "VariableDeclarator" && (makesRequire(n.init) || isHolder(n));
   const requires = new Set(["import.meta.require"]);
   const shadowed = new Map<number, Set<number>>();
   /** Minified code has many variables of each name. */
@@ -142,7 +163,7 @@ function revealImports(path: string, source: string, workers: string[], entry: s
       .getOrInsertComputed(starts[lastUpTo(starts, callee.start)], start => {
         const [ours, uses] = [new Set(), [] as Node[]];
         const visit = (n: Node) => {
-          if (n.type === "VariableDeclarator" && makesRequire(n.init)) ours.add(n.id.v);
+          if (declaresRequire(n)) ours.add(n.id.v);
           if (n.v && requires.has(n.name)) uses.push(n);
           children(n).forEach(visit);
         };
@@ -158,12 +179,13 @@ function revealImports(path: string, source: string, workers: string[], entry: s
     for (const e of specifiers) edits.push([e.start, e.end, `__createdRequire as ${text(e.exported)}`]);
     if (statement) edits.push([statement.end, statement.end, ";export { __createdRequire as require };"]);
   }
-  for (const n of all.filter(n => n.type === "VariableDeclarator" && n.id.name && makesRequire(n.init)))
+  for (const n of all.filter(n => declaresRequire(n) && n.id.name))
     n.id.name === "require" ? undeclare(n) : requires.add(n.id.name);
   for (const n of all) {
     const first: Node | undefined = n.type === "ImportExpression" ? n.source : n.arguments?.[0];
     // Only the bundler would take `bun:os` for `os`.
     if (!first || (/^bun:/.test(first.value) && !isBuiltin(first.value))) continue;
+    if (holder && n.callee?.name === holder && !namesCode(first.value)) continue;
     if (startsThread(n, path, source)) {
       const named = BESIDE.exec(text(first));
       const file = /^(Bun\.main|process\.argv\[1\])$/.test(text(first))
@@ -445,7 +467,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
         original !== text || (isBare && path === entry)
           ? ({ contents: original, loader: loaderOf(path) } as const)
           : undefined;
-      if (!HIDES_IMPORTS.test(original)) {
+      if (!hidesImports(original)) {
         if (!unchanged && !text.includes("eval")) lessons.plain.add(path);
         return unchanged;
       }
@@ -697,7 +719,7 @@ async function transpileAlone(entry: string, open: boolean) {
       statementsOf(alone)
         .flatMap(exportsOf)
         .some(([name]) => name === "then")) ||
-    HIDES_IMPORTS.test(alone) ||
+    hidesImports(withoutInjected(alone)) ||
     HIDES_WORKERS.test(alone) ||
     declaresReserved(alone) ||
     /\b(require\.main|mainModule)\.require\b/.test(alone) ||

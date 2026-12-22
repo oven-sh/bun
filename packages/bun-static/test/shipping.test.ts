@@ -271,6 +271,30 @@ console.log(old === require, old.main.require("os").EOL);`,
       "node_modules/pool/w.js": `${POSTS}("pool");`,
     },
   ],
+  ...Object.fromEntries(
+    ["bundler", "linker"].map(without => [
+      `the require of import.meta in a variable, without the ${without}`,
+      [
+        {
+          "main.mjs": `import "built"; import "minified"; import "older"; import "./named.mjs";
+          const { dir, require } = import.meta; console.log(require("./own.cjs"), typeof dir);`,
+          "named.mjs": `const require = import.meta.require; console.log(require("./data.json"));`,
+          "own.cjs": `module.exports = "own";`,
+          "data.json": `[1]`,
+          "node_modules/built/index.mjs": `// @bun\nvar __require = import.meta.require;
+          console.log(__require("a"), __require("path").sep); export const never = () => __require("missing");`,
+          "node_modules/minified/index.mjs": `var n=1,m=import.meta.require;console.log(m("b"),(m=>m("a"))(String));
+          try{m("missing")}catch(e){console.log(e.code)}`,
+          "node_modules/older/index.mjs": `var {require}=import.meta;console.log(require("c"));`,
+          "node_modules/a/index.js": `module.exports = 1;`,
+          "node_modules/b/index.js": `module.exports = 2;`,
+          "node_modules/c/index.js": `module.exports = 3;`,
+        },
+        "--without",
+        without,
+      ],
+    ]),
+  ),
   "workers by names that have to be resolved": [
     {
       "main.ts": `

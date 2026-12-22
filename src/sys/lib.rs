@@ -709,6 +709,55 @@ pub mod dir_iterator {
         }
     }
 
+    pub struct WrappedIterator {
+        dir: Fd,
+        state: State,
+    }
+    impl WrappedIterator {
+        #[inline]
+        pub fn dir(&self) -> Fd {
+            self.dir
+        }
+        /// Kernel-side name filter (passed to `NtQueryDirectoryFile`).
+        #[cfg(windows)]
+        #[inline]
+        pub fn set_name_filter(&mut self, filter: Option<&[u16]>) {
+            self.state.name_filter = filter.map(|f| f.to_vec());
+        }
+        #[inline]
+        pub fn next(&mut self) -> Result<Option<IteratorResult<'_>>> {
+            self.state.next(self.dir)
+        }
+    }
+
+    pub fn iterate(dir: Fd) -> WrappedIterator {
+        WrappedIterator {
+            dir,
+            state: State::new(),
+        }
+    }
+
+    /// A [`WrappedIterator`] that the directory belongs to.
+    pub struct OwnedIterator {
+        dir: Dir,
+        state: State,
+    }
+    impl OwnedIterator {
+        pub fn dir(&self) -> Fd {
+            self.dir.fd()
+        }
+        pub fn next(&mut self) -> Result<Option<IteratorResult<'_>>> {
+            self.state.next(self.dir.fd())
+        }
+    }
+
+    pub fn iterate_owned(dir: Dir) -> OwnedIterator {
+        OwnedIterator {
+            dir,
+            state: State::new(),
+        }
+    }
+
     #[cfg(test)]
     mod record_tests {
         use super::*;
@@ -771,55 +820,6 @@ pub mod dir_iterator {
                 let buf = buffer_with_record(&mut buf, offset, next, u32::MAX);
                 assert_eq!(Record::at(buf, offset).map(|it| it.name.len()), expected);
             }
-        }
-    }
-
-    pub struct WrappedIterator {
-        dir: Fd,
-        state: State,
-    }
-    impl WrappedIterator {
-        #[inline]
-        pub fn dir(&self) -> Fd {
-            self.dir
-        }
-        /// Kernel-side name filter (passed to `NtQueryDirectoryFile`).
-        #[cfg(windows)]
-        #[inline]
-        pub fn set_name_filter(&mut self, filter: Option<&[u16]>) {
-            self.state.name_filter = filter.map(|f| f.to_vec());
-        }
-        #[inline]
-        pub fn next(&mut self) -> Result<Option<IteratorResult<'_>>> {
-            self.state.next(self.dir)
-        }
-    }
-
-    pub fn iterate(dir: Fd) -> WrappedIterator {
-        WrappedIterator {
-            dir,
-            state: State::new(),
-        }
-    }
-
-    /// A [`WrappedIterator`] that the directory belongs to.
-    pub struct OwnedIterator {
-        dir: Dir,
-        state: State,
-    }
-    impl OwnedIterator {
-        pub fn dir(&self) -> Fd {
-            self.dir.fd()
-        }
-        pub fn next(&mut self) -> Result<Option<IteratorResult<'_>>> {
-            self.state.next(self.dir.fd())
-        }
-    }
-
-    pub fn iterate_owned(dir: Dir) -> OwnedIterator {
-        OwnedIterator {
-            dir,
-            state: State::new(),
         }
     }
 }

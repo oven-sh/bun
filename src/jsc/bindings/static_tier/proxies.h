@@ -52,7 +52,11 @@ static V has_in_proxy(P o, Key key) {
   if (trap == HOLE || may_be_unseen(key)) return HOLE;
   release_region();
   V name = key_value(key);
-  if (!trap) return is_ordinary(target) ? boolean(has_slowly(target, name, false)) : HOLE;
+  if (!trap) {
+    V found = is_ordinary(target) ? boolean(has_slowly(target, name, false)) : HOLE;
+    // A circle of prototypes has to overflow the stack, so that must be no tail call.
+    return keep(0), found;
+  }
   V result = call<2>(trap, handler, target, name);
   if (*throwing || is_true(result)) return 3;
   if (!is_unbound(target, key, PERMANENT | CLOSED)) check_trap(parts.has_key, target, name, 0, 2);

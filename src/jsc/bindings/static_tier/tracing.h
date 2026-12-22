@@ -1120,7 +1120,10 @@ OUTLINE void collect(u32 reason) {
   // The frames on the engine's stack are not searched.
   if (is_collecting || (u64)__builtin_frame_address(0) >= HEAP) return;
   __builtin_unwind_init();
-  int error = errno;
+  // Or the address of errno would stay in a register. ARM64 saves that where the stack is searched, and half of it may spell the address of a cell.
+  auto find_errno = __errno_location;
+  asm("" : "+r"(find_errno));
+  int error = *find_errno();
   if (has_cleared_pieces) reason |= FULLY;
   INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason);
   if (program.piece_count && !has_finished) clear_dead_pieces();

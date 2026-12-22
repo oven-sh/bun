@@ -118,8 +118,11 @@ impl Tail {
             // As in Node, only the high bits count: 0xC0, 0xC1 and 0xF5..=0xF7 are waited for too.
             Encoding::Utf8 => match *chunk {
                 [.., 0x00..=0x7F] => return None,
-                [.., lead @ 0xC0..=0xF7] => (1, lead.leading_ones() as u8),
-                [.., lead @ 0xE0..=0xF7, 0x80..=0xBF] => (2, lead.leading_ones() as u8),
+                [.., 0xC0..=0xDF] => (1, 2),
+                [.., 0xE0..=0xEF] => (1, 3),
+                [.., 0xF0..=0xF7] => (1, 4),
+                [.., 0xE0..=0xEF, 0x80..=0xBF] => (2, 3),
+                [.., 0xF0..=0xF7, 0x80..=0xBF] => (2, 4),
                 [.., 0xF0..=0xF7, 0x80..=0xBF, 0x80..=0xBF] => (3, 4),
                 _ => return None,
             },

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, withoutAggressiveGC } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, withoutAggressiveGC } from "harness";
 import vm from "node:vm";
 
 const RealStringDecoder = require("string_decoder").StringDecoder;
@@ -902,6 +902,12 @@ describe("agrees with a model built on Buffer#toString", () => {
     ]);
   });
 
+  // With room for at most 2048 units the converter takes 2 KiB at a time, so the string is full before the last byte.
+  it.each(["é", "Ā", "😀"])("utf8: a continuation byte behind whole pieces of %s", fill => {
+    const calls = [2048, 4096].map(size => ["write", Buffer.concat([Buffer.alloc(size, fill), fromHex("80")])]);
+    expectSame("utf8", calls);
+  });
+
   it.each(["utf8", "utf16le", "base64"])("%s: a chunk of more than 16 MiB", encoding => {
     const bytes = Buffer.alloc(2 ** 24 + 3, "a");
     bytes.write("a9", "hex");
@@ -958,5 +964,43 @@ it("a chunk that is too long for a string is consumed all the same", async () =>
     ],
     stderr: "",
     exitCode: 0,
+  });
+});
+
+// Windows has no Bun.mmap.
+describe.skipIf(isWindows)("the last byte of a mapped file can change during write()", () => {
+  it.concurrent.each([
+    // A byte that changes after the scan for ASCII is copied as it is.
+    ["utf8", /^[a\ufffd]?a{127}[a\ufffd\xe3\xff]?$/],
+    ["ascii", /^a{127}[ac\x7f]$/],
+  ])("%s", async (encoding, expected) => {
+    const fixture = `
+      import { StringDecoder } from "node:string_decoder";
+      const bytes = Bun.mmap("bytes");
+      const last = bytes.length - 1;
+      if (!Bun.isMainThread) {
+        postMessage("ready");
+        for (let i = 0; ; i++) Atomics.store(bytes, last, i & 1 ? 0xe3 : i & 2 ? 0xff : 0x61);
+      }
+      await new Promise((onmessage, onerror) => Object.assign(new Worker(import.meta.url), { onmessage, onerror }));
+      const decoder = new StringDecoder("${encoding}");
+      // The threads may seldom run at the same time, hence the deadline.
+      const deadline = performance.now() + 1000;
+      for (let changes = 0, seen = bytes[last]; changes === 0 || (changes < 5000 && performance.now() < deadline); ) {
+        const text = decoder.write(bytes);
+        if (!${expected}.test(text)) throw new Error("got " + JSON.stringify(text));
+        const now = Atomics.load(bytes, last);
+        if (now !== seen) changes++;
+        seen = now;
+        const { lastNeed, lastTotal } = decoder;
+        if (lastNeed > lastTotal || lastTotal > 4) throw new Error("needs " + lastNeed + " of " + lastTotal);
+      }
+      console.log("done");
+      process.exit(0);
+    `;
+    using dir = tempDir("string-decoder-changing", { "fixture.mjs": fixture, "bytes": Buffer.alloc(128, "a") });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "fixture.mjs"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
   });
 });

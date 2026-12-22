@@ -1215,8 +1215,8 @@ pub fn copy_ascii_prefix(src: &[u8], mut dst: BorrowedCursor<'_, u8>) -> usize {
         copied
     };
 
+    // Nothing is asserted of `src[copied]`: the bytes of a mapped file can have changed since.
     debug_assert!(copied <= len);
-    debug_assert!(copied == len || src[copied] >= 0x80);
 
     copied
 }

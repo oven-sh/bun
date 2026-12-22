@@ -7,7 +7,7 @@ use bun_core::vec::BorrowedCursor;
 use bun_core::{WTFString, strings};
 use bun_jsc::bindgen::JsHeap;
 use bun_simdutf_sys::simdutf::convert::utf8::to as utf8_to;
-use bun_simdutf_sys::simdutf::{WithUtf16Len, base64};
+use bun_simdutf_sys::simdutf::{self, base64};
 
 use super::splitter::Tail;
 use super::{Encoding, Text};
@@ -148,31 +148,41 @@ fn long_utf8(head: &[u8], body: &[u8]) -> Result<WTFString> {
         let len = decode_replacing(rest, &mut units);
         return join(head, ascii, &units[..len]);
     }
-    match well_formed_utf8(head, ascii, rest)? {
-        Some(string) => Ok(string),
-        None => ill_formed_utf8(head, ascii, rest),
-    }
+    measured_utf8(head, ascii, rest)
 }
 
-/// `None` if `rest`, which does not begin with ASCII, is ill-formed.
+/// Converts into a string of the length that `rest` has if it is well-formed. `rest` does not begin with ASCII.
 #[inline(always)]
-fn well_formed_utf8(head: &[u16], ascii: &[u8], rest: &[u8]) -> Result<Option<WTFString>> {
-    // With a lead byte `rest` takes up room, so the string is only filled if simdutf succeeds.
+fn measured_utf8(head: &[u16], ascii: &[u8], rest: &[u8]) -> Result<WTFString> {
+    let start_over = || ill_formed_utf8(head, ascii, rest);
     let [lead @ 0xC2..=0xF4, 0x80..=0xBF, ..] = *rest else {
-        return Ok(None);
+        return start_over();
     };
-    let measured = WithUtf16Len::utf8(rest);
-    let length = head.len() + ascii.len() + measured.utf16_len();
-    if matches!(lead, 0xC2 | 0xC3) && is_latin1(head) && strings::utf8_fits_latin1(rest) {
-        return WTFString::try_latin1_if_filled(length, |mut to| {
-            begin_latin1(to.reborrow(), head, ascii);
-            utf8_to::latin1_with_errors(measured, to);
-        });
+    // Stray continuation bytes add nothing to it, so the string can be full before they are read.
+    let length = head.len() + ascii.len() + simdutf::length::utf16::from::utf8(rest);
+    let mut unread = rest;
+    let mut resumed = None;
+    let string =
+        if matches!(lead, 0xC2 | 0xC3) && is_latin1(head) && strings::utf8_fits_latin1(rest) {
+            WTFString::try_latin1_if_filled(length, |mut to| {
+                begin_latin1(to.reborrow(), head, ascii);
+                unread = utf8_to::latin1(rest, to);
+            })?
+        } else {
+            WTFString::try_utf16_if_filled(length, |mut to| {
+                to.with_unfilled_buf(|units| {
+                    begin_utf16(units.unfilled(), head, ascii);
+                    unread = utf8_to::utf16le(rest, units.unfilled());
+                    if !unread.is_empty() && unread.len() < rest.len() {
+                        resumed = Some(ill_formed_utf8(units.filled(), &[], unread));
+                    }
+                })
+            })?
+        };
+    match string.filter(|_| unread.is_empty()) {
+        Some(string) => Ok(string),
+        None => resumed.unwrap_or_else(start_over),
     }
-    WTFString::try_utf16_if_filled(length, |mut to| {
-        begin_utf16(to.reborrow(), head, ascii);
-        utf8_to::utf16::with_errors::le(measured, to);
-    })
 }
 
 #[inline(never)]
@@ -206,20 +216,18 @@ fn append_in_blocks(units: &mut Vec<u16>, mut rest: &[u8]) {
             Some(block) => BLOCK - Tail::of(Encoding::Utf8, block).map_or(0, |tail| tail.len),
             None => rest.len(),
         };
-        let block;
+        let mut block;
         (block, rest) = rest.split_at(len);
-        let is_converted = tries_simdutf
-            && bun_core::vec::append_with(units, len, |to| {
-                WithUtf16Len::utf8_worst_case(block, to.capacity())
-                    .is_some_and(|block| utf8_to::utf16::with_errors::le(block, to).is_successful())
-            });
-        if !is_converted {
+        if tries_simdutf {
+            block = bun_core::vec::append_with(units, len, |to| utf8_to::utf16le(block, to));
+        }
+        if !block.is_empty() {
             let start = units.len();
-            units.resize(start + len, 0);
+            units.resize(start + block.len(), 0);
             let written = decode_replacing(block, &mut units[start..]);
             units.truncate(start + written);
             // Text in an encoding of single bytes would fail in the next block too.
-            tries_simdutf = written < len;
+            tries_simdutf = written < block.len();
         }
     }
 }
@@ -311,8 +319,10 @@ fn begin_latin1(mut to: BorrowedCursor<'_, u8>, head: &[u16], ascii: &[u8]) {
 
 #[inline(always)]
 fn begin_utf16(mut to: BorrowedCursor<'_, u16>, head: &[u16], ascii: &[u8]) {
-    for &unit in head {
-        to.append(&[unit]);
+    match *head {
+        [] => {}
+        [unit] => to.append(&[unit]),
+        _ => to.append(head),
     }
     append_mapped(to, ascii, u16::from);
 }

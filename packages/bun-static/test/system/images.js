@@ -59,4 +59,17 @@ if (process.env.ENGINE_AT) {
     await attempt(() => new Bun.Image("missing").metadata()),
   );
   log(brief(await new Response(new Bun.Image(sources[1]).resize(8)).bytes()), new Bun.Image("a") instanceof Bun.Image);
+  for (const unlisted of [
+    new Proxy({}, { get: (_, key) => (key === "maxPixels" ? 100 : undefined) }),
+    Object.defineProperty({}, "maxPixels", { value: 100 }),
+  ])
+    log(await attempt(() => new Bun.Image(sources[1], unlisted).metadata()));
+  for (const method of ["metadata", "bytes"])
+    for (const isView of [false, true]) {
+      const view = new Uint8Array(sources[1]);
+      const input = isView ? view : view.buffer;
+      const before = new Bun.Image(input);
+      view.buffer.transfer();
+      for (const image of [before, new Bun.Image(input)]) log(await image[method]().catch(e => [e.code, e.message]));
+    }
 }

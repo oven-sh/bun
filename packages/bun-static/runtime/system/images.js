@@ -29,9 +29,18 @@ function settingsOf(options, tests) {
   }
   return text;
 }
-const copyOf = (x = {}) => $isObject(x) && Object.getPrototypeOf(x) === Object.prototype && { ...x };
-const bytesOf = x =>
-  !$prelude.isHost(x) && (ArrayBuffer.isView(x) ? x.buffer : x) instanceof ArrayBuffer && $typedArrayOf(x);
+/** Whether a spread finds all of its options. */
+const isPlain = x =>
+  $isObject(x) &&
+  !$prelude.isHost(x) &&
+  !$prelude.partsOfProxy(x) &&
+  Object.getPrototypeOf(x) === Object.prototype &&
+  Object.keys(x).length === Object.getOwnPropertyNames(x).length;
+const copyOf = (x = {}) => isPlain(x) && { ...x };
+function bytesOf(x) {
+  const buffer = !$prelude.isHost(x) && (ArrayBuffer.isView(x) ? x.buffer : x);
+  return buffer instanceof ArrayBuffer && !buffer.detached && $typedArrayOf(x);
+}
 
 let isStatic;
 class Image {
@@ -66,6 +75,10 @@ class Image {
     if (!result?.length) throw Object.assign(new Error("Image: out of memory"), { code: "ERR_OUT_OF_MEMORY" });
     if (result[2].startsWith("ERR_")) throw Object.assign(new Error(`${result[3]}`), { code: result[2] });
     return ((this.#size = result.slice(0, 2)), result);
+  }
+  async #describe(bytes) {
+    const [width, height, format] = this.#check($sys.imageRun(bytes, this.#settings));
+    return { width, height, format };
   }
   #encode(deliver) {
     const bytes = bytesOf(this.#source[0]);
@@ -103,9 +116,9 @@ class Image {
   webp(options = undefined) {
     return this.#add(["webp"], "format=.webp", options, ENCODING);
   }
-  async metadata() {
-    const [width, height, format] = this.#check($sys.imageRun(bytesOf(this.#source[0]), this.#settings));
-    return { width, height, format };
+  metadata() {
+    const bytes = bytesOf(this.#source[0]);
+    return bytes ? this.#describe(bytes) : IN_ENGINE;
   }
   buffer() {
     return this.#encode(bytes => bytes);

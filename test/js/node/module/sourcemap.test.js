@@ -276,20 +276,34 @@ test("a sourceMappingURL that is not a data: URL is not reported as an inline ma
     JSON.stringify({ version: 3, sources: ["a.ts"], sourcesContent: ["x"], names: [], mappings: "g" }),
   ).toString("base64");
 
-  const [relative, absoluteUrl, upperCaseData] = await Promise.all([
-    // What `--sourcemap=linked` writes. The .map file does not exist.
-    run("entry.js.map"),
+  // The .map file does not exist: there is no map to decode.
+  const notInline = {
+    // What `--sourcemap=linked` writes.
+    relative: "entry.js.map",
+    // What `--sourcemap=linked` writes for an output file named data.js.
+    startsWithData: "data.js.map",
     // What `--sourcemap=linked --public-path=...` writes.
-    run("https://cdn.example.com/entry.js.map"),
-    // The scheme of a URL is case-insensitive, so this is an inline map.
-    run(`DATA:application/json;base64,${corrupt}`),
-  ]);
+    https: "https://cdn.example.com/entry.js.map",
+    fileUrl: "file:///nonexistent/entry.js.map",
+    empty: "",
+  };
+  // A data: URL is an inline map. One that Bun cannot read is still reported.
+  const inline = {
+    // The scheme of a URL is case-insensitive.
+    upperCaseScheme: `DATA:application/json;base64,${corrupt}`,
+    noMediaType: "data:",
+    notJson: "data:text/plain,x",
+  };
+
+  const urls = { ...notInline, ...inline };
+  const names = Object.keys(urls);
+  const results = await Promise.all(names.map(name => run(urls[name])));
 
   const missing = { stdout: "", decodeWarning: false, missingNote: true, unmappedTrace: true, exitCode: 1 };
-  expect({ relative, absoluteUrl, upperCaseData }).toEqual({
-    relative: missing,
-    absoluteUrl: missing,
-    upperCaseData: { stdout: "", decodeWarning: true, missingNote: false, unmappedTrace: true, exitCode: 1 },
+  const undecodable = { stdout: "", decodeWarning: true, missingNote: false, unmappedTrace: true, exitCode: 1 };
+  expect(Object.fromEntries(names.map((name, i) => [name, results[i]]))).toEqual({
+    ...Object.fromEntries(Object.keys(notInline).map(name => [name, missing])),
+    ...Object.fromEntries(Object.keys(inline).map(name => [name, undecodable])),
   });
 });
 

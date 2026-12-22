@@ -188,6 +188,28 @@ describe("bundler", () => {
       },
     },
   });
+  itBundled("bun/TargetBunNoSourcemapMessageMapCommentTextInString", {
+    target: "bun",
+    files: {
+      "/entry.ts": /* js */ `
+        const name = "out.js";
+        export const footer = "\\n//# sourceMappingURL=" + name + ".map";
+        throw new Error("Hello World");
+      `,
+    },
+    onAfterBundle(api) {
+      // The printer writes the string as a template literal with a real newline.
+      api.expectFile("/out.js").toContain("\n//# sourceMappingURL=");
+    },
+    run: {
+      exitCode: 1,
+      validate({ stderr }) {
+        expect(stderr).not.toInclude("Could not decode sourcemap");
+        expect(stderr).toInclude("\nnote: missing sourcemaps for ");
+        expect(stderr).toInclude("\nnote: consider bundling with '--sourcemap' to get unminified traces\n");
+      },
+    },
+  });
   itBundled("bun/TargetBunSourcemapInline", {
     target: "bun",
     files: {

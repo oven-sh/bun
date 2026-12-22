@@ -126,6 +126,8 @@ for (const C of [WeakRef, FinalizationRegistry])
   Object.defineProperty((globalThis[C.name] = C).prototype, Symbol.toStringTag, { value: C.name, configurable: true });
 function collectTargets(collector, isFull) {
   $runtimeOnly();
+  // Once the engine has code, its own collections take no wrappers.
+  if (isFull && engineLeads) engine("collect");
   const size = engineLeads ? forward(collector, undefined, isFull) : 0;
   if (isFull && !watches.length) $c_collect_all();
   return (dropTargets(), size + 32768 * $c_dyn_used_pages());

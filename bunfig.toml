@@ -20,7 +20,8 @@ minimumReleaseAge = 259200 # three days
 minimumReleaseAgeExcludes = ["typescript"]
 
 [fmt]
-# `bun fmt` formats scripts, packages, src and docs. In test, only the tests: the rest is fixtures.
+# `bun fmt` formats scripts, packages, src and docs. In test, only JavaScript and TypeScript.
+# The files whose exact text is part of a test are in .prettierignore.
 ignorePatterns = [
   "/*",
   "!/scripts",
@@ -30,14 +31,16 @@ ignorePatterns = [
   "!/test",
   "/test/**",
   "!/test/**/",
-  "!/test/**/*.test.[jt]s",
-  "!/test/**/*.test.[jt]sx",
-  "!/test/**/*.test.[cm][jt]s",
-  "!/test/**/*.spec.[jt]s",
-  "!/test/**/*.spec.[jt]sx",
-  "!/test/**/*.spec.[cm][jt]s",
-  "/test/**/*fixture*.*",
+  "!/test/**/*.[jt]s",
+  "!/test/**/*.[jt]sx",
+  "!/test/**/*.[cm][jt]s",
 ]
+
+# The order of a fixture's imports, and the ones that it doesn't use, can be what is tested.
+[[fmt.overrides]]
+files = ["test/**"]
+excludeFiles = ["**/*.test.*", "**/*.spec.*"]
+options = { sortImports = false }
 
 [lint]
 # `bun lint` lints src/js.

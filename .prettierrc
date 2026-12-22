@@ -27,6 +27,12 @@
         "printWidth": 80,
         "quoteProps": "as-needed"
       }
+    },
+    {
+      "files": ["test/**"],
+      "options": {
+        "embeddedLanguageFormatting": "off"
+      }
     }
   ]
 }

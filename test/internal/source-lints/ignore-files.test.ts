@@ -15,10 +15,13 @@ test("no tracked file of the compiler or its tests is ignored", () => {
   expect(exitCode).toBe(0);
 });
 
-test("every source file that .prettierignore names is there", () => {
+test("every source file and test that .prettierignore names is there", () => {
   const named = readFileSync(path.join(root, ".prettierignore"), "utf8")
     .split(/\r?\n/)
-    .filter(line => line.startsWith("src/") && !/[*?[]/.test(line));
+    .filter(line => line.startsWith("src/") || line.startsWith("test/"));
+  const isThere = (line: string) =>
+    existsSync(path.join(root, line)) || !new Bun.Glob(line).scanSync({ cwd: root, onlyFiles: false }).next().done;
   expect(named).toContain("src/js/node/repl.ts");
-  expect(named.filter(file => !existsSync(path.join(root, file)))).toEqual([]);
+  expect(named).toContain("test/aot/ir");
+  expect(named.filter(line => !isThere(line))).toEqual([]);
 });

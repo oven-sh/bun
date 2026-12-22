@@ -48,20 +48,162 @@ src/js/internal/repl/acorn-walk.ts
 # one statement a line: test/aot/tools/answers-test-from-source.ts erases the types line by line and joins the lines
 test/aot/answers
 
-# each line is a constructor as somebody may write it, and where its tokens stand is what is tested
-test/aot/parallel/errors/error-out-of-making-this-*
-test/aot/parallel/errors/error-at-shorthand-property-names-the-property.js
+# tests that we copied from other projects or that a tool wrote
+*.any.js
+test/bundler/transpiler/esbuild-decorator-tests.ts
+test/fixtures/copy
+test/integration/vite-build/the-test-app
+test/js/bun/jsc-stress/fixtures/**/*.js
+test/js/node/parallel
+test/js/third_party/grpc-js/generated
+test/js/third_party/prisma/prisma/types.d.ts
+test/js/third_party/undici-h2/http2.js
+test/js/third_party/wpt-streams/common
+test/js/third_party/wpt-streams/resources
+test/js/third_party/wpt-streams/streams
 
-# several reads of one name stand on one line, some behind types, and where they stand is what is tested
-test/aot/parallel/errors/quoted-where-a-line-reads-one-name-of-two-objects*
+# the output of tsc, Babel, bundlers and minifiers, as they print it
+test/aot/parallel-test-runs/files-under-the-mark-of-a-build
+test/aot/parallel/a-getter-onto-the-default-of-a-required-file/*/barrel.cjs
+test/aot/parallel/a-star-that-babel-writes-in-line/*/barrel.cjs
+test/aot/parallel/babels-loops
+test/aot/parallel/bases-called-at-the-head/what-tsc-writes-for-three-classes-and-the-base-changes-in-turn-five.js
+test/aot/parallel/calls/minified-names-around-calls-of-copied-factories.mjs
+test/aot/parallel/classes-that-babel-writes
+test/aot/parallel/classes/subclasses-filled-through-variables.cjs
+test/aot/parallel/commonjs-re-exports
+test/aot/parallel/commonjs/entry-bundle-in-cjs-format-of-bun-build
+test/aot/parallel/commonjs/swc-output-seen-half-done
+test/aot/parallel/constructions-by-reflect/heirs-of-error.cjs
+test/aot/parallel/constructor-functions/extends-helpers-in-functions.cjs
+test/aot/parallel/constructors-out-of-functions-called-at-once/returned-behind-a-comma.mjs
+test/aot/parallel/constructors-read-off-objects-of-constructor-functions/the-read-alone-of-what-a-transpiler-of-classes-writes.js
+test/aot/parallel/constructors-read-off-objects-of-constructor-functions/what-a-transpiler-of-classes-writes.js
+test/aot/parallel/enums-as-tsc-prints-them
+test/aot/parallel/generators/generators-handed-on-by-calls-minified.mjs
+test/aot/parallel/known-helpers
+test/aot/parallel/minified-forms
+test/aot/parallel/modules/barrels-read-past-getters.cjs
+test/aot/parallel/modules/bundled-functions-that-the-parser-ends
+test/aot/parallel/modules/names-behind-shown-barrels.cjs
+test/aot/parallel/modules/re-exports-ahead-of-their-loads.cjs
+test/aot/parallel/modules/stars-of-typescript-in-wrapped-modules.mjs
+test/aot/parallel/modules/unmarked-interop-in-bundles.cjs
+test/aot/parallel/modules/unset-modules-quote-members.cjs
+test/aot/parallel/private-members-in-collections
+test/aot/parallel/sloppy-functions-that-pass-their-arguments-on/b0-ts-es5-super.cjs
+test/aot/parallel/static-modules/bundles
+test/aot/parallel/static-modules/import-of-commonjs/enum-as-typescript-emits-needs-no-copy
+test/aot/parallel/stores-under-numbers/the-states-of-a-tokenizer-are-read-off-an-object-that-also-names-them-by-number.js
+test/aot/parallel/switches-over-enums-as-tsc-prints-them
+test/aot/parallel/wrapped-modules
 
-# how the blanks, the commas and the line breaks of each list are written is what is tested
-test/aot/parallel/errors/list-patterns-are-quoted-as-printed-*
+# files that don't parse, most of them on purpose
+test/aot/parallel-test-runs/a-test-file-may-load-javascript-with-types/in-a-function-that-catches/blob.js
+test/aot/parallel-test-runs/factories-beside-files-that-do-not-parse/*/broken.mjs
+test/aot/parallel-test-runs/failed-loads-before-mocks/a-syntax-error/bad.js
+test/aot/parallel-test-runs/files-with-a-mistake-that-the-parser-lets-pass/a-literal-lays-its-prototype-twice/dial.mjs
+test/aot/parallel-test-runs/mocks-over-failing-files/*-has-a-syntax-error/bad.js
+test/aot/parallel-test-runs/octal-forms-in-typescript
+test/aot/parallel/commonjs/what-a-file-is-taken-for/cjs-with-a-top-level-await/main.cjs
+test/aot/parallel/files-with-a-mistake-that-a-computed-name-finds/a-mistake-that-the-parser-finds/parts/dial.mjs
+test/aot/parallel/files-with-a-mistake-that-a-computed-name-finds/*/broken.cjs
+test/aot/parallel/members-that-the-transpiler-drops/*/main.ts
+test/aot/parallel/names-that-look-like-keywords
+test/bundler/transpiler/fixtures/lots-of-for-loop.js
+test/js/node/module/extensions-fixture/e.js
+test/regression/issue/14477/*-mismatch.tsx
 
-# over which lines each chain is written is what is tested
-test/aot/parallel/errors/quoted-from-expressions-written-over-several-lines.js
-test/aot/parallel/errors/quoted-from-typed-expressions-written-over-several-lines.ts
+# JSON, TOML or bytes in a file with the name of a script
+test/aot/parallel/a-type-over-a-made-name/**/list.mjs
+test/aot/parallel/modules/a-file-imported-as-a-file-keeps-its-bytes
+test/aot/parallel/typed-forms-of-code-files/*/part.cjs
 
-# in which column and line each private name stands is what is tested
-test/aot/parallel/errors/frames-of-private-names-read-from-paths.js
-test/aot/parallel/errors/static-private-fields-of-other-values-are-refused-in-the-words-of-plain-bun.js
+# how the source is written is what is tested: parentheses, quotes, comments, line breaks, the text of a function
+test/aot/parallel-test-runs/a-factory-asks-for-the-actual-of-another-file-and-the-mocked-file-does-not-run
+test/aot/parallel-test-runs/a-global-at-the-end-of-a-line
+test/aot/parallel-test-runs/messages-that-quote-a-name-of-the-runner
+test/aot/parallel-test-runs/mock-factory-requests-original
+test/aot/parallel-test-runs/what-a-factory-says-in-a-comment-decides-nothing
+test/aot/parallel/a-global-at-the-end-of-a-line
+test/aot/parallel/an-operator-behind-a-cast
+test/aot/parallel/calls/tail-call-positions.ts
+test/aot/parallel/constructor-functions/reads-above-after-replacements.mjs
+test/aot/parallel/function-source-evaluated-again
+test/aot/parallel/function-source-matches-bundle
+test/aot/parallel/function-source-preserves-behavior
+test/aot/parallel/function-source-signature-formatting
+test/aot/parallel/function-sources
+test/aot/parallel/functions-assigned-to-a-name-in-parentheses
+test/aot/parallel/functions/function-source-erased-types.ts
+test/aot/parallel/functions/sources-of-parameters-without-arguments.cjs
+test/aot/parallel/parentheses
+test/aot/parallel/quotes-and-the-stack-trace-limit
+test/aot/parallel/quotes-of-new
+test/aot/parallel/quotes-of-super-calls
+test/aot/parallel/quotes-with-the-brackets-and-keys-of-bun-run
+test/aot/parallel/strings-known-to-be-evaluated/functions-made-of-texts-of-functions.cjs
+test/aot/parallel/strings-known-to-be-evaluated/many-strings.cjs
+test/aot/parallel/strings-known-to-be-evaluated/sources-of-functions.cjs
+test/aot/parallel/strings-known-to-be-evaluated/strings-that-arrive-in-typescript.ts
+test/bundler/bytecode-portability
+test/bundler/transpiler/fixtures/bun-pragma
+
+# one case a line: the test picks the cases by line
+test/aot/built-in-one-environment-run-in-another.fixture.mjs
+
+# each element would get a line
+test/aot/parallel/lists-handed-to-apply/*-of-66000-elements*
+
+# a file can hold several files (`// FILE:`), so many don't parse as one
+test/aot/ir
+
+# an expected output or a source map holds their lines and columns
+test/integration/bun-types/fixture/streams.ts
+test/js/bun/http/js-sink-sourmap-fixture
+
+# they print their own lines and columns
+test/aot/everyday-errors.fixture.mjs
+test/aot/parallel/async/async-frames-of-functions-args-tested.ts
+test/aot/parallel/async/async-functions-that-never-await.ts
+test/aot/parallel/async/async-stack-trace-skips-generators.ts
+test/aot/parallel/async/await-direct-call-stack-traces.ts
+test/aot/parallel/async/chains-of-reactions.mjs
+test/aot/parallel/async/frames-left-before-then-is-read.mjs
+test/aot/parallel/async/native-rejection-async-frames.ts
+test/aot/parallel/async/only-async-functions-are-async-frames.js
+test/aot/parallel/async/trace-taken-while-then-is-read.mjs
+test/aot/parallel/async/traces-of-awaited-copies-and-steps.mjs
+test/aot/parallel/awaited-calls-on-the-stack/drain-inside.ts
+test/aot/parallel/awaited-calls-on-the-stack/errors.ts
+test/aot/parallel/builtin-subclasses/promise-constructor-constructed-by-value.js
+test/aot/parallel/calls/host-builtins-by-value.js
+test/aot/parallel/calls/stack-across-vm-entries.ts
+test/aot/parallel/calls/stack-positions-after-reordering.ts
+test/aot/parallel/calls/stack-positions-by-site-kind.ts
+test/aot/parallel/closed-bugs/2177-constructed-function-left-by-a-tail-call/k2-what-is-left.mjs
+test/aot/parallel/constructor-functions/the-constructor-above-throws-where-the-classes-are-linked.js
+test/aot/parallel/define-property/function-name-defined-every-way.js
+test/aot/parallel/definitions-by-descriptor/defined-on-primitives.cjs
+test/aot/parallel/enums/members-non-ascii-names-read-object.ts
+test/aot/parallel/errors
+test/aot/parallel/fields-whose-values-cannot-see-the-object/errors.ts
+test/aot/parallel/generators-stepped-by-hand/endless-generators.mjs
+test/aot/parallel/generators-stepped-by-hand/inlined-code-after-the-end.mjs
+test/aot/parallel/generators-stepped-by-hand/stack-frames-of-calls.mjs
+test/aot/parallel/generators-stepped-by-hand/stack-frames-of-hand-loops.mjs
+test/aot/parallel/generators-stepped-by-hand/stack-frames-of-passed-generators.mjs
+test/aot/parallel/generators-stepped-by-hand/stack-frames-of-steps.mjs
+test/aot/parallel/jobs-and-errors-of-async-functions/stacks-that-captureStackTrace-captures.ts
+test/aot/parallel/method-tables/tail-calls-through-the-table-after-a-method-is-replaced.js
+test/aot/parallel/objects/traces-of-getters-that-throw-inside-copies.ts
+test/aot/parallel/reflect-construct-of-a-proven-class-is-new/the-stack-of-an-error-thrown-inside.mjs
+test/aot/parallel/side-effects/method-iteration-call-position.js
+test/aot/parallel/strings-known-to-be-evaluated/eval-stands-in-stacks.cjs
+test/aot/parallel/strings-known-to-be-evaluated/stacks.cjs
+test/aot/parallel/tdz/initializers-read-variable-code-dropped.js
+test/aot/parallel/texts/templates-convert-what-arrives.mjs
+test/aot/parallel/type-rules/checked-reads-of-untyped-objects.ts
+test/aot/parallel/typed-objects/null-checks-before-each-kind-of-access.ts
+test/aot/parallel/untyped-code/two-reads-one-call.js
+test/aot/parallel/what-using-calls-at-the-end-of-a-block-is-compiled/using-throws-in-order.ts

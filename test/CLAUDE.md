@@ -153,6 +153,14 @@ To create a repetitive string, use `Buffer.alloc(count, fill).toString()` instea
 - `/test/regression/issue/${issueNumber}.test.ts` is **only** for bugs that have a GitHub issue number **and** are true regressions (worked in a previous release, then broke). An issue number alone does not qualify — if it was never correct, put the test in the module's existing test file instead.
 - Integration tests are in `/test/integration/`
 
+### Formatting
+
+CI runs `bun fmt` on the JavaScript and TypeScript files in `test/`, fixtures too, and pushes the result to your branch.
+
+- If a test depends on how one statement is written, put `// prettier-ignore` above it.
+- If it depends on the text of a whole file, or the file doesn't parse, add the file to `.prettierignore` in the root of the repository.
+- Format before you write down a line number, and before you place a `// @ts-expect-error` or `// @ts-ignore`. They cover one line.
+
 ### Nested/complex object equality
 
 Prefer usage of `.toEqual` rather than many `.toBe` assertions for nested or complex objects.

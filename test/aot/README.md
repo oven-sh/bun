@@ -88,6 +88,8 @@ two
 
 A program brings every package that it loads, in a `node_modules` beside or above it. A package that is meant to be missing has a name under `@made-up/`.
 
+CI formats programs with `bun fmt`. `// prettier-ignore` keeps one statement as it is written, and a line in the root `.prettierignore` keeps a whole file.
+
 ### A test file
 
 Import `describe` and `test` from `./supported` in place of `bun:test`. They skip the file on a Bun that refuses `--aot`. Never skip by a list of platforms.

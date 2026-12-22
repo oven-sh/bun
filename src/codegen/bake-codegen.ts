@@ -38,7 +38,6 @@ async function bundleRuntime(runtime: Runtime, overlayCss: string): Promise<stri
     minify: { syntax: !debug },
     target,
     drop: debug ? [] : ["ASSERT", "DEBUG"],
-    conditions: [side],
   });
   const { exports } = new Bun.Transpiler({ loader: "js" }).scan(code);
   if (exports.length > 0) {

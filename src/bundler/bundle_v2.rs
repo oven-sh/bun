@@ -1003,14 +1003,16 @@ pub mod bv2_impl {
                     self.get_key_value(specifier).is_some()
                 }
                 /// Whether `key` is the path of a regular file. Such a key replaces the text of that file and nothing
-                /// else: see `files_key_on_disk`. One `lstat` for each key, on any thread. A symlink is not followed.
+                /// else: see `files_key_on_disk`. One `lstat` for each key, on any thread. A symlink is not followed,
+                /// and a relative key is a file in memory.
                 pub fn names_file_on_disk(&self, key: &[u8]) -> bool {
                     if let Some(&known) = self.on_disk.lock().get(key) {
                         return known;
                     }
-                    let found = bun_paths::is_absolute(key)
-                        && !bun_core::strings::contains_char(key, 0)
-                        && bun_sys::lstat(&bun_paths::Path::from(key)).is_ok_and(|found| {
+                    let path = bun_paths::to_native(key);
+                    let found = bun_paths::is_fully_qualified(&path)
+                        && !bun_core::strings::contains_char(&path, 0)
+                        && bun_sys::lstat(&bun_paths::Path::from(&*path)).is_ok_and(|found| {
                             bun_sys::kind_from_mode(found.st_mode as bun_sys::Mode)
                                 == bun_sys::FileKind::File
                         });

@@ -118,6 +118,19 @@ describe.skipIf(!hasTier).each(Object.entries(MODES))("%s", (mode, flags) => {
       await program.agrees(args, { stdout: `true,${args[0]}\n`, stderr: "", exitCode: 0 });
   });
 
+  check("cluster.worker is there in a worker, and needs no engine in the primary", async () => {
+    const source = `import cluster from "node:cluster";
+      console.log(cluster.worker ? "worker " + cluster.worker.id : "primary");
+      if (cluster.worker) cluster.worker.disconnect();
+      else if (process.send) process.exit();
+      else if (process.argv.length > 2) cluster.fork();`;
+    using program = await build({ "main.mjs": source }, flags);
+    using renamed = await build({ "main.mjs": source.replace(/(?<!:)cluster/g, "group") }, flags);
+    for (const each of [program, renamed])
+      await each.agrees(["fork"], { stdout: "primary\nworker 1\n", stderr: "", exitCode: 0 });
+    expect((await program.run([], { BUN_STATIC_STATS: "1" })).stderr).not.toContain("starting the engine");
+  });
+
   check("a worker of a cluster serves ws", async () => {
     const source = `import cluster from "node:cluster";
       import { once } from "node:events";

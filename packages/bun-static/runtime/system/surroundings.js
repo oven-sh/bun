@@ -18,6 +18,7 @@ $provideLazily("node:cluster._eventsCount", () =>
 $provideLazily("node:cluster.isPrimary", ofCluster("isPrimary", true));
 $provideLazily("node:cluster.isMaster", ofCluster("isMaster", true));
 $provideLazily("node:cluster.isWorker", ofCluster("isWorker", false));
+$provideLazily("node:cluster.worker", ofCluster("worker", undefined));
 
 // As in Bun, which does not measure it.
 function eventLoopUtilization(_later, _earlier) {

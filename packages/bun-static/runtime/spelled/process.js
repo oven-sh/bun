@@ -1,5 +1,5 @@
 // What packages ask of the process and its standard streams while they initialize.
-// Spelled, without the system library: \b(hasColors|getColorDepth|getWindowSize|stdin|createRequire|isMaster|isPrimary|isWorker)\b|process\.(send|channel)\b
+// Spelled, without the system library: \b(hasColors|getColorDepth|getWindowSize|stdin|createRequire|isMaster|isPrimary|isWorker)\b|process\.(send|channel)\b|cluster\d*\.worker\b
 
 // Only a terminal has these.
 for (const stream of [HOST.process.stdout, HOST.process.stderr])
@@ -25,12 +25,19 @@ for (const key of __spells(/process\.(send|channel) = /) || !__mixed ? [] : ["se
     },
   });
 
+const mayBeWorker = () => ($runtimeOnly(), engineLeads || process.env.NODE_UNIQUE_ID !== undefined);
 for (const key of ["isMaster", "isPrimary", "isWorker"])
   addMembers("node:cluster", {
     get [key]() {
-      const mayBeWorker = ($runtimeOnly(), engineLeads || process.env.NODE_UNIQUE_ID !== undefined);
-      return mayBeWorker ? !!engine("get", this, key) : key !== "isWorker";
+      return mayBeWorker() ? !!engine("get", this, key) : key !== "isWorker";
     },
+  });
+if (__mixed && !__spells(/cluster\d*\.worker = /))
+  Object.defineProperty(HOST["node:cluster"], "worker", {
+    get() {
+      return mayBeWorker() ? hostOnly(engine("get", this, "worker")) : undefined;
+    },
+    configurable: true,
   });
 
 // Bundles call it whether or not they use the result.

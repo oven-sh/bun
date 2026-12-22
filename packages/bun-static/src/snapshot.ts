@@ -916,7 +916,7 @@ export class Snapshot {
     if (!inherits && (this.standIns.has(o) || o === this.realm || !steps.length)) return;
     const step = (from: any, [how, key]: [string, any]) =>
       how === "value" ? from?.[key] : from && Object.getPrototypeOf(from);
-    const names = [""];
+    const names = root === "node:cluster" && !steps.length ? ["", "worker"] : [""];
     for (
       let real = steps.reduce(step, root.includes(":") ? require(root) : (globalThis as any)[root]);
       real;
@@ -1243,6 +1243,11 @@ export class Snapshot {
             Object.defineProperty(member.get, HIDDEN + "isLazy", { value: true });
           Object.defineProperty(out, key, { ...member, enumerable: enumerable && o === real, configurable: true });
         }
+      }
+      // The build is a primary, which lacks it.
+      if (path === "node:cluster" && !Object.hasOwn(out, "worker")) {
+        const name = `${path}.worker`;
+        Object.defineProperty(out, "worker", { get: unsupported(name), set: unsupported(name), configurable: true });
       }
       // Otherwise their order would depend on what the prelude implements, and on whether the class is mirrored first.
       for (const key of this.parts && (real === Bun || real === Crypto.prototype) ? Reflect.ownKeys(real) : []) {

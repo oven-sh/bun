@@ -480,16 +480,6 @@ fn parse_selector<'bump, Impl: BunSelectorImpl<'bump>>(
     state: &mut SelectorParsingState,
     nesting_requirement: NestingRequirement,
 ) -> CResult<'bump, GenericSelector<'bump, Impl>> {
-    if nesting_requirement == NestingRequirement::Prefixed {
-        let parser_state = input.state();
-        if !input.expect_delim(b'&').is_ok() {
-            return Err(input.new_custom_error(
-                SelectorParseErrorKind::MissingNestingPrefix.into_default_parser_error(),
-            ));
-        }
-        input.reset(&parser_state);
-    }
-
     let mut builder = SelectorBuilder::<Impl>::init_in(ArenaPtr::new(input.arena()));
 
     'outer_loop: loop {
@@ -601,7 +591,7 @@ fn parse_selector<'bump, Impl: BunSelectorImpl<'bump>>(
             NestingRequirement::Implicit => {
                 builder.add_nesting_prefix();
             }
-            NestingRequirement::Contained | NestingRequirement::Prefixed => {
+            NestingRequirement::Contained => {
                 return Err(input.new_custom_error(
                     SelectorParseErrorKind::MissingNestingSelector.into_default_parser_error(),
                 ));
@@ -2662,7 +2652,6 @@ pub enum ParseErrorRecovery {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum NestingRequirement {
     None,
-    Prefixed,
     Contained,
     Implicit,
     /// Directly in `@scope`: a leading combinator follows `&`, and nothing else is added.
@@ -2739,7 +2728,6 @@ pub enum SelectorParseErrorKind<'bump> {
     InvalidPseudoClassAfterWebkitScrollbar,
     InvalidPseudoClassAfterPseudoElement,
     MissingNestingSelector,
-    MissingNestingPrefix,
     ExpectedNamespace(&'bump [u8]),
     BadValueInAttr(Token<'bump>),
     ExplicitNamespaceUnexpectedToken(Token<'bump>),
@@ -2778,7 +2766,6 @@ impl<'bump> SelectorParseErrorKind<'bump> {
             }
             K::InvalidPseudoClassAfterPseudoElement => S::invalid_pseudo_class_after_pseudo_element,
             K::MissingNestingSelector => S::missing_nesting_selector,
-            K::MissingNestingPrefix => S::missing_nesting_prefix,
             K::ExpectedNamespace(name) => S::expected_namespace(name),
             K::BadValueInAttr(token) => S::bad_value_in_attr(token),
             K::ExplicitNamespaceUnexpectedToken(token) => {

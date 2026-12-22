@@ -267,13 +267,14 @@ test.concurrent.skipIf(!hasTier).each(["--without=parts", "--without=closed,part
 );
 
 describe.concurrent.skipIf(!hasTier).each(["parts", "closed,parts", "inference"])("ptr() without %s", without => {
-  async function outputOf(source: string) {
+  async function outputOf(source: string, ...flags: string[]) {
     using cwd = tempDir("bun-static-stale", {
       "main.mjs": `import { ptr, read } from "bun:ffi";
         const make = (size, byte = 1) => new Uint8Array(size + process.argv.length).fill(byte);
         ${source}`,
     });
-    await runIn(`${cwd}`, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", without);
+    const build = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", without];
+    await runIn(`${cwd}`, ...build, ...flags);
     return (await runIn(`${cwd}`, "./main"))[0];
   }
 
@@ -302,6 +303,20 @@ describe.concurrent.skipIf(!hasTier).each(["parts", "closed,parts", "inference"]
   test("a function that leads to it keeps its variables", async () => {
     const path = join(import.meta.dir, "stale", "held.mjs");
     expect(await outputOf(`import ${JSON.stringify(path)};`)).toBe("lost: none");
+  }, 600_000);
+
+  test("a function that leads to it can make any number of tail calls of itself", async () => {
+    const source = `let total = 0;
+      function add(bytes) {
+        total += read.u8(ptr(bytes));
+      }
+      function step(n, bytes) {
+        if (!n) return total;
+        if (n % 1e6 === 0) add(bytes);
+        return step(n - 1, bytes);
+      }
+      console.log(step(5e6, make(8)));`;
+    expect(await outputOf(source, ...(without === "inference" ? ["--sealed"] : []))).toBe("5");
   }, 600_000);
 
   test.skipIf(isASAN)(

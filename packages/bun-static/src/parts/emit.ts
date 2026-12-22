@@ -605,7 +605,7 @@ export class PartEmitter {
     if (check >= 0 && !this.#mayRecurse)
       for (let n = check; !this.lines[n].startsWith("Branch"); n++) this.lines[n] = "Const w 0";
     // The next round would overwrite what this one has made in the frame.
-    if (this.#start && this.lines.some(line => line.startsWith("Slot")))
+    if (this.#start && this.lines.some((line, n) => line.startsWith("Slot") && n !== this.#holds))
       for (const permit of this.#start.permits) this.lines[permit] = "Const w 0";
     this.#checkScratch();
     // As `listSlot` of lir.ts.
@@ -659,7 +659,9 @@ export class PartEmitter {
       );
       return this.#int(0);
     };
-    return this.#either("i", jump, () => this.#enter(id, f, self, args, known));
+    const again = () => this.#either("i", jump, () => this.#enter(id, f, self, args, known));
+    // Held variables stay for as long as any other tail call would keep them.
+    return this.#holds ? this.#unlessDeep(() => this.#enterDirectly(id, f, self, args, known), again) : again();
   }
   /** One for the audit, and one for BUN_STATIC_RECHECK. Neither does any harm if the first argument is an object. */
   #plantFaults() {
@@ -3766,12 +3768,15 @@ export class PartEmitter {
   #enter(id: number, f: Value, self: Value, args: Value[], known?: Callee) {
     const started = this.#enterGenerator(id, [f, self, ...args]);
     if (started) return started;
-    if (!this.#mayCloseRing(id)) return this.#enterDirectly(id, f, self, args, known);
-    const directly = (need: Need) => {
+    const directly = () => this.#enterDirectly(id, f, self, args, known);
+    return this.#mayCloseRing(id) ? this.#unlessDeep(directly, () => this.#callAny("call", f, self, args)) : directly();
+  }
+  #unlessDeep(usually: () => Line, otherwise: () => Line): Line {
+    const quickly = (need: Need) => {
       need(this.#not(this.#op("Below", this.#line("Frame"), this.#int(DEEP))));
-      return this.#enterDirectly(id, f, self, args, known);
+      return usually();
     };
-    return this.#either("i", directly, () => this.#callAny("call", f, self, args));
+    return this.#either("i", quickly, otherwise);
   }
   #enterDirectly(id: number, f: Value, self: Value, args: Value[], known?: Callee) {
     if (id >= FIRST_FUNCTION && this.#isWarm) known ??= this.around.sourceOf(id)?.callee;

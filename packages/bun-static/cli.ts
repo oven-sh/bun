@@ -1,7 +1,8 @@
 import { parseArgs } from "node:util";
 import { compileFastest } from "./src/bootstrap";
+import { isOfOtherCheckout } from "./src/checkout";
 import { builtDist } from "./src/dist";
-import { ownFile } from "./src/home";
+import { ownFile, TARGET } from "./src/home";
 
 const USAGE = `usage: bun cli.ts <entry> -o <outfile> [--strict] [--image] [--explain] [--check] [--no-collector] [--allow-traps]
   [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--sealed [--verify-prebuilt] [--with records]] [--with tours]
@@ -80,6 +81,11 @@ if (
 )
   misused();
 
+// With that variable, the command has started again.
+if (!process.env.BUN_STATIC_HOME && isOfOtherCheckout())
+  console.error(
+    `warning: ${TARGET} was not built from this checkout, so the executable may crash or give wrong results`,
+  );
 if (!builtDist() && process.stderr.isTTY)
   console.error(`note: builds are much faster after "bun run build" in ${ownFile("..")}`);
 

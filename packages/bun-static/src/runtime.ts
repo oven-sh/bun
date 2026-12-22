@@ -19,6 +19,8 @@ export const sanitized =
     const isForbidden = line("ZExt32", line("ZShr", shadow, line("Const", "w", 7)));
     return line("Sub", base, line("Shl", isForbidden, line("Const", "w", 40)));
   });
+/** See checkout.ts. */
+export const HASH_OF_SOURCES = rows("sources")[0]?.[1];
 export const PROGRAM_FIELDS = rows("field").map(([, name]) => name);
 export const FUNCTIONS = new Map(
   rows("function").map(([, name, [result, ...params], effects, ...addresses], index) => [

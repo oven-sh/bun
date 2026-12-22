@@ -1,9 +1,10 @@
 // What the command says to a mistake.
 
 import { describe, expect, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { appendFileSync, cpSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { bunEnv, bunExe, tempDir } from "../../../test/harness";
+import { plant } from "./plant";
 import { hasTier } from "./tier";
 
 const CLI = join(import.meta.dir, "../cli.ts");
@@ -20,6 +21,21 @@ describe.concurrent.skipIf(!hasTier)("the command", () => {
     expect(await run(".", CLI, "--help")).toEqual({
       stdout: expect.stringMatching(/^usage: /),
       stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("warns of a Bun from another checkout", async () => {
+    using cwd = tempDir("bun-static-command", FILES);
+    const [cli, sources] = [plant(`${cwd}`), `${cwd}/src`];
+    rmSync(sources);
+    for (const name of ["js", "jsc"])
+      cpSync(join(CLI, "../../../src", name), join(sources, name), { recursive: true, verbatimSymlinks: true });
+    const build = () => run(cwd, cli, "main.ts", "-o", "main", "--image");
+    expect(await build()).toMatchObject({ stderr: "", exitCode: 0 });
+    appendFileSync(join(sources, "jsc/bindings/ErrorCode.ts"), "\n");
+    expect(await build()).toMatchObject({
+      stderr: expect.stringMatching(/^warning: .* was not built from this checkout.*\n$/),
       exitCode: 0,
     });
   });

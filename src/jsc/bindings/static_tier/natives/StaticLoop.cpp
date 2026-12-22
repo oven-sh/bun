@@ -3,6 +3,7 @@
 
 #ifdef HAS_STATIC_TIER
 
+#include "StaticTierSources.h"
 #include "ZeroStack.h"
 #include "ZigGlobalObject.h"
 #include "headers-handwritten.h"
@@ -83,6 +84,8 @@ std::string_view nameOf(unsigned number)
 
 void describe()
 {
+    // BunStaticTier.cpp takes too long to compile for something that changes with each of these files.
+    puts("sources " STATIC_TIER_SOURCES);
     for (unsigned area = 0; area < areas.size(); area++) {
         for (unsigned number = area << 8; auto& native : areas[area]())
             printf("native %s %u %s\n", native.name, number++, native.result);

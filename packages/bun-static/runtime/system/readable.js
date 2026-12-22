@@ -362,14 +362,15 @@ class Fork {
   #reasons = [undefined, undefined];
   #left = 2;
   branches;
-  constructor(source) {
-    [this.source, this.lock] = [source, new Lock(source)];
+  constructor(source, isOfClones) {
+    [this.source, this.lock, this.isOfClones] = [source, new Lock(source), isOfClones];
   }
   cancel(n, reason) {
     const { source } = this;
     this.#reasons[n] = reason;
     if (!--this.#left) linked(() => this.#cancelled.resolve(source.cancel(this.#reasons)));
-    return this.#cancelled.promise;
+    // Bun needs no branches for a body that it has in full. It reads further ahead, so waiting could hang where it does not.
+    return this.#left && this.isOfClones ? DONE : this.#cancelled.promise;
   }
   settle() {
     if (this.#left) this.#cancelled.resolve();
@@ -408,9 +409,9 @@ function teeOfValues(fork) {
   const branches = [0, 1].map(n => new Source(pull, reason => fork.cancel(n, reason), 1).start());
   return branches;
 }
-/** The branches get those facts. */
+/** The branches get those facts. Only the clones of a body stay native. */
 function tee(source, facts) {
-  const fork = new Fork(source);
+  const fork = new Fork(source, !!facts && !!(facts & require("./contents").NATIVE_STREAM));
   fork.branches = source.isOfBytes ? source.branches(fork) : teeOfValues(fork);
   fork.passErrorOn();
   return fork.branches.map(branch => ((branch.facts = facts), streamOf(branch)));

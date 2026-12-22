@@ -43,7 +43,7 @@ for (const [coding, encode] of Object.entries(CODINGS)) {
     ])
       show(coding, size, pattern(size).equals(await read(await getCoded(coding, body))));
   }
-  for (const body of ["that is not compressed", encode(pattern(1e3)).subarray(0, 20), ""])
+  for (const body of ["that is not compressed", encode(pattern(1e3)).subarray(0, 20), "", "\x07"])
     show(
       await getCoded(coding, body)
         .then(it => it.text())
@@ -55,6 +55,26 @@ handle = () => get(["Transfer-Encoding: chunked"], "0\r\n\r\n");
 await ask(server, "GET /");
 
 checkpoint();
+// Bun has all of this by now, so that its clones do not wait for each other.
+for (const n of [0, 1]) {
+  const response = await getCoded("gzip", gzipSync(pattern(3e5)));
+  const both = [response, response.clone()];
+  await both[n].body.cancel();
+  show(pattern(3e5).equals(await both[1 - n].bytes()));
+}
+// Here they do. Each ending gets the clone that is left.
+for (const end of [
+  it => (peer.end("rest"), it.text()),
+  it => (peer.end(), it.text()),
+  it => Promise.all([it.body.cancel(), new Promise(resolve => peer.ref().on("close", () => resolve("closed")))]),
+]) {
+  const response = await get(["Content-Length: 8"], "some");
+  const clones = [response.clone(), response.clone()];
+  const cancelled = Promise.all([response.body.cancel(), clones[0].body.cancel()]);
+  if (Bun.isStandaloneExecutable) await cancelled;
+  show(await end(clones[1]).catch(error => error.code), await cancelled);
+}
+
 const SHAPES = [
   async (response, fail) => (response.body, await fail(), response),
   async (response, fail, { body } = response) => (await fail(), new Response(body)),

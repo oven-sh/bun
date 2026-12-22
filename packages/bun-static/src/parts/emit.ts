@@ -616,6 +616,8 @@ export class PartEmitter {
   /** Whether it seems to make tail calls of itself that can be jumps. Those do not check the stack, or leave anything in the frame. */
   get #callsItselfLast() {
     const { flow, around } = this;
+    // Doubts have no storage here, and would take the jump for a return that drops the arguments.
+    if (DOUBTS) return false;
     if (!(this.#hasHot || this.#count >= WARM) || this.#body.storage || around.stops || around.records) return false;
     const id = idOf(flow.lowering.fn);
     const isOfItself = (i: RegInstr) =>

@@ -31,6 +31,20 @@ describe.concurrent.skipIf(!hasTier)("proofs", () => {
     });
   });
 
+  test("doubts accept an owned argument of a function's tail call of itself", async () => {
+    using directory = tempDir("bun-static-proofs", {
+      "main.mjs": `
+        function sum(n, pair) { if (!n) return pair[0]; return sum(n - 1, [pair[0] + n, n]); }
+        let total = 0;
+        for (let n = 0; n < 2000; n++) total += sum(n % 9, [0, 0]);
+        console.log(total);`,
+    });
+    const exe = `${directory}/main`;
+    const build = [bunExe(), here("../cli.ts"), exe + ".mjs", "-o", exe, "--sealed"];
+    expect(await run({ BUN_STATIC_DOUBT: "1" }, ...build)).toMatchObject({ exitCode: 0 });
+    expect(await run({}, exe)).toEqual({ stdout: "26641\n", stderr: "", exitCode: 0 });
+  });
+
   test("nothing changes a sealed built-in", async () => {
     using directory = tempDir("bun-static-proofs", { "main.cjs": readFileSync(here("seal.js")) });
     const exe = `${directory}/main`;

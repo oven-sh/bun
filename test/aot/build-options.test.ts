@@ -34,6 +34,17 @@ buildBothWays("compile/aot/options of Bun.build", {
     options: `files: { [join(folder, "memory.ts")]: ${JSON.stringify(countsStoresOfField)} }`,
     prints: "0 1\n",
   },
+  // The file in memory replaces the text of the file on disk and nothing else, whether an import spells its key or not.
+  "files: the tsconfig.json of a file on disk says how a module in memory in its place is compiled": {
+    files: {
+      "tsconfig.json": `{ "compilerOptions": { "useDefineForClassFields": false, "allowImportingTsExtensions": true, "noEmit": true } }`,
+      "main.ts": `import { stores as spelled } from "./spelled.ts"; import { stores as found } from "./found"; console.log(spelled, found);`,
+      "spelled.ts": `export const stores: string = "disk";`,
+      "found.ts": `export const stores: string = "disk";`,
+    },
+    options: `files: { [join(folder, "spelled.ts")]: ${JSON.stringify(countsStoresOfField)}, [join(folder, "found.ts")]: ${JSON.stringify(countsStoresOfField)} }`,
+    prints: "1 1\n",
+  },
   "files: the entry point is in memory": {
     alone: true,
     files: { "lib.ts": `export const a = "disk lib";` },

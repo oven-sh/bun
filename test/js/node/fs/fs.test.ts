@@ -903,6 +903,99 @@ it.skipIf(!isLinux).each([
   expect(readFileSync(path, "utf8")).toBe("456789");
 });
 
+const hasFuse = isLinux && Bun.spawnSync({ cmd: ["sh", "-c", "python3 -c 'import fuse'"], stderr: "ignore" }).success;
+
+it.skipIf(!hasFuse)(
+  "replaces a file on a mount of a bucket",
+  async () => {
+    using dir = tempDir("write-on-bucket", {});
+    const path = (name: string) => join(String(dir), name);
+    await using bucket = Bun.spawn({
+      cmd: ["python3", join(import.meta.dir, "fuse-bucket.py"), "-f", "-s", "-o", "atomic_o_trunc", String(dir)],
+      stderr: "inherit",
+    });
+    try {
+      while (!existsSync(path("any")) && bucket.exitCode === null) await Bun.sleep(5);
+      for (const refuses of ["open", "write"]) {
+        writeFileSync(path(refuses + "-sync"), "new");
+        await promises.writeFile(path(refuses + "-async"), "new");
+        await Bun.write(path(refuses + "-bun"), "new");
+        expect(() => writeFileSync(path(refuses + "-kept"), "new", { flag: "r+" })).toThrow("EPERM");
+      }
+    } finally {
+      await Bun.spawn({ cmd: ["fusermount", "-u", String(dir)] }).exited;
+    }
+    expect(await bucket.stdout.text()).toMatchInlineSnapshot(`
+      "/open-sync b'new'
+      /open-async b'new'
+      /open-bun b'new'
+      /write-sync b'new'
+      /write-async b'new'
+      /write-bun b'new'
+      "
+    `);
+  },
+  // The first start of python3 can take seconds.
+  15_000,
+);
+
+it.skipIf(!isLinux)("a file that refuses every write is not left with room that was made for it", async () => {
+  const libc = dlopen(libcPathForDlopen(), {
+    memfd_create: { args: ["ptr", "u32"], returns: "int" },
+    fcntl: { args: ["int", "int", "int"], returns: "int" },
+  });
+  const [MFD_ALLOW_SEALING, F_ADD_SEALS, F_SEAL_WRITE] = [2, 1033, 8];
+  const fd = libc.symbols.memfd_create(Buffer.from("sealed\0"), MFD_ALLOW_SEALING);
+  const path = `/proc/self/fd/${fd}`;
+  try {
+    expect(libc.symbols.fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE)).toBe(0);
+    expect(() => writeFileSync(path, Buffer.alloc(3 << 20))).toThrow("EPERM");
+    expect(fstatSync(fd).size).toBe(0);
+    await expect(Bun.write(path, Buffer.alloc(2000))).rejects.toMatchObject({ code: "EPERM", syscall: "write", path });
+    expect(fstatSync(fd).size).toBe(0);
+  } finally {
+    closeSync(fd);
+    libc.close();
+  }
+});
+
+// There these paths give a copy of the descriptor, which O_TRUNC does not cut.
+describe.skipIf(!isMacOS).each(["/dev/stdout", "/dev/fd/1"])("%s leads to a file", path => {
+  it.concurrent.each([
+    "fs.writeFileSync(path, text)",
+    "fs.promises.writeFile(path, text)",
+    "Bun.write(path, text)",
+    "Bun.write(path, Buffer.from(text))",
+    "Bun.write(path, new Blob([text]))",
+    "Bun.write(path, new Response(text))",
+  ])("%s does not cut it", async write => {
+    using dir = tempDir("write-dev-stdout", { "appended.txt": "old\n", "overwritten.txt": "old and a lot longer\n" });
+    const script = `const path = "${path}"; for (const text of ["", "first\\n", "2\\n", "", "3\\n"]) await ${write};`;
+    await using proc = Bun.spawn({
+      cmd: [
+        "sh",
+        "-c",
+        `"$0" -e "$1" >> appended.txt && "$0" -e "$1" > new.txt && "$0" -e "$1" 1<> overwritten.txt`,
+        bunExe(),
+        script,
+      ],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const files = ["appended.txt", "new.txt", "overwritten.txt"].map(name =>
+      readFileSync(join(String(dir), name), "utf8"),
+    );
+    expect({ files, stdout, stderr, exitCode }).toEqual({
+      files: ["old\nfirst\n2\n3\n", "first\n2\n3\n", "first\n2\n3\nlot longer\n"],
+      stdout: "",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
 // A write that dies partway through must not leave the old tail sitting behind
 // the bytes that did land. `ulimit -f 1` gives the child a 512 byte RLIMIT_FSIZE,
 // and Linux's generic_write_checks() then clamps the write to the limit and fails

@@ -6271,6 +6271,13 @@ pub fn cut_to_length(fd: Fd, len: u64) -> Maybe<()> {
     }
 }
 
+/// On these systems the file behind a copy is left alone by `O_TRUNC`, but not by `ftruncate`.
+pub fn opens_as_copy_of_descriptor(path: &[u8]) -> bool {
+    cfg!(any(target_os = "macos", target_os = "freebsd"))
+        && (matches!(path, b"/dev/stdin" | b"/dev/stdout" | b"/dev/stderr")
+            || path.starts_with(b"/dev/fd/"))
+}
+
 /// `fallocate(fd, 0, offset, len)` on Linux, result discarded; no-op elsewhere.
 pub fn preallocate_file(
     fd: FdNative,

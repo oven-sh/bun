@@ -6591,15 +6591,26 @@ impl NodeFS {
     ) -> Maybe<ret::WriteFile> {
         let flags = args.flag.as_int();
         // O_APPEND writes at EOF, so it keeps O_TRUNC. O_EXCL makes a new file.
-        if flags & (sys::O::APPEND | sys::O::EXCL) == 0 {
+        if Self::replaces_file(args) && flags & (sys::O::APPEND | sys::O::EXCL) == 0 {
             // Keeping the existing blocks allocated makes rewriting a large file cheaper.
             match Self::open_and_write_file(pathbuf, args, flags & !sys::O::TRUNC) {
                 // Some file systems only truncate in open().
                 Err(err) if err.syscall == sys::Tag::ftruncate => {}
+                Err(err) if Self::may_want_o_trunc(&err) => {}
                 result => return result,
             }
         }
         Self::open_and_write_file(pathbuf, args, flags)
+    }
+
+    /// A mount of a bucket only writes to what was truncated.
+    fn may_want_o_trunc(err: &sys::Error) -> bool {
+        cfg!(unix) && err.get_errno() == E::EPERM
+    }
+
+    fn replaces_file(args: &args::WriteFile) -> bool {
+        args.flag.as_int() & sys::O::TRUNC != 0
+            && matches!(&args.file, PathOrFileDescriptor::Path(path) if !sys::opens_as_copy_of_descriptor(path.slice()))
     }
 
     fn open_and_write_file(
@@ -6633,8 +6644,7 @@ impl NodeFS {
         let mut buf = args.data.slice();
         let mut written: usize = 0;
 
-        let replaces = (args.flag.as_int() & sys::O::TRUNC) != 0
-            && matches!(args.file, PathOrFileDescriptor::Path(_));
+        let replaces = Self::replaces_file(args);
 
         // A file that is mapped somewhere can be written but not cut, so find out before it is touched.
         #[cfg(windows)]
@@ -6684,6 +6694,10 @@ impl NodeFS {
         let mut write_err: Option<sys::Error> = None;
         while !buf.is_empty() {
             match sys::write(file.fd(), buf) {
+                // The cut would upload an empty file ahead of the second try.
+                Err(err) if flags != args.flag.as_int() && Self::may_want_o_trunc(&err) => {
+                    return Err(err);
+                }
                 Err(err) => {
                     write_err = Some(err);
                     break;

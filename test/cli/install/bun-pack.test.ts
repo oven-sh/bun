@@ -3186,9 +3186,9 @@ describe.concurrent("bundledDependencies", () => {
     }
 
     // The paths, inside the bundled package `name`, of its files in the tarball.
-    async function bundledFiles(dir: string, name = "other") {
+    async function bundledFiles(dir: string, name = "other", warning = "") {
       const { err, exitCode } = await runPack(dir);
-      expect(err).toBe("");
+      expect(err).toBe(warning);
       expect(exitCode).toBe(0);
       const prefix = `package/node_modules/${name}/`;
       return tarballEntries(join(dir, "lib-1.0.0.tgz"))
@@ -3213,6 +3213,7 @@ describe.concurrent("bundledDependencies", () => {
     };
     const asPackage = ["LICENSE", "README.md", "index.js", "lib/build/out.js"];
     const asDirectory = ["index.js", "lib/build/out.js", "package-lock.json", "yarn.lock"];
+    const warning = 'warn: skipping dependencies of "node_modules/other": failed to parse its package.json';
 
     // Every list is what `npm pack` 11.16.0 packs for the same folder.
     test.each([
@@ -3227,13 +3228,19 @@ describe.concurrent("bundledDependencies", () => {
         expected: [...asPackage, "package.json/inner.js"],
       },
       // The file is packed as it is.
-      { state: "does not parse", name: "other", manifest: notJson, expected: [...asPackage, "package.json"] },
-      { state: "is a link to a file that does not parse", name: "other", link: "../not.json", expected: asPackage },
-    ])("package.json $state, bundled as $name", async ({ name, manifest, link, expected }) => {
+      { state: "does not parse", name: "other", manifest: notJson, expected: [...asPackage, "package.json"], warning },
+      {
+        state: "is a link to a file that does not parse",
+        name: "other",
+        link: "../not.json",
+        expected: asPackage,
+        warning,
+      },
+    ])("package.json $state, bundled as $name", async ({ name, manifest, link, expected, warning }) => {
       const tree = manifest === undefined ? folder : { ...folder, "package.json": manifest };
       using dir = await bundlesLinkedFolder(tree, name, link);
 
-      expect(await bundledFiles(dir, name)).toEqual(expected);
+      expect(await bundledFiles(dir, name, warning)).toEqual(expected);
     });
 
     const sources = {

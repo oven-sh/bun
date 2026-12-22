@@ -3834,3 +3834,21 @@ describe("paths that do not fit in the path buffer", () => {
     }
   });
 });
+
+// The kernel caps one string at 128 KB (MAX_ARG_STRLEN), and bunx adds to $PATH.
+it.skipIf(!isLinux)("reports an install that cannot be started", async () => {
+  const { x_dir, env } = setup();
+  await using proc = spawn({
+    cmd: [bunExe(), "x", "not-installed"],
+    cwd: x_dir,
+    env: { ...env, PATH: Buffer.alloc(128 * 1024 - "PATH=\0".length, "/nowhere:").toString() },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "",
+    stderr: "E2BIG: Argument list too long: bunx failed to install not-installed (posix_spawn)\n",
+    exitCode: 1,
+  });
+});

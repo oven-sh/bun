@@ -148,6 +148,32 @@ async function install(
   return { stdout, stderr, exitCode };
 }
 
+test.concurrent.each([
+  ["--backend", "hardlinks", "'hardlink', 'copyfile', 'symlink' or 'clonefile'"],
+  ["--concurrent-scripts", "many", "a number"],
+])("%s=%s is ignored with a warning", async (flag, value, expected) => {
+  using dir = tempDir("ignored-flag", { "package.json": "{}" });
+
+  expect(await install(String(dir), null, { args: [`${flag}=${value}`] })).toMatchObject({
+    stderr: expect.stringContaining(`warn: ignoring ${flag} "${value}": expected ${expected}\n`),
+    exitCode: 0,
+  });
+  expect(await install(String(dir), null, { args: [`${flag}=${value}`, "--silent"] })).toEqual({
+    stdout: "",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.concurrent("the backend of another platform is ignored without a warning", async () => {
+  using dir = tempDir("foreign-backend", { "package.json": "{}" });
+
+  expect(await install(String(dir), "clonefile")).toMatchObject({
+    stderr: expect.not.stringContaining("warn:"),
+    exitCode: 0,
+  });
+});
+
 const packageFiles = {
   "package.json": JSON.stringify({ name: "pkg", version: "1.0.0" }),
   "index.js": "module.exports = 1;",

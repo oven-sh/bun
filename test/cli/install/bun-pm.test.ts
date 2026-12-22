@@ -6,6 +6,7 @@ import {
   bunExe,
   bunEnv as env,
   isLinux,
+  isRoot,
   isWindows,
   MAX_PATH_BYTES,
   normalizeBunSnapshot,
@@ -419,6 +420,36 @@ describe.concurrent("bun pm ls lists what's on disk", () => {
       );
     },
   );
+
+  // What `ls` and `ls --all` fail on. They only fail if they would miss a package.
+  test.skipIf(isWindows || isRoot).each([
+    ["hoisted", "@types", 0o000, "@types/no-deps (access)", "@types/no-deps (access)"],
+    ["isolated", "@types", 0o000, "@types/no-deps (access)", null],
+    ["isolated", ".bun", 0o111, ".bun (open)", ".bun (open)"],
+    ["hoisted", ".bun", 0o000, null, null],
+  ] as const)("%s: node_modules/%s cannot be read", async (linker, folder, mode, ...failed) => {
+    const { packageDir, bun } = await project(
+      { linker },
+      { "package.json": { name: "foo", dependencies: { "@types/no-deps": "1.0.0", "one-dep": "1.0.0" } } },
+    );
+    expect(await bun("install")).toMatchObject({ exitCode: 0 });
+
+    await mkdir(join(packageDir, "node_modules", folder), { recursive: true });
+    await chmod(join(packageDir, "node_modules", folder), mode);
+    const results = [await bun("pm", "ls"), await bun("pm", "ls", "--all")];
+    await chmod(join(packageDir, "node_modules", folder), 0o755);
+
+    expect(results).toMatchObject(
+      failed.map(path =>
+        path
+          ? {
+              stderr: `EACCES: Permission denied: failed to read ${join(packageDir, "node_modules", path)}\n`,
+              exitCode: 1,
+            }
+          : { stdout: expect.stringContaining("@types/no-deps@1.0.0"), stderr: "", exitCode: 0 },
+      ),
+    );
+  });
 
   test("skips an optional peer dependency that isn't installed", async () => {
     const { packageDir, bun } = await project(

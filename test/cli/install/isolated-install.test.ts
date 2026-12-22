@@ -1738,6 +1738,34 @@ describe.each(["isolated", "hoisted"] as const)("bin target modes with the %s li
   });
 });
 
+// Linux cannot change the mode of a link, and Bun does not change that of a file behind one.
+test.concurrent.skipIf(!isLinux).each([
+  ["hoisted", 0o644],
+  ["isolated", 0o644],
+  ["hoisted", 0o700],
+] as const)("a bin whose mode cannot be changed is a warning if it cannot run (%s, %o)", async (linker, mode) => {
+  const { packageDir } = await registry.createTestDir({
+    bunfigOpts: { linker },
+    files: {
+      "package.json": JSON.stringify({ name: "root", workspaces: ["tool"], dependencies: { tool: "workspace:*" } }),
+      "tool/package.json": JSON.stringify({ name: "tool", bin: "cli.js" }),
+      "tool/real.js": "#!/bin/sh\n",
+    },
+  });
+  await chmod(join(packageDir, "tool", "real.js"), mode);
+  await symlink("real.js", join(packageDir, "tool", "cli.js"));
+
+  const { stderr, exitCode } = await installCounted(packageDir);
+  expect(stderr.match(/^warn: .*$/gm) ?? []).toEqual(
+    mode & 0o100 ? [] : [`warn: failed to make ${join(packageDir, "node_modules/tool/cli.js")} executable: ENOTSUP`],
+  );
+  expect(exitCode).toBe(0);
+  expect(await installCounted(packageDir, { args: ["--force", "--silent"] })).toMatchObject({
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 test.concurrent("a folder dependency shared by several folder dependencies is one package", async () => {
   const { packageJson, packageDir } = await registry.createTestDir({ bunfigOpts: { linker: "isolated" } });
 
@@ -6253,6 +6281,25 @@ describe.each(["isolated", "hoisted"] as const)("lifecycle scripts of a link: de
       expect(exitCode).toBe(0);
     }
   });
+});
+
+test.concurrent.skipIf(isWindows)("a link in .bun/node_modules that cannot be made is a warning", async () => {
+  const { packageDir } = await registry.createTestDir({
+    bunfigOpts: { linker: "isolated" },
+    files: {
+      "package.json": JSON.stringify({ name: "hidden-link", dependencies: { "no-deps": "1.0.0" } }),
+      "node_modules/.bun/node_modules": "not a folder",
+    },
+  });
+
+  // The second install finds the package in the store.
+  for (const _ of [1, 2]) {
+    expect(await installCounted(packageDir)).toMatchObject({
+      stderr: expect.stringContaining("warn: failed to link no-deps in node_modules/.bun/node_modules: ENOTDIR\n"),
+      exitCode: 0,
+    });
+  }
+  expect(await installCounted(packageDir, { args: ["--silent"] })).toMatchObject({ stderr: "", exitCode: 0 });
 });
 
 // The hoisted linker links a package's bins before its lifecycle scripts run. When a script of an optional dependency

@@ -1832,7 +1832,19 @@ impl<'a> Installer<'a> {
             } else {
                 symlinker::Strategy::ExpectExisting
             };
-            let _ = Self::link_hidden_name(store, lockfile, entry_id, name, strategy);
+            // Only undeclared imports need the link, and the next install tries again.
+            if let Err(err) = Self::link_hidden_name(store, lockfile, entry_id, name, strategy)
+                && PackageManager::prints_warnings()
+            {
+                bun_core::run_once! {{
+                    bun_core::warn!(
+                        "failed to link {} in node_modules/.bun/node_modules: {}",
+                        bun_core::fmt::escape_control_chars(name),
+                        bstr::BStr::new(err.name()),
+                    );
+                    Output::flush();
+                }}
+            }
         }
     }
 

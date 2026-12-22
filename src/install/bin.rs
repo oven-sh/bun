@@ -891,8 +891,19 @@ impl<'a> Linker<'a> {
     #[cfg(not(windows))]
     fn make_executable(abs_target: &ZStr, target_stat: &sys::Stat) {
         let mode = exec_mode();
-        if (target_stat.st_mode as Mode) & 0o777 != mode {
-            let _ = sys::lchmod(abs_target, mode);
+        if (target_stat.st_mode as Mode) & 0o777 != mode
+            && let Err(err) = sys::lchmod(abs_target, mode)
+            && !sys::is_executable_file_path(abs_target)
+            && crate::PackageManager::prints_warnings()
+        {
+            bun_core::run_once! {{
+                bun_core::warn!(
+                    "failed to make {} executable: {}",
+                    bun_core::fmt::escape_control_chars(abs_target),
+                    bstr::BStr::new(err.name()),
+                );
+                bun_core::Output::flush();
+            }}
         }
         Self::try_normalize_shebang(abs_target, target_stat.st_size as u64);
     }

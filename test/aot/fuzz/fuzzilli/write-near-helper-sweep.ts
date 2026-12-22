@@ -5,7 +5,7 @@
 //   bun write-near-helper-sweep.ts named <pattern> <folder> [most]
 //
 // The compiler knows those helpers by their text and does in their place what they are known to do. `bun <file>` runs a changed helper as it is written. A compiler that still takes it for the published one parts from that.
-// The programs come out of ../../parallel, so the count moves with the tree. The first of each program is the program as it is.
+// The programs come out of ../../parallel (or SEED_ROOT), so the count moves with the tree. The first of each program is the program as it is.
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 
@@ -64,7 +64,7 @@ function storedPrograms(root: string) {
 }
 
 const programs: { name: string; text: string }[] = [];
-for (const file of storedPrograms(join(import.meta.dir, "..", "..", "parallel"))) {
+for (const file of storedPrograms(process.env.SEED_ROOT ?? join(import.meta.dir, "..", "..", "parallel"))) {
   if (statSync(file).size > 60_000) continue;
   const text = readFileSync(file, "utf8");
   if (!names.test(text) || dependsOnWhereItLies.test(text)) continue;
@@ -74,9 +74,9 @@ for (const file of storedPrograms(join(import.meta.dir, "..", "..", "parallel"))
   let indentOfHelper = Infinity;
   lines.forEach((line, at) => {
     const indent = line.search(/\S/);
-    if (indent >= 0 && indent <= indentOfHelper && !goesOn.test(line))
+    if (indent >= 0 && indent <= indentOfHelper && !(indent === indentOfHelper && goesOn.test(line)))
       indentOfHelper = defines.test(line) ? indent : Infinity;
-    if (indentOfHelper === Infinity) return;
+    if (indentOfHelper === Infinity || line.startsWith("//", indent)) return;
     // An operator may end the line.
     for (const [found, into] of changes)
       for (const { 0: token, index } of (line + " ").matchAll(found))

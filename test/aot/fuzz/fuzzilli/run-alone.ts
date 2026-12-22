@@ -439,7 +439,7 @@ const loadsLate = /\bimport\(/;
 const waitsForTheClock = /\bset(?:Timeout|Immediate|Interval)\b/;
 // What one program does to a global or to a built-in, its neighbors would meet (the classes of a drawn scene end in its number): an executable refuses some of it, and then they part for no fault of their own.
 const changesTheWorld =
-  /globalThis(?:\.\w+|\[[^\]]+\]| as any\)(?:\.\w+|\[[^\]]+\]))\s*=[^=]|\bprocess\s*(?:\+\+|--|[-+*]?=[^=])|\b[A-Z]\w*[A-Za-z]\.prototype(?:\.\w+|\[[^\]]+\]| as any\)(?:\.\w+|\[[^\]]+\]))\s*=[^=]|Object\.(?:defineProperty|defineProperties|setPrototypeOf|assign|freeze)\((?:globalThis|process|[A-Z]\w*[A-Za-z](?:\.prototype)?)\b|\bdelete (?:globalThis|process|[A-Z]\w*[A-Za-z])\b/;
+  /globalThis(?:\.\w+|\[[^\]]+\]| as any\)(?:\.\w+|\[[^\]]+\]))\s*=[^=]|\bprocess\s*(?:\+\+|--|[-+*]?=[^=])|\b[A-Z]\w*[A-Za-z]\.prototype(?:\.\w+|\[[^\]]+\]| as any\)(?:\.\w+|\[[^\]]+\]))\s*=[^=]|Object\.(?:defineProperty|defineProperties|setPrototypeOf|assign|freeze)\(\s*(?:globalThis|process|[A-Z]\w*[A-Za-z](?:\.prototype)?)\b|\bdelete (?:globalThis|process|[A-Z]\w*[A-Za-z])\b/;
 
 /** So many programs that `bun <file>` runs to their end, as one. What cannot stand in company waits to be judged alone. */
 async function drawTogether(size: number): Promise<Drawn | undefined> {

@@ -25,7 +25,7 @@ const plainNamesOfPackagesThatAreNotThere = [
 const scopeOfPackagesThatAreNotThere = "@made-up/";
 
 const asksByName =
-  /\b(?:require\.resolve|import\.meta\.resolve(?:Sync)?|Bun\.resolve(?:Sync)?|mock\.module|jest\.mock|vi\.mock)\(\s*(["'`])([^"'`\n$]+)\1/g;
+  /\b(?:require\s*\.resolve|import\.meta\s*\.resolve(?:Sync)?|Bun\.resolve(?:Sync)?|mock\s*\.module|jest\s*\.mock|vi\.mock)\(\s*(["'`])([^"'`\n$]+)\1/g;
 
 const transpilers = {
   js: new Bun.Transpiler({ loader: "js" }),

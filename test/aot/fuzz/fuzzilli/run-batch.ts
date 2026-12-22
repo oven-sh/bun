@@ -783,7 +783,8 @@ function definesAnAccessorTwice(text: string) {
   return false;
 }
 /** A function under a computed key that is a literal shows that key as its name in an executable: `[Function: 1.5]` for `[Function]`. */
-const hasALiteralAsComputedKey = /^\s*(?:(?:static|async|get|set)\s+)*\*?\s*\[\(?-?(?:\d|NaN\b|Infinity\b|")/m;
+const hasALiteralAsComputedKey =
+  /^\s*(?:(?:static|async|get|set)\s+)*\*?\s*\[\(?-?(?:\d|NaN\b|Infinity\b|")[^\]\n]*\]\s*[(:=?!<]/m;
 const withoutNamesOfFunctions = (output: string) =>
   removeDetailsOfErrors(output).replace(/\[(\w*Function|class)\b[^\]]*\]/g, "[$1]");
 const opensAFunctionOrAClass =

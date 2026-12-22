@@ -147,7 +147,7 @@ if (import.meta.main) {
         writeFileSync(join(folder, "tsconfig.json"), tsconfig);
         const batch = Array.from({ length: files }, (_, index) => {
           const mine = seed++, random = new Random(mine), path = programs[mine % programs.length]; // prettier-ignore
-          let { text, what } = damage(random, readFileSync(path, "utf8").slice(0, 30_000));
+          let { text, what } = damage(random, readFileSync(path, "utf8").slice(0, 45_000));
           if (random.chance(0.2))
             ({ text, what } = (second => ({ text: second.text, what: what + "; " + second.what }))(
               damage(random, text),

@@ -68,7 +68,7 @@ export const hearsWhatCodeFromStringsMayHear = (text: string, ours: Said) =>
 
 /** `Reflect.setPrototypeOf()` of a built-in object returns false in an executable, and `Object.setPrototypeOf()` throws. A class of the program is no built-in. */
 export const setsThePrototypeOfABuiltIn = (text: string) =>
-  [...text.matchAll(/\bsetPrototypeOf\(([A-Z][\w$]*(?:\.prototype)?)\s*,/g)].some(
+  [...text.matchAll(/\bsetPrototypeOf\(\s*([A-Z][\w$]*(?:\.prototype)?)\s*,/g)].some(
     ([, holder]) =>
       holders.test(holder) && !new RegExp(`\\b(?:class|function|const|let|var) ${holder.split(".")[0]}\\b`).test(text),
   );

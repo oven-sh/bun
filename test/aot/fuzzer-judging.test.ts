@@ -24,6 +24,9 @@ import { join } from "path";
 import { withAnotherCall } from "./fuzz/another-call-of-what-the-program-holds";
 import { withFourCallers } from "./fuzz/four-callers";
 import { fuzz } from "./fuzz/fuzzer";
+import { setsThePrototypeOfABuiltIn } from "./fuzz/fuzzilli/what-the-page-declares";
+import { writeKin } from "./fuzz/fuzzilli/write-kin";
+import { mutate } from "./fuzz/mutate";
 import { withOwnCopies } from "./fuzz/own-copies";
 import { Random } from "./fuzz/random";
 import { reduceFiles, type Whole } from "./fuzz/reduce";
@@ -1202,4 +1205,81 @@ test("another call brings no import statement into a text that names what only a
   expect(written("a > 0").some(text => text.startsWith("import "))).toBe(true);
   expect(written(`typeof module === "object"`).filter(text => text.startsWith("import "))).toEqual([]);
   expect(written(`typeof module === "object"`).every(text => text.includes("try {\n  f("))).toBe(true);
+});
+
+const overSeveralLines = `import {
+  join,
+} from "node:path";
+function pair(a: unknown, b: unknown) {
+  return [a, b];
+}
+const kept = pair(
+  "first",
+  "second",
+);
+globalThis.other = 1;
+console.log(
+  join,
+);
+`;
+
+test("a call and an import over several lines are mutated", () => {
+  class OneArgumentMore extends Random {
+    pick<T>(items: readonly T[]): T {
+      return (
+        items.find(item => /^\(pair as any\)\(\s*"first",\s*"second",[\s,]*\(/.test(String(item))) ?? items.at(-1)!
+      );
+    }
+    chance() {
+      return false;
+    }
+  }
+  const mutant = mutate(overSeveralLines, new OneArgumentMore(1), true, { count: 1, only: ["call"] });
+  expect(mutant?.text).toMatch(/^import \{\n  join,\n\} from "node:path";\n/);
+  expect(mutant?.text).toMatch(/"first",\s*"second", \(/);
+});
+
+test("kin take a statement over several lines as a whole or leave it", () => {
+  const made = new Map<string, Set<string>>();
+  const random = new Random(1);
+  for (let turn = 0; turn < 300; turn++) {
+    const { text, changes } = writeKin(overSeveralLines, () => random.next() / 2 ** 32);
+    if (changes.length === 1) made.set(changes[0], (made.get(changes[0]) ?? new Set()).add(text));
+  }
+  expect([...made.get("nobodyLooksOn")!]).toEqual([overSeveralLines.slice(0, overSeveralLines.indexOf("console.log"))]);
+  expect([...made.get("aLineLess")!]).toEqual([overSeveralLines.replace("globalThis.other = 1;\n", "")]);
+  expect(made.has("twoLinesTheOtherWayRound")).toBe(false);
+});
+
+test("a prototype that is set over several lines is seen", () => {
+  expect(setsThePrototypeOfABuiltIn("Object.setPrototypeOf(\n  Array.prototype,\n  null,\n);\n")).toBe(true);
+  expect(setsThePrototypeOfABuiltIn("class A {}\nObject.setPrototypeOf(\n  A.prototype,\n  null,\n);\n")).toBe(false);
+});
+
+test("the sweep near helpers changes each line of a helper and nothing beside it", async () => {
+  using folder = tempDir("aot-fuzzer-near-helpers", {
+    "stored/p.cjs": `if (1 === 1) {
+  var __require = 1 === 1;
+} else if (2 === 2) {
+  globalThis.kept = 3 === 3;
+}
+var __createBinding = Object.keys ? (function (o) {
+  // 4 === 4
+  return o === 5;
+}) : (function (o) {
+  return o === 6;
+});
+console.log(7 === 7);
+`,
+  });
+  await using sweep = Bun.spawn({
+    cmd: [bunExe(), join(import.meta.dir, "fuzz", "fuzzilli", "write-near-helper-sweep.ts"), "written"],
+    env: { ...bunEnv, SEED_ROOT: join(String(folder), "stored") },
+    cwd: String(folder),
+    stdout: "ignore",
+    stderr: "inherit",
+  });
+  expect(await sweep.exited).toBe(0);
+  const written = readdirSync(join(String(folder), "written")).sort();
+  expect(written.flatMap(name => /--line-(\d+)-/.exec(name)?.[1] ?? [])).toEqual(["2", "8", "10"]);
 });

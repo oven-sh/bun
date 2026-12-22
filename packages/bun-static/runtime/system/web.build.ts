@@ -39,7 +39,7 @@ export const patches: Area["patches"] = {
       JSON.stringify(Object.fromEntries(Object.entries(constants).filter(([, value]) => value < 0))),
     ],
     [/const nativeReadable = .*/, "const nativeReadable = undefined;"],
-    ["readableStream.$bunNativePtr !== undefined", `require("./adapters").isNativeStream(readableStream)`],
+    ["readableStream.$bunNativePtr !== undefined", `require("./adapters").claimNativeStream(readableStream)`],
   ],
 };
 

@@ -2,9 +2,13 @@
 
 const ENCODINGS = { "utf-8": "utf8", "ucs2": "utf16le", "ucs-2": "utf16le", "utf-16le": "utf16le", "binary": "latin1" };
 module.exports = {
-  isNativeStream(stream) {
+  /** Whether it is one. Unless something has started it, Bun takes its handle, and it counts as used. */
+  claimNativeStream(stream) {
     const source = $readableStateOf?.(stream);
-    return source?.isOfChild || (source?.facts & require("./contents").NATIVE_STREAM && !source.hasFailedToOpen);
+    const isNative =
+      source?.isOfChild || (source?.facts & require("./contents").NATIVE_STREAM && !source.hasFailedToOpen);
+    if (isNative && source.feed) source.isDisturbed = true;
+    return isNative;
   },
   SafePromiseAllReturnVoid: (items, f) => Promise.all(f ? items.map(f) : items).then(() => {}),
   SafeSet: Set,

@@ -459,6 +459,10 @@ class Mirror {
   isLocked() {
     return !this.#reader && !this.#isReading && readInEngine("ReadableStream", "locked", this.real);
   }
+  /** A first read there only gets here once that stream has started. */
+  isDisturbed() {
+    return readInEngine("ReadableStream", Symbol.for("nodejs.stream.disturbed"), this.real);
+  }
   update() {
     const source = this.#source;
     if (this.#isReading || source === unclaimed || this.isLocked()) return;
@@ -616,7 +620,7 @@ class ReadableStream {
     const forNode = {
       readable: source => source.state === OPEN,
       errored: source => source.state === ERRORED,
-      disturbed: source => source.isDisturbed,
+      disturbed: source => source.isDisturbed || !!source.mirror?.isDisturbed(),
     };
     for (const [name, read] of Object.entries(forNode)) {
       const key = Symbol.for(`nodejs.stream.${name}`);

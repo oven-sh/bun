@@ -125,7 +125,7 @@ class Body {
     if (this.#hasConsumer || this.#inflow) return this.#hasConsumer;
     return this.isForeign
       ? readInEngine("ReadableStream", Symbol.for("nodejs.stream.disturbed"), this.#stream)
-      : this.#source.isDisturbed;
+      : this.#source.isDisturbed || !!this.#source.mirror?.isDisturbed();
   }
   get isLocked() {
     return this.isForeign ? readInEngine("ReadableStream", "locked", this.#stream) : !!this.#source?.isLocked;

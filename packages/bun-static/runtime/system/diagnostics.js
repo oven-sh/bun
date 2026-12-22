@@ -22,7 +22,9 @@ function passOn(channel, message, name) {
   const outer = passing;
   passing = [message, name];
   try {
-    channel?.publish(message);
+    name === "undici:request:create"
+      ? require("./requestchannel").publishRequest(channel, message)
+      : channel?.publish(message);
   } finally {
     passing = outer;
   }

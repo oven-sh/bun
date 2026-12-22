@@ -238,11 +238,11 @@ Bun.serve({
 
 When `http3` is enabled, the server listens on the same port over both TCP (HTTP/1.1) and UDP (HTTP/3). HTTP/1.1 responses include an `Alt-Svc` header advertising the HTTP/3 endpoint so capable clients can upgrade automatically.
 
-The `Alt-Svc` header names the port that the server is bound to. If the public port is different (a container port mapping, for example), set the header on the `Response`. The server then sends only that header. `Alt-Svc: clear` works in the same way. A response that a handler forwards from `fetch()` keeps the `Alt-Svc` header of the upstream, so delete that header if the upstream is not the HTTP/3 endpoint.
+If a `Response` has an `Alt-Svc` header of its own, the server sends only that header. Use this to send `Alt-Svc: clear`, or to advertise a port other than the one the server is bound to (a container whose port 3000 is published as port 443, for example):
 
 ```ts
 Bun.serve({
-  port: 3000, // published as 443 on TCP and UDP
+  port: 3000,
   tls: { key, cert },
   http3: true,
   fetch(req) {
@@ -253,7 +253,17 @@ Bun.serve({
 });
 ```
 
-Routes that have no `Response` headers (a `Bun.file`, an HTML import, a directory) always advertise the bound port.
+A client keeps only the most recent `Alt-Svc` value of an origin. Set the header on every response: one response without it advertises the bound port again.
+
+| Route                            | How to set the header                                         |
+| -------------------------------- | ------------------------------------------------------------- |
+| `fetch` handler, function route  | On the `Response` that the handler returns                    |
+| Static `Response`                | On the `Response`                                             |
+| `Bun.file(path)`                 | Wrap the file: `new Response(Bun.file(path), { headers })`    |
+| `{ dir }`                        | Not possible. The route always advertises the bound port      |
+| HTML import, and what it bundles | Not possible. These responses always advertise the bound port |
+
+A response that a handler forwards from `fetch()` keeps the `Alt-Svc` header of the upstream server, and that header also replaces the automatic one. Call `response.headers.delete("alt-svc")` before you return it, unless the upstream header is the one to send.
 
 To serve HTTP/3 only, with no TCP listener at all, set `http1: false`:
 

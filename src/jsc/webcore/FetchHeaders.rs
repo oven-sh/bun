@@ -686,7 +686,7 @@ impl FetchHeaders {
         &self,
         response: AnyResponse,
         is_allowed: impl Fn(HTTPHeaderName) -> bool,
-        mut note_other: impl FnMut(&[u8]),
+        mut note_other: impl FnMut(&WTFString),
     ) {
         let write = |name: &[u8], value: &WTFString| {
             with_bytes(value.to_encoded_slice(), |it| {
@@ -701,10 +701,8 @@ impl FetchHeaders {
             write(name.in_response(), value);
         }
         for (name, value) in &list.others {
-            with_bytes(name.to_encoded_slice(), |name| {
-                note_other(name);
-                write(name, value)
-            });
+            note_other(name);
+            with_bytes(name.to_encoded_slice(), |name| write(name, value));
         }
     }
 
@@ -715,6 +713,7 @@ impl FetchHeaders {
     /// As [`to_uws_response`](Self::to_uws_response). Returns whether it wrote a field with
     /// `name`, which is no [`HTTPHeaderName`].
     pub fn to_uws_response_noting(&self, response: AnyResponse, name: &[u8]) -> bool {
+        let name = EncodedSlice::latin1(name);
         let mut wrote = false;
         self.write_to(
             response,

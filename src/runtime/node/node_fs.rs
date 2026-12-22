@@ -221,6 +221,16 @@ fn graph_near(path: &[u8]) -> Option<&'static bun_standalone_graph::Graph> {
     graph_after_disk(path).filter(|graph| graph.may_answer_for(path))
 }
 
+/// `path` as it is meant now, for a call that may move or remove the working directory. Windows allows neither.
+fn resolve_ahead(path: &[u8]) -> Cow<'_, [u8]> {
+    if cfg!(windows) || compiled_program_graph().is_none() || paths::is_absolute(path) {
+        return Cow::Borrowed(path);
+    }
+    // The key of the root is empty, which names nothing.
+    let key = normalize_source_path(path).filter(|key| !key.is_empty());
+    key.map_or(Cow::Borrowed(path), |key| Cow::Owned(key.into_vec()))
+}
+
 /// For a removal by the program, which may remove files of its own, also half of a folder.
 pub(crate) fn note_found_on_disk() {
     if let Some(graph) = compiled_program_graph() {
@@ -6908,17 +6918,12 @@ impl NodeFS {
         let refused =
             |errno: E| Err(sys::Error::from_code(errno, sys::Tag::rename).with_path_dest(old, new));
         let graph = compiled_program_graph();
-        // The working directory may move with `old`.
-        let resolve = |path| match graph.is_none() || paths::is_fully_qualified(path) {
-            true => Cow::Borrowed(path),
-            false => Cow::Owned(normalize_source_path(path).unwrap_or_default().into_vec()),
-        };
-        let old_key = resolve(old);
+        let old_key = resolve_ahead(old);
         let near_old = graph.filter(|graph| graph.may_answer_for(&old_key));
         if near_old.is_some_and(|graph| holds_more_than_disk(graph, old)) {
             return refused(E::EROFS);
         }
-        let new_key = resolve(new);
+        let new_key = resolve_ahead(new);
         let near_new = graph.filter(|graph| graph.may_answer_for(&new_key));
         if near_new.is_some_and(|graph| refuses_rename_over(graph, new)) && sys::exists(old) {
             return refused(E::ENOTEMPTY);
@@ -6926,7 +6931,7 @@ impl NodeFS {
         let from = args.old_path.slice_z(&mut self.sync_error_buf);
         sys::rename(from, to).map_err(|err| err.with_path_dest(old, new))?;
         // Two names of one file are both left as they are.
-        if near_old.or(near_new).is_some() && (!sys::exists(old) || resolve(old) != old_key) {
+        if near_old.or(near_new).is_some() && (!sys::exists(old) || resolve_ahead(old) != old_key) {
             if let Some(graph) = near_old {
                 graph.forget_source_path(&old_key);
             }
@@ -6937,16 +6942,18 @@ impl NodeFS {
 
     pub(crate) fn rmdir(&mut self, args: &args::RmDir, flavor: Flavor) -> Maybe<ret::Rmdir> {
         let path = args.path.slice();
-        if !args.recursive && graph_near(path).is_some_and(|it| holds_more_than_disk(it, path)) {
+        let key = resolve_ahead(path);
+        let near = graph_after_disk(path).filter(|graph| graph.may_answer_for(&key));
+        if !args.recursive && near.is_some_and(|graph| holds_more_than_disk(graph, path)) {
             let error = sys::Error::from_code(E::ENOTEMPTY, sys::Tag::rmdir);
             return Err(error.with_path(args.path.slice()));
         }
         let was_there = !args.recursive || is_on_disk_at(FD::cwd(), args.path.slice());
-        let result = self.rmdir_on_disk(args, flavor);
-        if result.is_ok() && was_there {
-            forget_in_executable(args.path.slice());
+        self.rmdir_on_disk(args, flavor)?;
+        if let Some(graph) = near.filter(|_| was_there) {
+            graph.forget_source_path(&key);
         }
-        result
+        Ok(())
     }
 
     fn rmdir_on_disk(&mut self, args: &args::RmDir, _: Flavor) -> Maybe<ret::Rmdir> {
@@ -6977,13 +6984,18 @@ impl NodeFS {
     pub(crate) fn rm(&mut self, args: &args::Rm, flavor: Flavor) -> Maybe<ret::Rm> {
         let path = args.path.slice();
         let was_there = !args.force || is_on_disk_at(FD::cwd(), path);
-        let result = self.rm_on_disk(args, flavor);
-        match (&result, was_there) {
-            (Ok(()), true) => forget_in_executable(args.path.slice()),
-            (Ok(()), false) => forget_unasked_files(args.path.slice()),
-            (Err(_), _) => {}
+        let key = match args.recursive {
+            true => resolve_ahead(path),
+            false => Cow::Borrowed(path),
+        };
+        self.rm_on_disk(args, flavor)?;
+        if let Some(graph) = graph_after_disk(path).filter(|graph| graph.may_answer_for(&key)) {
+            match was_there {
+                true => graph.forget_source_path(&key),
+                false => graph.forget_unasked_files(&key),
+            }
         }
-        result
+        Ok(())
     }
 
     fn rm_on_disk(&mut self, args: &args::Rm, _: Flavor) -> Maybe<ret::Rm> {

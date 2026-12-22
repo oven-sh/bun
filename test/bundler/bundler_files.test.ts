@@ -1485,7 +1485,11 @@ describe("bundler files option", () => {
       for (const first of ["named", "spelled"]) {
         const plugins = () => [names, createdBy(first, "view.jsx", ["named", "spelled"])];
         const fromDisk = await build({ entrypoints: [join(root, "both.js")], plugins: plugins() });
-        expect(fromDisk.logs).toEqual([]);
+        // This is what shows that the imports landed in the order asked for.
+        expect(jsxImportSource(fromDisk)).toEqual({
+          logs: [],
+          jsxImportSource: first === "named" ? "react" : "preact",
+        });
         const withKey = await build({
           entrypoints: [join(root, "both.js")],
           files: { [key]: view },

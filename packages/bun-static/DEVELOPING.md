@@ -234,7 +234,7 @@ The program ends once one of these does not hold:
 - No cell is dropped twice.
 
 The second needs a search, which takes up to a third of the time and mostly follows the first drops of each kind. It takes any word of a variable
-for a reference, so run the program again before you believe it. It does not start from the stack, and the first does not cover records.
+for a reference, unless that is half of a pointer to other memory. So run the program again before you believe it. It does not start from the stack, and the first does not cover records.
 `BUN_STATIC_STATS=1` at run time names each function that drops something. If `<executable>.dangling` exists, all processes set a byte there for each such function instead, and append their reports. The seed of `BUN_STATIC_STRESS` is 0 unless one is given.
 
 `bun test/harden/own.ts 1 180` generates programs for it, from the steps in `test/harden/own/*.txt`. Add a line there with each new rule of a proof.

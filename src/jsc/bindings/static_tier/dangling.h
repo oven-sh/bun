@@ -89,6 +89,10 @@ struct DanglingSearch {
       for (u32 n = 0; n < d.halves; n++) add(UNTYPED(R, p + d.start + 8 * d.values + 4 * n));
     }
   }
+  // Whether it is the low half of a pointer to memory of malloc or mmap. With ASan, far too much is mapped to tell.
+  static B is_foreign(const u32* at) {
+    return !ASAN_ENABLED && (u64)at % 8 == 0 && at[1] && at[1] < 1 << 16 && !msync((void*)(((u64)at[1] << 32 | *at) & -(u64)getpagesize()), 1, MS_ASYNC);
+  }
   // The heap starts where no text looks like an address, which leaves the low halves of numbers.
   void guess(const void* from, const void* to) {
     u32 low = (V)dangling.frames, size = page_top * PAGE - low;
@@ -96,7 +100,7 @@ struct DanglingSearch {
       while (at + 8 < to && !hits_of(__builtin_elementwise_min(((Words*)at)[0] - low, ((Words*)at)[1] - low) < size)) at += 8;
       // These have no barrier, so what they have left over may have been freed.
       if ((u64)at - program.results < program.results_size || (u64)at == parts.thrown) continue;
-      if (*at - low < size && (at[1] & INT32_MAX) - 0x3c000000 >= 0x8000000 && (*at >= dangling.heap || !at[1] || !is_dropped(*at))) root = at, add(*at);
+      if (*at - low < size && (at[1] & INT32_MAX) - 0x3c000000 >= 0x8000000 && (*at >= dangling.heap || !at[1] || !is_dropped(*at)) && !is_foreign(at)) root = at, add(*at);
     }
   }
   void guess_variables(void) {

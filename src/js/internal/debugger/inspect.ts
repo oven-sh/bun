@@ -160,7 +160,7 @@ class NodeInspector {
   async run() {
     this.killChild();
 
-    const { 0: child, 1: port, 2: host } = await this._runScript();
+    const { 0: child, 1: port, 2: host, 3: urlPath } = await this._runScript();
     this.child = child;
 
     this.print(`connecting to ${host}:${port} ..`, false);
@@ -168,12 +168,16 @@ class NodeInspector {
       debuglog("connection attempt #%d", attempt);
       this.stdout.write(".");
       try {
-        await this.client.connect(port, host);
+        await this.client.connect(port, host, urlPath);
         debuglog("connection established");
         this.stdout.write(" ok\n");
         return;
       } catch (error: any) {
         debuglog("connect failed", error);
+        if (error?.message?.startsWith("Unexpected 404")) {
+          this.stdout.write(" failed to connect, start the target with --inspect-publish-uid=stderr,http\n");
+          process.exit(kGenericUserError);
+        }
         await pSetTimeout(1000);
       }
     }

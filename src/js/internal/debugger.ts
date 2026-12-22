@@ -515,12 +515,11 @@ class Debugger {
     return this.#nodeInspector || require("internal/options").startedAsNode();
   }
 
-  // --inspect lists its target on loopback, and elsewhere with --inspect-publish-uid or, as `node`, to this machine.
+  // The path is the only credential. --inspect lists it with --inspect-publish-uid or, as `node`, to this machine.
   #publishesUid(peer: string | undefined): boolean {
     return (
       isUidPublishDestination("http") &&
       (this.#nodeInspector ||
-        require("internal/net/loopback").isLoopback(this.#url!.hostname) ||
         (this.#answersAsNode() && isLocalAddress(peer)) ||
         require("internal/options")
           .getOptionArgs()
@@ -696,8 +695,7 @@ class Debugger {
       case "/json":
       case "/json/list":
         // Discovery endpoint used by CDP clients (chrome://inspect,
-        // vscode-js-debug) to find the WebSocket URL. Served whenever a
-        // CDP endpoint exists, as Node does.
+        // vscode-js-debug) to find the WebSocket URL.
         if ((this.#nodeInspector || this.#cdpPathname) && this.#publishesUid(server.requestIP(request)?.address)) {
           // What a page embeds (script, image, frame) comes without an Origin.
           const site = headers.get("Sec-Fetch-Site");

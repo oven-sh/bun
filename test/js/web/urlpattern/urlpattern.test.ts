@@ -173,6 +173,13 @@ describe("URLPattern", () => {
     };
     const construct = (...args: unknown[]): URLPattern => Reflect.construct(URLPattern, args);
 
+    test("test() and exec() take a URL as the base", () => {
+      const pattern = new URLPattern({ pathname: "/a" });
+      const base: any = new URL("https://example.com");
+      expect(pattern.test("/a", base)).toBe(true);
+      expect(pattern.exec("/a", base)!.inputs).toEqual(["/a", "https://example.com/"]);
+    });
+
     test("the number of arguments chooses the constructor, then the kind of the second", () => {
       const relative = "TypeError: Relative constructor string must have additional baseURL argument.";
       const invalid = "TypeError: Invalid baseURL.";
@@ -197,10 +204,10 @@ describe("URLPattern", () => {
         relative,
         relative,
         "example.com",
-        "TypeError: URLPatternOptions must be an object",
-        "TypeError: URLPatternOptions must be an object",
+        "TypeError: baseURL must be a string",
+        "TypeError: Cannot convert a Symbol value to a string",
         invalid,
-        "TypeError: baseURL must be of type string, undefined, or null",
+        "example.com",
         "TypeError: URLPatternOptions must be an object",
         "TypeError: Constructor with a URLPatternInit should have a null baseURL argument.",
         "TypeError: Constructor with a URLPatternInit should have a null baseURL argument.",

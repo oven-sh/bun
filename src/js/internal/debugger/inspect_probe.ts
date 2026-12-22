@@ -1088,13 +1088,14 @@ class ProbeInspectorSession {
         0: child,
         1: actualPort,
         2: actualHost,
+        3: urlPath,
       } = await launchChildProcess(childArgv, host, port, this.onChildOutput, { skipPortPreflight });
       this.child = child;
       // On Debugger.enable, V8 emits Debugger.scriptParsed for all existing scripts.
       // Attach the listener early to make sure we don't miss any events.
       this.attachListeners();
 
-      await this.client.connect(actualPort, actualHost);
+      await this.client.connect(actualPort, actualHost, urlPath);
       this.connected = true;
 
       try {

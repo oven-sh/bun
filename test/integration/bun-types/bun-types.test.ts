@@ -760,10 +760,6 @@ describe("@types/bun integration test", () => {
       "TextDecoder.bind.ts: getEncodingFromLabel is not published",
       // Published, and nothing has ever read it.
       "Transpiler.bind.ts: new Transpiler(options?: TranspilerOptions | undefined): Transpiler: options has no jsxOptimizationInline",
-      // @types/node allows a URL, and Node.js v26.12.1 refuses it.
-      "URLPattern.bind.ts: new URLPattern(input: URLPatternInput, baseURL: string | URL, options?: URLPatternOptions | undefined): URLPattern: options takes URLPatternOptions | null | undefined, not string | URL, or baseURL takes string | null | undefined, not string | URL",
-      "URLPattern.bind.ts: new URLPattern().test(input?: URLPatternInput | undefined, baseURL?: string | URL | undefined): boolean: baseURL takes string | null | undefined, not string | URL | undefined",
-      "URLPattern.bind.ts: new URLPattern().exec(input?: URLPatternInput | undefined, baseURL?: string | URL | undefined): URLPatternResult | null: baseURL takes string | null | undefined, not string | URL | undefined",
       // For the `ws` module.
       ...notPublished(
         "WebSocket.bind.ts: ",

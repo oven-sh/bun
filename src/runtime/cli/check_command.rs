@@ -989,6 +989,21 @@ fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, build: Build) -> bo
             format_args!("{}", BStr::new(&file.message(path))),
         );
     }
+    // The log has no summary, where `bun check` says this.
+    if report.uses_embedded_bun_types && report.error_count() > 0 {
+        let note = [
+            format::USES_EMBEDDED_BUN_TYPES,
+            format::HOW_TO_CHECK_WITHOUT_EMBEDDED_BUN_TYPES,
+        ];
+        log.add_msg(bun_ast::Msg {
+            kind: bun_ast::Kind::Note,
+            data: bun_ast::Data {
+                text: std::borrow::Cow::Owned(note.concat().into_bytes()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
     report.is_ok()
 }
 

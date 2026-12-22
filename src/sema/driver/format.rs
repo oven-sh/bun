@@ -668,6 +668,12 @@ pub fn write_progress(out: &mut Vec<u8>, progress: &crate::Progress, style: &Sty
 /// Moves the cursor to the start of the line and erases the line.
 pub const ERASE_LINE: &[u8] = "\r\u{1b}[2K".as_bytes();
 
+/// What a report says of a program that was checked with `PlanOptions::embedded_types`.
+pub const USES_EMBEDDED_BUN_TYPES: &str = "Without a tsconfig.json, Bun checks with its built-in type definitions (console, fetch, Bun, bun:test).";
+/// What follows it beside an error.
+pub const HOW_TO_CHECK_WITHOUT_EMBEDDED_BUN_TYPES: &str =
+    " To check without them, add a tsconfig.json.";
+
 /// True if any diagnostic is about a global or module that `@types/bun` declares.
 fn is_missing_bun_types(report: &Report) -> bool {
     report.diagnostics.iter().any(is_about_bun_types)
@@ -790,10 +796,17 @@ pub fn write_summary(out: &mut Vec<u8>, report: &Report, style: &Style) {
             );
         }
     } else if report.uses_embedded_bun_types && !is_listed {
+        // An error can be one that the file does not have without them.
+        let way_out = match report.error_count() {
+            0 => "",
+            _ => HOW_TO_CHECK_WITHOUT_EMBEDDED_BUN_TYPES,
+        };
         pretty!(
             out,
             style.color,
-            "<blue>note<r><d>:<r> Without a tsconfig.json, Bun checks with its built-in type definitions (console, fetch, Bun, bun:test). For your editor to have them, run: <cyan>bun add -d @types/bun<r>\n"
+            "<blue>note<r><d>:<r> {}{} For your editor to have them, run: <cyan>bun add -d @types/bun<r>\n",
+            USES_EMBEDDED_BUN_TYPES,
+            way_out
         );
     }
     if report.follows_references {

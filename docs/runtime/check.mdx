@@ -303,7 +303,7 @@ If the project has its own `node_modules/@types/node`, that package is used in p
 
 [`bun build --dts`](/bundler#dts) and [`bun lint`](/lint) read installed types only. A declaration file that you publish can only name types that its project has installed.
 
-A file that passed without Bun's types can report an error with them. Examples are a `// @ts-expect-error` above `console.log`, and your own `declare global` for a name that Bun also declares. To check such a file as before, add a `tsconfig.json`.
+A file that passed without Bun's types can report an error with them. Examples are a `// @ts-expect-error` above `console.log`, and your own `declare global` for a name that Bun also declares. The note beside such an error says that the built-in types were used. Remove the workaround, or turn the built-in copy off: add a `tsconfig.json`, whose options then apply, or pass `--types ""` to `bun check`.
 
 ## Incremental checks
 

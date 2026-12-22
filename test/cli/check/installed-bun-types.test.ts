@@ -117,8 +117,13 @@ test("a global Bun that the project declares is the project's", async () => {
 });
 
 describe("without a tsconfig.json and without @types/bun", () => {
-  const usesBuiltIn =
-    "note: Without a tsconfig.json, Bun checks with its built-in type definitions (console, fetch, Bun, bun:test). For your editor to have them, run: bun add -d @types/bun";
+  const builtIn =
+    "Without a tsconfig.json, Bun checks with its built-in type definitions (console, fetch, Bun, bun:test).";
+  const withoutThem = " To check without them, add a tsconfig.json.";
+  const forTheEditor = " For your editor to have them, run: bun add -d @types/bun";
+  const usesBuiltIn = "note: " + builtIn;
+  // An error can be one that the file does not have without the types, so the note beside one says how to go back.
+  const noteOf = (exitCode: number) => `note: ${builtIn}${exitCode ? withoutThem : ""}${forTheEditor}\n`;
   const notInstalled =
     "note: Bun's type definitions (console, fetch, Bun, bun:test) are not installed. Run: bun add -d @types/bun";
   const cannotFindConsole =
@@ -168,7 +173,7 @@ describe("without a tsconfig.json and without @types/bun", () => {
     test.concurrent(`${what} is checked with the types that Bun holds`, async () => {
       const checked = await check({ "a.ts": text }, "a.ts");
       expect({ stdout: checked.stdout, exitCode: checked.exitCode }).toEqual({ stdout, exitCode: stdout[0] ? 1 : 0 });
-      expect(checked.stderr).toContain(usesBuiltIn);
+      expect(checked.stderr).toStartWith(noteOf(checked.exitCode));
       expect(checked.stderr).not.toContain(notInstalled);
     });
   }
@@ -294,6 +299,29 @@ describe("without a tsconfig.json and without @types/bun", () => {
     expect(exitCode).toBe(0);
   });
 
+  // The type roots above one checked file are not the type roots of a reference in another.
+  test.concurrent("a reference to types finds the package above its own file, in a check of two packages", async () => {
+    const maps = (directory: string, version: string) => ({
+      [`${directory}/node_modules/@types/maps/package.json`]: JSON.stringify({
+        name: "@types/maps",
+        version,
+        types: "index.d.ts",
+      }),
+      [`${directory}/node_modules/@types/maps/index.d.ts`]: `declare const maps_${directory}: "${directory}";\n`,
+      [`${directory}/index.ts`]: `/// <reference types="maps" />\nexport const own: "${directory}" = maps_${directory};\nexport const version: string = Bun.version;\n`,
+    });
+    using dir = tempDir("check-installed-bun-types", { ...maps("a", "1.0.0"), ...maps("b", "2.0.0") });
+    for (const files of [
+      [join("a", "index.ts"), join("b", "index.ts")],
+      [join("b", "index.ts"), join("a", "index.ts")],
+    ]) {
+      const { stdout, stderr, exitCode } = await run([bunExe(), "check", ...files], String(dir));
+      expect(stdout).toBe("");
+      expect(stderr).toStartWith(noteOf(0));
+      expect(exitCode).toBe(0);
+    }
+  });
+
   // The project itself has no types of Bun, so the program has the ones that Bun holds, and no second copy beside them.
   test.concurrent(
     "a file that the program imports from a package with its own @types/bun finds the same types",
@@ -404,18 +432,18 @@ describe("without a tsconfig.json and without @types/bun", () => {
     });
   });
 
-  // A build reports each error through its own log, which has no notes.
-  const entryPoints: Record<string, { cmd: (file: string) => string[]; ran?: string; hasNotes: boolean }> = {
-    "bun --check": { cmd: file => ["--check", file], ran: "true\n", hasNotes: true },
-    "bun run --check": { cmd: file => ["run", "--check", file], ran: "true\n", hasNotes: true },
-    "bun test --check": { cmd: file => ["test", "--check", file], hasNotes: true },
+  // A build reports through its log, which has no word about the editor.
+  const entryPoints: Record<string, { cmd: (file: string) => string[]; ran?: string; note: string }> = {
+    "bun --check": { cmd: file => ["--check", file], ran: "true\n", note: noteOf(1) },
+    "bun run --check": { cmd: file => ["run", "--check", file], ran: "true\n", note: noteOf(1) },
+    "bun test --check": { cmd: file => ["test", "--check", file], note: noteOf(1) },
     "bun build --check": {
       cmd: file => ["build", "--target", "bun", "--check", file, "--outdir", "out-" + file],
-      hasNotes: false,
+      note: `note: ${builtIn}${withoutThem}\n`,
     },
   };
 
-  for (const [what, { cmd, ran, hasNotes }] of Object.entries(entryPoints)) {
+  for (const [what, { cmd, ran, note }] of Object.entries(entryPoints)) {
     test.concurrent(`${what} checks with them, and says so only beside an error`, async () => {
       using dir = tempDir("check-installed-bun-types", {
         "right.test.ts": `import { expect, test } from "bun:test";\nif (Bun.main !== import.meta.path) test("x", () => expect(Bun.version).toBeString());\nelse console.log(Bun.version.length > 0);\n`,
@@ -431,7 +459,7 @@ describe("without a tsconfig.json and without @types/bun", () => {
       expect(right.exitCode).toBe(0);
       expect(wrong.stdout + wrong.stderr).toContain("TS2339: Property 'nothing' does not exist on type 'string'.");
       expect(wrong.stdout + wrong.stderr).not.toContain("Cannot find");
-      expect(wrong.stderr.includes(usesBuiltIn)).toBe(hasNotes);
+      expect(wrong.stderr).toContain(note);
       expect(wrong.exitCode).toBe(1);
     });
   }
@@ -451,14 +479,14 @@ describe("without a tsconfig.json and without @types/bun", () => {
       "wrong.ts": `export const version: number = Bun.version;\n`,
       "build.ts": `for (const entry of ["a.ts", "wrong.ts", "a.ts"]) {
   const built = await Bun.build({ entrypoints: [entry], target: "bun", check: true, throw: false });
-  console.log(entry, built.success, built.logs.map(log => log.message).join("; "));
+  console.log(entry, built.success, built.logs.map(log => log.level + ": " + log.message).join("; "));
 }
 `,
     });
     const { stdout, exitCode } = await run([bunExe(), "build.ts"], String(dir));
     expect(stdout.split("\n")).toEqual([
       "a.ts true ",
-      "wrong.ts false TS2322: Type 'string' is not assignable to type 'number'.",
+      `wrong.ts false error: TS2322: Type 'string' is not assignable to type 'number'.; note: ${builtIn}${withoutThem}`,
       "a.ts true ",
       "",
     ]);

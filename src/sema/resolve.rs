@@ -1151,6 +1151,29 @@ impl Options {
         ancestors(&self.base_dir).chain(of_files.map(Vec::as_slice))
     }
 
+    /// `effective_type_roots` for a `/// <reference types>` in the file at `from`. A file on disk is in the project of the
+    /// directories above it, so the `directories_of_files_with_packages` that are not above it are not its type roots:
+    /// a check of two packages has both, and each has its own versions. An entry of `types` and a file of the embedded
+    /// packages are in no directory of a project, and have all of them.
+    fn type_roots_of_reference_in(&self, from: &[u8]) -> Vec<Vec<u8>> {
+        let is_in_embedded_package = self.directory_of_embedded_packages().is_some_and(|dir| {
+            let below = from.strip_prefix(dir);
+            below.is_some_and(|below| below.starts_with(b"/node_modules/"))
+        });
+        let is_on_disk =
+            get_base_file_name(from) != INFERRED_TYPES_CONTAINING_FILE && !is_in_embedded_package;
+        if !is_on_disk || self.directories_of_files_with_packages.is_empty() {
+            return self.effective_type_roots();
+        }
+        let of_files = self.directories_of_files_with_packages.iter();
+        let above_file = of_files.filter(|dir| contains_path(dir, from, self.case_sensitivity));
+        ancestors(&self.base_dir)
+            .chain(above_file.map(Vec::as_slice))
+            .map(|dir| join(dir, b"node_modules/@types"))
+            .chain(self.embedded_type_root.clone())
+            .collect()
+    }
+
     /// The effective `moduleResolution` is `node16` or `nodenext`.
     #[inline]
     pub fn resolves_like_node(&self) -> bool {
@@ -3970,7 +3993,7 @@ impl<'h> Resolver<'h> {
         let from_config = self.options.type_roots.is_some();
         let roots = match &self.options.type_roots {
             Some(roots) => Cow::Borrowed(roots.as_slice()),
-            None => Cow::Owned(self.options.effective_type_roots()),
+            None => Cow::Owned(self.options.type_roots_of_reference_in(from)),
         };
         if tracer.is_some() {
             let displayed_roots: Vec<Cow<'_, [u8]>> =

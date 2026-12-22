@@ -303,7 +303,7 @@ long long us_loop_next_tick_ns(struct us_loop_t *loop) {
     return us_internal_loop_has_polls(loop) ? deadline : -1;
 }
 
-static void us_internal_sweep_if_due(struct us_loop_t *loop, uint32_t idle_sweeps) {
+__attribute__((always_inline)) static void us_internal_sweep_if_due(struct us_loop_t *loop, uint32_t idle_sweeps) {
 #ifdef LIBUS_USE_EPOLL
     if (UNLIKELY(loop->data.accept_retry_ns)) {
         us_internal_accept_retry_if_due(loop);
@@ -551,7 +551,7 @@ static const int MAX_LOW_PRIO_SOCKETS_PER_LOOP_ITERATION = 5;
 /* Once this many sockets of an accept batch linger, it ends with what is queued by then. The next tick's poll reports the rest. */
 static const int LINGERING_ACCEPTS_TO_END_BATCH = 32;
 
-void us_internal_handle_low_priority_sockets(struct us_loop_t *loop) {
+__attribute__((always_inline)) void us_internal_handle_low_priority_sockets(struct us_loop_t *loop) {
     struct us_internal_loop_data_t *loop_data = &loop->data;
     struct us_socket_t *s;
 
@@ -627,7 +627,7 @@ void us_internal_loop_close_unresumable_socket(struct us_loop_t *loop, struct us
     us_wakeup_loop(loop);
 }
 
-static void us_internal_close_unresumable_sockets(struct us_loop_t *loop) {
+__attribute__((always_inline)) static void us_internal_close_unresumable_sockets(struct us_loop_t *loop) {
     struct us_internal_loop_data_t *data = &loop->data;
     /* A close handler can queue another socket or close a queued one. */
     while (data->num_unresumable_sockets) {
@@ -677,7 +677,7 @@ void us_internal_free_closed_sockets(struct us_loop_t *loop) {
 }
 
 /* These may have somewhat different meaning depending on the underlying event library */
-void us_internal_loop_pre(struct us_loop_t *loop) {
+__attribute__((always_inline)) void us_internal_loop_pre(struct us_loop_t *loop) {
     loop->data.iteration_nr++;
     us_internal_handle_dns_results(loop);
     us_internal_handle_low_priority_sockets(loop);
@@ -691,7 +691,7 @@ void us_internal_loop_pre(struct us_loop_t *loop) {
 #endif
 }
 
-void us_internal_loop_post(struct us_loop_t *loop) {
+__attribute__((always_inline)) void us_internal_loop_post(struct us_loop_t *loop) {
     us_internal_handle_dns_results(loop);
 #ifdef LIBUS_USE_QUIC
     if (loop->data.quic_head) us_quic_loop_process(loop, US_QUIC_AFTER_POLL);
@@ -725,7 +725,7 @@ int us_loop_watch_guest(int fd) {
     return us_poll_start_rc(&guest.poll, loop, LIBUS_SOCKET_READABLE);
 }
 
-/* As us_loop_run_bun_tick with a timeout of zero. */
+/* As us_loop_run_bun_tick with a timeout of zero. The steps that they share are always_inline, or this second caller would cost that one a call for each. */
 void us_loop_run_events(struct us_loop_t *loop, const struct epoll_event *events, int count) {
     if (!us_internal_loop_has_polls(loop))
         return;

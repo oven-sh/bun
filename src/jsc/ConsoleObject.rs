@@ -5361,6 +5361,26 @@ pub mod formatter {
             }
         }
 
+        #[cold]
+        #[inline(never)]
+        fn print_likeness_as<const C: bool>(
+            &mut self,
+            format: Tag,
+            writer: &mut dyn bun_io::Write,
+            value: JSValue,
+            js_type: jsc::JSType,
+        ) -> JsResult<()> {
+            let likeness = value.likeness(self.global_this)?;
+            if likeness == value {
+                return self.print_as::<C>(format, writer, value, js_type);
+            }
+            let result = Tag::get(likeness, self.global_this)?;
+            if let TagPayload::CustomFormattedObject(obj) = result.tag {
+                self.custom_formatted_object = obj;
+            }
+            self.print_as::<C>(result.tag.tag(), writer, likeness, result.cell)
+        }
+
         #[inline(always)]
         pub fn format<const ENABLE_ANSI_COLORS: bool>(
             &mut self,
@@ -5369,17 +5389,16 @@ pub mod formatter {
             value: JSValue,
             global_this: &'a JSGlobalObject,
         ) -> JsResult<()> {
-            let likeness = value.likeness(global_this)?;
-            let result = if likeness == value {
-                result
-            } else {
-                Tag::get(likeness, global_this)?
-            };
             if let TagPayload::CustomFormattedObject(obj) = result.tag {
                 self.custom_formatted_object = obj;
             }
-            SetForScope::new(self, |f| &mut f.global_this, global_this)
-                .print_as::<ENABLE_ANSI_COLORS>(result.tag.tag(), writer, likeness, result.cell)
+            let tag = result.tag.tag();
+            let mut this = SetForScope::new(self, |f| &mut f.global_this, global_this);
+            if crate::event_loop::Bun__StaticTier__isRunning() {
+                this.print_likeness_as::<ENABLE_ANSI_COLORS>(tag, writer, value, result.cell)
+            } else {
+                this.print_as::<ENABLE_ANSI_COLORS>(tag, writer, value, result.cell)
+            }
         }
 
         /// Format a single value into `writer`, propagating a JS exception

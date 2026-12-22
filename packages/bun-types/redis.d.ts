@@ -100,7 +100,9 @@ declare module "bun" {
      * Creates a new Redis client
      *
      * @param url URL to connect to, defaults to `process.env.REDIS_URL`,
-     * `process.env.VALKEY_URL`, or `"valkey://localhost:6379"`
+     * `process.env.VALKEY_URL`, or `"valkey://localhost:6379"`. The path
+     * (`redis://host/3`) or else the `db` parameter (`redis://host?db=3`,
+     * `redis+unix:///path/to/socket?db=3`) names the database.
      * @param options Additional options
      *
      * @example

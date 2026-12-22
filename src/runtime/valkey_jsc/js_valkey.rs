@@ -5,7 +5,7 @@ use crate::generated_bindgen::ssl_config::TLSOptions;
 use crate::socket::ssl_config::ParsedTls;
 use crate::webcore::{AutoFlusher, HasAutoFlusher};
 use bun_boringssl as boringssl;
-use bun_core::{EncodedSlice, Utf8Bytes, strings};
+use bun_core::{EncodedSlice, Utf8Bytes, WTFStringImplExt as _, strings};
 use bun_event_loop::EventLoopTimer as Timer;
 use bun_io::JsKeepAlive;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
@@ -561,27 +561,28 @@ impl JSValkeyClient {
         config.username = username;
         config.password = password;
 
-        // Parse database number from pathname (e.g., "/1" -> database 1)
-        config.database = match uri {
+        let mut database = match uri {
             // For unix sockets the pathname is the socket path, not a db index.
-            valkey::Protocol::StandaloneUnix | valkey::Protocol::StandaloneTlsUnix => 0,
-            _ => {
-                let path = pathname_utf8.slice();
-                if path.len() > 1 {
-                    match bun_core::fmt::parse_int::<u32>(&path[1..], 10) {
-                        Ok(n) => n,
-                        Err(_) => {
-                            return Err(cx.global().throw_invalid_arguments(format_args!(
-                                "Invalid database number in Redis URL: {}",
-                                bun_core::fmt::quote(&path[1..]),
-                            )));
-                        }
-                    }
-                } else {
-                    0
-                }
-            }
+            valkey::Protocol::StandaloneUnix | valkey::Protocol::StandaloneTlsUnix => Vec::new(),
+            _ => pathname_utf8.slice().get(1..).unwrap_or_default().to_vec(),
         };
+        if database.is_empty() {
+            bun_url::form_urlencoded::parse(parsed_url.query(), |name, value| {
+                if name.to_encoded_slice().eq_ascii(b"db") {
+                    database = value.to_utf8().into_vec();
+                }
+                Ok(())
+            })
+            .map_err(|_| cx.global().throw_out_of_memory())?;
+        }
+        if !database.is_empty() {
+            config.database = bun_core::fmt::parse_int(&database, 10).map_err(|_| {
+                cx.global().throw_invalid_arguments(format_args!(
+                    "Invalid database number in Redis URL: {}",
+                    bun_core::fmt::quote(&database),
+                ))
+            })?;
+        }
 
         bun_core::analytics::Features::VALKEY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 

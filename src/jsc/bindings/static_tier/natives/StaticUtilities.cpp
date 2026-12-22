@@ -15,6 +15,7 @@
 #include <unicode/udat.h>
 #include <unicode/udatpg.h>
 #include <unicode/ulistformatter.h>
+#include <unicode/unumberformatter.h>
 #include <unicode/ureldatefmt.h>
 #include <wtf/SIMDUTF.h>
 #include <wtf/text/Base64.h>

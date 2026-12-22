@@ -42,6 +42,14 @@ const cases = {
       await nextJob();
     }
   },
+  async "text stays readable after a refusal"() {
+    const text = Buffer.alloc(80 * MB, "ab").toString("latin1");
+    leave(32);
+    for (let n = 0; n < 3; n++) await nextJob();
+    refuses(() => new Uint8Array(400 * MB));
+    ballast.push(new Uint8Array(16 * MB));
+    assert(/^abab/.test(text));
+  },
   "more JSON than fits, in one job"() {
     leave(128);
     const kept = Array.from({ length: 200 }, (_, n) => JSON.parse(JSON.stringify({ text: textOf(n, MB) })));

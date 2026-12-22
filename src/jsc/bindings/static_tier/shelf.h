@@ -76,6 +76,14 @@ static void sweep_shelf(Marker& m) {
     else if (P s = R_P(item.rope); !m.is_dead(item.rope)) m.pin(item.rope), shelf.items[ROPE(s)->right = shelf.length++] = item;
     else if (!shelved_cell(item.rope)) release_storage(item.characters, bytes_of_text(s));
 }
+// A request that is refused anyway must leave the strings where they are. Any small cell could take their room, and a read cannot throw.
+RARE B would_eviction_help(u64 bytes) {
+  for (u64 n = std::max(first_own_page, FIRST_PAGE), run = 0; shelf.length && n < PAGE_LIMIT; n++) {
+    B stays = page_state[n] == USED && (state.pages[n].size || state.pages[state.pages[n].head].used != EVICTABLE);
+    if ((run = stays ? 0 : run + PAGE) >= bytes) return true;
+  }
+  return false;
+}
 // All of them at once, which leaves the longest runs of pages.
 RARE void evict_strings(void) {
   if (is_collecting) return;

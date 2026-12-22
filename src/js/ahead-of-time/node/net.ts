@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 68159664bb1cd69fd0bed5e6cb01e65fe535f2034d22f52205dfaacedba2f64f.
+// Written against that file with the SHA-256 c8b20d2e3f4ba00b50eb11fbacdb825cb932da2126697fdd373fb8ddb17be9db.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1867,12 +1867,18 @@ function holdReads(self: $Node.Socket) {
 }
 
 function onHoldingWriteDone(self: $Node.Socket, readFrame, callback: (err?: Error | null) => void, err?: Error | null) {
-  // Behind the ticks and promise jobs that the callback queues.
-  setImmediate(AsyncContextFrame.run, readFrame, releaseHeldReads, undefined, self);
   const transport = self[kupgraded];
   const wasDestroyed = transport?.destroyed;
+  // Behind the ticks and promise jobs that the callback queues.
+  setImmediate(AsyncContextFrame.run, readFrame, releaseHeldReads, undefined, self, wasDestroyed ? null : transport);
   callback(err);
   if (!wasDestroyed && transport?.destroyed) self.destroy(transport.errored ?? undefined);
+}
+
+// A close over unread input is a reset, so the peer gets this long to read what the kernel still holds.
+const LINGER_MS = 5000;
+function destroyAfterLinger(this: $Node.Socket) {
+  setTimeout(destroyNT, LINGER_MS, this).unref();
 }
 
 const MAX_DROPPED_BYTES = 1024 * 1024;
@@ -1885,17 +1891,21 @@ function keepReadBack(self: $Node.Socket, handle: $Node.Socket["_handle"], buffe
   if (held) {
     $arrayPush(held, buffer);
     readStop(self, handle);
-  } else if (held === null && self.bytesRead > MAX_DROPPED_BYTES) {
-    self.destroy();
+  } else if (held === null && !self[kCarriesHttp2] && self.bytesRead > MAX_DROPPED_BYTES) {
+    // An http2 session's bytesRead includes all that its parser took.
+    readStop(self, handle);
+    if (self.writableFinished) destroyAfterLinger.$call(self);
+    else self.removeListener("finish", destroyAfterLinger).on("finish", destroyAfterLinger);
   }
   return held !== undefined;
 }
 
-function releaseHeldReads(self: $Node.Socket) {
+function releaseHeldReads(self: $Node.Socket, transport: $Node.Socket | null) {
   const held = self[kHeldReads];
   if (!held) return;
+  if (transport?.destroyed && !transport.readableEnded) self.destroy();
   const drops = self.writableEnded || self.destroyed;
-  self[kHeldReads] = drops ? null : undefined;
+  self[kHeldReads] = drops ? null : held.length === 0 ? false : undefined;
   let full = false;
   for (let i = 0; i < held.length && !self.destroyed; i++) {
     try {
@@ -2240,6 +2250,7 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
 
   this[khandlers] = SocketHandlers;
   this[kDestroyOnRead] = false;
+  this[kHeldReads] = undefined;
   this[kBytesRead] = 0;
   this[kBytesWritten] = undefined;
   this[kLastBytesSent] = 0;
@@ -4718,7 +4729,7 @@ function normalizeArgs(args: unknown[]): [options: ConnectOptions, cb: (() => vo
 
 // Called when creating new Socket, or when re-using a closed Socket
 function initSocketHandle(self: $Node.Socket) {
-  if (self[kHeldReads] !== undefined) self[kHeldReads] = undefined;
+  self[kHeldReads] = undefined;
   self._undestroy();
   self._sockname = null;
   self[kclosed] = false;

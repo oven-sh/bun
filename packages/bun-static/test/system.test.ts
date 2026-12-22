@@ -129,6 +129,47 @@ test.concurrent.skipIf(!hasTier)("an old timeout fires after the numbers of time
   expect(await run([output], { BUN_STATIC_STATS: "requests" })).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
 });
 
+test.concurrent.skipIf(!hasTier)("fetch takes only another frame behind a frame of zstd", async () => {
+  const [frame, bad] = ["\x28\xb5\x2f\xfd\x20\x01\x09\0\0a", "ZstdDecompressionError"];
+  // What follows the frame, the outcome, and the outcome if the response lacks its last line.
+  const cases = [
+    ["", "a", "a"],
+    [frame, "aa", "aa"],
+    ["P*M\x18\0\0\0\0", "a", "a"],
+    ["P", "a", "ECONNRESET"],
+    [frame.slice(0, 3), "a", "ECONNRESET"],
+    ["\0", bad, bad],
+    ["\x28\xb5x", bad, bad],
+    ["x" + frame, bad, bad],
+  ];
+  using directory = tempDir("bun-static-system", {
+    "main.js": String.raw`import { spawn } from "node:child_process";
+      import { once } from "node:events";
+      const peer = spawn(process.env.PLAIN_BUN, [process.env.PEERS + "/web.js"]);
+      const url = "http://127.0.0.1:" + JSON.parse(await once(peer.stdout, "data")).ports[0] + "/raw?";
+      const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: zstd\r\n\r\n";
+      const chunk = text => text && text.length.toString(16) + "\r\n" + text + "\r\n";
+      for (const body of ${JSON.stringify(cases.map(([rest]) => frame + rest))})
+        for (const end of ["0\r\n\r\n", "0\r\n"]) {
+          const outcomes = new Set();
+          for (let at = 0; at < body.length; at++) {
+            const pieces = [head + chunk(body.slice(0, at)), chunk(body.slice(at)) + end, null];
+            const response = fetch(url + encodeURIComponent(JSON.stringify(pieces)), { keepalive: false });
+            outcomes.add(await response.then(it => it.text()).catch(error => error.code));
+          }
+          console.log(...outcomes);
+        }
+      peer.kill();`,
+  });
+  const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+  const build = [bunExe(), cli, `${output}.js`, "-o", output, "--without", "inference"];
+  expect(await run(build)).toMatchObject({ exitCode: 0 });
+  const stdout = cases.map(([, whole, cut]) => `${whole}\n${cut}\n`).join("");
+  const variables = { BUN_STATIC_STATS: "requests", http_proxy: "", HTTP_PROXY: "" };
+  expect(await run([bunExe(), `${output}.js`], variables)).toMatchObject({ stdout, exitCode: 0 });
+  expect(await run([output], variables)).toEqual({ stdout, stderr: "", exitCode: 0 });
+});
+
 test.concurrent.skipIf(!hasTier)("the classes of the web at their extremes", async () => {
   using directory = tempDir("bun-static-system", {});
   const [source, output] = [join(PROGRAMS, "peers/web-extremes.js"), `${directory}/main`];

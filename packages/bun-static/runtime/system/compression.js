@@ -22,7 +22,7 @@ class Decompressor {
   constructor(kind) {
     this.#mode = { gzip: GUNZIP, deflate: INFLATE, br: BROTLI_DECODE, zstd: ZSTD_DECODE }[kind];
   }
-  /** Throws an error of node:zlib for bad data, and drops what comes behind the end. */
+  /** Throws for bad data, and drops what comes behind the end. Zstd has no end: only a frame may follow a frame. */
   push(bytes = NOTHING, limit = Infinity) {
     if (this.#hasEnded) return NOTHING;
     const input = !this.#rest.length ? bytes : bytes.length ? Buffer.concat([this.#rest, bytes]) : this.#rest;
@@ -51,6 +51,7 @@ class Decompressor {
         ($sys.codecReset(this.#id), (this.hasMore = true));
     } while (this.hasMore && total < limit);
     this.#hasEnded = !this.hasMore && left > 0;
+    if (this.#hasEnded && this.#mode === ZSTD_DECODE) throw new Error("Unknown frame descriptor");
     this.#rest = this.hasMore ? input.subarray(input.length - left) : NOTHING;
     return chunks.length === 1 ? chunks[0] : require("./interfaces").joinBytes(chunks);
   }
@@ -61,7 +62,11 @@ class Decompressor {
   /** Whether the input so far is a whole stream. */
   get isFinished() {
     const finish = this.#mode < BROTLI_DECODE ? 4 : 2;
-    return !this.hasMore && $sys.codecStep(this.#id, finish, NOTHING, 0, 0, scratch, 0, 1)?.length === 2;
+    if (this.hasMore || $sys.codecStep(this.#id, finish, NOTHING, 0, 0, scratch, 0, 1)?.length !== 2) return false;
+    if (this.#mode !== ZSTD_DECODE) return true;
+    // The codec overlooks a part of a magic number, but takes no frame behind it.
+    const skippable = Buffer.from("P*M\x18\0\0\0\0");
+    return $sys.codecStep(this.#id, finish, skippable, 0, 8, scratch, 0, 1)[1] === 0;
   }
   close() {
     if (this.#token) this.#token.release = $sys.codecClose(this.#id);

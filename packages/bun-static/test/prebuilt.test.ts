@@ -86,6 +86,25 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
     expect(await left(directory)).not.toHaveProperty("text");
   });
 
+  test("built-ins that a timeout of node:vm can stop", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `
+        import vm from "node:vm";
+        const raw = String.raw({ raw: ["a", "b"] }, 1);
+        const filled = Array.prototype.fill.call({ length: 2 }, 7);
+        const found = Array.prototype.findIndex.call({ length: 200001, 200000: 1 }, Boolean);
+        const color = String(process.env.COLOR);
+        const show = () => console.log(raw, filled, found, color);
+        const endless = () => Array.prototype.findIndex.call({ length: 2 ** 50 }, Boolean);
+        try { vm.runInNewContext("endless()", { endless }, { timeout: 20 }); } catch (error) { console.log(error.code); }
+        setImmediate(show);`,
+    });
+    await build(directory, ...SEALED);
+    await agrees(directory);
+    const reasons = await left(directory);
+    expect(["raw", "filled", "found", "color"].filter(name => name in reasons)).toEqual(["color"]);
+  });
+
   test("first reads, first stores and copies of dictionaries", async () => {
     using directory = tempDir("bun-static-prebuilt", {
       "main.js": `

@@ -686,6 +686,8 @@ static void prune_modules(void) {
 // The prelude calls the runtime through a table. Parts reach the outside through the prelude, the clock and the natives.
 static void shut_out_world(void) {
   auto is_outside = [](std::string_view name) {
+    // Until a timeout, which takes the engine, this only reads the limit of the stack.
+    if (name == "host_stops_loop") return false;
     return name.starts_with("sys_") || name.starts_with("host_") || name.starts_with("native_") || name == "bytes_random" || name == "str_collate"
       || name == "assume_unset" || name == "dyn_may_evaluate" || name == "dyn_used_pages" || name == "dyn_buffer_pages" || name == "dyn_frames";
   };

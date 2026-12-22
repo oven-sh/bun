@@ -229,6 +229,7 @@ const SPELLINGS = {
   sharesHashes: (text: ProgramText) => text.own.has(SHARES_HASHES),
 };
 export const SHARES_HASHES = /\bpipe(line)?\(|\.end\(|\.copy\(/;
+const ASYNC_ITERATOR = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype);
 const STACKS = [DisposableStack, AsyncDisposableStack];
 /** Of any realm. */
 function isStack(o: unknown, kind: (typeof STACKS)[number]) {
@@ -798,6 +799,7 @@ export class Snapshot {
       if (Object.hasOwn(this.library.get(this.realm), name) && !this.hasGlobal(name) && !this.missingGlobals.has(name))
         this.refuse("a global whose name the build has a use for");
     this.#findHostChanges();
+    if (!open) this.#passOnToGenerators();
     for (const [f, { fn }] of open ? [] : (this.closures as Map<any, Closure>)) {
       const [own, usual] = fn.node.generator ? [Object(f.prototype), Object.getPrototypeOf(f)?.prototype] : [];
       if (own && (Reflect.ownKeys(own).length || Object.getPrototypeOf(own) !== usual))
@@ -827,6 +829,20 @@ export class Snapshot {
     for (const f of this.closures.keys()) this.prototypes.add(Object.getOwnPropertyDescriptor(f, "prototype")?.value);
   }
 
+  /** The generators of a closed program are of the prelude's classes, which do not inherit what it has added for the engine's. */
+  #passOnToGenerators() {
+    const [, , { prototype: plain }, { prototype: async }] = this.prelude("FUNCTION_PROTOTYPES");
+    for (const [from, name] of [
+      [plain, "Generator"],
+      [async, "AsyncGenerator"],
+      [Object.getPrototypeOf(async), "AsyncGenerator"],
+    ]) {
+      const { prototype } = this.prelude(name);
+      for (const key of Reflect.ownKeys(from ?? {}))
+        if (!Object.hasOwn(this.library.get(from) ?? ASYNC_ITERATOR, key) && !Object.hasOwn(prototype, key))
+          Object.defineProperty(prototype, key, Object.getOwnPropertyDescriptor(from, key)!);
+    }
+  }
   /** An open program repeats them in the engine, if that ever starts. */
   #findHostChanges() {
     const note = (o: unknown, kind: string, ...rest: unknown[]) => {

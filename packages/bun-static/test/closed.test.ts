@@ -13,7 +13,7 @@ async function run(...cmd: string[]) {
 const hasTier = !(await run(process.execPath, "--static-tier", "--describe")).exitCode;
 
 /** Checks a run without arguments against Bun, and returns one with an argument. */
-async function agrees(body: string, rules = "") {
+async function agrees(body: string, rules = "", top = "") {
   using directory = mkdtempDisposableSync(join(tmpdir(), "bun-static-closed-"));
   const [entry, exe, signatures] = ["a.mjs", "a", "a.sig"].map(name => join(directory.path, name));
   await Bun.write(signatures, rules);
@@ -21,6 +21,7 @@ async function agrees(body: string, rules = "") {
     entry,
     `const show = (...values) => console.log(JSON.stringify(values));
     const attempt = f => { try { f(); } catch (e) { return e.message; } };
+    ${top}
     function main(n) { const make = () => { const inner = a => a + n; inner(0); return inner; }, f = make(); ${body} }
     main(process.argv.length);`,
   );
@@ -102,5 +103,30 @@ describe.concurrent.skipIf(!hasTier)("the closed rule", () => {
       stderr: expect.stringContaining("unsupported"),
       exitCode: 70,
     });
+  });
+});
+
+describe.concurrent.skipIf(!hasTier)("what the top level adds to a shared prototype", () => {
+  const TOP = `function* plain(n) { yield n; yield 5; }
+    async function* waits(n) { yield n; yield 5; }
+    const G = Object.getPrototypeOf(plain).prototype, A = Object.getPrototypeOf(waits).prototype, I = Object.getPrototypeOf(A);`;
+  test.each([
+    [
+      "generators",
+      `G.first = function () { return this.next().value; }; Object.defineProperty(G, "head", { get: G.first });`,
+      `show(plain(n).first(), plain(n).head, typeof [n].values().first, typeof waits(n).first);`,
+    ],
+    [
+      "async generators",
+      `A.which = () => "near"; I.which = () => "far"; I.next = () => {};`,
+      `waits(n).next().then(step => show(step, waits(n).which(), typeof plain(n).which));`,
+    ],
+    [
+      "async iterators",
+      `I.toArray ??= async function () { const all = []; for await (const x of this) all.push(x); return all; };`,
+      `waits(n).toArray().then(show);`,
+    ],
+  ])("is inherited by %s", async (_, adds, body) => {
+    expect(await agrees(body, "", TOP + adds)).toMatchObject({ isClosed: true, exitCode: 0 });
   });
 });

@@ -54,6 +54,8 @@ This is equivalent to using `--preload` on the command line:
 bun test --preload ./test-setup.ts --preload ./global-mocks.ts
 ```
 
+With `--isolate` or `--parallel`, the hooks of a preload script run around every test file. To run code once per `bun test`, use [`globalSetup`](#global-setup).
+
 #### Common Preload Use Cases
 
 ```ts title="test-setup.ts" icon="/icons/typescript.svg"
@@ -84,6 +86,23 @@ mock.module("./external-api", () => ({
   fetchData: mock(() => Promise.resolve({ data: "test" })),
 }));
 ```
+
+### Global Setup
+
+The `globalSetup` option names modules that run once per `bun test`, before the first test file, also with `--isolate` and `--parallel`. It takes one path or an array of paths:
+
+```toml title="bunfig.toml" icon="settings"
+[test]
+globalSetup = ["./global-setup.ts"]
+```
+
+This is equivalent to using `--global-setup` on the command line. With both, the modules of `bunfig.toml` run first:
+
+```bash terminal icon="terminal"
+bun test --global-setup ./global-setup.ts
+```
+
+See [Run code once per `bun test`](/test/lifecycle#run-code-once-per-bun-test) for what the module exports.
 
 ### Environment
 

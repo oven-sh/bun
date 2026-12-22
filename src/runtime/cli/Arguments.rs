@@ -1046,6 +1046,12 @@ pub(crate) const TEST_ONLY_PARAMS: &[ParamType] = &[
         "--test-worker                    (internal) Run as a --parallel worker, receiving files over IPC."
     ),
     parse_param!(
+        "--test-after-global-setup <STR>  (internal) Run the test files for the process that ran the --global-setup modules. The value is its seed."
+    ),
+    parse_param!(
+        "--global-setup <STR>...          Run a module once, before the first test file, in a process that runs no test file. As Vitest's globalSetup: the function it exports gets 'provide' and may return a teardown function."
+    ),
+    parse_param!(
         "--files-from <STR>...            Read test file paths from a file, one per line, besides those on the command line. For lists longer than a command line may be."
     ),
     parse_param!(
@@ -2498,6 +2504,13 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
         }
     };
     ctx.test_options.test_worker = args.flag(b"--test-worker");
+    for path in args.options(b"--global-setup") {
+        if path.is_empty() {
+            bun_core::pretty_errorln!("<r><red>error<r>: --global-setup expects a file path");
+            Global::exit(1);
+        }
+        ctx.test_options.global_setup.push((*path).into());
+    }
 
     if let Some(parallel_str) = args.option(b"--parallel") {
         let parsed: u32 = if !parallel_str.is_empty() {
@@ -2550,6 +2563,12 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
                 Global::exit(1);
             }
         };
+    }
+
+    // The process that ran the `--global-setup` modules has shuffled the files with this seed.
+    if let Some(seed) = args.option(b"--test-after-global-setup") {
+        ctx.test_options.after_global_setup = true;
+        ctx.test_options.seed = strings::parse_int::<u32>(seed, 10).ok();
     }
 }
 

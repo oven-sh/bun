@@ -2,6 +2,7 @@ import type {
   Assertion,
   AsymmetricMatchersContaining,
   ExpectStatic,
+  GlobalSetupContext,
   MatcherState,
   Mock,
   MockContext,
@@ -413,6 +414,16 @@ test("expect", async () => {
   void inject("port");
   // @ts-expect-error
   inject("nothing provides this");
+}
+
+// A `globalSetup` module
+export function globalSetup({ provide }: GlobalSetupContext) {
+  provide("port", 3000);
+  // @ts-expect-error
+  provide("port", "3000");
+  // @ts-expect-error
+  provide("nothing declares this", 3000);
+  return async () => {};
 }
 
 // RunnerTestCase, RunnerTestSuite and RunnerTestFile

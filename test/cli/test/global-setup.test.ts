@@ -1,0 +1,1158 @@
+import { describe, expect, test } from "bun:test";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { bunEnv, bunExe, isLinux, isPosix, tempDir } from "harness";
+import { join } from "node:path";
+import { InspectorSession, connect } from "../inspect/junit-reporter";
+import { SocketFramer } from "../inspect/socket-framer";
+
+// Each fixture appends a line to "log" in the working directory, which every process of the run shares.
+const defineLog = `const log = line => require("node:fs").appendFileSync("log", line + "\\n");`;
+
+const setup = `
+  ${defineLog}
+  log("module");
+  export default async function setup(project) {
+    log("setup");
+    await Bun.sleep(1);
+    project.provide("sample", "provided");
+    return async () => {
+      await Bun.sleep(1);
+      log("teardown");
+    };
+  }
+`;
+
+// The files of the issue.
+const readsSample = `
+  import { expect, inject, test } from "vitest";
+  test("read the value provided by global setup", () => {
+    expect(inject("sample")).toBe("provided");
+  });
+`;
+
+const passes = `import { test } from "bun:test"; test("passes", () => {});`;
+const fails = `import { test, expect } from "bun:test"; test("fails", () => expect(1).toBe(2));`;
+
+type Run = { stdout: string; stderr: string; out: string; log: string[]; exitCode: number | null };
+
+async function runIn(
+  dir: string,
+  args: string[],
+  env: Record<string, string | undefined> = {},
+  stdin?: string,
+): Promise<Run> {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", ...args],
+    env: { ...bunEnv, ...env },
+    cwd: dir,
+    stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const logPath = join(dir, "log");
+  const log = existsSync(logPath) ? readFileSync(logPath, "utf8").trim().split("\n") : [];
+  return { stdout, stderr, out: stdout + stderr, log, exitCode };
+}
+
+async function run(files: Record<string, string>, args: string[], env: Record<string, string | undefined> = {}) {
+  using dir = tempDir("global-setup", files);
+  return await runIn(String(dir), args, env);
+}
+
+/** The lines that test files print with `console.log("OUT=" + JSON.stringify(value))`. */
+const printed = (out: string) => Array.from(out.matchAll(/^OUT=(.*)$/gm), match => JSON.parse(match[1]));
+
+// Without `--parallel` one process runs every file. With it, workers do.
+const eachWay = [[[]], [["--parallel=2"]]] as string[][][];
+// Every worker starts, so more than one asks for the values.
+const allWorkersStart = { BUN_TEST_PARALLEL_SCALE_MS: "0" };
+// One worker runs the files in order: the other never starts.
+const oneWorker = ["--parallel=2", "--parallel-delay=600000"];
+
+describe.concurrent("--global-setup", () => {
+  test.each([
+    [[]],
+    [["--isolate"]],
+    [["--isolate=modules"]],
+    [["--parallel=3"]],
+    [["--parallel=3", "--no-isolate"]],
+    [["--parallel=1"]],
+  ])("runs setup and teardown once and every file reads the value: %j", async flags => {
+    const { out, log, exitCode } = await run(
+      { "setup.ts": setup, "a.test.ts": readsSample, "b.test.ts": readsSample, "c.test.ts": readsSample },
+      ["--global-setup", "./setup.ts", ...flags],
+      allWorkersStart,
+    );
+    expect(out).toContain(" 3 pass\n 0 fail");
+    expect({ log, exitCode }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 0 });
+  });
+
+  test("[test] globalSetup in bunfig.toml takes one module or several, and they run before those of the flag", async () => {
+    const module = (name: string) => `
+      ${defineLog}
+      export function setup({ provide }) { log("setup ${name}"); provide("last", "${name}"); }
+      export function teardown() { log("teardown ${name}"); }
+    `;
+    const files = {
+      "one.ts": module("one"),
+      "two.ts": module("two"),
+      "three.ts": module("three"),
+      "a.test.ts": `
+        import { inject, test } from "vitest";
+        test("a", () => console.log("OUT=" + JSON.stringify(inject("last"))));
+      `,
+      "b.test.ts": passes,
+    };
+    const [string, array, parallel] = await Promise.all([
+      run({ ...files, "bunfig.toml": `[test]\nglobalSetup = "./one.ts"\n` }, []),
+      run({ ...files, "bunfig.toml": `[test]\nglobalSetup = ["./one.ts", "./two.ts"]\n` }, [
+        "--global-setup=./three.ts",
+      ]),
+      // A worker reads bunfig.toml too, and runs no setup module.
+      run({ ...files, "bunfig.toml": `[test]\nglobalSetup = "./one.ts"\n` }, ["--parallel=2"], allWorkersStart),
+    ]);
+    for (const { out, log, exitCode } of [string, parallel]) {
+      expect({ printed: printed(out), log, exitCode }).toEqual({
+        printed: ["one"],
+        log: ["setup one", "teardown one"],
+        exitCode: 0,
+      });
+    }
+    // The teardowns run in reverse.
+    expect({ printed: printed(array.out), log: array.log, exitCode: array.exitCode }).toEqual({
+      printed: ["three"],
+      log: ["setup one", "setup two", "setup three", "teardown three", "teardown two", "teardown one"],
+      exitCode: 0,
+    });
+  });
+
+  test.each([
+    ["globalSetup = 5", "globalSetup must be a string or array of strings"],
+    ["preload = 5", "Expected preload to be an array"],
+  ])("bunfig.toml: [test] %s is an error", async (line, message) => {
+    const { out, exitCode } = await run({ "bunfig.toml": `[test]\n${line}\n`, "a.test.ts": passes }, []);
+    expect(out).toContain(message);
+    expect(out).not.toContain("a.test.ts:");
+    expect(exitCode).toBe(1);
+  });
+
+  test("inject() gives a structured clone, the same one each time, through every way to import it", async () => {
+    const { out, exitCode } = await run(
+      {
+        "setup.ts": `
+          export default function ({ provide }) {
+            provide("date", new Date(0));
+            provide("nested", { list: [1, { map: new Map([["big", 2n]]) }], nothing: undefined });
+            provide("twice", "first");
+            provide("twice", "second");
+            provide(7, "a key that is not a string");
+            provide("__proto__", "not the prototype");
+            // What another process can't get arrives as process.send() with advanced serialization delivers it.
+            provide("blob", new Blob(["text"]));
+            provide("buffer", Buffer.from("text"));
+          }
+        `,
+        "a.test.ts": `
+          import defaultExport, { expect, inject, test } from "vitest";
+          import * as namespace from "vitest";
+          test("values", async () => {
+            expect(inject("date")).toEqual(new Date(0));
+            expect(inject("date")).toBeInstanceOf(Date);
+            expect(inject("nested")).toEqual({ list: [1, { map: new Map([["big", 2n]]) }], nothing: undefined });
+            expect(inject("nested")).toBe(inject("nested"));
+            expect(inject("twice")).toBe("second");
+            expect(inject("7")).toBe("a key that is not a string");
+            expect(inject(7)).toBe("a key that is not a string");
+            expect(inject("__proto__")).toBe("not the prototype");
+            expect(inject("toString")).toBeUndefined();
+            expect(inject("nobody provides this")).toBeUndefined();
+            expect(inject()).toBeUndefined();
+            expect(inject("blob")).toEqual({});
+            expect(Buffer.isBuffer(inject("buffer"))).toBe(false);
+            expect(inject("buffer")).toEqual(new Uint8Array(Buffer.from("text")));
+            const forms = [namespace.inject, defaultExport.inject, require("vitest").inject, (await import("vitest")).inject];
+            console.log("OUT=" + JSON.stringify(forms.map(form => form("twice"))));
+          });
+        `,
+        "b.test.ts": `
+          import { inject } from "vitest";
+          // Not in a test: the value is there when the file loads.
+          console.log("OUT=" + JSON.stringify(inject("twice")));
+        `,
+      },
+      ["--global-setup", "./setup.ts", "--isolate"],
+    );
+    expect(out).toContain(" 1 pass\n 0 fail");
+    expect({ printed: printed(out), exitCode }).toEqual({
+      printed: [["second", "second", "second", "second"], "second"],
+      exitCode: 0,
+    });
+  });
+
+  test.each([
+    // The files share one global, and so the clone.
+    [[], [["a"], ["a", "b"]]],
+    [["--isolate"], [["a"], ["b"]]],
+    [oneWorker, [["a"], ["b"]]],
+  ] as [string[], string[][]][])("each global gets a clone of its own: %j", async (flags, expected) => {
+    const pushes = (name: string) => `
+      import { inject } from "vitest";
+      inject("list").push("${name}");
+      console.log("OUT=" + JSON.stringify(inject("list")));
+    `;
+    const { out, exitCode } = await run(
+      {
+        "setup.ts": `export default ({ provide }) => provide("list", []);`,
+        "a.test.ts": pushes("a"),
+        "b.test.ts": pushes("b"),
+      },
+      ["--global-setup", "./setup.ts", ...flags],
+    );
+    expect({ printed: printed(out), exitCode }).toEqual({ printed: expected, exitCode: 0 });
+  });
+
+  test.each(eachWay)("a value larger than the buffer of a pipe arrives: %j", async flags => {
+    const reads = `
+      import { inject } from "vitest";
+      const big = inject("big");
+      console.log("OUT=" + JSON.stringify([big.length, big.slice(0, 3), big.slice(-3)]));
+    `;
+    const { out, exitCode } = await run(
+      {
+        "setup.ts": `export default ({ provide }) => provide("big", "abc" + Buffer.alloc(4 * 1024 * 1024, "x").toString() + "xyz");`,
+        "a.test.ts": reads,
+        "b.test.ts": reads,
+      },
+      ["--global-setup", "./setup.ts", ...flags],
+      allWorkersStart,
+    );
+    const each = [4 * 1024 * 1024 + 6, "abc", "xyz"];
+    expect({ printed: printed(out), exitCode }).toEqual({ printed: [each, each], exitCode: 0 });
+  });
+
+  test.each(eachWay)("what setup does to process.env is done to the environment of the test files: %j", async flags => {
+    const reads = `console.log("OUT=" + JSON.stringify([process.env.SET_BY_SETUP, process.env.CHANGED_BY_SETUP, process.env.DELETED_BY_SETUP, process.env.INHERITED, process.env.NODE_ENV, process.env.FROM_DOTENV]));`;
+    const files = (setupBody: string) => ({
+      ".env.test": "FROM_DOTENV=from .env.test\n",
+      "setup.ts": `export default async function ({ provide }) { ${setupBody} }`,
+      "a.test.ts": reads,
+      "b.test.ts": `
+        import { inject } from "vitest";
+        ${reads}
+        console.log("OUT=" + JSON.stringify(inject("sees") ?? null));
+      `,
+    });
+    const args = ["--global-setup", "./setup.ts", ...flags, ...(flags.length ? ["--parallel-delay=600000"] : [])];
+    const env = {
+      INHERITED: "inherited",
+      CHANGED_BY_SETUP: "inherited",
+      DELETED_BY_SETUP: "inherited",
+      SET_BY_SETUP: undefined,
+      NODE_ENV: undefined,
+    };
+    const [changed, replaced, untouched] = await Promise.all([
+      run(
+        files(`
+          process.env.SET_BY_SETUP = "set";
+          process.env.CHANGED_BY_SETUP = "changed";
+          delete process.env.DELETED_BY_SETUP;
+          provide("sees", [process.env.NODE_ENV, process.env.FROM_DOTENV, process.env.INHERITED]);
+        `),
+        args,
+        env,
+      ),
+      run(
+        files(`
+          const { DELETED_BY_SETUP, ...rest } = process.env;
+          process.env = { ...rest, SET_BY_SETUP: "set", CHANGED_BY_SETUP: "changed" };
+        `),
+        args,
+        env,
+      ),
+      run(files(`void process.env.INHERITED;`), args, env),
+    ]);
+    const each = ["set", "changed", null, "inherited", "test", "from .env.test"];
+    // The setup module has the environment of a test file.
+    expect({ printed: printed(changed.out), exitCode: changed.exitCode }).toEqual({
+      printed: [each, each, ["test", "from .env.test", "inherited"]],
+      exitCode: 0,
+    });
+    expect({ printed: printed(replaced.out), exitCode: replaced.exitCode }).toEqual({
+      printed: [each, each, null],
+      exitCode: 0,
+    });
+    const asItWas = [null, "inherited", "inherited", "inherited", "test", "from .env.test"];
+    expect({ printed: printed(untouched.out), exitCode: untouched.exitCode }).toEqual({
+      printed: [asItWas, asItWas, null],
+      exitCode: 0,
+    });
+  });
+
+  test.each(eachWay)(
+    "the test files run and the reports are written where bun test was started, wherever setup leaves the process: %j",
+    async flags => {
+      using dir = tempDir("global-setup-chdir", {
+        "setup.ts": `export default () => { process.chdir("elsewhere"); };`,
+        "elsewhere/keep": "",
+        "preload.ts": `globalThis.preloaded = true;`,
+        "a.test.ts": `console.log("OUT=" + JSON.stringify([require("node:path").basename(process.cwd()) === "elsewhere", globalThis.preloaded]));`,
+        "b.test.ts": passes,
+      });
+      const report = ["--reporter=junit", "--reporter-outfile=junit.xml"];
+      const { out, exitCode } = await runIn(
+        String(dir),
+        [
+          "--global-setup",
+          "./setup.ts",
+          "--preload",
+          "./preload.ts",
+          ...report,
+          ...flags,
+          "./a.test.ts",
+          "./b.test.ts",
+        ],
+        allWorkersStart,
+      );
+      expect({ printed: printed(out), exitCode, hasReport: existsSync(join(String(dir), "junit.xml")) }).toEqual({
+        printed: [[false, true]],
+        exitCode: 0,
+        hasReport: true,
+      });
+    },
+  );
+
+  // The process that ran the setup modules chose the files, and with them how many processes run them.
+  test.each([[[]], [["--parallel=2"]]] as string[][][])(
+    "a test file that setup writes does not run, and the files that were found read the values: %j",
+    async flags => {
+      const { out, exitCode } = await run(
+        {
+          "setup.ts": `
+            export default function ({ provide }) {
+              require("node:fs").writeFileSync("new.test.ts", 'console.log("OUT=" + JSON.stringify("new file"));');
+              provide("sample", "provided");
+            }
+          `,
+          "a.test.ts": `
+            import { inject } from "vitest";
+            console.log("OUT=" + JSON.stringify(inject("sample") ?? null));
+          `,
+        },
+        ["--global-setup", "./setup.ts", ...flags],
+      );
+      expect(out).toContain(" across 1 file.");
+      expect({ printed: printed(out), exitCode }).toEqual({ printed: ["provided"], exitCode: 0 });
+    },
+  );
+
+  test.each(eachWay)("--seed runs the files in the same order: %j", async flags => {
+    const names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    const files = Object.fromEntries(
+      names.map(name => [`${name}.test.ts`, `console.log("OUT=" + JSON.stringify("${name}"));`]),
+    );
+    using dir = tempDir("global-setup-seed", { "noop.ts": `export default function () {}`, ...files });
+    // One worker takes the files in the order of the run.
+    const args = ["--seed=7", ...flags, ...(flags.length ? ["--parallel-delay=600000"] : [])];
+    const without = await runIn(String(dir), args);
+    const withSetup = await runIn(String(dir), ["--global-setup", "./noop.ts", ...args]);
+    expect(printed(without.out)).not.toEqual(names);
+    expect({ printed: printed(withSetup.out), exitCode: withSetup.exitCode }).toEqual({
+      printed: printed(without.out),
+      exitCode: 0,
+    });
+  });
+
+  test("a setup module imports what a file may import", async () => {
+    const { out, exitCode } = await run(
+      {
+        "setup.ts": `
+          import path from "./schema.sql";
+          import { helper } from "./helper";
+          export default async function ({ provide }) {
+            const { default: later } = await import("./later.sql");
+            provide("paths", [path, later, helper].map(it => require("node:path").basename(it)));
+          }
+        `,
+        "helper.ts": `export const helper = "helper";`,
+        "schema.sql": "CREATE TABLE a (b int);",
+        "later.sql": "CREATE TABLE c (d int);",
+        "a.test.ts": `
+          import { inject } from "vitest";
+          console.log("OUT=" + JSON.stringify(inject("paths")));
+        `,
+      },
+      ["--global-setup", "./setup.ts"],
+    );
+    expect({ printed: printed(out), exitCode }).toEqual({
+      printed: [["schema.sql", "later.sql", "helper"]],
+      exitCode: 0,
+    });
+  });
+
+  test("a server and a process that setup starts outlive every isolated test file", async () => {
+    const reaches = `
+      import { expect, inject, test } from "vitest";
+      test("reaches what setup started", async () => {
+        const response = await fetch(inject("url"));
+        console.log("OUT=" + JSON.stringify(await response.text()));
+        // Throws if the process is gone.
+        process.kill(inject("pid"), 0);
+      });
+    `;
+    const { out, log, exitCode } = await run(
+      {
+        "setup.ts": `
+          ${defineLog}
+          export default async function ({ provide }) {
+            let hits = 0;
+            const server = Bun.serve({ port: 0, fetch: () => new Response("hit " + ++hits) });
+            const child = Bun.spawn({
+              cmd: [process.execPath, "-e", "setInterval(() => {}, 1000)"],
+              stdio: ["ignore", "ignore", "ignore"],
+            });
+            provide("url", server.url.href);
+            provide("pid", child.pid);
+            return async () => {
+              child.kill();
+              await child.exited;
+              await server.stop(true);
+              log("teardown after " + hits + " hits");
+            };
+          }
+        `,
+        "a.test.ts": reaches,
+        "b.test.ts": reaches,
+        "c.test.ts": reaches,
+      },
+      ["--global-setup", "./setup.ts", "--isolate"],
+    );
+    expect(out).toContain(" 3 pass\n 0 fail");
+    expect({ printed: printed(out), log, exitCode }).toEqual({
+      printed: ["hit 1", "hit 2", "hit 3"],
+      log: ["teardown after 3 hits"],
+      exitCode: 0,
+    });
+  });
+
+  test.each([[[]], [oneWorker]] as string[][][])(
+    "a value provided while the files run reaches the files that start after it: %j",
+    async flags => {
+      const { out, exitCode } = await run(
+        {
+          "setup.ts": `
+            export default function ({ provide }) {
+              let count = 0;
+              provide("count", count);
+              const server = Bun.serve({
+                port: 0,
+                fetch() {
+                  provide("count", ++count);
+                  return new Response("ok");
+                },
+              });
+              provide("url", server.url.href);
+              return () => server.stop(true);
+            }
+          `,
+          "a.test.ts": `
+            import { inject, test } from "vitest";
+            test("a", async () => {
+              const before = inject("count");
+              await fetch(inject("url"));
+              // The file keeps the values that it started with.
+              console.log("OUT=" + JSON.stringify([before, inject("count")]));
+            });
+          `,
+          "b.test.ts": `
+            import { inject, test } from "vitest";
+            test("b", () => console.log("OUT=" + JSON.stringify([inject("count")])));
+          `,
+        },
+        ["--global-setup", "./setup.ts", ...flags],
+      );
+      expect({ printed: printed(out), exitCode }).toEqual({ printed: [[0, 0], [1]], exitCode: 0 });
+    },
+  );
+
+  // One process runs the files as it does without --global-setup: it has the terminal, the flags and the report.
+  describe("without --parallel, a setup module that does nothing changes nothing", () => {
+    const noop = { "noop.ts": `export default function () {}` };
+    // Both runs are in one directory, so the paths in what they print are the same.
+    async function both(files: Record<string, string>, args: string[], stdin?: string) {
+      using dir = tempDir("global-setup-same", { ...noop, ...files });
+      // A new snapshot is an error in CI.
+      const env = { JEST_WORKER_ID: undefined, BUN_TEST_WORKER_ID: undefined, CI: "false", GITHUB_ACTIONS: undefined };
+      const results: (Omit<Run, "out"> & { hasReport: boolean })[] = [];
+      for (const extra of [[], ["--global-setup", "./noop.ts"]]) {
+        const { stdout, stderr, log, exitCode } = await runIn(String(dir), [...extra, ...args], env, stdin);
+        const withoutTimes = (text: string) => text.replace(/\[\d+(\.\d+)?\s*m?s\]/g, "[time]");
+        const report = join(String(dir), "junit.xml");
+        results.push({
+          stdout: withoutTimes(stdout),
+          stderr: withoutTimes(stderr),
+          log,
+          exitCode,
+          hasReport: existsSync(report),
+        });
+        for (const left of ["log", "junit.xml", "__snapshots__"]) {
+          rmSync(join(String(dir), left), { force: true, recursive: true });
+        }
+      }
+      return results;
+    }
+
+    test.each([[[]], [["--isolate"]], [["--parallel=1"]]] as string[][][])(
+      "output, stdin, arguments, worker ids, the order of the files and the hooks of a preload: %j",
+      async flags => {
+        const file = (name: string) => `
+          import { test } from "bun:test";
+          test("${name}", async () => {
+            console.log("to stdout from ${name}", await Bun.stdin.text());
+            console.error("to stderr from ${name}", JSON.stringify([
+              Bun.argv.slice(2), process.argv.slice(2), process.execArgv, !!process.stdout.isTTY,
+              process.env.JEST_WORKER_ID, process.env.BUN_TEST_WORKER_ID, process.env.VITEST_POOL_ID, process.env.VITEST_WORKER_ID,
+              process.env.FROM_ENV_FILE,
+            ]));
+          });
+        `;
+        const files = {
+          // Bun reads this one when it starts, and an env file comes too late for that.
+          ".env": "FORCE_COLOR=1\nFROM_ENV_FILE=yes\n",
+          "preload.ts": `
+            import { afterAll, beforeAll } from "bun:test";
+            ${defineLog}
+            log("preload module");
+            beforeAll(() => log("preload beforeAll"));
+            afterAll(() => log("preload afterAll"));
+          `,
+          // In the order in which they are named, which is not that of their names.
+          "b.test.ts": file("b"),
+          "a.test.ts": file("a"),
+        };
+        const args = ["--preload", "./preload.ts", ...flags, "./b.test.ts", "./a.test.ts", "--", "for", "the tests"];
+        const [without, withSetup] = await both(files, args, "typed");
+        expect(without.stdout).toContain("to stdout from b typed");
+        // --parallel implies --isolate.
+        expect(without.log.length).toBe(flags.length ? 6 : 3);
+        expect(withSetup).toEqual(without);
+        expect(without.exitCode).toBe(0);
+      },
+    );
+
+    test.each([
+      [["--cwd=sub"], undefined],
+      [["--cwd", "sub"], undefined],
+      [[], "--cwd=sub"],
+    ] as [string[], string | undefined][])(
+      "a relative --cwd is read once: %j, BUN_OPTIONS=%j",
+      async (flags, options) => {
+        using dir = tempDir("global-setup-cwd", {
+          "sub/noop.ts": `export default function () {}`,
+          "sub/a.test.ts": `console.log("OUT=" + JSON.stringify(require("node:path").basename(process.cwd())));`,
+          // Found if --cwd is not applied, and if it is applied twice.
+          "a.test.ts": `console.log("OUT=" + JSON.stringify("not in sub"));`,
+          "sub/sub/a.test.ts": `console.log("OUT=" + JSON.stringify("in sub twice"));`,
+        });
+        const env = { BUN_OPTIONS: options };
+        const without = await runIn(String(dir), [...flags, "./a.test.ts"], env);
+        const withSetup = await runIn(String(dir), ["--global-setup", "./noop.ts", ...flags, "./a.test.ts"], env);
+        expect({ printed: printed(without.out), exitCode: without.exitCode }).toEqual({
+          printed: ["sub"],
+          exitCode: 0,
+        });
+        expect({ printed: printed(withSetup.out), exitCode: withSetup.exitCode }).toEqual({
+          printed: ["sub"],
+          exitCode: 0,
+        });
+      },
+    );
+
+    test("--bail counts tests", async () => {
+      const failsTwice = `
+        import { test, expect } from "bun:test";
+        test("first", () => expect(1).toBe(2));
+        test("second", () => expect(1).toBe(3));
+      `;
+      const [without, withSetup] = await both({ "a.test.ts": failsTwice, "b.test.ts": passes }, ["--bail=1"]);
+      expect(without.stderr).toContain("Bailed out after 1 failure");
+      expect(without.stderr).not.toContain("second");
+      expect(withSetup).toEqual(without);
+      expect(without.exitCode).toBe(1);
+    });
+
+    test("process.exit() in a test ends the run with its code", async () => {
+      const exits = `import { test } from "bun:test"; test("exits", () => process.exit(7));`;
+      const [without, withSetup] = await both({ "a.test.ts": exits, "b.test.ts": passes }, []);
+      expect(withSetup).toEqual(without);
+      expect(without.exitCode).toBe(7);
+    });
+
+    test("the reporter writes its file, and a new snapshot is counted", async () => {
+      const snapshots = `import { test, expect } from "bun:test"; test("snapshot", () => expect(1).toMatchSnapshot());`;
+      const args = ["--reporter=junit", "--reporter-outfile=junit.xml"];
+      const [without, withSetup] = await both({ "a.test.ts": snapshots, "b.test.ts": fails }, args);
+      expect(without.stderr).toContain("snapshots: +1 added");
+      expect(without.hasReport).toBe(true);
+      expect(withSetup).toEqual(without);
+      expect(without.exitCode).toBe(1);
+    });
+  });
+
+  describe("teardown runs once, after the report, however the run ends", () => {
+    const files = { "setup.ts": setup, "a.test.ts": fails, "b.test.ts": readsSample };
+
+    test.each(eachWay)("a test fails: %j", async flags => {
+      const { out, log, exitCode } = await run(
+        {
+          ...files,
+          "setup.ts": `
+            ${defineLog}
+            export default () => () => log("teardown, and the report is " + (require("node:fs").existsSync("junit.xml") ? "written" : "missing"));
+          `,
+          "b.test.ts": passes,
+        },
+        ["--global-setup", "./setup.ts", "--reporter=junit", "--reporter-outfile=junit.xml", ...flags],
+        allWorkersStart,
+      );
+      expect(out).toContain(" 1 pass\n 1 fail");
+      expect({ log, exitCode }).toEqual({ log: ["teardown, and the report is written"], exitCode: 1 });
+    });
+
+    test.each(eachWay)("--bail: %j", async flags => {
+      const { out, log, exitCode } = await run(files, ["--global-setup", "./setup.ts", "--bail=1", ...flags]);
+      expect(out).toContain("Bailed out after 1 failure");
+      expect({ log, exitCode }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 1 });
+    });
+
+    test.each([
+      [[], 3],
+      // The next process of the worker gets the values too.
+      [oneWorker, 1],
+    ] as [string[], number][])("a test file ends its process: %j", async (flags, code) => {
+      const { out, log, exitCode } = await run(
+        {
+          ...files,
+          "a.test.ts": `import { test } from "bun:test"; test("exits", () => process.exit(3));`,
+          "c.test.ts": readsSample,
+        },
+        ["--global-setup", "./setup.ts", ...flags],
+      );
+      if (flags.length) {
+        expect(out).toContain("a.test.ts (worker crashed: exit code 3)");
+        expect(out).toContain(" 2 pass\n 1 fail");
+      }
+      expect({ log, exitCode }).toEqual({ log: ["module", "setup", "teardown"], exitCode: code });
+    });
+
+    // Linux refuses to start a process with a variable of 128 KB. Without --global-setup the run ends as it did.
+    test.skipIf(!isLinux).each([
+      [["--global-setup", "./too-large.ts"], "failed to start the process that runs the test files"],
+      [["--global-setup", "./too-large.ts", "--parallel=2"], "failed to spawn test worker"],
+      [["--parallel=2", "--reporter=junit", "--reporter-outfile=junit.xml"], "failed to spawn test worker"],
+    ] as [string[], string][])("no process can start: %j", async (args, message) => {
+      const hasSetup = args.includes("--global-setup");
+      using dir = tempDir("global-setup-no-process", {
+        ...files,
+        "too-large.ts": `
+          ${defineLog}
+          export default function () {
+            process.env.TOO_LARGE = Buffer.alloc(200_000, "x").toString();
+            return () => log("teardown");
+          }
+        `,
+        ...(hasSetup ? {} : { ".env": `TOO_LARGE=${Buffer.alloc(200_000, "x").toString()}\n` }),
+      });
+      const { out, log, exitCode } = await runIn(String(dir), args);
+      expect(out).toContain(message);
+      expect(out).not.toContain("a.test.ts:");
+      expect({ log, exitCode, hasReport: existsSync(join(String(dir), "junit.xml")) }).toEqual({
+        log: hasSetup ? ["teardown"] : [],
+        exitCode: 1,
+        hasReport: false,
+      });
+    });
+
+    // A file is in the way of the directory for the coverage report.
+    test("the coverage report of --parallel cannot be written", async () => {
+      const coverage = ["--coverage", "--coverage-reporter=lcov", "--coverage-dir=in-the-way/coverage"];
+      const { out, log, exitCode } = await run(
+        {
+          ...files,
+          "covered.ts": `export const covered = () => 1;`,
+          "a.test.ts": `import { covered } from "./covered"; import { test } from "bun:test"; test("a", () => void covered());`,
+          "in-the-way": "",
+        },
+        ["--global-setup", "./setup.ts", "--parallel=2", ...coverage],
+        allWorkersStart,
+      );
+      expect(out).toContain("Failed to write lcov.info");
+      expect({ log, exitCode }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 1 });
+    });
+
+    test.each(eachWay)("a teardown throws: the run fails, and the others still run: %j", async flags => {
+      const { out, log, exitCode } = await run(
+        {
+          ...files,
+          "a.test.ts": passes,
+          "throws.ts": `export function teardown() { throw new Error("teardown failed on purpose"); }`,
+        },
+        ["--global-setup", "./setup.ts", "--global-setup", "./throws.ts", ...flags],
+      );
+      expect(out).toContain("error: teardown failed on purpose");
+      expect(out).toContain(" 2 pass\n 0 fail");
+      // As in Jest, Node.js and Vitest 5.
+      expect({ log, exitCode }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 1 });
+    });
+
+    test.each(eachWay)(
+      "a later setup throws: no test file runs, and the modules that did set up are torn down: %j",
+      async flags => {
+        const { out, log, exitCode } = await run(
+          {
+            ...files,
+            "throws.ts": `export default async function () { throw new Error("setup failed on purpose"); }`,
+          },
+          ["--global-setup", "./setup.ts", "--global-setup", "./throws.ts", ...flags],
+        );
+        expect(out).toContain("error: setup failed on purpose");
+        expect(out).toContain(`error: globalSetup "./throws.ts" failed, so no test file was run`);
+        expect(out).not.toContain("a.test.ts:");
+        expect({ log, exitCode }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 1 });
+      },
+    );
+
+    test.each(eachWay)('process.exitCode and process.on("exit") are those of the run: %j', async flags => {
+      const withCode = (code: number, testFile: string) =>
+        run(
+          {
+            "setup.ts": `
+              ${defineLog}
+              export default function () {
+                process.on("exit", code => log("exit listener with " + code));
+                return () => { process.exitCode = ${code}; };
+              }
+            `,
+            "a.test.ts": testFile,
+            "b.test.ts": passes,
+          },
+          ["--global-setup", "./setup.ts", ...flags],
+        );
+      const [passing, failing, madeToPass] = await Promise.all([
+        withCode(7, passes),
+        withCode(7, fails),
+        withCode(0, fails),
+      ]);
+      expect({ log: passing.log, exitCode: passing.exitCode }).toEqual({ log: ["exit listener with 7"], exitCode: 7 });
+      expect({ log: failing.log, exitCode: failing.exitCode }).toEqual({ log: ["exit listener with 7"], exitCode: 7 });
+      // A run that failed stays failed.
+      expect({ log: madeToPass.log, exitCode: madeToPass.exitCode }).toEqual({
+        log: ["exit listener with 1"],
+        exitCode: 1,
+      });
+
+      // Setup sets it too, and a run that fails overrides it.
+      const inSetup = (testFile: string) =>
+        run(
+          { "setup.ts": `export default () => { process.exitCode = 5; };`, "a.test.ts": testFile, "b.test.ts": passes },
+          ["--global-setup", "./setup.ts", ...flags],
+        );
+      const [passingAfter, failingAfter] = await Promise.all([inSetup(passes), inSetup(fails)]);
+      expect([passingAfter.exitCode, failingAfter.exitCode]).toEqual([5, 1]);
+    });
+  });
+
+  describe.skipIf(!isPosix)("signals", () => {
+    async function runUntilAsked(files: Record<string, string>, flags: string[], signal: "SIGTERM" | "SIGINT") {
+      const { promise: asked, resolve: onAsked } = Promise.withResolvers<void>();
+      await using server = Bun.serve({
+        port: 0,
+        fetch() {
+          onAsked();
+          return new Response("ok");
+        },
+      });
+      using dir = tempDir("global-setup-signal", files);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "test", "--global-setup", "./setup.ts", ...flags],
+        env: { ...bunEnv, ...allWorkersStart, ASK_URL: server.url.href },
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      await asked;
+      proc.kill(signal);
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      const log = readFileSync(join(String(dir), "log"), "utf8")
+        .trim()
+        .split("\n");
+      return { stderr, log, exitCode, signalCode: proc.signalCode };
+    }
+
+    test("a test file that handles the signal ends the run itself, and teardown runs", async () => {
+      const { stderr, log, exitCode } = await runUntilAsked(
+        {
+          "setup.ts": setup,
+          "a.test.ts": `
+            import { test } from "bun:test";
+            test("handles SIGTERM", async () => {
+              const { promise, resolve } = Promise.withResolvers();
+              process.once("SIGTERM", resolve);
+              await fetch(process.env.ASK_URL);
+              await promise;
+            }, 60_000);
+          `,
+        },
+        [],
+        "SIGTERM",
+      );
+      expect(stderr).toContain(" 1 pass\n 0 fail");
+      expect({ log, exitCode }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 0 });
+    });
+
+    // Linux ends it with the other process. Elsewhere it ends when it next asks that process.
+    test("the process that runs the files does not outlive the one that ran the setup modules", async () => {
+      const { promise: asked, resolve: onAsked } = Promise.withResolvers<void>();
+      await using server = Bun.serve({
+        port: 0,
+        fetch() {
+          onAsked();
+          return new Response("ok");
+        },
+      });
+      using dir = tempDir("global-setup-killed", {
+        "setup.ts": setup,
+        "a.test.ts": `
+          import { test } from "bun:test";
+          import { existsSync, writeFileSync } from "node:fs";
+          test("a", async () => {
+            writeFileSync("pid", String(process.pid));
+            await fetch(process.env.ASK_URL);
+            while (!existsSync("go-on")) await Bun.sleep(5);
+          }, 60_000);
+        `,
+        "b.test.ts": `${defineLog} log("b ran");`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "test", "--global-setup", "./setup.ts"],
+        env: { ...bunEnv, ASK_URL: server.url.href },
+        cwd: String(dir),
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      await asked;
+      const pid = Number(readFileSync(join(String(dir), "pid"), "utf8"));
+      expect(pid).not.toBe(proc.pid);
+      proc.kill("SIGKILL");
+      await proc.exited;
+      await Bun.write(join(String(dir), "go-on"), "");
+      const isAlive = () => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      while (isAlive()) await Bun.sleep(5);
+      expect(
+        readFileSync(join(String(dir), "log"), "utf8")
+          .trim()
+          .split("\n"),
+      ).toEqual(["module", "setup"]);
+    });
+
+    // As in Vitest and Jest.
+    test.each(eachWay)("a signal ends the run without teardown: %j", async flags => {
+      const waits = `
+        import { test } from "bun:test";
+        test("waits", async () => {
+          await fetch(process.env.ASK_URL);
+          await new Promise(() => {});
+        }, 60_000);
+      `;
+      const { log, exitCode, signalCode } = await runUntilAsked(
+        {
+          "setup.ts": `
+            ${defineLog}
+            export default function () {
+              log("setup");
+              process.on("exit", code => log("exit listener with " + code));
+              return () => log("teardown");
+            }
+          `,
+          "a.test.ts": waits,
+          "b.test.ts": waits,
+        },
+        flags,
+        "SIGTERM",
+      );
+      // Without --parallel the process that ran every file got the signal too, and this one ends as that one did.
+      expect({ log, exitCode, signalCode }).toEqual({
+        log: ["setup", "exit listener with 143"],
+        exitCode: 128 + 15,
+        signalCode: flags.length ? null : "SIGTERM",
+      });
+    });
+
+    test.each(eachWay)("a signal ends a teardown that does not return: %j", async flags => {
+      const { stderr, log, signalCode } = await runUntilAsked(
+        {
+          "setup.ts": `
+            ${defineLog}
+            export default () => async () => {
+              log("teardown began");
+              setInterval(() => {}, 1000);
+              await fetch(process.env.ASK_URL);
+              await new Promise(() => {});
+            };
+          `,
+          "a.test.ts": passes,
+          "b.test.ts": passes,
+        },
+        flags,
+        "SIGINT",
+      );
+      expect(stderr).toContain(" 2 pass\n 0 fail");
+      expect({ log, signalCode }).toEqual({ log: ["teardown began"], signalCode: "SIGINT" });
+    });
+  });
+
+  // Descriptor 3 of a process that runs test files is its channel to the process that ran the setup modules.
+  test.skipIf(!isPosix).each([
+    [[], "error: something wrote to file descriptor 3 of the process that runs the test files"],
+    [oneWorker, "worker killed: corrupt IPC frame, something wrote to fd 3"],
+  ] as [string[], string][])(
+    "a test that writes to descriptor 3 fails the run, and teardown runs: %j",
+    async (flags, message) => {
+      const { out, log, exitCode } = await run(
+        {
+          "setup.ts": setup,
+          "a.test.ts": `
+            import { test } from "bun:test";
+            test("writes", () => void require("node:fs").writeSync(3, Buffer.alloc(64, 0xff)));
+          `,
+          "b.test.ts": passes,
+        },
+        ["--global-setup", "./setup.ts", ...flags],
+      );
+      expect(out).toContain(message);
+      expect({ log, exitCode }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 1 });
+    },
+  );
+
+  test.each(eachWay)("an error in what setup left running fails the run: %j", async flags => {
+    const { out, exitCode } = await run(
+      {
+        "setup.ts": `
+          export default function ({ provide }) {
+            const server = Bun.serve({
+              port: 0,
+              fetch() {
+                queueMicrotask(() => { throw new Error("thrown while the files ran"); });
+                return new Response("ok");
+              },
+            });
+            provide("url", server.url.href);
+            return () => server.stop(true);
+          }
+        `,
+        "a.test.ts": `
+          import { inject, test } from "vitest";
+          test("a", async () => void (await fetch(inject("url"))));
+        `,
+        "b.test.ts": passes,
+      },
+      ["--global-setup", "./setup.ts", ...flags],
+    );
+    expect(out).toContain("error: thrown while the files ran");
+    // The report has it, also where another process writes the report.
+    expect(out).toContain(" 2 pass\n 0 fail\n 1 error\n");
+    expect(exitCode).toBe(1);
+  });
+
+  test.each([
+    [
+      "a value that can't be cloned",
+      `export default ({ provide }) => {
+        try {
+          provide("fn", () => {});
+        } catch (error) {
+          console.log("OUT=" + JSON.stringify([error.message, error.cause.name]));
+          throw error;
+        }
+      };`,
+      `error: Cannot provide "fn" because it's not serializable.`,
+    ],
+    [
+      "values that are too large together",
+      `export default ({ provide }) => {
+        provide("half", Buffer.alloc(40 * 1024 * 1024));
+        provide("other half", Buffer.alloc(40 * 1024 * 1024));
+      };`,
+      `error: Cannot provide "other half" because the provided values would be larger than 64 MB`,
+    ],
+    [
+      "an export that is not a function",
+      `export const setup = 1;`,
+      "error: invalid export in globalSetup file ./setup.ts: setup must be a function",
+    ],
+    [
+      "none of the exports",
+      `export const other = () => {};`,
+      "error: invalid globalSetup file ./setup.ts. Must export setup, teardown or have a default export",
+    ],
+    [
+      "a return value that is not a function",
+      `export default () => 5;`,
+      "TypeError: invalid return value in globalSetup file ./setup.ts. Must return a function",
+    ],
+    [
+      "a hook",
+      `import { beforeAll } from "bun:test"; export default () => beforeAll(() => {});`,
+      "error: Cannot call beforeAll() in globalSetup. The process that runs it runs no test file.",
+    ],
+    [
+      "a promise that nothing can settle",
+      `export default () => new Promise(() => {});`,
+      "error: The setup function of globalSetup never finished",
+    ],
+    ["a module that throws", `throw new Error("thrown while loading");`, "error: thrown while loading"],
+  ])("setup fails with %s", async (_, source, message) => {
+    const { out, exitCode } = await run({ "setup.ts": source, "a.test.ts": passes }, ["--global-setup", "./setup.ts"]);
+    expect(out).toContain(message);
+    expect(out).toContain(`error: globalSetup "./setup.ts" failed, so no test file was run`);
+    expect(out).not.toContain("a.test.ts:");
+    if (source.includes("OUT=")) {
+      expect(printed(out)).toEqual([[`Cannot provide "fn" because it's not serializable.`, "DataCloneError"]]);
+    }
+    expect(exitCode).toBe(1);
+  });
+
+  test("a module that does not exist", async () => {
+    const { out, exitCode } = await run({ "a.test.ts": passes }, ["--global-setup", "./missing.ts"]);
+    expect(out).toContain(`error: globalSetup not found: "./missing.ts"`);
+    expect(out).not.toContain("a.test.ts:");
+    expect(exitCode).toBe(1);
+  });
+
+  test.each(eachWay)("no setup runs when no test file matches: %j", async flags => {
+    const { log, exitCode } = await run({ "setup.ts": setup, "a.test.ts": passes }, [
+      "--global-setup",
+      "./setup.ts",
+      ...flags,
+      "matches-no-file",
+    ]);
+    expect({ log, exitCode }).toEqual({ log: [], exitCode: 1 });
+  });
+
+  test.each(["--watch", "--hot"])("%s is refused", async flag => {
+    const { out, log, exitCode } = await run({ "setup.ts": setup, "a.test.ts": passes }, [
+      "--global-setup",
+      "./setup.ts",
+      flag,
+    ]);
+    expect(out).toContain(
+      "error: --watch and --hot don't work with globalSetup, because the process that runs it runs no test file",
+    );
+    expect({ log, exitCode }).toEqual({ log: [], exitCode: 1 });
+  });
+
+  test("without --global-setup, inject() gives undefined", async () => {
+    const { out, exitCode } = await run(
+      { "a.test.ts": `import { inject } from "vitest"; console.log("OUT=" + JSON.stringify([inject("sample")]));` },
+      [],
+    );
+    expect({ printed: printed(out), exitCode }).toEqual({ printed: [[null]], exitCode: 0 });
+  });
+
+  test.each(eachWay)("--coverage reports the files that the tests load: %j", async flags => {
+    const { out, log, exitCode } = await run(
+      {
+        "setup.ts": setup,
+        "covered.ts": `export const covered = () => 1;`,
+        "a.test.ts": `import { covered } from "./covered"; import { test } from "bun:test"; test("a", () => void covered());`,
+        "b.test.ts": readsSample,
+      },
+      ["--global-setup", "./setup.ts", "--coverage", ...flags],
+      allWorkersStart,
+    );
+    expect(out).toMatch(/covered\.ts\s*\|\s*100\.00/);
+    // Nothing counts what only the setup module runs.
+    expect(out).not.toContain("setup.ts");
+    expect({ log, exitCode }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 0 });
+  });
+
+  // A debug build takes several seconds to compile.
+  test.each(eachWay)(
+    "--aot compiles the setup modules with the test files: %j",
+    async flags => {
+      const { out, log, exitCode } = await run(
+        { "setup.ts": setup, "a.test.ts": readsSample, "b.test.ts": readsSample },
+        ["--aot", "--global-setup", "./setup.ts", ...flags, "./a.test.ts", "./b.test.ts"],
+        allWorkersStart,
+      );
+      expect(out).toContain(" 2 pass\n 0 fail");
+      expect({ log, exitCode }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 0 });
+    },
+    60_000,
+  );
+
+  // The process that runs the tests is the one that reports them, as without --global-setup.
+  test.skipIf(!isPosix)(
+    "without --parallel, --inspect-wait attaches the debugger to the process that runs the tests",
+    async () => {
+      using dir = tempDir("global-setup-inspect", {
+        "setup.ts": setup,
+        "a.test.ts": `
+        import { afterAll, test } from "bun:test";
+        import { existsSync } from "node:fs";
+        test("reported", () => {});
+        // The debugger's thread writes the events, and the run would end ahead of it.
+        afterAll(async () => {
+          while (!existsSync("events-read")) await Bun.sleep(5);
+        });
+      `,
+      });
+      const socketPath = join(String(dir), "inspector.sock");
+      const session = new InspectorSession();
+      const framer = new SocketFramer(message => session.onMessage(message));
+      const connected = connect(`unix://${socketPath}`).then(socket => {
+        session.socket = socket;
+        session.framer = framer;
+        socket.data = { onData: framer.onData.bind(framer) };
+        return socket;
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), `--inspect-wait=unix:${socketPath}`, "test", "--global-setup", "./setup.ts"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const socket = await connected;
+      try {
+        const { promise: ended, resolve: onEnd } = Promise.withResolvers<void>();
+        const found: string[] = [];
+        session.addEventListener("TestReporter.found", params => found.push(params.name));
+        session.addEventListener("TestReporter.end", () => onEnd());
+        session.send("Inspector.enable");
+        session.send("TestReporter.enable");
+        session.send("Inspector.initialized");
+        await ended;
+        expect(found).toEqual(["reported"]);
+        await Bun.write(join(String(dir), "events-read"), "");
+        const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+        expect(stderr).toContain(" 1 pass\n 0 fail");
+        expect(
+          readFileSync(join(String(dir), "log"), "utf8")
+            .trim()
+            .split("\n"),
+        ).toEqual(["module", "setup", "teardown"]);
+        expect(exitCode).toBe(0);
+      } finally {
+        socket.end();
+      }
+    },
+  );
+});

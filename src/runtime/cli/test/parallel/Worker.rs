@@ -3,6 +3,7 @@
 //! routes IPC frames); this file holds only the per-process state and the
 //! spawn/dispatch/shutdown mechanics.
 
+use core::cell::Cell;
 #[cfg(windows)]
 use std::os::windows::io::{AsHandle, OwnedHandle};
 
@@ -45,6 +46,8 @@ pub(crate) struct Worker {
     pub(crate) startup_failures: u8,
     /// `runner::first_loads` as of the last file that ran in this slot. The next process of the slot starts from there, as one process that ran all of them would.
     pub(crate) first_loads: Vec<u8>,
+    /// `GlobalSetup`'s count of changes when the process last got the provided values. Zero: it has none.
+    pub(crate) provided_generation: Cell<u32>,
 }
 
 /// What every `Worker::start` of a run needs.
@@ -55,11 +58,31 @@ pub(crate) struct SpawnContext<'a> {
     pub(crate) envps: &'a [bun_core::CStringList],
     /// Windows hands it over as an inherited handle, which the worker's arguments name.
     pub(crate) compiled_program: Option<bun_sys::Fd>,
+    /// For `global_setup::supervise`: the process reads and writes what this one does, and is in its process group, so
+    /// that a terminal treats them as one.
+    pub(crate) inherits_stdio: bool,
     #[cfg(windows)]
     pub(crate) windows_job: Option<&'a OwnedHandle>,
 }
 
 impl Worker {
+    pub(crate) fn new(vm: &VirtualMachine, idx: u32) -> Worker {
+        Worker {
+            event_loop: bun_jsc::EventLoopHandle::init(vm.event_loop_ptr()),
+            idx,
+            out: BufferedReader::init(),
+            err: BufferedReader::init(),
+            process: None,
+            ipc: Channel::default(),
+            captured: Vec::new(),
+            alive: false,
+            peak_rss_mb: 0,
+            startup_failures: 0,
+            first_loads: Vec::new(),
+            provided_generation: Cell::new(0),
+        }
+    }
+
     /// Takes in what the worker has written to its output so far, without waiting for the event loop to find it. What a worker
     /// reports and what it prints come by different pipes, so a report can be read before the text that was written ahead of it,
     /// and the text would then be printed under no file, or under the next one.
@@ -109,6 +132,7 @@ impl Worker {
     /// On `Err` it has neither a process nor pipes.
     pub(crate) fn start(&mut self, coord: &SpawnContext<'_>) -> crate::Result<()> {
         debug_assert!(!self.alive);
+        self.provided_generation.set(0);
 
         let ptr = (&raw mut *self).cast();
         for (kind, reader) in [(Kind::Stdout, &self.out), (Kind::Stderr, &self.err)] {
@@ -134,10 +158,14 @@ impl Worker {
         } else {
             None
         };
+        let (stdin, stdout, stderr) = match coord.inherits_stdio {
+            true => (Stdio::Inherit, Stdio::Inherit, Stdio::Inherit),
+            false => (Stdio::Ignore, Stdio::Buffer, Stdio::Buffer),
+        };
         let options = SpawnOptions {
-            stdin: Stdio::Ignore,
-            stdout: Stdio::Buffer,
-            stderr: Stdio::Buffer,
+            stdin,
+            stdout,
+            stderr,
             extra_fds: core::iter::once(Stdio::Buffer)
                 .chain(compiled_program)
                 .collect(),
@@ -146,7 +174,7 @@ impl Worker {
             // Own pgrp so abortAll can kill(-pid, SIGTERM) the worker and
             // anything it spawned. PDEATHSIG is the SIGKILL safety net on
             // Linux for the worker itself.
-            new_process_group: true,
+            new_process_group: !coord.inherits_stdio,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             linux_pdeathsig: Some(libc::SIGKILL as u8),
             #[cfg(windows)]

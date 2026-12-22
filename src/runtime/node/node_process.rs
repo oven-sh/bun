@@ -317,6 +317,10 @@ mod _impl {
             // emulate `defer prev = arg` by setting at end of each iteration body
             let arg: &[u8] = arg;
 
+            // `bun test` gave it to the process that runs the test files after the `--global-setup` modules.
+            if arg.starts_with(b"--test-after-global-setup=") {
+                continue;
+            }
             if arg.first() == Some(&b'-') {
                 // `child_process.fork` passes these on as arguments. There this flag counts, so it has to have counted here.
                 if arg != b"--runExternalCode"

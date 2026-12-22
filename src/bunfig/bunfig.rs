@@ -342,28 +342,38 @@ impl Parser<'_, '_> {
         Ok(())
     }
 
-    fn load_preload(&mut self, expr: &Expr) -> crate::Result<()> {
+    /// A specifier or an array of them. `None` where the key is `null` or an empty string.
+    fn load_specifiers(
+        &mut self,
+        expr: &Expr,
+        expected: &'static [u8],
+    ) -> crate::Result<Option<Vec<Box<[u8]>>>> {
         match &expr.data {
             ExprData::EArray(array) => {
                 let items = array.items.slice();
-                let mut preloads: Vec<Box<[u8]>> = Vec::with_capacity(items.len());
+                let mut specifiers: Vec<Box<[u8]>> = Vec::with_capacity(items.len());
                 for item in items {
                     let s = self.expect_string(item)?;
                     if s.len() > 0 {
-                        preloads.push(estring_to_specifier(s, self.bump));
+                        specifiers.push(estring_to_specifier(s, self.bump));
                     }
                 }
-                self.ctx.preloads = preloads;
+                Ok(Some(specifiers))
             }
             ExprData::EString(s) => {
-                if s.len() > 0 {
-                    self.ctx.preloads = vec![estring_to_specifier(s, self.bump)];
-                }
+                Ok((s.len() > 0).then(|| vec![estring_to_specifier(s, self.bump)]))
             }
-            ExprData::ENull(_) => {}
+            ExprData::ENull(_) => Ok(None),
             _ => {
-                self.add_error(expr.loc, b"Expected preload to be an array")?;
+                self.add_error(expr.loc, expected)?;
+                Ok(None)
             }
+        }
+    }
+
+    fn load_preload(&mut self, expr: &Expr) -> crate::Result<()> {
+        if let Some(preloads) = self.load_specifiers(expr, b"Expected preload to be an array")? {
+            self.ctx.preloads = preloads;
         }
         Ok(())
     }
@@ -519,6 +529,15 @@ impl Parser<'_, '_> {
 
                 if let Some(expr) = test.get(b"preload") {
                     self.load_preload(&expr)?;
+                }
+
+                const GLOBAL_SETUP: &[u8] = b"globalSetup must be a string or array of strings";
+                if let Some(expr) = test.get(b"globalSetup")
+                    && let Some(mut modules) = self.load_specifiers(&expr, GLOBAL_SETUP)?
+                {
+                    // --global-setup is parsed first. Its modules run after these.
+                    modules.append(&mut self.ctx.test_options.global_setup);
+                    self.ctx.test_options.global_setup = modules;
                 }
 
                 if let Some(expr) = test.get(b"smol") {

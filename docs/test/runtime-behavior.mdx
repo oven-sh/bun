@@ -232,8 +232,11 @@ bun test --inspect-brk
 ### Module Loading
 
 ```bash terminal icon="terminal"
-# Runs scripts before test files (useful for global setup/mocks)
+# Runs scripts before test files (useful for mocks and hooks)
 bun test --preload ./setup.ts
+
+# Runs a module once per `bun test`, before the first test file
+bun test --global-setup ./global-setup.ts
 
 # Sets compile-time constants
 bun test --define "process.env.API_URL='http://localhost:3000'"

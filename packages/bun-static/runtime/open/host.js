@@ -533,6 +533,7 @@ let voidChanges = 0;
 function tellEngine(...change) {
   engineLeads ? engine(...change) : keepChange($any(change));
 }
+const hasValue = d => !!d && $hasOwn(d, "value");
 function keepChange(change) {
   "use single";
   "use rare";
@@ -547,7 +548,14 @@ function keepChange(change) {
   while (last > 0 && !isSame(named[last])) last--;
   let first = 0;
   while (first < last && !isSame(named[first])) first++;
-  if (first < last && (kind !== "change" || !d || $hasOwn(d, "value"))) {
+  const isTotal = kind !== "change" || !d || $hasOwn(d, "value");
+  if (kind === "change" && last >= 0 && isSame(named[last])) {
+    // Nor do those keep a value that the program has put there and then replaced.
+    const [earliest, latest, old] = [named[first][3], named[last][3], change[4]];
+    if (hasValue(latest) && latest.value === old && !($is(old, "object") && isBuiltin(old))) change[4] = undefined;
+    if (isTotal && hasValue(earliest)) earliest.value = d?.value;
+  }
+  if (first < last && isTotal) {
     const before = kind === "change" && named[last][3];
     for (const part of before && d ? ["enumerable", "configurable", "writable"] : [])
       if ($hasOwn(before, part) && !$hasOwn(d, part)) d[part] = before[part];
@@ -610,7 +618,9 @@ function noteGlobal(o, key, d) {
   if (isStore && count === BUSY_STORES) return true;
   if (count === BUSY_STORES) tellEngine("change", o, key, plainly($c_dyn_own(o, key)), undefined);
   globalStores[key] = isStore && !GLOBAL_NAMES.includes(` ${key} `) ? count + 1 : 0;
-  return globalStores[key] === BUSY_STORES && (tellEngine("followGlobal", o, key), true);
+  if (globalStores[key] !== BUSY_STORES) return false;
+  if (!engineLeads) tellEngine("change", o, key, plainly(undefined), undefined);
+  return (tellEngine("followGlobal", o, key), true);
 }
 /** The global variables that evaluated code may set. Only the engine has them. */
 const lentGlobals = Object.create(null);

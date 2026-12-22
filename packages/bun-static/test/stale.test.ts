@@ -521,6 +521,23 @@ test.skipIf(!hasTier || isASAN)(
   600_000,
 );
 
+test.concurrent.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=closed,parts"])(
+  "a member of a built-in keeps none of its former values, %s",
+  async flag => {
+    using cwd = tempDir("bun-static-stale", {});
+    const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
+    const source = join(import.meta.dir, "stale/members.mjs");
+    await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", "main", flag);
+    const latest = "config3,busy39,cache2,hidden1";
+    for (const start of ["last", "before", "after"]) {
+      // In any one run, a number may look like the address.
+      const runs = await Promise.all([1, 2, 3].map(() => run("./main", start)));
+      expect(runs, start).toContainEqual([latest, latest, "config,busy", ""]);
+    }
+  },
+  600_000,
+);
+
 test.skipIf(!hasTier)("a compiler that cannot read the live words is refused", () => {
   const { stderr, exitCode } = Bun.spawnSync([bunExe(), "--static-tier", "--assemble", "--unlinked"], { env: bunEnv });
   expect(`${stderr}`).toContain("older than this Bun");

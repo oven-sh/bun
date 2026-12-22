@@ -291,7 +291,7 @@ void JSFoo::analyzeHeap(JSCell* cell, HeapAnalyzer& analyzer) {
     analyzer.setWrappedObjectForCell(cell, &thisObject->wrapped());
     analyzer.setLabelForCell(cell, thisObject->wrapped().url().string());
     if (auto* child = thisObject->m_callback.get())
-        analyzer.analyzePropertyNameEdge(cell, child, vm.propertyNames->callback.impl());
+        analyzer.analyzePropertyNameEdge(cell, child, JSC::Identifiers::callbackAtom().impl());
 }
 ```
 

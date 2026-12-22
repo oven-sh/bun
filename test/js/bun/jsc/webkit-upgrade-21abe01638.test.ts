@@ -1618,8 +1618,8 @@ describe.concurrent("WebKit 21abe01638 upgrade", () => {
   });
 
   // The built-ins that are written in JavaScript keep their state under private names, and reach each other through
-  // them. The names of the engine's own are in one table for all threads now, and each thread keeps Bun's in a set of
-  // its own (fe29e6680e). Two Workers and the main thread use such built-ins at the same time, and the symbols that
+  // them. The names of the engine's own are in one table for all threads now, and Bun's are in one set for the
+  // process (fe29e6680e). Two Workers and the main thread use such built-ins at the same time, and the symbols that
   // Bun registers by itself, in the registry that is one for the process as well (790787f643).
   test("built-ins that are written with private names give the same in a Worker as on the main thread", async () => {
     using dir = tempDir("webkit-upgrade-builtins-across-threads", {

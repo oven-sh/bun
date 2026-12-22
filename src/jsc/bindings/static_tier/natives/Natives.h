@@ -7,7 +7,10 @@
 #define HAS_STATIC_TIER 1
 
 #include <variant>
+#include <wtf/BitVector.h>
 #include <wtf/text/CString.h>
+
+struct us_loop_t;
 
 namespace Bun::StaticTier::Natives {
 
@@ -204,7 +207,17 @@ bool someJobMayHave(Bytes);
 namespace Network {
 // Whether the program has had a client.
 inline bool hasAccepted;
-bool isServer();
+// The descriptors of its clients, and the loop that has those of Bun.serve.
+inline BitVector* accepted;
+inline us_loop_t* serving;
+// Before it is closed, or something else may use it.
+inline int disownClient(int fd)
+{
+    if (accepted && fd >= 0)
+        accepted->clear(fd);
+    return fd;
+}
+inline bool mayResetClients() { return (hasAccepted || serving) && strcmp(getenv("BUN_STATIC_KEEP_CLIENTS") ?: "", "1"); }
 enum class Clients {
     // Those whose output waits, and those that have sent most.
     Heaviest,

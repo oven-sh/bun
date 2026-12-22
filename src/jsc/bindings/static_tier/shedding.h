@@ -8,24 +8,22 @@ NO_ROOT u64 conceded_room;
 NO_ROOT i64 reviewed_pages, review_step;
 NO_ROOT u32 sheddings;
 
-// A gap that would not take a large body counts for little.
+// A gap that would not take a large body counts half. Not less, since a heap that is mostly empty may have nothing else.
 RARE u64 useful_room(void) {
   u64 room = 0, run = 0;
   for (u64 n = std::max(first_own_page, FIRST_PAGE); n <= PAGE_LIMIT; n++)
     if (n < PAGE_LIMIT && page_state[n] != USED) run += PAGE;
-    else room += run < WANTED_ROOM / 16 ? run / 8 : run, run = 0;
+    else room += run < WANTED_ROOM / 16 ? run / 2 : run, run = 0;
   return room;
 }
 RARE void review_room(void) {
   using namespace Natives::Network;
   u64 room = useful_room(), usual = std::clamp(room, WANTED_ROOM - conceded_room, WANTED_ROOM);
   auto has_grown = [&] { return (room = useful_room()) < usual * 7 / 8; };
-  if (room < usual * 3 / 4 && (collect(AMID_OBJECT), has_grown())) {
-    if (!isServer()) usual = room;
-    else if ((collect(AMID_OBJECT | FULLY), has_grown()) && (evict_strings(), has_grown())) {
-      usual = room, sheddings++;
-      resetClients(is_short_of(WANTED_ROOM / 4) ? Clients::All : room < WANTED_ROOM / 2 ? Clients::Busy : Clients::Heaviest);
-    }
+  if (!mayResetClients()) usual = std::min(room, usual);
+  else if (room < usual * 3 / 4 && (collect(AMID_OBJECT), has_grown()) && (collect(AMID_OBJECT | FULLY), has_grown()) && (evict_strings(), has_grown())) {
+    usual = room, sheddings++;
+    resetClients(is_short_of(WANTED_ROOM / 4) ? Clients::All : room < WANTED_ROOM / 2 ? Clients::Busy : Clients::Heaviest);
   }
   conceded_room = WANTED_ROOM - usual, reviewed_pages = state.used_pages, review_step = 128 + room / 16 / PAGE;
 }

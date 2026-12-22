@@ -1,10 +1,12 @@
 // Servers whose clients need more than the heap holds. Bun has room for more, so it does not run this.
 // This process is the clients, and starts the server as its child.
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import http2 from "node:http2";
 import net from "node:net";
+import { Worker } from "node:worker_threads";
 
 const MB = 1e6;
 const nothing = () => {};
@@ -62,9 +64,16 @@ const session = port => http2.connect("http://127.0.0.1:" + port).on("error", no
 const isAnswered = stream =>
   new Promise(resolve => stream.on("data", x => resolve(x.includes("ok"))).on("close", () => resolve(false)));
 const ask = socket => (socket.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n"), isAnswered(socket));
+const echo = socket => socket.on("error", nothing).setNoDelay().pipe(socket);
+async function echoes(socket) {
+  socket.write(Buffer.alloc(20000));
+  let count = 0;
+  for await (const chunk of socket.iterator({ destroyOnReturn: false })) if ((count += chunk.length) === 20000) return;
+  throw new Error("it has ended");
+}
 
 const [name, role] = process.argv.slice(2);
-if (!name) console.log([...Object.keys(CASES), "steady"].join());
+if (!name) console.log([...Object.keys(CASES), "steady", "gaps", "others"].join());
 else if (name === "steady") {
   // The program needs that memory for itself, and its clients add nothing that stays.
   leave(200);
@@ -72,6 +81,34 @@ else if (name === "steady") {
   await Bun.sleep(1);
   const options = { method: "PUT", body: Buffer.alloc(2 * MB) };
   for (let n = 0; n < 300; n++) await (await fetch("http://127.0.0.1:" + port + "/work", options)).bytes();
+  (console.log("goes on"), process.exit());
+} else if (name === "gaps") {
+  // Half of the heap is free, but not in one piece.
+  const port = await portOf(net.createServer(echo));
+  const client = connect(port);
+  await echoes(client);
+  leave(0);
+  for (let n = 0; n < ballast.length; n += 2) ballast[n] = null;
+  for (let n = 0; n < 10; n++) await echoes(client);
+  (console.log("goes on"), process.exit());
+} else if (name === "others") {
+  const source = `require("node:net").createServer(x => x.pipe(x)).listen(0, "127.0.0.1", function () {
+    require("node:worker_threads").parentPort.postMessage(this.address().port);
+  })`;
+  const [ofWorker] = await once(new Worker(source, { eval: true }), "message");
+  const passOn = socket => spawn("cat", { stdio: [socket.on("error", nothing), socket, "ignore"] });
+  const ofChild = await portOf(net.createServer({ pauseOnConnect: true }, passOn));
+  const server = net.createServer(echo);
+  const port = await portOf(server);
+  // Later connections get the descriptors of this one.
+  const first = connect(port);
+  await once((await once(server, "connection"))[0].destroy(), "close");
+  first.destroy();
+  const clients = [ofWorker, ofWorker, ofChild, port].map(connect);
+  await Promise.all(clients.map(echoes));
+  leave(60);
+  for (const own = clients.pop(); !own.destroyed;) await echoes(own).catch(nothing);
+  await Promise.all(clients.map(echoes));
   (console.log("goes on"), process.exit());
 } else if (role) {
   fs.writeFileSync("body", Buffer.alloc(MB));

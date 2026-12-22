@@ -279,14 +279,13 @@ describe.concurrent.skipIf(!hasTier)("a tour", () => {
             console.log(records.length, blank[0].length), process.exit();
           });
         });
-        // Over TCP, it would reset its client.
-        server.listen("socket", () => {
-          const client = net.connect("socket");
+        server.listen(0, "127.0.0.1", () => {
+          const client = net.connect(server.address().port, "127.0.0.1");
           setInterval(() => client.write("?"), 30);
         });`,
       });
       await build(cwd, "main", "--with=tours");
-      expect((await run(cwd, ["./main"])).stdout).toBe("1000000 2097152\n");
+      expect((await run(cwd, ["./main"], { BUN_STATIC_KEEP_CLIENTS: "1" })).stdout).toBe("1000000 2097152\n");
     },
     300_000,
   );

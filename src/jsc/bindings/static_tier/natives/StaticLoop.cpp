@@ -112,7 +112,7 @@ constexpr uint64_t ownMark = 1ull << 63;
 // Stands for all of those sockets, with no events. They are at the start of the batch, and only good until the next call of "nextEvent".
 static int lodger;
 static int eventsOfLodger;
-extern "C" bool Bun__StaticTier__lodge(us_loop_t* loop, int fd) { return lodger = fd, !us_loop_lodge(loop, poller()); }
+extern "C" bool Bun__StaticTier__lodge(us_loop_t* loop, int fd) { return lodger = fd, Network::serving = loop, !us_loop_lodge(loop, poller()); }
 // Returns how many it has.
 static int putLodgerFirst(std::span<epoll_event> events)
 {
@@ -499,7 +499,7 @@ static int64_t sendBetween(int fd, StringView before, Bytes bytes, StringView af
     bool isText = bytes.empty() && after.isEmpty();
     return checked([&] { return isText ? send(fd, pieces->iov_base, pieces->iov_len, MSG_NOSIGNAL) : sendmsg(fd, &message, MSG_NOSIGNAL); });
 }
-static int closeDescriptor(int fd) { return awaitOutbox(fd), close(fd) && errno != EINTR ? -errno : 0; }
+static int closeDescriptor(int fd) { return awaitOutbox(fd), close(Network::disownClient(fd)) && errno != EINTR ? -errno : 0; }
 
 std::span<const Native> all()
 {

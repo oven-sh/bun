@@ -1,31 +1,17 @@
-// The part of StaticNetwork.cpp for shedding.h. It asks the kernel, which knows the connections of every kind of server.
+// The part of StaticNetwork.cpp for shedding.h.
 #pragma once
 
-static int optionOf(int fd, int name)
-{
-    int value;
-    socklen_t size = sizeof value;
-    return getsockopt(fd, SOL_SOCKET, name, &value, &size) ? -errno : value;
-}
-// Listing them in /proc would take a descriptor, and there may be none left.
-static Vector<int> allSockets(bool thatListen)
+// Only this thread closes them. Those of the engine, of workers and of addons are not among them.
+static Vector<int> ownClients()
 {
     Vector<int> found;
-    for (int fd = 0, last = 0; fd - last < 1 << 16; fd++) {
-        int listens = optionOf(fd, SO_ACCEPTCONN);
-        if (listens >= 0 || listens == -ENOTSOCK)
-            last = fd;
-        if (listens == thatListen)
+    for (size_t fd = 0; accepted && fd < accepted->size(); fd++)
+        if (accepted->get(fd))
             found.append(fd);
-    }
+    for (auto* group = serving ? serving->data.head : nullptr; group; group = group->next)
+        for (auto* socket = group->head_sockets; socket; socket = socket->next)
+            found.append(us_socket_get_fd(socket));
     return found;
-}
-// Zero unless it is for TCP.
-static uint16_t localPortOf(int fd)
-{
-    sockaddr_in6 address {};
-    socklen_t size = sizeof address;
-    return optionOf(fd, SO_PROTOCOL) != IPPROTO_TCP || getsockname(fd, reinterpret_cast<sockaddr*>(&address), &size) ? 0 : address.sin6_port;
 }
 // As tcp_info of the kernel. That of an older libc ends before these.
 struct Traffic {
@@ -34,19 +20,24 @@ struct Traffic {
     uint32_t unsent;
 };
 static_assert(offsetof(Traffic, received) == 128 && offsetof(Traffic, unsent) == 144);
+static std::optional<Traffic> trafficOf(int fd)
+{
+    Traffic traffic {};
+    socklen_t size = sizeof traffic;
+    // In another state, the kernel would drop unread input without an error.
+    constexpr unsigned open = 1 << TCP_ESTABLISHED | 1 << TCP_CLOSE_WAIT | 1 << TCP_FIN_WAIT1 | 1 << TCP_FIN_WAIT2;
+    return !getsockopt(fd, IPPROTO_TCP, TCP_INFO, &traffic, &size) && open >> traffic.state & 1 ? std::optional(traffic) : std::nullopt;
+}
+// A peek could take the error of a reset away from the owner.
+static bool hasUnreadInput(int fd)
+{
+    int count;
+    return !ioctl(fd, FIONREAD, &count) && count;
+}
 
-bool isServer() { return hasAccepted || !allSockets(true).isEmpty(); }
 void resetClients(Clients which)
 {
-    auto ports = allSockets(true).map(localPortOf);
-    ports.removeAll(0);
-    auto trafficOf = [&](int fd) {
-        Traffic traffic {};
-        socklen_t size = sizeof traffic;
-        bool isClient = ports.contains(localPortOf(fd)) && !getsockopt(fd, IPPROTO_TCP, TCP_INFO, &traffic, &size);
-        return isClient && traffic.state != TCP_CLOSE && traffic.state != TCP_LISTEN ? std::optional(traffic) : std::nullopt;
-    };
-    auto sockets = allSockets(false);
+    auto sockets = ownClients();
     uint64_t much = which == Clients::All ? 0 : 16 << 10;
     for (int fd : sockets)
         if (auto traffic = which == Clients::Heaviest ? trafficOf(fd) : std::nullopt)
@@ -54,7 +45,7 @@ void resetClients(Clients which)
     unsigned count = 0;
     for (int fd : sockets) {
         auto traffic = trafficOf(fd);
-        if (!traffic || !(traffic->unsent || traffic->received >= much || (which == Clients::Busy && socketHasData(fd))))
+        if (!traffic || !(traffic->unsent || traffic->received >= much || (which == Clients::Busy && hasUnreadInput(fd))))
             continue;
         // The descriptor stays open. To its owner, the two calls look like a reset from the peer.
         sockaddr nobody { AF_UNSPEC, {} };
@@ -62,5 +53,5 @@ void resetClients(Clients which)
             shutdown(fd, SHUT_RDWR), count++;
     }
     if (count)
-        fprintf(stderr, "warn: the heap is nearly full, so the server has reset %u of its connections\n", count);
+        fprintf(stderr, "warn: the heap is nearly full, so the server has reset %u of its connections. BUN_STATIC_KEEP_CLIENTS=1 turns that off.\n", count);
 }

@@ -7,6 +7,7 @@
 #include "bun-usockets/src/crypto/root_certs_header.h"
 #include "BunString.h"
 #include "bun-usockets/src/crypto/sni_tree.h"
+#include "bun-usockets/src/internal/internal.h"
 #include "bun-usockets/src/internal/networking/bsd.h"
 #include "ncrypto.h"
 #include <arpa/inet.h>
@@ -127,9 +128,12 @@ static int socketAdopt(int fd, bool listens)
 static int socketAccept(int listener)
 {
     int fd = checked([&] { return accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK); });
-    if (fd >= 0)
-        bsd_socket_nodelay(fd, 1);
-    hasAccepted |= fd >= 0;
+    if (fd < 0)
+        return fd;
+    bsd_socket_nodelay(fd, 1);
+    if (!std::exchange(hasAccepted, true))
+        accepted = new BitVector;
+    accepted->ensureSize(std::bit_ceil(fd + 1u)), accepted->quickSet(fd);
     return fd;
 }
 static bool socketHasInput(int fd)
@@ -628,6 +632,8 @@ std::span<const Native> all()
         STATIC_NATIVE(socketListen),
         STATIC_NATIVE(socketAdopt),
         STATIC_NATIVE(socketAccept),
+        STATIC_NATIVE(disownClient),
+        STATIC_NATIVE(mayResetClients),
         STATIC_NATIVE(socketUnlink),
         STATIC_NATIVE(socketShutDown),
         STATIC_NATIVE(socketShutDownInput),

@@ -473,7 +473,7 @@ class TCPSocket {
     return this.#fd < 0 ? undefined : this.#config.acceptor?.listener;
   }
   get fd() {
-    return this.#fd;
+    return $sys.disownClient(this.#fd);
   }
   get readyState() {
     return this.#fd < 0 ? -1 : 1;

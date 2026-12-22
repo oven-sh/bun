@@ -6,6 +6,7 @@ const [EBADF, EINVAL, EPIPE, ENAMETOOLONG, ECANCELED] = [-9, -22, -32, -36, -125
 const channels = () => require("./channels");
 const bytesOf = (x, encoding) =>
   typeof x === "string" ? Buffer.from(x, encoding === "buffer" ? "utf8" : encoding) : require("./contexts").ownBytes(x);
+const fdOf = handle => handle.channel?.fd ?? -1;
 
 class Handle {
   channel = undefined;
@@ -120,21 +121,24 @@ class Handle {
     ((this.isHeld = false), this.#updateHold());
   }
   setNoDelay(isOn) {
-    return $sys.socketOption(this.fd, 6, 1, +isOn) >= 0;
+    return $sys.socketOption(fdOf(this), 6, 1, +isOn) >= 0;
   }
   setKeepAlive(isOn, delay) {
-    return $sys.socketKeepAlive(this.fd, isOn, delay / 1000);
+    return $sys.socketKeepAlive(fdOf(this), isOn, delay / 1000);
   }
   getTypeOfService(value = -1) {
     const family = this.localFamily;
-    if (!family) return this.fd < 0 ? EBADF : EINVAL;
-    return family === "IPv6" ? $sys.socketOption(this.fd, 41, 67, value) : $sys.socketOption(this.fd, 0, 1, value);
+    if (!family) return fdOf(this) < 0 ? EBADF : EINVAL;
+    return family === "IPv6"
+      ? $sys.socketOption(fdOf(this), 41, 67, value)
+      : $sys.socketOption(fdOf(this), 0, 1, value);
   }
   setTypeOfService(value) {
     return Math.min(this.getTypeOfService(value), 0);
   }
+  /** The program may pass it on, so a full heap leaves the connection alone from then on. */
   get fd() {
-    return this.channel?.fd ?? -1;
+    return $sys.disownClient(fdOf(this));
   }
   get readyState() {
     return !this.channel ? -1 : this.isOpen ? 1 : 2;
@@ -148,7 +152,7 @@ for (const [ofPeer, side] of ["local", "remote"].entries())
   for (const [n, part] of ["Address", "Family", "Port"].entries())
     Object.defineProperty(Handle.prototype, side + part, {
       get() {
-        return $sys.socketName(this.fd, ofPeer)?.[n];
+        return $sys.socketName(fdOf(this), ofPeer)?.[n];
       },
     });
 

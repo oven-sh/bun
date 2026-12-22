@@ -185,7 +185,7 @@ class H2FrameParser {
   }
   /** Whether no code of the program is between this and the socket. */
   get #isDirect() {
-    return this.#handle?.fd >= 0;
+    return this.#handle?.channel?.fd >= 0;
   }
   #fromSocket(f) {
     const before = this.#isOutermost;

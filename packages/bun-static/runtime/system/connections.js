@@ -485,7 +485,8 @@ class NodeHTTPServerSocket {
     if (!this.#waiting.length) return false;
     const sheddings = $prelude.shedLoad();
     if (!this.isCrowded) this.#sheddings = sheddings;
-    return (sheddings !== this.#sheddings || this.#waiting.length > MAX_WAITING) && (this.#finish(0, true), true);
+    const isOverloaded = sheddings !== this.#sheddings || this.#waiting.length > MAX_WAITING;
+    return isOverloaded && $sys.mayResetClients() && (this.#finish(0, true), true);
   }
   pauseBody(isPaused) {
     this.#pause(FOR_BODY, isPaused);

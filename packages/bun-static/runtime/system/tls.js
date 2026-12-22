@@ -243,7 +243,8 @@ class SecureHandle extends Handle {
     } finally {
       SecureHandle.answers--;
       const waiting = this.#afterAnswer;
-      if ((waiting.length || (question !== SERVER_NAME && this.#tls.isInEvent)) && this.fd >= 0) $prelude.runJobs();
+      if ((waiting.length || (question !== SERVER_NAME && this.#tls.isInEvent)) && this.channel?.fd >= 0)
+        $prelude.runJobs();
       this.#afterAnswer = undefined;
       for (const f of waiting) f();
     }
@@ -286,7 +287,7 @@ class SecureHandle extends Handle {
     } catch (error) {
       this.onFailure(error);
       // node:net closes it in a job, and the peer then gets no alert.
-      if (this.fd >= 0) $prelude.runJobs();
+      if (this.channel?.fd >= 0) $prelude.runJobs();
       return 0;
     }
   }
@@ -326,7 +327,7 @@ class SecureHandle extends Handle {
   }
   onEstablished() {
     // Any other stream is in the middle of an event.
-    if (this.#isServer && this.fd >= 0) $prelude.runJobs();
+    if (this.#isServer && this.channel?.fd >= 0) $prelude.runJobs();
   }
   onEvent(isSession, x) {
     if (isSession) ((this.#session = x), this.#isServer || this.handlers.session(this, Buffer.from(x)));
@@ -347,7 +348,7 @@ class SecureHandle extends Handle {
   }
   /** The socket is still open for this, so that a listener finds the address of the peer. */
   onEarlyEnd() {
-    if (this.fd >= 0 && this.#owesFailure(0)) (this.#failAsDisconnected(), $prelude.runJobs());
+    if (this.channel?.fd >= 0 && this.#owesFailure(0)) (this.#failAsDisconnected(), $prelude.runJobs());
   }
   onClose(errno) {
     if (this.#owesFailure(errno)) ((this.channel = undefined), this.#failAsDisconnected());

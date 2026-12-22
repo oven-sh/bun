@@ -118,7 +118,10 @@ provide("URL", {
 
 function decodeForm(text) {
   "use shared";
-  if (!text.includes("%")) return text.includes("+") ? text.split("+").join(" ") : $c_str_excerpt(text, 0, text.length);
+  if (!text.includes("%")) {
+    if (!text.includes("+")) return $c_str_excerpt(text, 0, text.length);
+    if (text.length < HUGE) return text.split("+").join(" ");
+  }
   const binary = $c_str_utf8(text);
   const bytes = new Uint8Array(binary.length);
   let count = 0;
@@ -152,7 +155,9 @@ function pushPair(pairs, name, text) {
 }
 function addPair(query, name, text) {
   "use shared";
-  pushPair(pairsOf(query), name, text);
+  const pairs = pairsOf(query);
+  if ((pairs.length & 255) === 255 && !canGrowTo(16 * pairs.length)) throwTooLong();
+  pushPair(pairs, name, text);
   query.$$isChanged = true;
 }
 function sequenceOnly(x) {
@@ -175,7 +180,11 @@ function needRoomForPairs(count) {
 function parseQuery(pairs, text) {
   "use shared";
   let count = 0;
-  for (const part of text.slice(+text.startsWith("?")).split("&")) {
+  // A list of all the parts could fill the heap.
+  for (let from = +text.startsWith("?") | 0; from < text.length;) {
+    const end = text.indexOf("&", from);
+    const part = text.slice(from, end < 0 ? text.length : end);
+    from = (from + part.length + 1) | 0;
     if (part && !(++count & 16383)) needRoomForPairs(count);
     const at = part.includes("=") ? part.indexOf("=") : part.length;
     if (part) pushPair(pairs, decodeForm(part.slice(0, at)), decodeForm(part.slice(at + 1)));

@@ -29,6 +29,11 @@ async function drain(stream) {
   }
 }
 const scenes = {
+  query() {
+    const texts = ["ab=cd&", "&", "+"].map(unit => Buffer.alloc(3e7, unit).toString());
+    leaveLittleRoom();
+    return texts.map(text => attempt(() => new URLSearchParams(text.slice(text[0] === "+" ? 2e7 : 0)).size));
+  },
   async lists() {
     leaveLittleRoom();
     const endless = type => new ReadableStream({ type, pull: it => it.enqueue(new Uint8Array(999)) });

@@ -6,6 +6,7 @@ const textOrBytes = x => (typeof x === "string" ? x : bytesOf(hostOnly(x)));
 provide("node:crypto", {
   hash: function hash(name, data, encoding = "hex") {
     const size = ($runtimeOnly(), digestSize(name));
+    if ($is(encoding, "typed")) return (onBytes(hash, undefined, name, data, encoding), encoding);
     return size && isInput(data) && (encoding === "buffer" || codeOfEncoding(encoding) > 4)
       ? inEncoding(digestOf(newContext(size), size, bytesOf(data)), encoding)
       : textOrBytes(onBytes(hash, undefined, name, data, encoding));

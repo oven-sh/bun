@@ -822,11 +822,14 @@ function bridge(roots, units, open) {
     }
     apply(_, self, args) {
       if (this.id > 0) return request(Op.CALL, this.proxy, self, ...args);
-      const name = [CUSTOM_INSPECT, "toString", "valueOf", "toJSON", Symbol.toPrimitive].find(
-        key => (originals.get(self) ?? self)?.[key] === this.proxy,
-      );
-      if (!name) fail("the engine calling a function that it was only shown");
-      return name === CUSTOM_INSPECT ? request(Op.CALL, self, ...args) : request(Op.CONVERT, self, name, args[0]);
+      const isAt = key => (originals.get(self) ?? self)?.[key] === this.proxy;
+      if (isAt(CUSTOM_INSPECT)) return request(Op.CALL, self, ...args);
+      const name = ["toString", "valueOf", "toJSON", Symbol.toPrimitive].find(isAt);
+      if (name) return request(Op.CONVERT, self, name, args[0]);
+      // A printer only asks whether to name an object after this class.
+      if (isAt(Symbol.hasInstance)) return Function.prototype[Symbol.hasInstance].call(self, args[0]);
+      const items = isAt(Symbol.iterator) && request(Op.CONTENTS, self, "iterated");
+      return items ? Array.from(items, likenessOf).values() : refuseShown();
     }
     construct(_, args, newTarget) {
       if (open) return request(Op.NEW, this.proxy, newTarget, ...args);
@@ -1177,6 +1180,24 @@ function bridge(roots, units, open) {
     const options = buffer ? [buffer] : (f !== structuredClone || !Array.isArray(args[1])) && args[1];
     return followTransfer(options, f, self, args);
   }
+  /** A closed program then forgets what it has shown, so whatever comes back of that has to be the engine's own. */
+  function callWithShown(f, self, ...args) {
+    let result;
+    try {
+      result = disown(callWithCopies(f, self, ...args));
+    } catch (error) {
+      args.forEach(disown);
+      throw error;
+    }
+    return isShown(result) ? refuseShown() : result;
+  }
+  function disown(o) {
+    if (isShown(o) && !isWrapper(o) && (ArrayBuffer.isView(o) || times.has(o))) copyIds.delete(o);
+    return o;
+  }
+  function refuseShown() {
+    throw new TypeError("In a closed program, this API can only read its arguments. Build it --without closed.");
+  }
   const isOtherIterable = x => Object(x) === x && !Array.isArray(x) && typeof x[Symbol.iterator] === "function";
   /** A transfer list may be any iterable, and "followTransfer" has to go through it again. */
   function listTransfer(args, mayBeList) {
@@ -1379,7 +1400,7 @@ function bridge(roots, units, open) {
       if (finisher && f === finisher && args[0]) (beforeCollection(), (fullLimit = 0), relieve(false));
       return knowsStatements && BINDERS.has(f) ? Reflect.apply(f, self, args) : call(f, self, ...args);
     },
-    read: callWithCopies,
+    read: open ? callWithCopies : callWithShown,
     indentConsole(_, __, depth) {
       for (; consoleIndent < depth; consoleIndent++) group();
       for (; consoleIndent > depth; consoleIndent--) groupEnd();

@@ -80,3 +80,57 @@ test.skipIf(!hasTier).concurrent.each([
   expect(build.stdout).toMatch(kind);
   expect(await run([`${path}.exe`])).toMatchObject({ stdout: "11 object 100001\n", exitCode: 0 });
 });
+
+async function buildClosed(name: string, source: string) {
+  const [path, exe] = ["mjs", "exe"].map(end => join(directory, `${name}.${end}`));
+  await Bun.write(path, source);
+  const build = await run([
+    process.execPath,
+    join(import.meta.dir, "../cli.ts"),
+    path,
+    "-o",
+    exe,
+    "--without",
+    "parts",
+  ]);
+  expect(build).toMatchObject({ stdout: expect.stringMatching(/^\d+ functions;/), exitCode: 0 });
+  return exe;
+}
+
+test.skipIf(!hasTier).concurrent("a custom inspect that passes its options on keeps objects small", async () => {
+  async function peakWith(name: string, label: string) {
+    const exe = await buildClosed(
+      name,
+      `import { readFileSync } from "node:fs"; import { inspect } from "node:util";
+      class List {
+        head = null;
+        [inspect.custom](depth, options) { return ${label} + inspect(this.head, { ...options, depth }); }
+      }
+      const list = new List();
+      for (let i = 0; i < +process.argv[2]; i++) list.head = { x: i & 1023, y: i & 7, next: list.head };
+      console.log(/VmHWM:\\s*(\\d+)/.exec(readFileSync("/proc/self/status", "utf8"))[1]);
+      if (process.argv[3]) console.log(list);`,
+    );
+    return parseInt((await run([exe, "2e6"])).stdout);
+  }
+  const [plain, styled] = await Promise.all([
+    peakWith("plain", `"List"`),
+    peakWith("styled", `options.stylize("List", "special")`),
+  ]);
+  expect(styled).toBeLessThan(1.3 * plain);
+});
+
+test
+  .skipIf(!hasTier)
+  .concurrent("a closed program can catch the refusal to call or return what it has only shown", async () => {
+    const exe = await buildClosed(
+      "refusal",
+      `import { fileURLToPath } from "node:url"; import { styleText } from "node:util";
+    const stream = { isTTY: true, getColorDepth: () => 8, write() {}, on() {} };
+    try { styleText("red", "a", { stream }); } catch (error) { console.log(error.name); }
+    const url = { href: "a", protocol: "file:", hostname: "", pathname: ["/a"] };
+    try { fileURLToPath(url); } catch (error) { console.log(error.name); }`,
+    );
+    const env = { FORCE_COLOR: undefined };
+    expect(await run([exe], env)).toEqual({ stdout: "TypeError\nTypeError\n", stderr: "", exitCode: 0 });
+  });

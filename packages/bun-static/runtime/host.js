@@ -559,6 +559,8 @@ const ON_HOST = {
   },
 
   read: function callee(...args) {
+    if (printsTables && callee === console.table && $is(args[0], "object"))
+      return showTo(callee, this, rowsOf(args[0]), args[1]);
     return showTo(callee, this, ...args);
   },
   new: function callee(...args) {
@@ -964,6 +966,25 @@ function keysToSend(o) {
 const flagsToSend = (o, key) => wrapperFlags(flagsOf(o, key), $raw("peek", o, key));
 const [copyExposed, copyShown] = [literalSender(onlyWrapped(true), false), literalSender(onlyWrapped(true), true)];
 const CUSTOM_INSPECT = Symbol.for("nodejs.util.inspect.custom");
+const definesIterators = !__open && __spells(/\bSymbol\.iterator\b/);
+const overridesIteration = definesIterators && __spells(/\bextends (Map|Set)\b/);
+const printsTables = definesIterators && __spells(/\bconsole\.table\b/);
+function iteratedBy(o) {
+  const items = [];
+  for (const item of o) $push(items, item);
+  return items;
+}
+/** The engine cannot iterate over what it is only shown. */
+function rowsOf(o) {
+  if (!$is(o, "object") || $is(o, "remote") || $is(o, "indexed") || o instanceof Map || o instanceof Set) return o;
+  return typeof o[Symbol.iterator] === "function" ? iteratedBy(o) : o;
+}
+function storedIn(o) {
+  const items = [];
+  if (o instanceof Map) $call(Map.prototype.forEach, o, (value, key) => void $push(items, [key, value]));
+  else $call(Set.prototype.forEach, o, value => void $push(items, value));
+  return items;
+}
 function inspect(subject, request, name, a, b) {
   "use shared";
   if (subject instanceof Promise)
@@ -971,8 +992,12 @@ function inspect(subject, request, name, a, b) {
       ? [true, $load(subject, "value")]
       : subject.$$state === REJECTED && [false, rejectionOf(subject)];
   const o = wrappedShown(subject);
-  if (request === Op.CONTENTS)
-    return o instanceof Map ? [...o] : o instanceof Set ? [...o] : o instanceof EntrySteps && restOf(o);
+  if (request === Op.CONTENTS) {
+    if (name === "iterated") return overridesIteration && (o instanceof Map || o instanceof Set) && iteratedBy(o);
+    if (o instanceof Map) return overridesIteration ? storedIn(o) : [...o];
+    if (o instanceof Set) return overridesIteration ? storedIn(o) : [...o];
+    return o instanceof EntrySteps && restOf(o);
+  }
   if (request === Op.COPY) return copyShown(o);
   if (request === Op.CALL) return o[CUSTOM_INSPECT](keyOnly(name), hostOnly(a), hostOnly(b));
   if (request === Op.CONVERT)

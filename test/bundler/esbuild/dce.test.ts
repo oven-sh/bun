@@ -2237,20 +2237,23 @@ describe("bundler", () => {
     treeShaking: false,
     run: [{ file: "/out/entry.mjs", stdout: "lazy\ndone" }, { file: "/out/script.mjs" }],
   });
-  itBundled("dce/TopLevelVarWithNameOfAsyncFunctionInLazyFile", {
-    files: {
-      "/entry.js": `require("./lazy.mjs")`,
-      "/lazy.mjs": `import "./script.js"`,
-      "/script.js": /* js */ `
-        console.log(typeof f, typeof g);
-        var f = 1, g = 2;
-        async function f() {} function* g() {}
-        console.log(f, g);
-      `,
-    },
-    outfile: "/out.mjs",
-    run: { stdout: "function function\n1 2" },
-  });
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    itBundled("dce/TopLevelVarWithNameOfAsyncFunctionInLazyFile/" + format, {
+      files: {
+        "/entry.js": `require("./lazy.mjs")`,
+        "/lazy.mjs": `import "./script.js"`,
+        "/script.js": /* js */ `
+          console.log(typeof f, typeof g);
+          var f = 1, g = 2;
+          async function f() {} function* g() {}
+          console.log(f, g);
+        `,
+      },
+      format,
+      outfile: format === "esm" ? "/out.mjs" : "/out.cjs",
+      run: { stdout: "function function\n1 2" },
+    });
+  }
   itBundled("dce/TopLevelVarWithNameOfDefaultExportedFunction", {
     files: {
       "/entry.js": `import f from "./lib.mjs"; console.log(f)`,

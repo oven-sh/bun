@@ -667,7 +667,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 let is_used_early = |ref_| {
                     let ref_ = c.graph.symbols.follow(ref_);
                     let symbol = c.graph.symbol(ref_);
-                    (symbol.is_hoisted() || c.last_function_of_name.contains_key(&ref_))
+                    (symbol.is_hoisted() || symbol.kind.is_function())
                         && match *c.top_level_symbols_to_parts(source_index as u32, ref_) {
                             [part] if !flags.is_on_cycle => {
                                 symbol.has_been_assigned_to() || used_early[part as usize]

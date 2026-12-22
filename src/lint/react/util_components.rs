@@ -227,6 +227,15 @@ fn name_of_detected_component(node: Node<'_>) -> Option<Name<'_>> {
     }
 }
 
+/// `Children.map(children, callback, thisArg)`, `React.Children.forEach(..)`: true for the callee.
+fn is_children_method(callee: Expr<'_>) -> bool {
+    callee.object().is_some_and(|object| {
+        object.is_ident("Children")
+            || (!object.is_chain_root()
+                && ast_utils::is_member_access_of_any(object, &["Children"]))
+    }) && ast_utils::is_member_access_of_any(callee, &["map", "forEach"])
+}
+
 /// True if `func` is called with the `this` around it: `function () {}.bind(this)`, `.call(this)`, `.apply(this)`, or
 /// the `this` is the last argument of an array method, as in `items.map(function () {}, this)`.
 fn is_given_this_around(func: Func<'_>) -> bool {
@@ -252,6 +261,7 @@ fn is_given_this_around(func: Func<'_>) -> bool {
                 (0, 1)
             } else if ast_utils::is_array_from_method(callee)
                 || ast_utils::is_array_from_async_method(callee)
+                || is_children_method(callee)
             {
                 (1, 2)
             } else if ast_utils::is_method_which_has_this_arg(callee) {
@@ -649,14 +659,27 @@ impl<'a> Components<'a> {
         false
     }
 
-    /// For an arrow function inside `scope` that is a component: true unless its `this` is the one of a method, a
-    /// class field, a static block or a function that is no component. At the top of the file it's `undefined`.
+    /// For an arrow function inside `scope` that is a component: false if its `this` is an object that isn't a
+    /// component, which is the `this` of a method, a class field, a static block or a constructor. At the top of the
+    /// file and in a function that is only called, like `function withLabel(Wrapped) { return props => .. }`, the
+    /// `this` is `undefined`, as it is in a component.
     fn is_this_of_component(&mut self, scope: Option<Scope<'a>>) -> bool {
         let Some(binder) = scope.and_then(|it| it.chain().find(|it| binds_this(*it))) else {
             return true;
         };
         let node = binder.node();
-        self.is_passed_to_wrapper(node) || self.get_stateless_component(node).is_some()
+        match node {
+            Node::Func(func) => {
+                self.is_passed_to_wrapper(node)
+                    || self.get_stateless_component(node).is_some()
+                    || ast_utils::is_default_this_binding_with(
+                        func,
+                        true,
+                        &mut ast_utils::ThisBindingMemo::default(),
+                    )
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn list(&mut self) -> Vec<ComponentId> {
@@ -1040,7 +1063,7 @@ impl<'a> Components<'a> {
     /// `getParentStatelessComponent`, for a node that is about its `this`: `this.a`, `this.setState()`. Upstream climbs
     /// every enclosing function, so it finds the component around a `function` or a method that has a `this` of its
     /// own. Without an ESLint or oxlint config the climb ends at the scope that binds the `this`, and an arrow function
-    /// that is a component only counts if its `this` isn't the one of a method or of a function that is no component.
+    /// that is a component only counts if its `this` isn't the one of a method, a field or a constructor.
     pub(crate) fn get_parent_stateless_component_of_this(
         &mut self,
         node: Node<'a>,

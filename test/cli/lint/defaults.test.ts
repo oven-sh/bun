@@ -1003,7 +1003,7 @@ export const Bound = props => {
 };
 export const Portal = memo(() => createPortal({ open() { this.setState({}); } }, document.body));
 `,
-      // An arrow function has the \`this\` around it, here the one of a method or of a function that is no component.
+      // An arrow function has the `this` around it, here the one of a method or of a constructor.
       "around.jsx": `import { Component } from "react";
 export class Table extends Component {
   render() { const Row = () => <tr>{this.props.row}</tr>; return <table><Row /></table>; }
@@ -1011,7 +1011,8 @@ export class Table extends Component {
 export class Store {
   cell() { const Cell = () => { this.setState({}); return <td />; }; return Cell; }
 }
-export function plain() { const Cell = () => <td>{this.cell}</td>; return Cell; }
+export const cells = { cell() { const Cell = () => <td>{this.width}</td>; return Cell; } };
+export function Grid() { this.Cell = () => <td>{this.width}</td>; }
 `,
       // Every `this` here is the one of the component.
       "component.jsx": `import { Component, memo } from "react";
@@ -1025,7 +1026,8 @@ export class Counter extends Component {
   render() { return null; }
 }
 `,
-      // A function that is given the component's \`this\`, a component that returns no JSX, a createReactClass mixin.
+      // A function that is given the component's `this`, a component that returns no JSX, a createReactClass mixin, a
+      // component from a function that is only called.
       "given.jsx": `import { memo } from "react";
 import { createPortal } from "react-dom";
 import createReactClass from "create-react-class";
@@ -1039,6 +1041,10 @@ export const Legacy = createReactClass({
   mixins: [{ reset() { this.setState({}); } }],
   render() { return null; },
 });
+export function Items(props) {
+  return <ul>{React.Children.map(props.children, function (child) { return <li className={this.props.item}>{child}</li>; }, this)}</ul>;
+}
+export function withLabel(Wrapped) { return props => <Wrapped {...props} label={this.props.label} />; }
 `,
     };
     const { native, eslint } = await inBothModes(files, rules);
@@ -1059,13 +1065,16 @@ export const Legacy = createReactClass({
       "given.jsx:7:56 error react/no-this-in-sfc",
       "given.jsx:9:47 error react/no-set-state",
       "given.jsx:11:24 error react/no-set-state",
+      "given.jsx:15:91 error react/no-this-in-sfc",
+      "given.jsx:17:81 error react/no-this-in-sfc",
     ];
     expect(native).toEqual(ofComponent);
     expect(eslint).toEqual([
       "around.jsx:3:37 error react/no-this-in-sfc",
       "around.jsx:6:33 error react/no-this-in-sfc",
       "around.jsx:6:33 error react/no-set-state",
-      "around.jsx:8:51 error react/no-this-in-sfc",
+      "around.jsx:8:57 error react/no-this-in-sfc",
+      "around.jsx:9:49 error react/no-this-in-sfc",
       ...ofComponent,
       "own.jsx:4:57 error react/no-this-in-sfc",
       "own.jsx:5:31 error react/no-this-in-sfc",
@@ -1127,7 +1136,7 @@ declare var exports: exports;
 export const os = require("node:os");
 export function assign() { exports.a = 1; }
 `,
-      // Another name for the \`exports\` of CommonJS.
+      // Another name for the `exports` of CommonJS.
       "alias.js": `var exports = module.exports = {};
 function assign() { exports.a = 1; }
 assign();

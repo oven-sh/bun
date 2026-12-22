@@ -4929,6 +4929,7 @@ pub mod formatter {
                     }
 
                     if let Some(children) = children_prop {
+                        let children = children.likeness(self.global_this)?;
                         let tag = Tag::get(children, self.global_this)?;
 
                         'children: {

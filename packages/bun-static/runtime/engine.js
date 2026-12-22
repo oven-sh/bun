@@ -856,12 +856,15 @@ function bridge(roots, units, open) {
   const FLAVORS = ["function", "async function", "function*", "async function*"];
   // prettier-ignore
   const BLANKS = {
-    Object: () => ({}), Array: () => [], Map: () => new Map(), Set: () => new Set(), Error: o => binding.blankError(isAggregate(o)),
+    Object: () => ({}), Array: () => [], Map: () => new Map(), Set: () => new Set(), Error: o => binding.blankError(typeOfError(o)),
     WeakMap: () => new WeakMap(), WeakSet: () => new WeakSet(),
   };
-  function isAggregate(o) {
+  /** In the order of JSC::ErrorType. */
+  const ERROR_TYPES = ["", "Eval", "Range", "Reference", "Syntax", "Type", "URI", "Aggregate", "Suppressed"];
+  function typeOfError(o) {
     while (isWrapper(o)) o = Reflect.getPrototypeOf(o);
-    return o === AggregateError.prototype;
+    const isOfType = (name, type) => type > 0 && globalThis[`${name}Error`]?.prototype === o;
+    return Math.max(ERROR_TYPES.findIndex(isOfType), 0);
   }
   /** These cannot be filled in afterwards, and keep their prototypes, which are of the main realm. */
   const REMAKES = {

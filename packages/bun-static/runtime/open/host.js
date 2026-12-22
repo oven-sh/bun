@@ -166,7 +166,13 @@ function sendPattern({ source, flags }, lastIndex) {
   (send(isNested ? 0 : lastIndex), $c_host_number(Tag.END));
 }
 /** Not the elements, which its class makes. */
-const decorationsOf = o => ($is(o, "typed") || $hasOwn(o, "$$primitive") ? $c_dyn_added_keys(o) : $c_dyn_keys(o, 7));
+function decorationsOf(o) {
+  "use shared";
+  if ($is(o, "typed") || isProxy(o)) return $c_dyn_added_keys(o);
+  const [keys, text] = [$c_dyn_keys(o, 7), $hasOwn(o, "$$primitive") && o.$$primitive];
+  for (let n = typeof text === "string" ? text.length : 0; n > 0; n--) $shift(keys);
+  return keys;
+}
 function listDecorations(o) {
   "use reserve";
   "use shared";

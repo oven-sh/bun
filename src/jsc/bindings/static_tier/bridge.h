@@ -1148,8 +1148,8 @@ BINDING(turns) { return JSC::jsNumber(BRIDGE.turns); }
 BINDING(followLater) { return BRIDGE.has_promises = true, JSC::jsUndefined(); }
 BINDING(ageTickQueue) { return Bun__ageNextTickQueue(), JSC::jsUndefined(); }
 BINDING(lend) { return JSC::jsNumber(BRIDGE.lent <= 1024 ? BRIDGE.lent++ : 1024); }
-// One with no frames of its own. Takes whether it has a list of others.
-BINDING(blankError) { return JSC::ErrorInstance::create(realm, String(), ARGUMENT(0).isTrue() ? JSC::ErrorType::AggregateError : JSC::ErrorType::Error, {}, String(), String()); }
+// One with no frames of its own. Takes its ErrorType.
+BINDING(blankError) { return JSC::ErrorInstance::create(realm, String(), static_cast<JSC::ErrorType>(ARGUMENT(0).asNumber()), {}, String(), String()); }
 BINDING(wasmMemory) { return real_wasm_memory(realm, ARGUMENT(0).asNumber()); }
 BINDING(expectRealms) { return JSC::AOT::setStaticStackLimit(realm->vm(), state.stack_limit), BRIDGE.has_realms = true, StaticTierGuard::install(realm->vm(), realm, PART(Traps), PART(Inherited)), JSC::jsUndefined(); }
 BINDING(countReparenting) { return JSC::jsNumber(++StaticTierGuard::reparentings); }

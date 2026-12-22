@@ -12,7 +12,8 @@ import { hasTier } from "./tier";
 const ZONES = ["UTC", "America/New_York", "Australia/Lord_Howe", "Pacific/Apia", "Asia/Kathmandu"];
 const sourceOf = (name: string) => join(import.meta.dir, "shortcuts", `${name}.mjs`);
 async function linesOf(command: string[], env = {}) {
-  const { out, errors, code } = await run(command, env, 600);
+  // With TZ, dates.mjs changes built-ins. With TZDIR, the shortcuts leave most zones to the prelude.
+  const { out, errors, code } = await run(command, { TZ: undefined, TZDIR: undefined, ...env }, 600);
   expect({ errors, code }).toEqual({ errors: "", code: 0 });
   return out.split("\n");
 }

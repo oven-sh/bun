@@ -220,7 +220,8 @@ impl<'a, 's> Tree<'a, 's> {
             StmtKind::Return(value) => value,
             _ => ExprId::NONE,
         });
-        let yielded = bound.ids(info.yields).map(|it| match hir[it].kind {
+        let yields = bound.yields_of(function);
+        let yielded = bound.ids(yields).map(|it| match hir[it].kind {
             ExprKind::Yield { value, .. } => value,
             _ => ExprId::NONE,
         });
@@ -362,12 +363,12 @@ impl<'a, 's> Tree<'a, 's> {
     }
 
     fn way_between(&self, above: Node, below: Node) -> Way {
-        let unless = |is_always: bool, way| if is_always { Way::Always } else { way };
+        let unless_in = |part: Node, way| if below == part { Way::Always } else { way };
         match above {
             Node::Expr(expression) => match self.kind(expression) {
                 ExprKind::Cond { test, branches } => {
                     let is_yes = below == Node::Expr(self.hir.branches(branches).yes);
-                    unless(below == Node::Expr(test), Way::Branch(is_yes.into()))
+                    unless_in(Node::Expr(test), Way::Branch(is_yes.into()))
                 }
                 ExprKind::Binary {
                     op: BinOp::And | BinOp::Or | BinOp::Nullish,
@@ -378,26 +379,24 @@ impl<'a, 's> Tree<'a, 's> {
                     op: Some(BinOp::And | BinOp::Or | BinOp::Nullish),
                     target: left,
                     ..
-                } => unless(below == Node::Expr(left), Way::Sometimes),
+                } => unless_in(Node::Expr(left), Way::Sometimes),
                 ExprKind::Call(site) if self.hir[site].chain != Chain::No => {
-                    unless(below == Node::Expr(self.hir[site].callee), Way::Sometimes)
+                    unless_in(Node::Expr(self.hir[site].callee), Way::Sometimes)
                 }
                 ExprKind::Index { obj, chain, .. } if chain != Chain::No => {
-                    unless(below == Node::Expr(obj), Way::Sometimes)
+                    unless_in(Node::Expr(obj), Way::Sometimes)
                 }
                 _ => Way::Always,
             },
             Node::Stmt(statement) => match self.hir[statement].kind {
                 StmtKind::If { test, yes, .. } => {
                     let is_yes = below == Node::Stmt(yes);
-                    unless(below == Node::Expr(test), Way::Branch(is_yes.into()))
+                    unless_in(Node::Expr(test), Way::Branch(is_yes.into()))
                 }
-                StmtKind::Try { handler, .. } => {
-                    unless(below != Node::Stmt(handler), Way::Sometimes)
-                }
-                StmtKind::For { init, .. } => unless(below == Node::Stmt(init), Way::Repeatedly),
+                StmtKind::Try { handler, .. } if below == Node::Stmt(handler) => Way::Sometimes,
+                StmtKind::For { init, .. } => unless_in(Node::Stmt(init), Way::Repeatedly),
                 StmtKind::ForIn { expr, .. } | StmtKind::ForOf { expr, .. } => {
-                    unless(below == Node::Expr(expr), Way::Repeatedly)
+                    unless_in(Node::Expr(expr), Way::Repeatedly)
                 }
                 StmtKind::While { .. } | StmtKind::DoWhile { .. } => Way::Repeatedly,
                 StmtKind::Switch { .. } => (self.case_with(above, below))

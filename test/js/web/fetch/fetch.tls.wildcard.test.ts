@@ -1109,7 +1109,14 @@ describe("TLS certificate name matching: fetch() / checkServerIdentity / checkHo
 
   it.concurrent("fetch() over HTTP/3 accepts the names that checkServerIdentity accepts", async () => {
     async function accepted(material: { cert: string; key: string }, hosts: string[]) {
-      await using s = Bun.serve({ port: 0, tls: material, http3: true, http1: false, fetch: () => new Response("ok") });
+      await using s = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: material,
+        http3: true,
+        http1: false,
+        fetch: () => new Response("ok"),
+      });
       const answers = await Promise.all(
         hosts.map(serverName =>
           fetch(`https://127.0.0.1:${s.port}/`, { protocol: "http3", tls: { ca: material.cert, serverName } }).then(

@@ -1,15 +1,19 @@
 use core::ops::Range;
 
 use crate::error::TrimInternalError;
+use crate::model::{IcuRemovalReason, RemovedIcuItems};
 
-pub(crate) const TOMBSTONE: [u8; 16] = *b"BUNICUREMOVED\0\0\0";
+/// What is left of a removed item, of `TOMBSTONE_SIZE` bytes: `src/jsc/bindings/bun_icu_decompress.cpp` reads it. It starts with these bytes.
+const TOMBSTONE_MAGIC: [u8; 13] = *b"BUNICUREMOVED";
+/// The next byte, if the index of a feature follows.
+const NAMES_FEATURE: u8 = 1;
+const TOMBSTONE_SIZE: u32 = 16;
 
 const MINIMUM_PACKAGE_SIZE: usize = 32;
 const MINIMUM_HEADER_SIZE: usize = 20;
 const COUNT_SIZE: usize = 4;
 const ENTRY_SIZE: usize = 8;
 const DATA_OFFSET_FIELD: usize = 4;
-const TOMBSTONE_SIZE: u32 = TOMBSTONE.len() as u32;
 
 struct TableOfContents {
     start: usize,
@@ -19,62 +23,45 @@ struct TableOfContents {
 struct Tombstone {
     entries: Range<u32>,
     start: u32,
+    reason: IcuRemovalReason,
 }
 
 struct PlannedRemoval {
     table: TableOfContents,
     tombstones: Vec<Tombstone>,
-    removed_spans: Vec<Range<u32>>,
     dead_ranges: Vec<Range<u32>>,
-    dead_names: Vec<u32>,
 }
 
 /// What `remove_items` would return. Changes nothing.
 pub(crate) fn find_dead_ranges(
     package: &[u8],
-    removed_items: &[Range<u32>],
-    tombstoned_items: &[Range<u32>],
+    removed_items: &[RemovedIcuItems],
 ) -> Result<Vec<Range<u32>>, TrimInternalError> {
-    let removal = plan_removal(package, removed_items, tombstoned_items)
-        .ok_or(TrimInternalError::MalformedIcuData)?;
+    let removal =
+        plan_removal(package, removed_items).ok_or(TrimInternalError::MalformedIcuData)?;
     Ok(removal.dead_ranges)
 }
 
-/// Returns the byte ranges of `package` that nothing refers to any more: ascending, disjoint, adjacent ones merged, offsets from the first byte of `package`.
+/// The table of contents keeps the removed items, so that whoever opens one learns that it was removed: ICU takes another item for one that is
+/// missing. Returns the byte ranges of `package` that nothing refers to any more: ascending, disjoint, offsets from the first byte of `package`.
 pub(crate) fn remove_items(
     package: &mut [u8],
-    removed_items: &[Range<u32>],
-    tombstoned_items: &[Range<u32>],
+    removed_items: &[RemovedIcuItems],
 ) -> Result<Vec<Range<u32>>, TrimInternalError> {
-    let removal = plan_removal(package, removed_items, tombstoned_items)
-        .ok_or(TrimInternalError::MalformedIcuData)?;
+    let removal =
+        plan_removal(package, removed_items).ok_or(TrimInternalError::MalformedIcuData)?;
     write_tombstones(package, &removal);
-    zero_names(package, &removal);
-    compact_entries(package, &removal);
     Ok(removal.dead_ranges)
 }
 
-fn plan_removal(
-    package: &[u8],
-    removed_items: &[Range<u32>],
-    tombstoned_items: &[Range<u32>],
-) -> Option<PlannedRemoval> {
+fn plan_removal(package: &[u8], removed_items: &[RemovedIcuItems]) -> Option<PlannedRemoval> {
     let table = read_table_of_contents(package)?;
     check_runs(removed_items, table.count)?;
-    check_runs(tombstoned_items, table.count)?;
-    check_disjoint(removed_items, tombstoned_items)?;
-    let removed_spans = merge_adjacent(removed_items.iter().cloned());
-    let tombstoned_spans = merge_adjacent(tombstoned_items.iter().cloned());
-    let (tombstones, mut dead_ranges) = table.find_tombstones(package, &tombstoned_spans)?;
-    dead_ranges.extend(table.find_dead_ranges(package, &removed_spans)?);
-    dead_ranges.sort_unstable_by_key(|range| range.start);
-    let dead_names = table.find_dead_names(package, &removed_spans)?;
+    let (tombstones, dead_ranges) = table.find_tombstones(package, removed_items)?;
     Some(PlannedRemoval {
         table,
         tombstones,
-        removed_spans,
-        dead_ranges: merge_adjacent(dead_ranges),
-        dead_names,
+        dead_ranges,
     })
 }
 
@@ -105,43 +92,26 @@ fn has_common_data_header(package: &[u8]) -> bool {
         && package.get(12..17) == Some(&b"CmnD\x01"[..])
 }
 
-fn check_runs(runs: &[Range<u32>], count: u32) -> Option<()> {
+fn check_runs(runs: &[RemovedIcuItems], count: u32) -> Option<()> {
     let mut previous_end = 0;
-    for run in runs {
-        if run.is_empty() || run.start < previous_end {
+    for RemovedIcuItems { items, .. } in runs {
+        if items.is_empty() || items.start < previous_end {
             return None;
         }
-        previous_end = run.end;
+        previous_end = items.end;
     }
     (previous_end <= count).then_some(())
 }
 
-fn check_disjoint(mut left: &[Range<u32>], mut right: &[Range<u32>]) -> Option<()> {
-    while let (Some(left_run), Some(right_run)) = (left.first(), right.first()) {
-        if left_run.end <= right_run.start {
-            left = &left[1..];
-        } else if right_run.end <= left_run.start {
-            right = &right[1..];
-        } else {
-            return None;
-        }
+fn encode_tombstone(reason: IcuRemovalReason) -> [u8; TOMBSTONE_SIZE as usize] {
+    let mut tombstone = [0; TOMBSTONE_SIZE as usize];
+    let (magic, rest) = tombstone.split_at_mut(TOMBSTONE_MAGIC.len());
+    magic.copy_from_slice(&TOMBSTONE_MAGIC);
+    if let IcuRemovalReason::UnusedFeature(feature) = reason {
+        rest[0] = NAMES_FEATURE;
+        rest[1..].copy_from_slice(&feature.index().to_le_bytes());
     }
-    Some(())
-}
-
-fn push_merged(ranges: &mut Vec<Range<u32>>, range: Range<u32>) {
-    match ranges.last_mut() {
-        Some(last) if last.end == range.start => last.end = range.end,
-        _ => ranges.push(range),
-    }
-}
-
-fn merge_adjacent(ranges: impl IntoIterator<Item = Range<u32>>) -> Vec<Range<u32>> {
-    let mut merged = Vec::new();
-    for range in ranges {
-        push_merged(&mut merged, range);
-    }
-    merged
+    tombstone
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
@@ -208,69 +178,54 @@ impl TableOfContents {
         Some(self.item_start(package, first_owned)?..self.item_start(package, span.end)?)
     }
 
-    fn find_dead_ranges(
-        &self,
-        package: &[u8],
-        removed_spans: &[Range<u32>],
-    ) -> Option<Vec<Range<u32>>> {
-        let mut dead_ranges = Vec::with_capacity(removed_spans.len());
-        for span in removed_spans {
-            let extent = self.find_owned_extent(package, span)?;
-            if !extent.is_empty() {
-                push_merged(&mut dead_ranges, extent);
-            }
-        }
-        Some(dead_ranges)
-    }
-
+    /// The tombstones of adjacent runs lie one behind the other, in the order of the runs, so that the rest of their data is one range.
     fn find_tombstones(
         &self,
         package: &[u8],
-        tombstoned_spans: &[Range<u32>],
+        removed_items: &[RemovedIcuItems],
     ) -> Option<(Vec<Tombstone>, Vec<Range<u32>>)> {
-        let mut tombstones = Vec::with_capacity(tombstoned_spans.len());
-        let mut dead_ranges = Vec::with_capacity(tombstoned_spans.len());
-        for span in tombstoned_spans {
-            let extent = self.find_owned_extent(package, span)?;
-            if extent.end - extent.start < TOMBSTONE_SIZE {
+        let mut tombstones = Vec::with_capacity(removed_items.len());
+        let mut dead_ranges = Vec::new();
+        for runs in removed_items.chunk_by(|run, next| run.items.end == next.items.start) {
+            let first = runs.first()?;
+            let span = first.items.start..runs.last()?.items.end;
+            let extent = self.find_owned_extent(package, &span)?;
+            let room = (extent.end - extent.start) / TOMBSTONE_SIZE;
+            // Where the items are too small for that, the first run stands for all.
+            let (runs, entries_of_first) = if room >= runs.len() as u32 {
+                (runs, first.items.clone())
+            } else if room > 0 {
+                (core::slice::from_ref(first), span)
+            } else {
                 continue;
+            };
+            let mut start = extent.start;
+            for (index, run) in runs.iter().enumerate() {
+                tombstones.push(Tombstone {
+                    entries: if index == 0 {
+                        entries_of_first.clone()
+                    } else {
+                        run.items.clone()
+                    },
+                    start,
+                    reason: run.reason,
+                });
+                start += TOMBSTONE_SIZE;
             }
-            tombstones.push(Tombstone {
-                entries: span.clone(),
-                start: extent.start,
-            });
-            let dead_range = extent.start + TOMBSTONE_SIZE..extent.end;
-            if !dead_range.is_empty() {
-                dead_ranges.push(dead_range);
+            if start < extent.end {
+                dead_ranges.push(start..extent.end);
             }
         }
         Some((tombstones, dead_ranges))
-    }
-
-    fn find_dead_names(&self, package: &[u8], removed_spans: &[Range<u32>]) -> Option<Vec<u32>> {
-        let mut dead_names = Vec::new();
-        for span in removed_spans {
-            let retained_before = span
-                .start
-                .checked_sub(1)
-                .and_then(|index| self.name_offset(package, index));
-            let retained_after = self.name_offset(package, span.end);
-            for index in span.clone() {
-                let name_offset = self.name_offset(package, index)?;
-                if retained_before != Some(name_offset) && retained_after != Some(name_offset) {
-                    dead_names.push(name_offset);
-                }
-            }
-        }
-        Some(dead_names)
     }
 }
 
 fn write_tombstones(package: &mut [u8], removal: &PlannedRemoval) {
     let table = &removal.table;
     for tombstone in &removal.tombstones {
+        let bytes = encode_tombstone(tombstone.reason);
         let start = tombstone.start as usize;
-        package[start..start + TOMBSTONE.len()].copy_from_slice(&TOMBSTONE);
+        package[start..start + bytes.len()].copy_from_slice(&bytes);
         let data_offset = (tombstone.start - table.start as u32).to_le_bytes();
         for index in tombstone.entries.clone() {
             let field = table.entry_position(index) + DATA_OFFSET_FIELD;
@@ -279,39 +234,11 @@ fn write_tombstones(package: &mut [u8], removal: &PlannedRemoval) {
     }
 }
 
-fn zero_names(package: &mut [u8], removal: &PlannedRemoval) {
-    for &name_offset in &removal.dead_names {
-        package[removal.table.start + name_offset as usize..]
-            .iter_mut()
-            .take_while(|byte| **byte != 0)
-            .for_each(|byte| *byte = 0);
-    }
-}
-
-fn compact_entries(package: &mut [u8], removal: &PlannedRemoval) {
-    let table = &removal.table;
-    let Some(first_span) = removal.removed_spans.first() else {
-        return;
-    };
-    let mut retained_count = first_span.start;
-    for (index, span) in removal.removed_spans.iter().enumerate() {
-        let next_start = removal
-            .removed_spans
-            .get(index + 1)
-            .map_or(table.count, |next| next.start);
-        package.copy_within(
-            table.entry_position(span.end)..table.entry_position(next_start),
-            table.entry_position(retained_count),
-        );
-        retained_count += next_start - span.end;
-    }
-    package[table.entry_position(retained_count)..table.entry_position(table.count)].fill(0);
-    package[table.start..table.start + COUNT_SIZE].copy_from_slice(&retained_count.to_le_bytes());
-}
-
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 pub(crate) mod tests {
+    use bun_removable_features::Feature;
+
     use super::*;
 
     const HEADER_SIZE: usize = 32;
@@ -419,30 +346,12 @@ pub(crate) mod tests {
             .collect()
     }
 
-    fn name_range(package: &[u8], index: u32) -> Range<usize> {
-        let table = read_table_of_contents(package).unwrap();
-        let start = table.start + table.name_offset(package, index).unwrap() as usize;
-        let length = bun_core::strings::index_of_char_usize(&package[start..], 0).unwrap();
-        start..start + length + 1
-    }
-
     fn name_field(index: usize) -> usize {
         HEADER_SIZE + COUNT_SIZE + index * ENTRY_SIZE
     }
 
     fn data_field(index: usize) -> usize {
         name_field(index) + DATA_OFFSET_FIELD
-    }
-
-    fn check_retained(package: &[u8], before: &[u8], retained: &[usize]) {
-        let starts = item_starts(before);
-        assert_eq!(u32_at(package, HEADER_SIZE), Some(retained.len() as u32));
-        for (index, (name, _)) in FIVE_ITEMS.iter().enumerate() {
-            let expected = retained.contains(&index).then_some(starts[index] as usize);
-            assert_eq!(lookup(package, name), expected, "{name}");
-        }
-        let first_item = starts[0] as usize;
-        assert_eq!(package[first_item..], before[first_item..]);
     }
 
     fn check_lookups(package: &[u8], starts: &[u32], expected_items: [Option<usize>; 5]) {
@@ -455,17 +364,27 @@ pub(crate) mod tests {
         }
     }
 
-    fn tombstone_range(start: u32) -> Range<usize> {
-        start as usize..start as usize + TOMBSTONE.len()
+    const UNWANTED: IcuRemovalReason = IcuRemovalReason::UnwantedLanguage;
+
+    fn without(feature: Feature) -> IcuRemovalReason {
+        IcuRemovalReason::UnusedFeature(feature)
     }
 
-    fn check_malformed(
-        package: &[u8],
-        removed_items: &[Range<u32>],
-        tombstoned_items: &[Range<u32>],
-    ) {
+    fn runs(runs: &[(Range<u32>, IcuRemovalReason)]) -> Vec<RemovedIcuItems> {
+        let run = |(items, reason): &(Range<u32>, _)| RemovedIcuItems {
+            items: items.clone(),
+            reason: *reason,
+        };
+        runs.iter().map(run).collect()
+    }
+
+    fn tombstone_at(package: &[u8], start: u32) -> &[u8] {
+        &package[start as usize..][..TOMBSTONE_SIZE as usize]
+    }
+
+    fn check_malformed(package: &[u8], removed_items: &[(Range<u32>, IcuRemovalReason)]) {
         let mut edited = package.to_vec();
-        let result = remove_items(&mut edited, removed_items, tombstoned_items);
+        let result = remove_items(&mut edited, &runs(removed_items));
         assert!(matches!(result, Err(TrimInternalError::MalformedIcuData)));
         assert_eq!(edited, package);
     }
@@ -473,176 +392,100 @@ pub(crate) mod tests {
     fn check_edit_malformed(edit: impl FnOnce(&mut Vec<u8>)) {
         let mut package = package_of(&FIVE_ITEMS, HEADER_SIZE);
         edit(&mut package);
-        check_malformed(&package, &[1..2], &[]);
-        check_malformed(&package, &[], &[1..2]);
+        check_malformed(&package, &[(1..2, UNWANTED)]);
     }
 
     #[test]
-    fn removes_middle_items() {
-        let before = package_of(&FIVE_ITEMS, HEADER_SIZE);
-        let mut package = before.clone();
-        let starts = item_starts(&before);
-        let dead_ranges = remove_items(&mut package, &[1..3], &[]).unwrap();
-        assert_eq!(dead_ranges, vec![starts[1]..starts[3]]);
-        check_retained(&package, &before, &[0, 3, 4]);
-        for index in [1, 2] {
-            let name = name_range(&before, index);
-            assert!(package[name].iter().all(|byte| *byte == 0));
-        }
-        assert!(
-            package[name_field(3)..name_field(5)]
-                .iter()
-                .all(|byte| *byte == 0)
-        );
-        assert_eq!(
-            package[name_range(&before, 0)],
-            before[name_range(&before, 0)]
-        );
+    fn tombstone_says_why_the_item_was_removed() {
+        assert_eq!(encode_tombstone(UNWANTED), *b"BUNICUREMOVED\0\0\0");
+        let [low, high] = Feature::Date.index().to_le_bytes();
+        let expected = [&b"BUNICUREMOVED"[..], &[1, low, high]].concat();
+        assert_eq!(encode_tombstone(without(Feature::Date))[..], expected);
     }
 
     #[test]
-    fn removes_first_item() {
-        let before = package_of(&FIVE_ITEMS, HEADER_SIZE);
-        let mut package = before.clone();
-        let starts = item_starts(&before);
-        assert_eq!(
-            remove_items(&mut package, &[0..1], &[]).unwrap(),
-            vec![starts[0]..starts[1]]
-        );
-        check_retained(&package, &before, &[1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn removes_last_item() {
-        let before = package_of(&FIVE_ITEMS, HEADER_SIZE);
-        let mut package = before.clone();
-        let starts = item_starts(&before);
-        let dead_ranges = remove_items(&mut package, &[4..5], &[]).unwrap();
-        assert_eq!(dead_ranges, vec![starts[4]..before.len() as u32]);
-        check_retained(&package, &before, &[0, 1, 2, 3]);
-    }
-
-    #[test]
-    fn removes_all_items() {
-        let before = package_of(&FIVE_ITEMS, HEADER_SIZE);
-        let mut package = before.clone();
-        let starts = item_starts(&before);
-        let dead_ranges = remove_items(&mut package, &[0..5], &[]).unwrap();
-        assert_eq!(dead_ranges, vec![starts[0]..before.len() as u32]);
-        check_retained(&package, &before, &[]);
-        assert!(
-            package[name_field(0)..name_field(5)]
-                .iter()
-                .all(|byte| *byte == 0)
-        );
-    }
-
-    #[test]
-    fn separate_runs_give_separate_ranges() {
-        let before = package_of(&FIVE_ITEMS, HEADER_SIZE);
-        let mut package = before.clone();
-        let starts = item_starts(&before);
-        let dead_ranges = remove_items(&mut package, &[0..1, 2..3, 4..5], &[]).unwrap();
-        assert_eq!(
-            dead_ranges,
-            vec![
-                starts[0]..starts[1],
-                starts[2]..starts[3],
-                starts[4]..before.len() as u32
-            ]
-        );
-        check_retained(&package, &before, &[1, 3]);
-    }
-
-    #[test]
-    fn merges_adjacent_runs() {
-        let before = package_of(&FIVE_ITEMS, HEADER_SIZE);
-        let mut package = before.clone();
-        let starts = item_starts(&before);
-        assert_eq!(
-            remove_items(&mut package, &[0..1, 1..2], &[]).unwrap(),
-            vec![starts[0]..starts[2]]
-        );
-        check_retained(&package, &before, &[2, 3, 4]);
-    }
-
-    #[test]
-    fn honors_header_size() {
-        for header_size in [32, 48] {
+    fn removed_items_keep_names_and_share_one_offset() {
+        for header_size in [HEADER_SIZE, 48] {
             let before = package_of(&FIVE_ITEMS, header_size);
             let mut package = before.clone();
             let starts = item_starts(&before);
-            assert_eq!(
-                remove_items(&mut package, &[1..2], &[]).unwrap(),
-                vec![starts[1]..starts[2]]
+            let removed = runs(&[(1..3, without(Feature::Jit))]);
+            let dead_ranges = remove_items(&mut package, &removed).unwrap();
+            assert_eq!(dead_ranges, vec![starts[1] + TOMBSTONE_SIZE..starts[3]]);
+            check_lookups(
+                &package,
+                &starts,
+                [Some(0), Some(1), Some(1), Some(3), Some(4)],
             );
-            assert_eq!(lookup(&package, "coll/b"), None);
-            assert_eq!(lookup(&package, "curr/c"), Some(starts[2] as usize));
-            assert_eq!(package[starts[0] as usize..], before[starts[0] as usize..]);
+            assert_eq!(
+                tombstone_at(&package, starts[1]),
+                encode_tombstone(without(Feature::Jit))
+            );
+            let names = header_size + COUNT_SIZE + 5 * ENTRY_SIZE..starts[0] as usize;
+            assert_eq!(package[names.clone()], before[names]);
+            for kept in [starts[0]..starts[1], starts[3]..before.len() as u32] {
+                let kept = kept.start as usize..kept.end as usize;
+                assert_eq!(package[kept.clone()], before[kept]);
+            }
         }
     }
 
     #[test]
-    fn retains_shared_data_offset() {
-        let before = package_of(&[("a", 0), ("b", 16)], HEADER_SIZE);
+    fn every_item_can_be_removed() {
+        let before = package_of(&FIVE_ITEMS, HEADER_SIZE);
         let mut package = before.clone();
         let starts = item_starts(&before);
-        assert_eq!(starts[0], starts[1]);
-        assert!(remove_items(&mut package, &[0..1], &[]).unwrap().is_empty());
-        assert_eq!(lookup(&package, "a"), None);
-        assert_eq!(lookup(&package, "b"), Some(starts[1] as usize));
-    }
-
-    #[test]
-    fn retains_data_shared_with_preceding_item() {
-        let before = package_of(&[("a", 0), ("b", 16), ("c", 16)], HEADER_SIZE);
-        let starts = item_starts(&before);
-        assert_eq!(starts[0], starts[1]);
-
-        let mut package = before.clone();
-        assert!(remove_items(&mut package, &[1..2], &[]).unwrap().is_empty());
-        assert_eq!(lookup(&package, "a"), Some(starts[0] as usize));
-        assert_eq!(lookup(&package, "b"), None);
-        assert_eq!(lookup(&package, "c"), Some(starts[2] as usize));
-
-        let mut package = before.clone();
+        let dead_ranges = remove_items(&mut package, &runs(&[(0..5, UNWANTED)])).unwrap();
         assert_eq!(
-            remove_items(&mut package, &[1..3], &[]).unwrap(),
-            vec![starts[2]..before.len() as u32]
+            dead_ranges,
+            vec![starts[0] + TOMBSTONE_SIZE..before.len() as u32]
         );
-        assert_eq!(lookup(&package, "a"), Some(starts[0] as usize));
-        assert_eq!(lookup(&package, "c"), None);
+        check_lookups(&package, &starts, [Some(0); 5]);
     }
 
     #[test]
-    fn retains_last_item_shared_with_preceding_item() {
-        let before = package_of(&[("a", 0), ("b", 16)], HEADER_SIZE);
+    fn adjacent_runs_have_one_dead_range_and_a_tombstone_each() {
+        let before = package_of(&FIVE_ITEMS, HEADER_SIZE);
         let mut package = before.clone();
         let starts = item_starts(&before);
-        assert!(remove_items(&mut package, &[1..2], &[]).unwrap().is_empty());
-        assert_eq!(lookup(&package, "a"), Some(starts[0] as usize));
-        assert_eq!(lookup(&package, "b"), None);
-        assert_eq!(package[starts[0] as usize..], before[starts[0] as usize..]);
+        let reasons = [without(Feature::Jit), UNWANTED, without(Feature::Date)];
+        let removed = runs(&[(0..2, reasons[0]), (2..3, reasons[1]), (3..4, reasons[2])]);
+        let dead_ranges = remove_items(&mut package, &removed).unwrap();
+        assert_eq!(dead_ranges, vec![starts[0] + 3 * TOMBSTONE_SIZE..starts[4]]);
+        assert!(read_table_of_contents(&package).is_some());
+        let first = starts[0] as usize;
+        let expected = [0, 0, 1, 2].map(|index| first + index * TOMBSTONE_SIZE as usize);
+        for ((name, _), expected) in FIVE_ITEMS.iter().zip(expected) {
+            assert_eq!(lookup(&package, name), Some(expected), "{name}");
+        }
+        assert_eq!(lookup(&package, "zone/e"), Some(starts[4] as usize));
+        for (start, reason) in expected[1..].iter().zip(reasons) {
+            assert_eq!(
+                tombstone_at(&package, *start as u32),
+                encode_tombstone(reason)
+            );
+        }
     }
 
     #[test]
-    fn retains_shared_name() {
-        let mut before = package_of(&[("a", 16), ("b", 16), ("c", 16)], HEADER_SIZE);
-        let name_offset = u32_at(&before, name_field(0)).unwrap();
-        put_u32(&mut before, name_field(1), name_offset);
+    fn separate_runs_have_separate_dead_ranges() {
+        let before = package_of(&FIVE_ITEMS, HEADER_SIZE);
         let mut package = before.clone();
-        remove_items(&mut package, &[0..1], &[]).unwrap();
+        let starts = item_starts(&before);
+        let removed = runs(&[(0..1, UNWANTED), (2..3, UNWANTED), (4..5, UNWANTED)]);
+        let dead_ranges = remove_items(&mut package, &removed).unwrap();
         assert_eq!(
-            package[name_range(&before, 0)],
-            before[name_range(&before, 0)]
+            dead_ranges,
+            vec![
+                starts[0] + TOMBSTONE_SIZE..starts[1],
+                starts[2] + TOMBSTONE_SIZE..starts[3],
+                starts[4] + TOMBSTONE_SIZE..before.len() as u32
+            ]
         );
-
-        let mut package = before.clone();
-        remove_items(&mut package, &[0..2], &[]).unwrap();
-        assert!(
-            package[name_range(&before, 0)]
-                .iter()
-                .all(|byte| *byte == 0)
+        check_lookups(
+            &package,
+            &starts,
+            [Some(0), Some(1), Some(2), Some(3), Some(4)],
         );
     }
 
@@ -650,45 +493,22 @@ pub(crate) mod tests {
     fn empty_run_list_changes_nothing() {
         let before = package_of(&FIVE_ITEMS, HEADER_SIZE);
         let mut package = before.clone();
-        assert!(remove_items(&mut package, &[], &[]).unwrap().is_empty());
+        assert!(remove_items(&mut package, &[]).unwrap().is_empty());
         assert_eq!(package, before);
-    }
-
-    #[test]
-    fn tombstoned_items_keep_names_and_share_one_offset() {
-        let before = package_of(&FIVE_ITEMS, HEADER_SIZE);
-        let mut package = before.clone();
-        let starts = item_starts(&before);
-        let dead_ranges = remove_items(&mut package, &[], &[1..2, 2..3]).unwrap();
-        assert_eq!(dead_ranges, vec![starts[1] + TOMBSTONE_SIZE..starts[3]]);
-        assert_eq!(u32_at(&package, HEADER_SIZE), Some(5));
-        check_lookups(
-            &package,
-            &starts,
-            [Some(0), Some(1), Some(1), Some(3), Some(4)],
-        );
-        assert_eq!(package[tombstone_range(starts[1])], TOMBSTONE);
-        let names = name_field(5)..starts[0] as usize;
-        assert_eq!(package[names.clone()], before[names]);
     }
 
     #[test]
     fn tombstone_leaves_sixteen_bytes() {
         let before = package_of(&FIVE_ITEMS, HEADER_SIZE);
         let starts = item_starts(&before);
-
-        let mut package = before.clone();
-        let dead_ranges = remove_items(&mut package, &[], &[4..5]).unwrap();
-        assert_eq!(
-            dead_ranges,
-            vec![starts[4] + TOMBSTONE_SIZE..before.len() as u32]
-        );
-        assert_eq!(package[tombstone_range(starts[4])], TOMBSTONE);
-
         let mut package = before.clone();
         assert_eq!(starts[4] - starts[3], TOMBSTONE_SIZE);
-        assert!(remove_items(&mut package, &[], &[3..4]).unwrap().is_empty());
-        assert_eq!(package[tombstone_range(starts[3])], TOMBSTONE);
+        let removed = runs(&[(3..4, UNWANTED)]);
+        assert!(remove_items(&mut package, &removed).unwrap().is_empty());
+        assert_eq!(
+            tombstone_at(&package, starts[3]),
+            encode_tombstone(UNWANTED)
+        );
         assert_eq!(package[..starts[3] as usize], before[..starts[3] as usize]);
         assert_eq!(package[starts[4] as usize..], before[starts[4] as usize..]);
     }
@@ -697,39 +517,25 @@ pub(crate) mod tests {
     fn span_shorter_than_tombstone_is_untouched() {
         let before = package_of(&[("a", 16), ("b", 15)], HEADER_SIZE);
         let mut package = before.clone();
-        assert!(remove_items(&mut package, &[], &[1..2]).unwrap().is_empty());
+        let removed = runs(&[(1..2, UNWANTED)]);
+        assert!(remove_items(&mut package, &removed).unwrap().is_empty());
         assert_eq!(package, before);
     }
 
     #[test]
-    fn tombstone_next_to_removed_span() {
-        let before = package_of(&FIVE_ITEMS, HEADER_SIZE);
+    fn first_run_stands_for_all_where_there_is_room_for_one_tombstone() {
+        let before = package_of(&[("a", 0), ("b", 16)], HEADER_SIZE);
+        let mut package = before.clone();
         let starts = item_starts(&before);
-
-        let mut package = before.clone();
-        let dead_ranges = remove_items(&mut package, &[1..2], &[2..4]).unwrap();
+        let removed = runs(&[(0..1, without(Feature::Jit)), (1..2, UNWANTED)]);
+        assert!(remove_items(&mut package, &removed).unwrap().is_empty());
         assert_eq!(
-            dead_ranges,
-            vec![starts[1]..starts[2], starts[2] + TOMBSTONE_SIZE..starts[4]]
+            tombstone_at(&package, starts[0]),
+            encode_tombstone(without(Feature::Jit))
         );
-        assert_eq!(u32_at(&package, HEADER_SIZE), Some(4));
-        check_lookups(
-            &package,
-            &starts,
-            [Some(0), None, Some(2), Some(2), Some(4)],
-        );
-        assert_eq!(package[tombstone_range(starts[2])], TOMBSTONE);
-
-        let mut package = before.clone();
-        let dead_ranges = remove_items(&mut package, &[3..4], &[1..3]).unwrap();
-        assert_eq!(dead_ranges, vec![starts[1] + TOMBSTONE_SIZE..starts[4]]);
-        assert_eq!(u32_at(&package, HEADER_SIZE), Some(4));
-        check_lookups(
-            &package,
-            &starts,
-            [Some(0), Some(1), Some(1), None, Some(4)],
-        );
-        assert_eq!(package[tombstone_range(starts[1])], TOMBSTONE);
+        for name in ["a", "b"] {
+            assert_eq!(lookup(&package, name), Some(starts[0] as usize), "{name}");
+        }
     }
 
     #[test]
@@ -739,7 +545,7 @@ pub(crate) mod tests {
         assert_eq!(starts[0], starts[1]);
 
         let mut package = before.clone();
-        let dead_ranges = remove_items(&mut package, &[], &[1..3]).unwrap();
+        let dead_ranges = remove_items(&mut package, &runs(&[(1..3, UNWANTED)])).unwrap();
         assert_eq!(dead_ranges, vec![starts[2] + TOMBSTONE_SIZE..starts[3]]);
         assert_eq!(lookup(&package, "a"), Some(starts[0] as usize));
         assert_eq!(lookup(&package, "b"), Some(starts[2] as usize));
@@ -747,16 +553,20 @@ pub(crate) mod tests {
         assert_eq!(lookup(&package, "d"), Some(starts[3] as usize));
         let shared = starts[0] as usize..starts[2] as usize;
         assert_eq!(package[shared.clone()], before[shared]);
-        assert_eq!(package[tombstone_range(starts[2])], TOMBSTONE);
+        assert_eq!(
+            tombstone_at(&package, starts[2]),
+            encode_tombstone(UNWANTED)
+        );
 
         let mut package = before.clone();
-        assert!(remove_items(&mut package, &[], &[1..2]).unwrap().is_empty());
+        let removed = runs(&[(1..2, UNWANTED)]);
+        assert!(remove_items(&mut package, &removed).unwrap().is_empty());
         assert_eq!(package, before);
     }
 
     #[test]
     fn rejects_malformed_header() {
-        check_malformed(&[0; 31], &[], &[]);
+        check_malformed(&[0; 31], &[]);
         check_edit_malformed(|package| package[3] = 0x28);
         check_edit_malformed(|package| package[8] = 1);
         check_edit_malformed(|package| package[9] = 1);
@@ -792,19 +602,19 @@ pub(crate) mod tests {
     #[test]
     fn rejects_malformed_runs() {
         let package = package_of(&FIVE_ITEMS, HEADER_SIZE);
-        let malformed_runs: [&[Range<u32>]; 4] = [&[4..6], &[0..2, 1..3], &[1..1], &[2..3, 0..1]];
-        for runs in malformed_runs {
-            check_malformed(&package, runs, &[]);
-            check_malformed(&package, &[], runs);
+        let malformed: [&[Range<u32>]; 5] = [
+            &[4..6],
+            &[0..2, 1..3],
+            &[1..1],
+            &[2..3, 0..1],
+            &[2..4, 1..3],
+        ];
+        for malformed in malformed {
+            let removed: Vec<_> = malformed
+                .iter()
+                .map(|items| (items.clone(), UNWANTED))
+                .collect();
+            check_malformed(&package, &removed);
         }
-    }
-
-    #[test]
-    fn index_in_both_lists_is_malformed() {
-        let package = package_of(&FIVE_ITEMS, HEADER_SIZE);
-        check_malformed(&package, &[1..3], &[2..4]);
-        check_malformed(&package, &[2..4], &[1..3]);
-        check_malformed(&package, &[0..5], &[2..3]);
-        check_malformed(&package, &[0..1, 3..4], &[1..2, 3..4]);
     }
 }

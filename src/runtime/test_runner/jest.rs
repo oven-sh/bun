@@ -1,5 +1,5 @@
 use core::cell::{Cell, RefCell};
-use std::io::Write as _;
+use bun_core::fmt::PushFmt as _;
 
 use crate::cli::test_command::ReportersConfig;
 use bun_collections::ArrayHashMap;
@@ -329,7 +329,7 @@ pub(crate) mod Jest {
             let properties = jsc::JSPropertyIterator::init(
                 global_object,
                 from.to_object(global_object)?,
-                jsc::JSPropertyIteratorOptions::new(false, true),
+                jsc::JSPropertyIteratorOptions::with_values(),
             )?;
             while let Some((name, value)) = properties.next()? {
                 to.put(global_object, &*name, value);
@@ -513,7 +513,9 @@ fn is_loading_under_vitest(vm: &VirtualMachine) -> bool {
 
 #[unsafe(no_mangle)]
 extern "C" fn Bun__AOT__isLoadingUnderVitest(vm: &VirtualMachine) -> bool {
-    is_loading_under_vitest(vm)
+    use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
+    !is_removed(Feature::Test)
+        && removable_body_behind_value!(Test, { is_loading_under_vitest(vm) })
 }
 
 /// `Bun.jest(path)`
@@ -551,7 +553,7 @@ pub(crate) fn asked_by_compiled_test_file(own_globals: bool) -> u32 {
 
 /// `setDefaultTimeout(milliseconds)` and `jest.setTimeout(milliseconds)`
 pub(crate) fn set_default_timeout(milliseconds: f64) {
-    let timeout_ms: u32 = u32::try_from((milliseconds as i32).max(0)).unwrap();
+    let timeout_ms: u32 = (milliseconds as i32).max(0).unsigned_abs();
 
     if let Some(test_runner) = Jest::runner() {
         test_runner.default_timeout_override.set(timeout_ms);
@@ -821,8 +823,8 @@ pub(crate) fn format_label(
         rest = after;
         match (char, after.first().copied(), object_row) {
             (b'%', Some(b'%'), _) => title.push(b'%'),
-            (b'%', Some(b'#'), _) | (b'$', Some(b'#'), Some(_)) => write!(&mut title, "{}", test_idx).unwrap(),
-            (b'%', Some(b'$'), _) => write!(&mut title, "{}", test_idx + 1).unwrap(),
+            (b'%', Some(b'#'), _) | (b'$', Some(b'#'), Some(_)) => title.push_fmt(format_args!("{}", test_idx)),
+            (b'%', Some(b'$'), _) => title.push_fmt(format_args!("{}", test_idx + 1)),
             (b'%', Some(specifier @ (b's' | b'd' | b'i' | b'f' | b'j' | b'o' | b'O' | b'p' | b'c')), _) => {
                 let Some(&arg) = args.next() else {
                     title.push(b'%');
@@ -888,7 +890,7 @@ fn write_vitest_placeholder(global: &JSGlobalObject, specifier: u8, value: JSVal
             title.push(b'n');
             return Ok(());
         }
-        b's' if value.is_number() && value.as_number() == 0.0 && value.as_number().is_sign_negative() => {
+        b's' if value.get_number().is_some_and(|n| n == 0.0 && n.is_sign_negative()) => {
             title.extend_from_slice(b"-0");
             return Ok(());
         }
@@ -962,7 +964,7 @@ fn write_vitest_attributes(
     global: &JSGlobalObject,
     text: &[u8],
     items: &[JSValue],
-    is_object_item: bool,
+    object_item: Option<JSValue>,
     title: &mut Vec<u8>,
 ) -> JsResult<()> {
     // `[$\p{ID_Continue}.]`
@@ -972,7 +974,7 @@ fn write_vitest_attributes(
         let end = bun_core::lexer::end_of_run(rest, dollar + 1, is_of_key);
         let key = &rest[dollar + 1..end];
         let is_array_key = key.iter().all(u8::is_ascii_digit);
-        if key.is_empty() || (!is_object_item && !is_array_key) {
+        if key.is_empty() || (object_item.is_none() && !is_array_key) {
             title.extend_from_slice(&rest[..end]);
             rest = &rest[end..];
             continue;
@@ -981,12 +983,15 @@ fn write_vitest_attributes(
         rest = &rest[end..];
 
         // `items["01"]` isn't an array index in JS.
-        let is_index = is_array_key && (key.len() == 1 || key[0] != b'0');
+        let is_index = is_array_key && !matches!(key, [b'0', _, ..]);
         let array_element = match bun_core::fmt::parse_decimal::<usize>(key) {
             Some(index) if is_index => items.get(index).copied().unwrap_or(JSValue::UNDEFINED),
             _ => JSValue::UNDEFINED,
         };
-        let value = if is_object_item { get_vitest_attribute(global, items[0], key, array_element)? } else { array_element };
+        let value = match object_item {
+            Some(item) => get_vitest_attribute(global, item, key, array_element)?,
+            None => array_element,
+        };
         if value.is_string_literal() {
             write_truncated(global, value, title)?;
         } else {
@@ -1026,7 +1031,7 @@ pub(crate) fn format_vitest_title(global: &JSGlobalObject, template: &[u8], item
     let count = strings::count_char(&template, b'%');
 
     // As in Vitest, the n-th `%f` gets the n-th item's `-0` sign, even if another placeholder consumes that item.
-    let is_negative_zero = |item: &JSValue| item.is_number() && item.as_number() == 0.0 && item.as_number().is_sign_negative();
+    let is_negative_zero = |item: &JSValue| item.get_number().is_some_and(|n| n == 0.0 && n.is_sign_negative());
     if items.iter().any(is_negative_zero) && strings::contains(&template, b"%f") {
         let mut signed = Vec::with_capacity(template.len() + items.len());
         let mut rest = &template[..];
@@ -1044,9 +1049,9 @@ pub(crate) fn format_vitest_title(global: &JSGlobalObject, template: &[u8], item
         template = signed.into();
     }
 
-    let is_object_item = match items.first() {
-        Some(&item) => pretty_format::is_object_but_no_array(global, item)?,
-        None => false,
+    let object_item = match items.first() {
+        Some(&item) => pretty_format::is_object_but_no_array(global, item)?.then_some(item),
+        None => None,
     };
     let mut title = Vec::with_capacity(template.len());
     let mut taken = 0;
@@ -1057,7 +1062,7 @@ pub(crate) fn format_vitest_title(global: &JSGlobalObject, template: &[u8], item
             searched = percent + 1;
             continue;
         };
-        write_vitest_attributes(global, &rest[..percent], items, is_object_item, &mut title)?;
+        write_vitest_attributes(global, &rest[..percent], items, object_item, &mut title)?;
         if taken < count {
             let item = items.get(taken).copied().unwrap_or(JSValue::UNDEFINED);
             taken += 1;
@@ -1068,7 +1073,7 @@ pub(crate) fn format_vitest_title(global: &JSGlobalObject, template: &[u8], item
         rest = &rest[percent + 2..];
         searched = 0;
     }
-    write_vitest_attributes(global, rest, items, is_object_item, &mut title)?;
+    write_vitest_attributes(global, rest, items, object_item, &mut title)?;
     Ok(title)
 }
 

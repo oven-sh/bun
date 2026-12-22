@@ -16,12 +16,12 @@ const SHOULD_BE_READONLY: &Message = &Message::new("shouldBeReadonly", "Paramete
 
 /// `actualParam.typeAnnotation`. An `AssignmentPattern` has none because the annotation is part of its `left`.
 /// tsgolint's `parameter.Type()` also returns the annotation of a parameter with a default.
-fn type_annotation(param: Param<'_>, is_oxlint: bool) -> Option<TypeNode<'_>> {
-    param.ty().filter(|_| is_oxlint || param.default().is_none())
+fn type_annotation(param: Param<'_>, tool: Tool) -> Option<TypeNode<'_>> {
+    param.ty().filter(|_| tool == Tool::Oxlint || param.default().is_none())
 }
 
-fn get_parameter_type(param: Param<'_>, is_oxlint: bool) -> Type<'_> {
-    if let Some(annotation) = type_annotation(param, is_oxlint) {
+fn get_parameter_type(param: Param<'_>, tool: Tool) -> Type<'_> {
+    if let Some(annotation) = type_annotation(param, tool) {
         // Get the type from the annotation, which preserves the `aliasSymbol`.
         return annotation.ts_node().get_type_from_type_node();
     }
@@ -201,37 +201,37 @@ impl Rule for PreferReadonlyParameterTypes {
         if matches!(func.kind(), FnKind::ConstructorType | FnKind::IndexSignature | FnKind::StaticBlock) {
             return;
         }
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         // tsgolint skips accessors.
-        if is_oxlint && matches!(func.kind(), FnKind::Getter | FnKind::Setter) {
+        if tool == Tool::Oxlint && matches!(func.kind(), FnKind::Getter | FnKind::Setter) {
             return;
         }
         // tsgolint's `isParameterProperty`: only a constructor's parameter can be one.
-        let has_parameter_properties = !is_oxlint || func.kind() == FnKind::Constructor;
+        let has_parameter_properties = tool == Tool::Eslint || func.kind() == FnKind::Constructor;
         for param in func.params_with_this() {
             let is_parameter_property = has_parameter_properties && param.is_parameter_property();
             if !self.check_parameter_properties && is_parameter_property {
                 continue;
             }
-            if self.ignore_inferred_types && type_annotation(param, is_oxlint).is_none() {
+            if self.ignore_inferred_types && type_annotation(param, tool).is_none() {
                 continue;
             }
-            let ty = get_parameter_type(param, is_oxlint);
+            let ty = get_parameter_type(param, tool);
             let is_mutable = *cx.state.get_or_insert_with(ty, || {
-                let is_readonly = match is_oxlint {
-                    true => Recurser { options: &self.readonlyness, seen_types: IdSet::new() }
+                let is_readonly = match tool {
+                    Tool::Oxlint => Recurser { options: &self.readonlyness, seen_types: IdSet::new() }
                         .is_type_readonly_recurser(ty),
-                    false => is_type_readonly(ty, &self.readonlyness),
+                    Tool::Eslint => is_type_readonly(ty, &self.readonlyness),
                 };
                 !is_readonly
-                    && !match is_oxlint {
-                        true => is_type_branded_literal_like(ty),
-                        false => utils::is_type_branded_literal_like(ty),
+                    && !match tool {
+                        Tool::Oxlint => is_type_branded_literal_like(ty),
+                        Tool::Eslint => utils::is_type_branded_literal_like(ty),
                     }
             });
             if is_mutable {
                 // oxlint's span includes the decorators unless it's a parameter property.
-                let report_span = match is_oxlint && !is_parameter_property {
+                let report_span = match tool == Tool::Oxlint && !is_parameter_property {
                     true => param.span(),
                     false => param.span_without_modifiers(),
                 };

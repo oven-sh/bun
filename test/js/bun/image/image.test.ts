@@ -220,6 +220,12 @@ describe("Bun.Image", () => {
       closeSync(fd);
     }
 
+    // Far more than there is memory for. Windows would reserve the space on the disk.
+    if (!isWindows) {
+      truncateSync(path, 2 ** 40);
+      expect(await outcome(Bun.file(path).image())).toBe("ERR_IMAGE_TOO_MANY_PIXELS");
+    }
+
     truncateSync(path, cornersPng.length);
     expect(await outcome(file.image())).toBe("png");
     expect(file.size).toBe(cornersPng.length);
@@ -810,6 +816,37 @@ describe("Bun.Image", () => {
       expect(Array.from(got!)).toEqual(Array.from(fakeProfile));
     });
 
+    // All that Bun.Image encodes is RGB, whatever the source was.
+    describe("a profile that is not for RGB", () => {
+      function profileFor(colorSpace: string): Uint8Array {
+        const profile = Buffer.alloc(200, 1);
+        profile.write(colorSpace, 16, "latin1");
+        profile.write("acsp", 36, "latin1");
+        return profile;
+      }
+      async function profilesOf(src: Uint8Array) {
+        const img = () => new Bun.Image(src);
+        return [
+          extractPngIccp(await img().png().bytes()),
+          extractPngIccp(await img().png({ palette: true }).bytes()),
+          extractJpegIcc(await img().jpeg().bytes()),
+          extractWebpIccp(await img().webp().bytes()),
+          extractWebpIccp(await img().webp({ lossless: true }).bytes()),
+        ].map(it => it && Buffer.from(it));
+      }
+
+      test.each(["GRAY", "CMYK", "Lab "])("%s does not get into the output", async colorSpace => {
+        const src = pngWithIccp(cornersPng, profileFor(colorSpace));
+        expect(await profilesOf(src)).toEqual([null, null, null, null, null]);
+      });
+
+      test("is told from one that is", async () => {
+        const profile = profileFor("RGB ");
+        const src = pngWithIccp(cornersPng, profile);
+        expect(await profilesOf(src)).toEqual(Array(5).fill(profile));
+      });
+    });
+
     test("WebP without ICCP stays a bare VP8/VP8L — no VP8X wrapper added", async () => {
       // The no-profile fast path skips the mux round-trip entirely. A
       // bare lossy WebP is RIFF····WEBP·VP8 ···; a lossless one is
@@ -1197,6 +1234,99 @@ describe("Bun.Image", () => {
       // Explicit "dataurl" arg accepted, anything else throws.
       expect(await new Bun.Image(src).placeholder("dataurl")).toBe(url);
       expect(() => new Bun.Image(src).placeholder("hash" as any)).toThrow(/dataurl/);
+    });
+
+    // 640x8 is scaled down to 100x1.
+    const placeholderSizes = ["1x1", "2x1", "1x2", "2x2", "3x3", "8x1", "100x1", "1x100", "100x2", "640x8", "64x64"];
+    // As close as the few bits of a ThumbHash get.
+    const placeholderColors = [
+      [255, "6f7b81ff"],
+      [128, "6f7b8188"],
+    ] as const;
+    test.each(placeholderSizes.flatMap(size => placeholderColors.map(it => [size, ...it] as const)))(
+      ".placeholder() of %s pixels of one color, with an alpha of %d, is of one color",
+      async (size, alpha, color) => {
+        const [w, h] = size.split("x").map(Number);
+        const url = await new Bun.Image(makePng(w, h, () => [110, 120, 130, alpha])).placeholder();
+        const { data } = decodePngRaw(await new Bun.Image(url).png().bytes());
+        expect([...new Set(data.toHex().match(/.{8}/g))]).toEqual([color]);
+      },
+    );
+
+    test(".placeholder() does not depend on resize()", async () => {
+      const noise = (x: number, y: number, seed: number) => (x * 73 + y * 151 + ((x * y * seed) % 83) * 3) & 255;
+      const src = makePng(240, 240, (x, y) => [noise(x, y, 5), noise(x, y, 11), noise(x, y, 17), 255]);
+      const jpeg = await new Bun.Image(src).jpeg({ quality: 95 }).bytes();
+      const placeholder = await new Bun.Image(jpeg).placeholder();
+      expect(await new Bun.Image(jpeg).resize(8, 8).placeholder()).toBe(placeholder);
+    });
+
+    describe(".jpeg({ maxBytes })", () => {
+      const noisy = makePng(96, 64, (x, y) => [
+        (x * x * 7 + y * 13) & 255,
+        (x * y * 5) & 255,
+        (y * y * 3 + x) & 255,
+        255,
+      ]);
+      const at = (quality: number) => new Bun.Image(noisy).jpeg({ quality }).bytes();
+
+      async function searchByHand(maxBytes: number, quality: number) {
+        let [low, high] = [1, quality - 1];
+        let smallest = await at(quality);
+        let fitting: Uint8Array | undefined;
+        if (smallest.length <= maxBytes) return smallest;
+        for (let i = 0; i < 5 && low <= high; i++) {
+          const middle = (low + high) >> 1;
+          const out = await at(middle);
+          if (out.length < smallest.length) smallest = out;
+          if (out.length <= maxBytes) [fitting, low] = [out, middle + 1];
+          else high = middle - 1;
+        }
+        return fitting ?? smallest;
+      }
+
+      test.each([90, 100, 2, 1])("at quality %p gives what separate encodes give", async quality => {
+        const sizes = await Promise.all([1, 30, 44, 45, 70, 89, 90, 100].map(async q => (await at(q)).length));
+        for (const maxBytes of [0, ...sizes, ...sizes.map(size => size - 1)]) {
+          const got = await new Bun.Image(noisy).jpeg({ quality, maxBytes }).bytes();
+          expect(got).toEqual(await searchByHand(maxBytes, quality));
+        }
+      });
+
+      test("gives what .jpeg() gives when that fits", async () => {
+        for (const progressive of [false, true]) {
+          expect(await new Bun.Image(noisy).resize(40).jpeg({ maxBytes: Infinity, progressive }).bytes()).toEqual(
+            await new Bun.Image(noisy).resize(40).jpeg({ progressive }).bytes(),
+          );
+        }
+      });
+
+      test("fits a limit between two qualities", async () => {
+        const [low, high] = [(await at(20)).length, (await at(80)).length];
+        const got = await new Bun.Image(noisy).jpeg({ maxBytes: high - 1 }).bytes();
+        expect(got.length).toBeWithin(low, high);
+      });
+
+      test("a later .jpeg() drops the limit", async () => {
+        const image = new Bun.Image(noisy).jpeg({ quality: 90, maxBytes: 0 });
+        expect((await image.bytes()).length).toBeLessThan((await at(90)).length);
+        for (const options of [{ quality: 90 }, { quality: 90, maxBytes: undefined }]) {
+          expect(await image.jpeg({ maxBytes: 0 }).jpeg(options).bytes()).toEqual(await at(90));
+        }
+      });
+
+      test("other formats do not read it", async () => {
+        expect(await new Bun.Image(noisy).png({ maxBytes: -1 } as any).bytes()).toEqual(
+          await new Bun.Image(noisy).png().bytes(),
+        );
+        expect(await new Bun.Image(noisy).jpeg({ maxBytes: 0 }).png().bytes()).toEqual(
+          await new Bun.Image(noisy).png().bytes(),
+        );
+      });
+
+      test.each([["1"], [null], [NaN], [-1]])("throws on %p", maxBytes => {
+        expect(() => new Bun.Image(noisy).jpeg({ maxBytes: maxBytes as any })).toThrow("maxBytes");
+      });
     });
 
     test(".jpeg({progressive: true}) emits SOF2 (multi-scan)", async () => {

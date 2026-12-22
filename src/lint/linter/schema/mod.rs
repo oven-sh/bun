@@ -12,11 +12,12 @@ mod plain;
 mod validate;
 
 use crate::js_plugin;
+use crate::language::ConfigFlavor;
 use crate::linter::message::{RuleId, write_json};
 use crate::options::Json;
 use crate::rule::Meta;
 use bun_core::strings;
-pub use plain::OptionMistake;
+pub use plain::{EntryPart, OptionMistake};
 pub use validate::Step;
 pub(super) use validate::is_equal;
 use validate::{SchemaError, Validator};
@@ -139,18 +140,18 @@ pub fn schema_and_defaults(meta: &'static Meta, options: &[Json]) -> Option<(Jso
 }
 
 /// Validates `options` (without the severity) like ESLint's `validateRulesConfig`. Returns `Err` with the lines of
-/// ESLint's message that follow `Key "rules": Key "<rule>":`. With `has_no_foreign_config`, [`BUN_ONLY_OPTIONS`] are
-/// valid too.
+/// ESLint's message that follow `Key "rules": Key "<rule>":`. With [`ConfigFlavor::BuiltIn`], [`BUN_ONLY_OPTIONS`]
+/// are valid too.
 pub(crate) fn validate(
     meta: &'static Meta,
     options: &[Json],
-    has_no_foreign_config: bool,
+    flavor: ConfigFlavor,
 ) -> Result<(), Vec<u8>> {
     // Rules ported from oxlint have no schema. They ignore options they don't know.
     if meta.follows_oxlint {
         return Ok(());
     }
-    let find = if has_no_foreign_config {
+    let find = if flavor == ConfigFlavor::BuiltIn {
         find_with_bun_options
     } else {
         find

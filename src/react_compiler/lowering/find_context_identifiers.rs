@@ -540,6 +540,7 @@ impl<'a> ContextIdentifierVisitor<'a> {
             | Data::EImportMetaMain(_)
             | Data::ERequireMain
             | Data::ESpecial(_)
+            | Data::EJsxText(_)
             | Data::ENameOfSymbol(_) => {}
         }
     }

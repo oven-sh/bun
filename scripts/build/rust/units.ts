@@ -9,8 +9,10 @@
  * choice is not obvious. What is deliberately different from cargo:
  *
  * - Layout: `<buildDir>/rust-target/{host,<triple>}/{deps,build,incremental}`, without
- *   the profile level of cargo's `target/` tree; the two per-unit hashes (symbols, file names)
- *   follow cargo's split but are computed here rather than being cargo's values.
+ *   the profile level of cargo's `target/` tree; the per-unit hashes are computed here rather
+ *   than being cargo's values.
+ * - `-C metadata` does not cover the dependencies (`symbolHash`). The incremental directory does instead.
+ * - compiler_builtins does not get the ASAN flag (`unitRustflags`).
  * - Diagnostics: human-readable straight from rustc for units that are not
  *   pipelined; JSON (rendered by `run.ts`) only where the metadata artifact
  *   notification is needed.
@@ -69,9 +71,12 @@ export interface RustUnit {
   /**
    * 16 hex digits: `-C metadata` (rustc mixes it into every symbol). Like cargo's `c_metadata` it leaves the
    * rustflags out, so an instrumented and an optimized PGO build — or any two builds differing only in flags — mangle
-   * identically; and std crates hash by their path inside the sysroot, not relative to the checkout.
+   * identically; and std crates hash by their path inside the sysroot, not relative to the checkout. Unlike cargo's
+   * it leaves the dependencies out too: an order file or a profile names the symbols of an earlier commit.
    */
   symbolHash: string;
+  /** 16 hex digits: cargo's `c_metadata`, which covers the dependencies. */
+  cargoHash: string;
 
   // ─── derived paths (absolute) ───
   /** `--out-dir` */
@@ -103,8 +108,16 @@ export interface RustGraph {
 // Graph construction
 // ───────────────────────────────────────────────────────────────────────────
 
+export const asanRustflag = "-Zsanitizer=address";
+
+/** The ASAN runtime can call compiler_builtins before it maps the shadow memory (on aarch64, the outline atomics). */
+function unitRustflags(plan: RustPlan, unit: RustUnit): string[] {
+  if (unit.platform === "host") return [];
+  const { rustflags } = plan.plannedWith;
+  return unit.pkg.name === "compiler_builtins" ? rustflags.filter(flag => flag !== asanRustflag) : rustflags;
+}
+
 export function buildRustGraph(plan: RustPlan, dir: string): RustGraph {
-  const targetRustflags = plan.plannedWith.rustflags;
   const platDir = (platform: string) => join(dir, platform);
   const g = plan.unitGraph;
   assert(g.roots.length === 1, `rust plan: expected one root unit, got ${g.roots.length}`);
@@ -151,6 +164,7 @@ export function buildRustGraph(plan: RustPlan, dir: string): RustGraph {
       buildScript: undefined,
       hash: "",
       symbolHash: "",
+      cargoHash: "",
       outDir: "",
       output: "",
       rmeta: undefined,
@@ -181,10 +195,10 @@ export function buildRustGraph(plan: RustPlan, dir: string): RustGraph {
     }
   });
 
-  // Hashes, computed topologically over the DAG. `symbolHash` (→ `-C metadata`) must differ wherever two builds
-  // of one crate name can meet in a link — host vs target, sysroot std vs build-std std, feature sets — and must
-  // *not* differ between builds meant to have identical symbols (PGO generate/use), so it excludes the rustflags.
-  // `hash` (→ file names) additionally covers the rustflags. cargo: compute_metadata's c_metadata vs unit_id.
+  // `symbolHash` (→ `-C metadata`) must differ wherever two builds of one crate name can meet in a link — host vs
+  // target, sysroot std vs build-std std, feature sets — and must *not* differ between builds meant to have
+  // identical symbols. `hash` (→ file names), computed topologically over the DAG, additionally covers the
+  // rustflags and the dependencies (cargo: compute_metadata's unit_id).
   // A package from a registry is named by its id (source URL + name + version), also when it is one of std's
   // dependencies: those live under $CARGO_HOME, and a path to them would put the machine's directory layout into
   // every symbol name. Path packages are named by their manifest's path inside what contains them.
@@ -199,7 +213,7 @@ export function buildRustGraph(plan: RustPlan, dir: string): RustGraph {
   const identity = (unit: RustUnit): unknown[] => {
     const u = g.units[unit.index]!;
     return [
-      3, // bump to invalidate every artifact
+      4, // bump to invalidate every artifact
       packageKey(unit),
       u.target.name,
       u.target.kind,
@@ -218,19 +232,23 @@ export function buildRustGraph(plan: RustPlan, dir: string): RustGraph {
     if (unit.hash !== "") return;
     for (const d of unit.deps) hashesOf(d.unit);
     if (unit.buildScript !== undefined) hashesOf(unit.buildScript);
-    unit.symbolHash = digest([
+    unit.cargoHash = digest([
       ...identity(unit),
-      unit.deps.map(d => [d.externName, d.unit.symbolHash]),
-      unit.buildScript?.symbolHash ?? null,
+      unit.deps.map(d => [d.externName, d.unit.cargoHash]),
+      unit.buildScript?.cargoHash ?? null,
     ]);
     unit.hash = digest([
       ...identity(unit),
-      unit.platform === "host" ? [] : targetRustflags.filter(f => !f.startsWith("--remap-path-prefix")),
+      unitRustflags(plan, unit).filter(f => !f.startsWith("--remap-path-prefix")),
       unit.deps.map(d => [d.externName, d.unit.hash]),
       unit.buildScript?.hash ?? null,
     ]);
   };
   for (const unit of units) hashesOf(unit);
+  for (const [own, alike] of Map.groupBy(units, unit => digest(identity(unit)))) {
+    // cargo can plan a crate twice, on different dependencies.
+    for (const unit of alike) unit.symbolHash = alike.length === 1 ? own : unit.cargoHash;
+  }
 
   // Paths. File names come from `rustc --print file-names` for the unit's platform (cargo: TargetInfo::rustc_outputs).
   for (const unit of units) {
@@ -502,9 +520,10 @@ function rustcUnitManifest(ctx: ManifestContext, unit: RustUnit): RustcUnitManif
   if (!isHost) args.push("--target", unit.platform);
   const linker = isHost ? ctx.linker.host : ctx.linker.target;
   if (linker !== undefined) args.push("-C", `linker=${linker}`);
-  // cargo: incremental for path packages only, and never when CI is set.
+  // cargo: incremental for path packages only, and never when CI is set. rustc keeps one cache for each
+  // `-C metadata` in a directory: branches with different dependencies would take turns replacing it.
   if (p.incremental && local && !cfg.ci)
-    args.push("-C", `incremental=${join(graph.dir, unit.platform, "incremental")}`);
+    args.push("-C", `incremental=${join(graph.dir, unit.platform, "incremental", unit.cargoHash)}`);
   const strip = stripArg(p.strip);
   if (strip !== undefined) args.push("-C", `strip=${strip}`);
   if (unit.isStd) args.push("-Z", "force-unstable-if-unmarked");
@@ -529,9 +548,9 @@ function rustcUnitManifest(ctx: ManifestContext, unit: RustUnit): RustcUnitManif
   if (externOpts) args.push("-Z", "unstable-options");
   if (!local) args.push("--cap-lints", "allow");
   // RUSTFLAGS position: after everything cargo generates, before build-script cfgs (run.ts appends those).
-  // The plan's rustflags (rust.ts's list): appended to every *target* unit, and handed to build scripts as
+  // The plan's rustflags (rust.ts's list): appended to *target* units, and handed to build scripts as
   // CARGO_ENCODED_RUSTFLAGS.
-  if (!isHost) args.push(...plan.plannedWith.rustflags);
+  args.push(...unitRustflags(plan, unit));
   if (!isHost && cfg.fuzzilli && /^bun_(aot|sema)(_|$)/.test(unit.crateName)) {
     args.push(
       "-Cpasses=sancov-module",
@@ -608,7 +627,7 @@ function buildScriptRunManifest(ctx: ManifestContext, unit: RustUnit): BuildScri
     RUSTC: plan.rustc.path,
     RUSTDOC: ctx.rustdoc,
     // What the library will be compiled with (target units only get rustflags); RUSTFLAGS itself is removed by cargo.
-    CARGO_ENCODED_RUSTFLAGS: isHost ? "" : plan.plannedWith.rustflags.join("\x1f"),
+    CARGO_ENCODED_RUSTFLAGS: unitRustflags(plan, unit).join("\x1f"),
   };
   const linker = isHost ? ctx.linker.host : ctx.linker.target;
   if (linker !== undefined) env.RUSTC_LINKER = linker;

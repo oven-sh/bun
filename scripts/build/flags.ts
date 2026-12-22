@@ -13,7 +13,7 @@
 
 import { join } from "node:path";
 import { bunExeName, linksWithLld, type Config } from "./config.ts";
-import { overridesDarwinAllocator, replacedOperatorNewSymbols } from "./deps/mimalloc.ts";
+import { overridesDarwinAllocator, replacedOperatorNewSymbols } from "./darwin-allocator.ts";
 import { quote, slash } from "./shell.ts";
 import { loadFeatures } from "./trim/features.ts";
 import { ucrtServicingLibDir } from "./winsysroot.ts";
@@ -133,6 +133,8 @@ export const hardeningFlags = [
 //   Applied to BOTH bun's own sources AND vendored deps
 //   (computeDepFlags).
 // ═══════════════════════════════════════════════════════════════════════════
+
+export const branchProtectionFlag = "-mbranch-protection=pac-ret+bti";
 
 export const globalFlags: Flag[] = [
   // ─── Cross-compilation target/sysroot ───
@@ -295,7 +297,7 @@ export const globalFlags: Flag[] = [
   {
     // cmake's Release/RelWithDebInfo build types append this to
     // CMAKE_<LANG>_FLAGS_<TYPE> automatically. Deps only see globalFlags, so
-    // it must be here — otherwise every assert() in boringssl/mimalloc/etc.
+    // it must be here — otherwise every assert() in boringssl/lsquic/etc.
     // stays live in release. (bun's own NDEBUG in `defines` below is
     // redundant after this, but harmless.)
     flag: "-DNDEBUG",
@@ -467,6 +469,16 @@ export const globalFlags: Flag[] = [
     flag: "-fno-stack-protector",
     when: c => c.unix && !c.darwin && !c.hardened,
     desc: "No stack protector (pin the toolchain-independent default)",
+  },
+  {
+    flag: [branchProtectionFlag, "-DENABLE_RETURN_ADDRESS_SIGNING=1", "-DENABLE_BRANCH_TARGET_IDENTIFICATION=1"],
+    when: usesBranchProtection,
+    desc: "Sign return addresses and emit BTI, as the WebKit prebuilt does (BRANCH_PROTECTION in its lanes.mjs)",
+  },
+  {
+    flag: "-DBUN_HARDENED_MALLOC=1",
+    when: c => c.hardenedMalloc,
+    desc: "Kinds of memory have addresses of their own",
   },
   {
     flag: "-DENABLE_AOT_GUARDED_PAGES=1",
@@ -648,7 +660,7 @@ export const globalFlags: Flag[] = [
     // EnableSplitLTOUnit flag or lld dies with "inconsistent LTO Unit
     // splitting". -fwhole-program-vtables (above) defaults the split ON for
     // C++ on ELF targets but it's a cxx-only flag, so the C modules
-    // (lsquic, mimalloc, boringssl's .c files, ...) would disagree. Force it
+    // (lsquic, boringssl's .c files, ...) would disagree. Force it
     // OFF everywhere instead of on: split LTO units shunt every module's
     // vtables + type metadata into a merged regular-LTO half — a serial
     // merged module, which is exactly what ThinLTO is supposed to avoid.
@@ -1492,7 +1504,6 @@ export const linkerFlags: Flag[] = [
       // and we wrap symbols for portability down to 2.17. With -no-pie
       // there are <500 R_*_RELATIVE entries anyway — not worth the compat
       // break.)
-      "-Wl,-O2",
       "-Wl,-z,combreloc",
       // NOTE: --sort-section=name was here historically; lld ignores it
       // for the default `.text` rule. We also deliberately do NOT pass
@@ -1508,6 +1519,11 @@ export const linkerFlags: Flag[] = [
     desc: "Linux linker tuning: lazy binding, large stack",
   },
   {
+    flag: "-Wl,-O2",
+    when: c => (c.linux || c.freebsd) && c.release,
+    desc: "Merge the tails of strings (on one thread: a second of a debug link, for 0.3% of its size)",
+  },
+  {
     flag: "-Wl,-z,pack-relative-relocs",
     when: c => c.relr,
     desc: "Packed relative relocations (DT_RELR): the file then asks for glibc 2.36 or later",
@@ -1516,6 +1532,18 @@ export const linkerFlags: Flag[] = [
     flag: "-Wl,-z,noexecstack",
     when: c => c.hardened,
     desc: "Hardened: the stack is not executable (lld's default, stated)",
+  },
+  {
+    flag: c => `-Wl,-T,${btiScriptPath(c)}`,
+    when: usesBranchProtection,
+    toolchain: true,
+    desc: "Code without BTI gets pages of its own, behind those that bin_entry/bti.rs maps with PROT_BTI",
+  },
+  {
+    flag: ["-Wl,-z,force-bti", "-Wl,-z,bti-report=none"],
+    when: usesBranchProtection,
+    toolchain: true,
+    desc: "The thunk of a call that spans more than 128 MB is an indirect branch: lld adds the BTI that its target may lack",
   },
   {
     flag: "-Wl,--gdb-index",
@@ -1651,7 +1679,6 @@ export const linkerFlags: Flag[] = [
   },
   {
     flag: [
-      "-Wl,-O2",
       "-Wl,--as-needed",
       "-Wl,-z,stack-size=12800000",
       "-Wl,-z,lazy",
@@ -1815,6 +1842,15 @@ export function libcFunctionsScriptPath(cfg: Pick<Config, "cwd">): string {
   return join(cfg.cwd, "src", "libc-functions.lds");
 }
 
+/** pac-ret and BTI: in C, C++, Rust and WebKit, or in none. */
+export function usesBranchProtection(cfg: Pick<Config, "hardened" | "hardenedMalloc" | "arm64">): boolean {
+  return cfg.hardened && cfg.hardenedMalloc && cfg.arm64;
+}
+
+export function btiScriptPath(cfg: Pick<Config, "cwd">): string {
+  return join(cfg.cwd, "src", "bti.lds");
+}
+
 /** The version scripts of an ELF link. */
 export function versionScriptPaths(cfg: Config): string[] {
   return definesLibcFunctions(cfg) ? [versionScriptPath(cfg), libcFunctionsScriptPath(cfg)] : [versionScriptPath(cfg)];
@@ -1925,6 +1961,7 @@ export function bunIncludes(cfg: Config): string[] {
     join(cwd, "src/jsc/bindings/v8"),
     join(cwd, "src/jsc/modules"),
     join(cwd, "src/js/builtins"),
+    join(cwd, "src/malloc/include"),
     join(cwd, "src/runtime/napi"),
     join(cwd, "src/uws_sys"),
     // The uv_* ABI that native addons are compiled against.
@@ -1933,10 +1970,6 @@ export function bunIncludes(cfg: Config): string[] {
     vendorDir,
     // NODEJS_HEADERS_PATH comes from the nodejs dep; added separately
   ];
-
-  if (cfg.windows) {
-    includes.push(join(cwd, "src/jsc/bindings/windows"));
-  }
 
   return includes;
 }
@@ -1969,18 +2002,6 @@ export const fileOverrides: FileOverride[] = [
     extraFlags: keepTrimmedFunctions,
     when: c => c.trimmable && c.lto,
     desc: "Defines the C functions that trimming cuts to remove TLS",
-  },
-  {
-    file: "packages/bun-usockets/src/quic.cpp",
-    extraFlags: keepTrimmedFunctions,
-    when: c => c.trimmable && c.lto,
-    desc: "Defines the C functions that trimming cuts to remove HTTP/3",
-  },
-  {
-    file: "src/jsc/bindings/windows/rescle.cpp",
-    extraFlags: "/EHsc",
-    when: c => c.windows,
-    desc: "Vendored electron/rcedit; VersionInfo ctor throws std::system_error caught in OnEnumResourceLanguage. Self-contained throw/catch — already excluded from PCH",
   },
   {
     file: "src/jsc/bindings/highway_brotli.cpp",

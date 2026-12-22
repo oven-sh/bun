@@ -23,16 +23,21 @@
 #include <ctime>
 #include <map>
 #include <memory>
+#include <string_view>
 #include <utility>
 
 #include <wtf/Assertions.h>
 
+#include "PeerString.h"
 // clang-format off
 
 /* src/uws_sys/WebSocket.rs */
 struct SharedDeflate;
 extern "C" SharedDeflate *Bun__SharedDeflate__create();
 extern "C" void Bun__SharedDeflate__destroy(SharedDeflate *);
+
+/* src/runtime/timer/DateHeaderTimer.rs */
+extern "C" void Bun__DateHeaderTimer__start();
 
 struct us_socket_t;
 
@@ -50,8 +55,16 @@ private:
      * request writing while the outer request is still corked) doesn't force
      * the outer socket down the uncorked slow path. cork() grabs whichever
      * slot is free; uncork() releases the slot you're in. No ordering. */
+    struct CorkBufferDeleter {
+        void operator()(char *buffer) const { us_free(buffer); }
+    };
+    static std::unique_ptr<char[], CorkBufferDeleter> allocateCorkBuffer() {
+        char *buffer = (char *) us_malloc_bytes(CORK_BUFFER_SIZE);
+        if (!buffer) Bun__outOfMemory();
+        return std::unique_ptr<char[], CorkBufferDeleter>(buffer);
+    }
     struct CorkSlot {
-        std::unique_ptr<char[]> buffer;
+        std::unique_ptr<char[], CorkBufferDeleter> buffer;
         void *socket = nullptr;
         unsigned int offset = 0;
         unsigned int ssl : 1 = 0;
@@ -68,9 +81,8 @@ public:
     static constexpr int INVALID_CORK_SLOT = -1;
 
     LoopData() {
-        corkSlots[0].buffer = std::make_unique_for_overwrite<char[]>(CORK_BUFFER_SIZE);
-        corkSlots[1].buffer = std::make_unique_for_overwrite<char[]>(CORK_BUFFER_SIZE);
-        updateDate();
+        corkSlots[0].buffer = allocateCorkBuffer();
+        corkSlots[1].buffer = allocateCorkBuffer();
     }
 
     /* Returns the slot index this socket is corked in, or INVALID_CORK_SLOT. */
@@ -147,12 +159,11 @@ public:
         return nullptr;
     }
 
-    void updateDate() {
+    NEVER_INLINE void updateDate() {
+        dateExpired = false;
+        Bun__DateHeaderTimer__start();
+
         time_t now = time(0);
-        /* Every connection that finds the server idle gets here. */
-        if (std::exchange(dateSecond, now) == now) {
-            return;
-        }
         struct tm tstruct = {};
 #ifdef _WIN32
         gmtime_s(&tstruct, &now);
@@ -176,8 +187,16 @@ public:
             tstruct.tm_sec % 99);
     }
 
+    /* A timer expires the text a second after it was formatted, so that a response doesn't have to read the clock. */
+    ALWAYS_INLINE std::string_view dateHeader() {
+        if (dateExpired) [[unlikely]] {
+            updateDate();
+        }
+        return std::string_view(date, 29);
+    }
+
     char date[32];
-    time_t dateSecond = -1;
+    bool dateExpired = true;
 
     /* Good 16k for SSL perf. */
     static constexpr unsigned int CORK_BUFFER_SIZE = 128 * 1024;

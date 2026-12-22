@@ -218,7 +218,7 @@ impl TreeWriter<'_, '_> {
             }
             BindingData::BArray(_) | BindingData::BObject(_) | BindingData::BMissing(_) => false,
         };
-        !self.file.is_js && declaration.value.is_none() && declares_local
+        !self.file.is_js() && declaration.value.is_none() && declares_local
     }
 
     fn write_block_or_statement(&mut self, statement: &Stmt) -> Written<StmtId> {

@@ -6,20 +6,15 @@
 //! `bun_io`**. SQL-specific helpers that `bun_jsc` doesn't expose at
 //! this tier are provided as extension traits ([`JSGlobalObjectSqlExt`],
 //! [`VirtualMachineSqlExt`]).
-//!
-//! [`RareData`] here is the **per-VM SQL state** (`mysql_context` /
-//! `postgresql_context`) that `bun_runtime::jsc_hooks::RuntimeState` owns by
-//! value — it is *not* a view of `bun_jsc::rare_data::RareData` (which holds
-//! the per-protocol `SocketGroup`s and is reached via the inherent
-//! `VirtualMachine::rare_data()`).
 
 #![warn(unused_must_use)]
 
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::marker::PhantomData;
 use core::ptr::NonNull;
 
+use bun_jsc::bindgen::{Callable, JsHeap, JsLocal};
+use bun_jsc::webcore::GlobalScope;
 pub use bun_jsc::{
     ErrorBuilder, ErrorCode, ExternColumnIdentifier, GlobalRef, JSArrayIterator, JSGlobalObject,
     JSObject, JSType, JSValue, JsCell, JsError, JsRef, JsResult, MarkedArgumentBuffer, StringJsc,
@@ -72,6 +67,41 @@ pub(crate) fn create_sql_error(
         // SAFETY: C++ copies the `message.len()` bytes before it returns.
         unsafe { Bun__SQLError__create(global, class, message.as_ptr(), message.len()) }
     })
+}
+
+pub(crate) use bun_jsc::webcore::SqlCallback;
+
+/// The function that `init` stored for `global`, the realm of the connection or query. `init` ran
+/// when the adapter loaded there, which is before the realm could make either.
+pub(crate) fn realm_callback(global: &JSGlobalObject, callback: SqlCallback) -> JsResult<JSValue> {
+    let function = GlobalScope::sql_callback(JsHeap::from_global(global), callback);
+    debug_assert!(
+        function.is_some(),
+        "the realm's bun:sql adapter did not call init"
+    );
+    function.map(JsLocal::to_js).ok_or(JsError::Terminated)
+}
+
+/// `init` of postgres.bind.ts.
+pub(crate) fn init_postgres<'a>(
+    heap: &JsHeap<'a>,
+    on_resolve_query: JsLocal<'a, Callable>,
+    on_reject_query: JsLocal<'a, Callable>,
+    array_literal: JsLocal<'a, Callable>,
+) {
+    GlobalScope::set_sql_callback(heap, SqlCallback::PostgresResolveQuery, on_resolve_query);
+    GlobalScope::set_sql_callback(heap, SqlCallback::PostgresRejectQuery, on_reject_query);
+    GlobalScope::set_sql_callback(heap, SqlCallback::PostgresArrayLiteral, array_literal);
+}
+
+/// `init` of mysql.bind.ts.
+pub(crate) fn init_mysql<'a>(
+    heap: &JsHeap<'a>,
+    on_resolve_query: JsLocal<'a, Callable>,
+    on_reject_query: JsLocal<'a, Callable>,
+) {
+    GlobalScope::set_sql_callback(heap, SqlCallback::MySQLResolveQuery, on_resolve_query);
+    GlobalScope::set_sql_callback(heap, SqlCallback::MySQLRejectQuery, on_reject_query);
 }
 
 pub use bun_jsc::system_error::verify_error_to_js;
@@ -159,12 +189,10 @@ impl JSGlobalObjectSqlExt for JSGlobalObject {
 pub use bun_jsc::event_loop::EventLoop;
 pub use bun_jsc::virtual_machine::VirtualMachine;
 
-// `bun_runtime` owns the per-VM `RuntimeState` and the SSLConfig parser, and
-// depends on this crate, so importing it would be a cycle. This crate defines the table of
+// `bun_runtime` owns the SSLConfig parser and depends on this crate, so importing it would be a
+// cycle. This crate defines the table of
 // function pointers, `bun_runtime::hw_exports::sql_hooks` the one instance.
 pub struct SqlRuntimeHooks {
-    /// `&runtime_state().sql_rare` — this crate's [`RareData`] storage.
-    pub sql_rare: fn(&VirtualMachine) -> &RareData,
     /// Parses a JS TLS-options object. `None` if it threw.
     pub ssl_config_from_js: fn(&JSGlobalObject, JSValue) -> Option<Box<bun_http::SSLConfig>>,
 }
@@ -181,37 +209,8 @@ fn hooks() -> &'static SqlRuntimeHooks {
     &__BUN_SQL_RUNTIME_HOOKS
 }
 
-/// Per-VM SQL state — the concrete crate::mysql::MySQLContext /
-/// crate::postgres::PostgresSQLContext.
-/// The bun_jsc::rare_data::RareData slots for these are opaque
-/// (cycle break: bun_jsc cannot name bun_sql_jsc types), so the storage lives
-/// in bun_runtime::jsc_hooks::RuntimeState.sql_rare and is reached via
-/// [VirtualMachineSqlExt::sql_state].
-#[repr(C)]
-#[derive(Default)]
-pub struct RareData {
-    pub mysql_context: JsCell<crate::mysql::MySQLContext>,
-    pub postgresql_context: JsCell<crate::postgres::PostgresSQLContext>,
-    _not_send: PhantomData<*mut ()>,
-}
-
-impl RareData {
-    /// The functions that the `bun:sql` of a realm handed over are functions of that realm, and
-    /// keep it alive. The next realm that loads `bun:sql` hands over its own.
-    pub fn forget_callbacks(&self) {
-        self.mysql_context.with_mut(|c| *c = Default::default());
-        self.postgresql_context
-            .with_mut(|c| *c = Default::default());
-    }
-}
-
-/// SQL-specific accessors on [VirtualMachine] for state owned by the
-/// higher-tier bun_runtime::jsc_hooks::RuntimeState.
+/// SQL-specific accessors on [VirtualMachine].
 pub(crate) trait VirtualMachineSqlExt {
-    /// RareData.{mysql,postgresql}_context. Named sql_state to avoid
-    /// shadowing the inherent VirtualMachine::rare_data() (which returns the
-    /// bun_jsc RareData holding the per-protocol SocketGroups).
-    fn sql_state(&self) -> &RareData;
     /// bun_io::EventLoopCtx for the JS-thread VM, for KeepAlive::{ref_,unref}.
     fn vm_ctx(&self) -> bun_io::EventLoopCtx;
     /// `context`'s per-protocol uws [`bun_uws::SocketGroup`], for a new connection its script opens.
@@ -226,10 +225,6 @@ pub(crate) trait VirtualMachineSqlExt {
     ) -> bun_uws::InitializedGroup<'a>;
 }
 impl VirtualMachineSqlExt for VirtualMachine {
-    #[inline]
-    fn sql_state(&self) -> &RareData {
-        (hooks().sql_rare)(self)
-    }
     #[inline]
     fn vm_ctx(&self) -> bun_io::EventLoopCtx {
         bun_io::js_vm_ctx()

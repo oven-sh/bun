@@ -220,10 +220,6 @@ impl Archive {
         Ok(())
     }
 
-    pub fn has_decoded_names(&self) -> bool {
-        !self.decoded.ends.is_empty()
-    }
-
     /// Reads the local headers of the entries whose index is `wanted`.
     pub fn locate<S: Source + ?Sized>(
         &mut self,

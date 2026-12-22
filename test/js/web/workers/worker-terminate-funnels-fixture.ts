@@ -618,7 +618,7 @@ const FAMILIES: Record<string, Entry[]> = {
     {
       name: "EventTarget dispatch",
       phases: ["inside", "after"],
-      worker: `const et = new EventTarget(); et.addEventListener("x", () => hit(() => et.dispatchEvent(new Event("x")))); setImmediate(() => et.dispatchEvent(new Event("x")));`,
+      worker: `const et = new EventTarget(); et.addEventListener("x", () => hit(fire)); function fire() { setImmediate(() => et.dispatchEvent(new Event("x"))); } fire();`,
     },
     {
       name: "process.on('exit') handlers",

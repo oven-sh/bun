@@ -108,7 +108,7 @@ impl NoRestrictedProperties {
         cx: &Cx<'a, Self>,
     ) {
         let at = match found {
-            _ if !cx.language().is_oxlint => spans.eslint,
+            _ if !cx.language().is_oxlint() => spans.eslint,
             Found::ObjectProperty(_) => spans.access,
             Found::Object(_) => spans.object.unwrap_or(spans.property),
             Found::Property(_) => spans.property,
@@ -119,7 +119,7 @@ impl NoRestrictedProperties {
                 let object = object_name.map_or(&b""[..], Name::bytes);
                 // oxlint prints the restricted `object.property` as one name.
                 let object = match found {
-                    Found::ObjectProperty(_) if cx.language().is_oxlint => [object, b".", &property_name].concat(),
+                    Found::ObjectProperty(_) if cx.language().is_oxlint() => [object, b".", &property_name].concat(),
                     _ => object.to_vec(),
                 };
                 let report = cx
@@ -128,7 +128,7 @@ impl NoRestrictedProperties {
                     .data("propertyName", property_name)
                     .data("message", matched.message())
                     .data("allowedPropertiesMessage", allowed);
-                if cx.language().is_oxlint {
+                if cx.language().is_oxlint() {
                     report.data("help", matched.message.to_vec());
                 }
             }
@@ -143,7 +143,7 @@ impl NoRestrictedProperties {
                     .data("propertyName", property_name)
                     .data("message", matched.message())
                     .data("allowedObjectsMessage", allowed);
-                if cx.language().is_oxlint {
+                if cx.language().is_oxlint() {
                     report.data("help", matched.message.to_vec());
                 }
             }

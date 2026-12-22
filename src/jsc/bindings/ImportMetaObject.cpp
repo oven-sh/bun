@@ -10,7 +10,6 @@
 // #include "JSBlob.h"
 #include "JSDOMAttribute.h"
 #include "JSDOMBinding.h"
-#include "JSDOMConstructor.h"
 #include "JSDOMConvertBase.h"
 #include "JSDOMConvertInterface.h"
 #include "JSDOMConvertStrings.h"
@@ -19,7 +18,7 @@
 #include "JSDOMGlobalObjectInlines.h"
 #include "JSDOMOperation.h"
 #include "JSDOMWrapperCache.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "WebCoreJSClientData.h"
 #include <JavaScriptCore/FunctionPrototype.h>
 #include <JavaScriptCore/HeapAnalyzer.h>
@@ -38,7 +37,7 @@
 #include "JSBufferEncodingType.h"
 #include <JavaScriptCore/JSBase.h>
 
-#include "JSDOMURL.h"
+#include "GeneratedDOMURL.h"
 #include <JavaScriptCore/JSNativeStdFunction.h>
 #include <JavaScriptCore/LazyProperty.h>
 #include <JavaScriptCore/LazyPropertyInlines.h>
@@ -89,8 +88,13 @@ ImportMetaObject* ImportMetaObject::create(JSC::JSGlobalObject* globalObject, co
 
 ImportMetaObject* ImportMetaObject::create(JSC::JSGlobalObject* globalObject, JSValue specifierOrURL)
 {
-    if (WebCore::DOMURL* url = WebCoreCast<WebCore::JSDOMURL, WebCore::DOMURL>(JSValue::encode(specifierOrURL))) {
-        return create(globalObject, url->href().string());
+    if (auto* url = dynamicDowncast<Bun::Bindgen::Generated::JSURL>(specifierOrURL)) {
+        auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+        JSValue href = url->href(globalObject);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        WTF::String string = href.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        RELEASE_AND_RETURN(scope, create(globalObject, string));
     }
 
     WTF::String specifier = specifierOrURL.toWTFString(globalObject);
@@ -262,6 +266,25 @@ static void throwIfResolvedFileIsRefused(JSC::JSGlobalObject* globalObject, JSC:
         JSC::throwException(globalObject, scope, error);
 }
 
+// What require() loads for `key`: a package or the factory of a mock can get the original of a mocked module.
+static JSC::EncodedJSValue keyToRequire(Zig::GlobalObject* globalObject, JSC::JSString* key, JSValue from)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    bool hasVirtualModules = globalObject->onLoadPlugins.hasVirtualModules();
+    bool isMockRunning = !globalObject->onLoadPlugins.runningModuleMocks.isEmpty();
+    if (!hasVirtualModules && !isMockRunning) [[likely]]
+        return JSC::JSValue::encode(key);
+    String resolved = key->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    String requirer = from.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    String given = hasVirtualModules ? Bun::packageImportKey(globalObject, resolved, requirer, false) : resolved;
+    if (isMockRunning)
+        given = Bun::keyOfImportWhileModuleMocksRun(globalObject, given, requirer, false);
+    return JSC::JSValue::encode(given == resolved ? key : jsString(vm, given));
+}
+
 extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
@@ -342,9 +365,8 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
                         return {};
                     }
                     WTF::String prefixed = Bun::isUnprefixedNodeBuiltin(str);
-                    if (!prefixed.isNull()) {
-                        return JSValue::encode(jsString(vm, prefixed));
-                    }
+                    if (!prefixed.isNull())
+                        RELEASE_AND_RETURN(scope, keyToRequire(globalObject, jsString(vm, prefixed), from));
                     // In an ahead-of-time executable Module._resolveFilename() answers, as require.resolve() does, with where the file lay when the program was built.
                     if (Bun::hasCompiledModules()) [[unlikely]] {
                         if (WTF::String known = Bun::pathInExecutable(str.data); !known.isNull() && Bun::compiledModuleForPath(known))
@@ -352,7 +374,7 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
                     }
                     throwIfResolvedFileIsRefused(lexicalGlobalObject, string, moduleName, from);
                     RETURN_IF_EXCEPTION(scope, {});
-                    return JSC::JSValue::encode(string);
+                    RELEASE_AND_RETURN(scope, keyToRequire(globalObject, string, from));
                 }
                 return JSC::JSValue::encode(result);
             }
@@ -431,23 +453,8 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
         RETURN_IF_EXCEPTION(scope, {});
     }
 
-    if (!isRequireDotResolve && globalObject->onLoadPlugins.hasVirtualModules()) [[unlikely]] {
-        String key = asString(JSC::JSValue::decode(result))->value(globalObject);
-        RETURN_IF_EXCEPTION(scope, {});
-        auto fromString = from.toWTFString(globalObject);
-        RETURN_IF_EXCEPTION(scope, {});
-        String given = Bun::packageImportKey(globalObject, key, fromString, false);
-        if (!globalObject->onLoadPlugins.runningModuleMocks.isEmpty())
-            given = Bun::keyOfImportWhileModuleMocksRun(globalObject, given, fromString, false);
-        if (given != key)
-            return JSC::JSValue::encode(jsString(vm, given));
-    } else if (!isRequireDotResolve && !globalObject->onLoadPlugins.runningModuleMocks.isEmpty()) [[unlikely]] {
-        auto key = asString(JSC::JSValue::decode(result))->value(globalObject);
-        RETURN_IF_EXCEPTION(scope, {});
-        auto fromString = from.toWTFString(globalObject);
-        RETURN_IF_EXCEPTION(scope, {});
-        return JSC::JSValue::encode(jsString(vm, Bun::keyOfImportWhileModuleMocksRun(globalObject, key, fromString, false)));
-    }
+    if (!isRequireDotResolve)
+        RELEASE_AND_RETURN(scope, keyToRequire(globalObject, asString(JSC::JSValue::decode(result)), from));
 
     scope.release();
     return result;

@@ -15,6 +15,9 @@ enum Node {
 
 impl Resolver<'_, '_> {
     fn find_member_under(&self, holder: ExprId, name: Atom) -> Option<BuiltinId> {
+        if self.may_be_global_promise(holder, name) {
+            return Some(BuiltinId::Promise);
+        }
         let holder = holder_of(self.value_of(holder)?.path.id);
         match table::member(holder, self.input.names.get(name)?) {
             MemberLookup::Found(member) => Some(table::canonical_id(member)),
@@ -60,7 +63,7 @@ impl Resolver<'_, '_> {
                 value: holder,
                 ..
             } => self.find_member_under(holder, name) == Some(member),
-            _ => false,
+            _ => member == BuiltinId::Promise && self.may_be_global_promise(object, name),
         }
     }
 

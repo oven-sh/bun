@@ -19,22 +19,27 @@ use core::ptr;
 
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
+use bun_jsc::debugger::Debugger;
+use bun_jsc::lazy_transpiler::LazyTranspiler;
 use bun_jsc::module_loader::{ArenaResetGuard, FetchFlags};
-use bun_jsc::resolved_source::Bytecode;
+use bun_jsc::resolved_source::{Bytecode, ModuleSystem};
 use bun_jsc::runtime_transpiler_cache::RuntimeTranspilerCache;
 use bun_jsc::virtual_machine::{
     AfterPreloads, CancelHotRunTimers, InitOptions, MainEntryPoint, RuntimeHooks,
-    RuntimeState as OpaqueRuntimeState, SweepResult, TimersLeft, VirtualMachine,
+    RuntimeState as OpaqueRuntimeState, SweepResult, TimersLeft, VirtualMachine, VmThread,
     WorkerExecArgvFlags,
 };
 use bun_jsc::{
     ErrorableResolvedSource, JSGlobalObject, JSInternalPromise, JSModuleLoader, JSValue, JsCell,
-    JsResult, ResolvedSource, StringJsc as _,
+    JsResult, ResolvedSource, StringJsc as _, VmHandle,
 };
 
 use bun_ast::ImportKind;
 use bun_ast::Loader;
+use bun_ast::runtime::TestRunRole;
+use bun_bundler::Transpiler;
 use bun_bundler::options::{self, ModuleType};
+use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_resolve_builtins::Module as HardcodedModule;
 use bun_resolver::fs as Fs;
 use bun_resolver::node_fallbacks;
@@ -64,17 +69,15 @@ use crate::webcore::blob::BlobExt as _;
 pub(crate) struct RuntimeState {
     /// setTimeout/setInterval heap.
     pub(crate) timer: timer::All,
-    /// `RareData.{mysql,postgresql}_context` — concrete SQL state. The
-    /// `bun_jsc::rare_data::RareData` slots for these are opaque ZSTs (cycle
-    /// break); `bun_sql_jsc` reads them via [`sql_rare`].
-    pub(crate) sql_rare: bun_sql_jsc::jsc::RareData,
     /// `RareData.ssl_ctx_cache` — concrete digest-keyed weak `SSL_CTX*` cache.
-    /// Same cycle-break story as `sql_rare`.
+    /// Here because `bun_jsc::rare_data::RareData` cannot name the type (cycle break).
     pub(crate) ssl_ctx_cache: SSLContextCache,
     /// Per-VM resolver.
     /// Lazy-init by [`crate::dns_jsc::global_resolver`]; released when this box
     /// drops in [`deinit_runtime_state`].
     pub(crate) dns_resolver: core::cell::OnceCell<bun_ptr::RefPtr<crate::dns_jsc::Resolver>>,
+    /// Closes `dns_resolver`. Whoever makes the resolver sets it: an executable that makes none keeps nothing of DNS.
+    pub(crate) stop_dns: core::cell::Cell<Option<fn() -> SweepResult>>,
     /// `vm.body_value_pool` — pooled storage for `Body.Value`
     /// (`Request.body` payloads).
     /// Boxed because `HiveAllocator` is `Fallback<HiveRef<Body::Value, 256>, 256>`
@@ -154,7 +157,7 @@ pub(crate) fn timer_all_of(vm: &VirtualMachine) -> &timer::All {
 
 /// [`timer_all`] for hooks that also run without a `RuntimeState`.
 #[inline]
-fn try_timer_all() -> Option<&'static timer::All> {
+pub(crate) fn try_timer_all() -> Option<&'static timer::All> {
     try_runtime_state().map(|state| &state.timer)
 }
 
@@ -180,11 +183,6 @@ pub(crate) fn ssl_ctx_cache() -> &'static crate::api::SSLContextCache::SSLContex
     &runtime_state().ssl_ctx_cache
 }
 
-/// [`RuntimeState::sql_rare`] of `vm`.
-pub(crate) fn sql_rare(vm: &VirtualMachine) -> &bun_sql_jsc::jsc::RareData {
-    &runtime_state_of(vm).sql_rare
-}
-
 /// [`RuntimeState::request_pools`] of `vm`.
 pub(crate) fn request_pools(vm: &VirtualMachine) -> &crate::server::RequestPools {
     &runtime_state_of(vm).request_pools
@@ -204,22 +202,6 @@ pub(crate) fn take_lint_vm() -> Option<Box<crate::cli::lint_js::LintVm>> {
     unsafe { (*state).lint.take() }
 }
 
-/// Recover the [`RuntimeState`] owned by a specific `vm` (not the calling
-/// thread's). `WTFTimer` may be entered off the VM's JS thread (the locked
-/// `All.wtf_timers` heap exists for exactly that), so it goes through `vm.runtime_state`
-/// rather than the thread-local cache.
-///
-/// # Safety
-/// `vm` must point at a live `VirtualMachine` whose `runtime_state` was set by
-/// `init_runtime_state`.
-#[inline]
-pub(crate) unsafe fn runtime_state_ptr_of(vm: *mut VirtualMachine) -> *mut RuntimeState {
-    // One field is read: this may run off the VM's JS thread.
-    // SAFETY: per fn contract — `vm` is live and `runtime_state` was set by
-    // `init_runtime_state` to a `*mut RuntimeState`.
-    unsafe { (*vm).runtime_state.get().cast::<RuntimeState>() }
-}
-
 /// `RareData.defaultClientSslCtx()` — lazy
 /// default-trust-store client `SSL_CTX*`, shared by every `tls: true` outbound
 /// connection that didn't supply explicit options.
@@ -228,9 +210,10 @@ pub(crate) unsafe fn runtime_state_ptr_of(vm: *mut VirtualMachine) -> *mut Runti
 /// (`RareData.default_client_ssl_ctx`) is in `bun_jsc` but population requires
 /// `RuntimeState.ssl_ctx_cache` (this crate). The cached `SSL_CTX*` is held
 /// until `tls.DEFAULT_CIPHERS` is assigned so the weak-cache entry never tombstones.
-pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> *mut bun_uws::SslCtx {
+pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> bun_boringssl::c::OwnedSslCtx {
+    use bun_ptr::{CellExt as _, OptionCellExt as _};
     let slot = &vm.rare_data().default_client_ssl_ctx;
-    if slot.get().is_none() {
+    if slot.is_none() {
         let mut err = bun_uws::create_bun_socket_error_t::none;
         // Mode-neutral CTX (VERIFY_NONE). `us_internal_ssl_attach` overrides
         // each client SSL to VERIFY_PEER + the shared bundled-root store, so
@@ -239,7 +222,7 @@ pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> *mut bun_uws::SslCt
         // weak cache so a `tls.connect()` with default options later resolves
         // to the same CTX rather than building a second one with the same
         // digest. The +1 ref returned here is held, so the entry never tombstones.
-        let config = vm.tls_config(Default::default(), false);
+        let config = vm.tls_config(Default::default(), TlsRole::Client);
         let opts = config.as_usockets();
         match SSLContextCache::get_or_create_digest(&opts, opts.digest(), &mut err) {
             Some(ctx) => slot.set(Some(ctx)),
@@ -249,14 +232,7 @@ pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> *mut bun_uws::SslCt
             )),
         }
     }
-    slot.get().as_ref().unwrap().as_ptr().cast()
-}
-
-/// The `RuntimeHooks` slot, which the WebSocket client alone calls.
-#[inline(never)]
-fn default_client_ssl_ctx_for_websocket(vm: &VirtualMachine) -> *mut bun_uws::SslCtx {
-    bun_removable_features::removable_definition!(WebSocket, default_client_ssl_ctx_for_websocket);
-    default_client_ssl_ctx(vm)
+    slot.read(Option::clone).unwrap()
 }
 
 /// `RareData.sslCtxCache().getOrCreateOpts(opts, &err)` — RuntimeHooks slot
@@ -280,12 +256,32 @@ fn ssl_ctx_cache_get_or_create(
 
 /// Timer state + body hive-allocator + debugger configuration — everything
 /// VM init does that names a `bun_runtime` type.
-fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeState {
+fn init_runtime_state(
+    handle: VmHandle,
+    transpiler: &LazyTranspiler,
+    opts: &InitOptions,
+) -> (OpaqueRuntimeState, Option<&'static Debugger>) {
+    // With a module graph, `apply_standalone_runtime_flags` has yet to apply `compile.autoloadTsconfig: false`.
+    let reads_tsconfig = opts.graph.is_none_or(|graph| {
+        graph
+            .compiled_program
+            .as_ref()
+            .is_some_and(|program| program.allows_code_from_disk)
+    });
+    if reads_tsconfig {
+        transpiler.configure(|t| t.configure_from_tsconfig());
+    }
+
+    let debugger = match opts.thread {
+        VmThread::Worker { .. } => None,
+        VmThread::Main | VmThread::Auxiliary => configure_debugger(transpiler, &opts.debugger),
+    };
+
     let state = bun_core::heap::into_raw(Box::new(RuntimeState {
         timer: timer::All::init(),
-        sql_rare: Default::default(),
         ssl_ctx_cache: Default::default(),
         dns_resolver: core::cell::OnceCell::new(),
+        stop_dns: core::cell::Cell::new(None),
         body_value_pool: {
             // `Box::new(ManuallyDrop::new(HiveAllocator::init()))` still builds the
             // ~100 KB pool in a stack temporary before moving it into the box (see
@@ -317,55 +313,28 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
         browsers: Default::default(),
         spare_codec_memory: JsCell::default(),
         lint: core::cell::OnceCell::new(),
-        uv_loop: crate::napi::uv::UvLoop::new(vm.handle()),
+        uv_loop: crate::napi::uv::UvLoop::new(handle),
     }));
     RUNTIME_STATE.set(state);
-
-    vm.transpiler.with_mut(|t| {
-        // With a module graph, `apply_standalone_runtime_flags` has yet to apply `compile.autoloadTsconfig: false`.
-        let reads_tsconfig = opts.graph.is_none_or(|graph| {
-            graph
-                .compiled_program
-                .as_ref()
-                .is_some_and(|program| program.allows_code_from_disk)
-        });
-        if reads_tsconfig {
-            t.configure_linker();
-        }
-    });
-
-    // Note: the main-thread `ParentDeathWatchdog.installOnEventLoop` call
-    // does NOT live in this hook — `init_runtime_state` fires BEFORE
-    // `ensure_waker()` sets `vm.event_loop_handle`, so on macOS the kqueue
-    // registration would `.expect("uws event_loop_handle is null")`-panic.
-    // The call is inlined in `VirtualMachine::init` itself, immediately after
-    // the `internal_loop_data.jsc_vm` write; `bun_jsc` already depends on
-    // `bun_io` so no layering
-    // break.
-
-    // Worker init routes through this same hook but must not configure a
-    // debugger, so gate on `worker_ptr` to keep `vm.debugger == None` for
-    // workers.
-    if opts.worker_ptr.is_null() {
-        configure_debugger(vm, &opts.debugger);
-    }
-
-    state.cast()
+    (state.cast(), debugger)
 }
 
 /// Translate the CLI flag /
-/// `BUN_INSPECT*` env vars into `vm.debugger = Some(Debugger { .. })` so
+/// `BUN_INSPECT*` env vars into the initial value of `vm.debugger` so
 /// `ensure_debugger` (below) actually starts the inspector.
-fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context::Debugger) {
+fn configure_debugger(
+    transpiler: &LazyTranspiler,
+    cli_flag: &bun_options_types::context::Debugger,
+) -> Option<&'static Debugger> {
     use bun_core::env_var;
-    use bun_jsc::debugger::{Debugger, Mode, Wait};
+    use bun_jsc::debugger::{Mode, Wait};
     use bun_options_types::context::Debugger as CliDebugger;
 
     if env_var::HYPERFINE_RANDOMIZED_ENVIRONMENT_OFFSET
         .get()
         .is_some()
     {
-        return;
+        return None;
     }
 
     let unix: &'static [u8] = env_var::BUN_INSPECT.get().unwrap_or(b"");
@@ -420,9 +389,8 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
                 ..Default::default()
             })
         }
-    };
+    }?;
 
-    let Some(debugger) = debugger else { return };
     let flag = match cli_flag {
         CliDebugger::Enable(enable) if enable.set_breakpoint_on_first_line => Some("--inspect-brk"),
         CliDebugger::Enable(enable) if enable.wait_for_connection => Some("--inspect-wait"),
@@ -434,7 +402,7 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
         if let Some(flag) = flag {
             crate::cli::startup_options::exit_for_unadmitted_debugger(flag);
         }
-        return;
+        return None;
     }
     let asked_by = flag.unwrap_or("BUN_INSPECT");
     if bun_removable_features::is_removed(bun_removable_features::Feature::Inspector) {
@@ -444,7 +412,7 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
                 asked_by
             );
         }
-        return;
+        return None;
     }
     // The debugger evaluates what its client sends, whatever the engine's eval setting.
     if bun_core::code_generation_from_strings() == bun_core::CodeGenerationFromStrings::Strict {
@@ -454,14 +422,14 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
         // extension does by default), so it does not say that anybody asked to debug this one.
         if debugger.mode == Mode::Connect {
             if is_trimmed {
-                return;
+                return None;
             }
             bun_core::warn!(
                 "BUN_INSPECT_CONNECT_TO is ignored with {}: the inspector evaluates code from strings",
                 STRICT
             );
             bun_core::Output::flush();
-            return;
+            return None;
         }
         if is_trimmed {
             bun_core::Output::err_generic(
@@ -478,21 +446,20 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
         );
         bun_core::Global::exit(1);
     }
-    let mode = debugger.mode;
-    vm.debugger.set(Some(Box::leak(Box::new(debugger))));
 
     // The inspector is always enabled at this point, so disable the cache
     // unconditionally.
     bun_jsc::runtime_transpiler_cache::IS_DISABLED
         .store(true, core::sync::atomic::Ordering::Relaxed);
-    if mode != Mode::Connect {
-        vm.transpiler.with_mut(|t| {
+    if debugger.mode != Mode::Connect {
+        transpiler.configure(|t| {
             t.options.minify_identifiers = false;
             t.options.minify_syntax = false;
             t.options.minify_whitespace = false;
             t.options.debugger = true;
         });
     }
+    Some(Box::leak(Box::new(debugger)))
 }
 
 /// Reclaim the per-VM [`RuntimeState`] boxed in [`init_runtime_state`]. Called
@@ -502,22 +469,20 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
 ///
 /// # Safety
 /// `state` must be the exact pointer returned by [`init_runtime_state`] for
-/// this thread (or null), and must not be used again after this call.
+/// this thread, and must not be used again after this call.
 unsafe fn deinit_runtime_state(state: OpaqueRuntimeState) {
     RUNTIME_STATE.set(ptr::null_mut());
-    if !state.is_null() {
-        // SAFETY: per fn contract — `state` is the unique `heap::alloc` result
-        // from `init_runtime_state`; the TLS was just cleared so no other live
-        // alias exists on this thread.
-        let state = unsafe { bun_core::heap::take(state.cast::<RuntimeState>()) };
-        debug_assert!(state.cron_jobs.get().is_empty());
-        drop(state);
-    }
-    // Free the thread-local AST stores allocated by `Transpiler::init`
+    // SAFETY: per fn contract — `state` is the unique `heap::alloc` result
+    // from `init_runtime_state`; the TLS was just cleared so no other live
+    // alias exists on this thread.
+    let state = unsafe { bun_core::heap::take(state.cast::<RuntimeState>()) };
+    debug_assert!(state.cron_jobs.get().is_empty());
+    drop(state);
+    // Free the thread-local AST stores created by `Transpiler::init`
     // (via `Store::create()`). They live in TLS without a Drop, so each worker
-    // thread strands a `Box<Store>` plus its lazily-allocated block chain when
+    // thread would leak its lazily-allocated block chain when
     // the thread exits. `deinit()` is a no-op if a bundler arena currently owns
-    // the allocator (`memory_allocator()` non-null) or the store was never
+    // the allocator (`has_node_arena()`) or the store was never
     // created. After the `RuntimeState` drop above nothing on this thread
     // touches the stores again.
     bun_ast::expr::data::Store::deinit();
@@ -533,15 +498,22 @@ fn load_preloads(
     let global = vm.global();
     vm.is_in_preload.set(true);
     bun_jsc::compiled_program::will_run_preloads(global);
+    // An executable whose trimming removed the resolver refuses preload scripts.
+    bun_removable_features::call_removable!(FileResolution, Abort, begin_preloads, vm, then)
+}
 
+#[inline(never)]
+fn begin_preloads(
+    vm: &VirtualMachine,
+    then: AfterPreloads,
+) -> bun_jsc::CrateResult<&JSInternalPromise> {
+    let global = vm.global();
     let options = &vm.transpiler.get().options;
     if options.rewrite_jest_for_tests && options.vitest_globals {
-        bun_removable_features::call_removable!(
-            Test,
-            Abort,
-            crate::test_runner::jest::Jest::define_vitest_globals,
-            global
-        )
+        // Only the code of `bun test` sets these options.
+        removable_body_behind_value!(Test, {
+            crate::test_runner::jest::Jest::define_vitest_globals(global)
+        })
         .inspect_err(|_| _ = vm.end_preloads())
         .map_err(|_| bun_jsc::CrateError::JSError)?;
     }
@@ -553,6 +525,7 @@ fn load_preloads(
 }
 
 /// Returns `load` if there is a preload left, or else the promise of what comes after them.
+#[inline(never)]
 fn continue_load<'a>(
     vm: &'a VirtualMachine,
     load: &'a JSInternalPromise,
@@ -602,9 +575,10 @@ fn continue_load<'a>(
     unsafe {
         (*transpiler).options.test_file_imports_vitest = false;
         if (*transpiler).options.rewrite_jest_for_tests {
-            (*transpiler).options.own_test_globals =
+            (*transpiler).options.own_test_globals = removable_body_behind_value!(Test, {
                 crate::test_runner::jest::Jest::own_globals(global)
-                    .map_err(|_| bun_jsc::CrateError::JSError)?;
+            })
+            .map_err(|_| bun_jsc::CrateError::JSError)?;
         }
     }
 
@@ -629,8 +603,17 @@ pub(crate) fn on_resolve_preload(
     let index = get(1)?.as_number() as usize;
     let top_level_dir = get(2)?.as_array_buffer(vm.global()).unwrap();
     let then = AfterPreloads::ALL[get(3)?.as_number() as usize];
-    let next = continue_load(vm, load, index, top_level_dir.byte_slice(), then)
-        .or_else(|err| vm.reject_failed_load(err))?;
+    let next = bun_removable_features::call_removable!(
+        FileResolution,
+        Abort,
+        continue_load,
+        vm,
+        load,
+        index,
+        top_level_dir.byte_slice(),
+        then,
+    )
+    .or_else(|err| vm.reject_failed_load(err))?;
     if !ptr::eq(next, load) {
         load.pipe_from(vm.global(), next);
     }
@@ -738,19 +721,19 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
     // is the literal `VirtualMachine::ensure_debugger` body — it owns the "is a debugger
     // configured?" guard and the `block_until_connected` branch, then
     // delegates to those two fns.
-    if vm.debugger.get().is_none() {
+    let Some(debugger) = vm.debugger.get() else {
         return;
-    }
+    };
     // `Debugger::create` can fail (OOM / thread-spawn). The hook signature is
     // `()`, so log via `Output::err` (same shape as the `Transpiler::init`
     // error path above) and return without blocking.
     // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
-    if let Err(e) = bun_jsc::debugger::Debugger::create(vm, unsafe { &*vm.global.get() }) {
+    if let Err(e) = debugger.create(vm, unsafe { &*vm.global.get() }) {
         bun_core::Output::err("Debugger", "{}", format_args!("create failed: {e:?}"));
         return;
     }
     if block_until_connected {
-        bun_jsc::debugger::Debugger::wait_for_debugger_if_necessary(vm);
+        Debugger::wait_for_debugger_if_necessary(vm);
     }
 }
 
@@ -760,9 +743,17 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
 /// PERF: the one fn-ptr indirection is dwarfed by the kqueue/epoll syscall it
 /// gates.
 fn auto_tick(vm: &VirtualMachine) {
+    auto_tick_within(vm, None);
+}
+
+/// The longest wait for a caller that checks a flag set by a signal handler. A signal does not end the poll, which retries on `EINTR`.
+pub(crate) const MS_BETWEEN_SIGNAL_CHECKS: i64 = 1000;
+
+/// [`auto_tick`] that waits for I/O no longer than `longest_wait_ms`.
+pub(crate) fn auto_tick_within(vm: &VirtualMachine, longest_wait_ms: Option<i64>) {
     debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
-    let loop_ = el.usockets_loop();
+    let loop_ = el.uws_loop();
 
     // ── tick_immediate_tasks ────────────────────────────────────────────
     // After this call `immediate_tasks` reflects next-tick immediates, so
@@ -777,15 +768,11 @@ fn auto_tick(vm: &VirtualMachine) {
         loop_.unref_count(pending_unref);
     }
 
-    // ── DateHeaderTimer / imminent-GC ───────────────────────────────────
-    let state = try_runtime_state();
-    if let Some(state) = state {
-        state.timer.update_date_header_timer_if_necessary(loop_, vm);
-    }
+    // ── imminent-GC ─────────────────────────────────────────────────────
     el.run_imminent_gc_timer();
 
     // ── poll the I/O loop with the next-timer deadline ──────────────────
-    let Some(state) = state else {
+    let Some(state) = try_runtime_state() else {
         // No high-tier state (unit test) — fall back to a non-blocking I/O
         // poll. The uws loop must always be polled
         // (`tick_with_timeout`/`tick_without_idle`); `EventLoop::tick()` would only
@@ -798,50 +785,77 @@ fn auto_tick(vm: &VirtualMachine) {
         return;
     };
 
+    // An immediate that just ran may have satisfied the condition the caller waits on.
+    let has_work = has_yielded_tasks || did_run_immediates;
+    poll_and_drain_timers(vm, state, has_work, longest_wait_ms);
+
+    vm.on_after_event_loop();
+    // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
+    let _ = unsafe { (*vm.global.get()).handle_rejected_promises() };
+}
+
+/// Hands the soonest timer to the poll, where `us_internal_next_wakeup_ns` decides how long to wait.
+fn poll_and_drain_timers(
+    vm: &VirtualMachine,
+    state: &RuntimeState,
+    has_work: bool,
+    longest_wait_ms: Option<i64>,
+) {
+    let el = vm.event_loop();
+    let loop_ = el.uws_loop();
+
     // ── addons' uv_idle_t / uv_prepare_t ────────────────────────────────
     // Run them before reading `has_pending_immediate` because their callbacks can queue work.
     let uv_idle_started = state.uv_loop.before_poll(vm);
 
-    // Call `ctx.timer.getTimeout(..)` ONLY inside
-    // `if (loop.isActive())` — `get_timeout` has side effects (pops + fires
-    // due `WTFTimer` heap entries), so it must stay guarded by `is_active()`
-    // rather than running unconditionally.
-    {
+    // `get_timeout` has side effects (pops + fires due `WTFTimer` heap
+    // entries), so it must stay guarded by `is_active()`.
+    if loop_.is_active() {
         // Read `immediate_tasks` AFTER
         // `tickImmediateTasks` swaps `next_immediate_tasks` in, so this
-        // reflects next-tick immediates (queued during the drain above).
+        // reflects next-tick immediates (queued during the caller's drain).
         // A started idle handle keeps the poll from blocking, like in libuv.
-        // An immediate that just ran may have satisfied the condition the caller waits on.
-        let has_pending_immediate = has_yielded_tasks
-            || did_run_immediates
-            || uv_idle_started
-            || el.immediate_task_count() > 0
-            || el.has_pending_tasks();
+        let has_pending_immediate = has_work || uv_idle_started || el.immediate_task_count() > 0 || el.has_pending_tasks()
+            // `tick()` ends with the 'unhandledRejection' listeners, which can queue microtasks and buffer writes.
+            || (vm.script_allowed()
+                && (el.deferred_tasks.may_have_unrun_tasks()
+                    || bun_jsc::cpp::Bun__hasJobsForCheckpoint(vm.global())));
+        // Before `get_timeout`: the first call arms the idle GC timer, and a
+        // timer armed after the poll deadline is computed is not in that deadline.
+        el.process_gc_timer();
+        trim_pipe_read_scratch(vm, loop_);
+        // `get_timeout` reads CLOCK_MONOTONIC to compare against the timer heap; hand that
+        // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
+        // and so is the hook: NOW_NS_UNKNOWN means it took none.
+        let mut now: Option<bun_core::Timespec> = None;
         let mut timespec = bun_core::Timespec { sec: 0, nsec: 0 };
-        if loop_.is_active() {
-            // Before `get_timeout`: the first call arms the idle GC timer, and a
-            // timer armed after the poll deadline is computed is not in that deadline.
-            el.process_gc_timer();
-            // `get_timeout` reads CLOCK_MONOTONIC to compare against the timer heap; hand that
-            // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
-            // and so is the hook: NOW_NS_UNKNOWN means it took none.
-            let mut now: Option<bun_core::Timespec> = None;
-            let have_timeout =
-                (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
-            let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
-            loop_.tick_with_timeout(if have_timeout { Some(&timespec) } else { None }, now_ns);
+        let have_timeout =
+            (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
+        let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
+        // The GC timers that `get_timeout` fired can have run a finalizer that queued a task.
+        let longest_wait = if el.has_pending_tasks() {
+            Some(bun_core::Timespec::EPOCH)
         } else {
-            loop_.tick_without_idle();
-        }
+            longest_wait_ms.map(|ms| bun_core::Timespec::EPOCH.add_ms(ms))
+        };
+        let timeout = timer::All::soonest(have_timeout.then_some(timespec), longest_wait);
+        loop_.tick_with_timeout(timeout.as_ref(), now_ns);
+    } else {
+        loop_.tick_without_idle();
     }
 
     // ── addons' uv_check_t (libuv runs them right after its poll) ────────
     state.uv_loop.after_poll(vm);
     state.timer.drain_timers(vm);
+}
 
-    vm.on_after_event_loop();
-    // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
-    let _ = unsafe { (*vm.global.get()).handle_rejected_promises() };
+#[inline]
+fn trim_pipe_read_scratch(vm: &VirtualMachine, loop_: &bun_uws::Loop) {
+    if let Some(rare) = vm.rare_data.get()
+        && let Some(due) = rare.pipe_read_scratch.trim_if_due()
+    {
+        loop_.internal_loop_data.wake_to_trim_scratch(due);
+    }
 }
 
 fn run_pending_test_step(global: &JSGlobalObject) {
@@ -861,8 +875,9 @@ fn run_pending_test_step(global: &JSGlobalObject) {
 fn auto_tick_active(vm: &VirtualMachine) {
     debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
-    let loop_ = el.usockets_loop();
+    let loop_ = el.uws_loop();
 
+    let did_run_immediates = el.immediate_task_count() > 0;
     el.tick_immediate_tasks();
     let has_yielded_tasks = el.promote_yield_tasks();
 
@@ -876,34 +891,9 @@ fn auto_tick_active(vm: &VirtualMachine) {
         vm.on_after_event_loop();
         return;
     };
-    state.timer.update_date_header_timer_if_necessary(loop_, vm);
 
-    let uv_idle_started = state.uv_loop.before_poll(vm);
-
-    {
-        let has_pending_immediate = has_yielded_tasks
-            || uv_idle_started
-            || el.immediate_task_count() > 0
-            || el.has_pending_tasks();
-        let mut timespec = bun_core::Timespec { sec: 0, nsec: 0 };
-        if loop_.is_active() {
-            // Before `get_timeout` — see the matching call in `auto_tick`.
-            el.process_gc_timer();
-            // `get_timeout` reads CLOCK_MONOTONIC to compare against the timer heap; hand that
-            // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
-            // and so is the hook: NOW_NS_UNKNOWN means it took none.
-            let mut now: Option<bun_core::Timespec> = None;
-            let have_timeout =
-                (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
-            let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
-            loop_.tick_with_timeout(if have_timeout { Some(&timespec) } else { None }, now_ns);
-        } else {
-            loop_.tick_without_idle();
-        }
-    }
-
-    state.uv_loop.after_poll(vm);
-    state.timer.drain_timers(vm);
+    // An immediate that just ran may have settled the entry point's promise, which the caller checks.
+    poll_and_drain_timers(vm, state, has_yielded_tasks || did_run_immediates, None);
 
     vm.on_after_event_loop();
 }
@@ -946,7 +936,7 @@ fn print_exception(
         // `defer formatter.deinit()` → Drop.
     }
 
-    let _ = writer.flush();
+    writer.flush();
 }
 
 /// `vm.timer.insert(timer)` — the heap lives in
@@ -1010,7 +1000,7 @@ fn has_blob_url(blob_id: &[u8]) -> bool {
 
 fn name_text_of_blob_url(blob_id: &[u8], vm: &VirtualMachine) -> Option<Vec<u8>> {
     let registry = crate::webcore::object_url_registry::ObjectURLRegistry::singleton();
-    let blob = registry.resolve_and_dupe(blob_id, vm.global())?;
+    let blob = registry.resolve_and_dupe(blob_id)?;
     let loader = blob.get_loader(vm).filter(|_| !blob.needs_to_read_file());
     loader.map(|it| bun_aot::module_keys::name_of_text(it, blob.shared_view()))
 }
@@ -1025,7 +1015,6 @@ fn body_mixin_get_blob(
     global: &JSGlobalObject,
 ) -> bun_jsc::JsResult<Option<JSValue>> {
     use crate::webcore::body::{Action, BodyMixin as _};
-    use bun_removable_features::removable_body_behind_value;
     let cx = global.js_thread_of_caller();
     if let Some(resp) = value.as_class_ref::<crate::webcore::Response>() {
         return removable_body_behind_value!(Bodies, {
@@ -1053,11 +1042,8 @@ fn process_exit(global: &JSGlobalObject, code: u8) {
 pub(crate) fn ipc_child_singleton_deinit() {
     // `InternalMsgHolder`'s owned fields (`Strong`s, map, `Vec`) all impl
     // `Drop`; taking the `Option` runs them. What node:cluster hasn't read yet stays for it.
-    // SAFETY: JS-thread-only mutable static (see `child_singleton()` doc).
-    unsafe {
-        (*crate::node::node_cluster_binding::CHILD_SINGLETON.get())
-            .take_if(|holder| holder.is_ready());
-    }
+    crate::node::node_cluster_binding::CHILD_SINGLETON
+        .with_mut(|singleton| singleton.take_if(|holder| holder.is_ready()));
 }
 
 mod without_on_load_plugins {
@@ -1079,13 +1065,13 @@ mod without_on_load_plugins {
 
         let host = jsc_vm.origin.host;
         let opath = jsc_vm.origin.path;
-        if slice.starts_with(host) {
-            slice = &slice[host.len()..];
+        if let Some(rest) = slice.strip_prefix(host) {
+            slice = rest;
         }
 
         if opath.len() > 1 {
-            if slice.starts_with(opath) {
-                slice = &slice[opath.len()..];
+            if let Some(rest) = slice.strip_prefix(opath) {
+                slice = rest;
             }
         }
 
@@ -1104,7 +1090,6 @@ mod without_on_load_plugins {
     fn get_loader_and_virtual_source<'a>(
         specifier_str: &'a [u8],
         jsc_vm: &'a VirtualMachine,
-        global_object: &JSGlobalObject,
         virtual_source_to_use: &'a mut Option<bun_ast::Source<'a>>,
         source_blob: &'a mut Option<Blob>,
     ) -> bun_jsc::CrateResult<LoaderResult<'a>> {
@@ -1132,8 +1117,8 @@ mod without_on_load_plugins {
 
         let is_blob = is_blob_url(specifier);
         if is_blob {
-            if let Some(blob) = ObjectURLRegistry::singleton()
-                .resolve_and_dupe(&specifier[b"blob:".len()..], global_object)
+            if let Some(blob) =
+                ObjectURLRegistry::singleton().resolve_and_dupe(&specifier[b"blob:".len()..])
             {
                 let blob: &'a Blob = source_blob.insert(blob);
                 loader = blob.get_loader(jsc_vm);
@@ -1184,6 +1169,11 @@ mod without_on_load_plugins {
             is_blob,
             specifier,
             package_json,
+            contents: if virtual_source.is_some() || is_blob {
+                Contents::Other
+            } else {
+                Contents::OfFile
+            },
         })
     }
 
@@ -1212,7 +1202,6 @@ mod without_on_load_plugins {
         let lr = get_loader_and_virtual_source(
             specifier_clone.slice(),
             jsc_vm,
-            global_object,
             &mut virtual_source_to_use,
             &mut source_blob,
         )?;
@@ -1229,6 +1218,7 @@ mod without_on_load_plugins {
                 Loader::File
             })),
             module_type: Cell::new(module_type),
+            contents: lr.contents,
         };
         let args = TranspileArgs {
             specifier: lr.specifier,
@@ -1263,7 +1253,6 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     timer_min_delay_ms,
     abort_signal_timeout_clock,
     timers_left,
-    default_client_ssl_ctx: default_client_ssl_ctx_for_websocket,
     ssl_ctx_cache_get_or_create,
     has_blob_url,
     name_text_of_blob_url,
@@ -1289,7 +1278,7 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
 /// Scan a Worker's `execArgv` for the flags that mean something there. Like the
 /// CLI parser, the scan stops at the first positional.
 fn parse_worker_exec_argv_flags(
-    exec_argv: &[Option<&bun_core::WTFStringImplStruct>],
+    exec_argv: &[bun_core::SharedString],
 ) -> Option<WorkerExecArgvFlags> {
     let mut flags = WorkerExecArgvFlags {
         allow_addons: true,
@@ -1297,12 +1286,12 @@ fn parse_worker_exec_argv_flags(
         invalid: None,
     };
     if crate::cli::startup_options::may_refuse_options() {
-        let words = exec_argv.iter().flatten().map(|arg| arg.to_owned_slice_z());
+        let words = exec_argv.iter().map(|arg| arg.to_owned_slice_z());
         let words: Vec<_> = words.collect();
         let words: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
         crate::cli::startup_options::warn_of_ignored_options(&words);
     }
-    for arg in exec_argv.iter().flatten() {
+    for arg in exec_argv {
         let owned = arg.to_owned_slice_z();
         let bytes = owned.as_bytes();
         if bytes.first() != Some(&b'-') {
@@ -1361,9 +1350,6 @@ fn cancel_timers(vm: &VirtualMachine, only: Option<&bun_jsc::ScriptExecutionCont
         // `cancel_all_timeout_objects` so the scheduler's `EventLoopTimer` is still
         // linked when `set_timer(0)` removes it.
         StatWatcherScheduler::shutdown_for_exit(vm);
-        // The realm is going (the VM's end, or the end of a test file under `--isolate`), and its
-        // connections are closed.
-        sql_rare(vm).forget_callbacks();
     }
     if let Some(context) = only {
         // A graph's context keeps the set of its own live timers.
@@ -1375,7 +1361,9 @@ fn cancel_timers(vm: &VirtualMachine, only: Option<&bun_jsc::ScriptExecutionCont
         return;
     }
     // Fake-timer state lives in the per-thread `timer::All`, so it would outlive this global.
-    all.fake_timers.forget_realm(vm.global());
+    if !is_removed(Feature::Test) {
+        removable_body_behind_value!(Test, { all.fake_timers.forget_realm(vm.global()) });
+    }
     all.cancel_all_timeout_objects();
 }
 
@@ -1399,8 +1387,8 @@ fn stop_dns_for_vm_teardown() -> SweepResult {
         return SweepResult::Idle;
     };
     let mut result = SweepResult::Idle;
-    if let Some(resolver) = state.dns_resolver.get() {
-        result = result.and(resolver.close_client_for_terminate());
+    if let Some(stop) = state.stop_dns.get() {
+        result = result.and(stop());
     }
     #[cfg(target_os = "macos")]
     crate::dns_jsc::dns_sd::SharedConnection::close_for_terminate();
@@ -1439,6 +1427,16 @@ fn stop_active_handles(vm: &VirtualMachine, reason: bun_jsc::StopReason) -> Swee
 /// Returns `next_test_id` advanced past every ID assigned (the caller writes
 /// it back into `TestReporterAgent::next_test_id`).
 fn retroactively_report_discovered_tests(
+    agent: &bun_jsc::debugger::TestReporterHandle,
+    next_test_id: i32,
+) -> i32 {
+    if crate::test_runner::jest::Jest::runner().is_none() {
+        return next_test_id;
+    }
+    removable_body_behind_value!(Test, { report_tests_of_active_file(agent, next_test_id) })
+}
+
+fn report_tests_of_active_file(
     agent: &bun_jsc::debugger::TestReporterHandle,
     next_test_id: i32,
 ) -> i32 {
@@ -1504,11 +1502,12 @@ fn retroactively_report_discovered_tests(
 /// line state before user `console.log` output interleaves with it.
 fn console_on_before_print() {
     if let Some(runner) = crate::test_runner::jest::Jest::runner() {
-        runner.bun_test_root.on_before_print();
+        removable_body_behind_value!(Test, { runner.bun_test_root.on_before_print() });
     }
 }
 
 use bun_io::AsFmt;
+use bun_uws::TlsRole;
 
 /// `ConsoleObject.Formatter.printAs(.Private, …)` runtime-type chain — see
 /// [`RuntimeHooks::console_print_runtime_object`]. Returns `true` when `value`
@@ -1589,7 +1588,7 @@ fn console_print_runtime_object_inner<const C: bool>(
         let result = archive.write_format::<_, _, C>(formatter, &mut w);
         return rethrow_pending(global, result.is_err());
     }
-    if bun_jsc::FetchHeaders::cast(&value).is_some() {
+    if value.is::<bun_jsc::webcore::Headers>() {
         if let Some(to_json_function) = value.get(formatter.global_this, "toJSON")? {
             formatter.add_for_new_line("Headers ".len());
             let _ = bun_io::Write::write_all(writer_, pf!("<r>Headers ").as_bytes());
@@ -1612,6 +1611,24 @@ fn console_print_runtime_object_inner<const C: bool>(
             return Ok(true);
         }
         // Spec falls through (no `return`) when `toJSON` is absent.
+    }
+    if value.is::<crate::webcore::DOMFormData>() {
+        use bun_jsc::console_object::formatter::{TagPayload, TagResult};
+        let (tag, printed, cell) = match value.get(global, "toJSON")? {
+            Some(to_json) => {
+                let json = to_json.call(global, value, &[])?;
+                (TagPayload::Object, json, bun_jsc::JSType::Object)
+            }
+            None => (
+                TagPayload::Undefined,
+                JSValue::UNDEFINED,
+                bun_jsc::JSType::Cell,
+            ),
+        };
+        let prev_quote_keys = core::mem::replace(&mut formatter.quote_keys, true);
+        let result = formatter.format::<C>(TagResult { tag, cell }, writer_, printed, global);
+        formatter.quote_keys = prev_quote_keys;
+        return result.map(|()| true);
     }
     if let Some((id, repeats)) = timeout_id_and_repeats(value) {
         formatter.add_for_new_line("Timeout(# ) ".len() + bun_core::fmt::digit_count(id));
@@ -1729,7 +1746,11 @@ fn note_compile_cache_parse_failure(
     if bun_jsc::node_compile_cache::is_enabled() && loader.is_java_script_like() && path.is_file() {
         bun_jsc::node_compile_cache::note_parse_failure(
             path.text,
-            !matches!(module_type, ModuleType::Esm),
+            if matches!(module_type, ModuleType::Esm) {
+                ModuleSystem::Esm
+            } else {
+                ModuleSystem::CommonJs
+            },
         );
     }
 }
@@ -1750,6 +1771,18 @@ struct TranspileExtra<'a> {
     /// `Cell`s so the `.wasm` re-entry can change them and recurse.
     loader: Cell<Loader>,
     module_type: Cell<ModuleType>,
+    contents: Contents,
+}
+
+/// What the contents of a module are, for the path that its key names.
+#[derive(Clone, Copy, PartialEq)]
+enum Contents {
+    /// Those of the file at the path: on disk, or where the executable holds or has written that file. Or those in the path, which is a `data:` URL.
+    OfFile,
+    /// Those of a file of the executable's graph that is not a module of it: static code, as the modules of the graph are.
+    OfGraphFile,
+    /// Not those of a file at the path: a blob's, a plugin's, text made for an import suffix or given with `-e`.
+    Other,
 }
 
 /// `ModuleLoader.transpileSourceCode(...)` — the runtime-transpiler path:
@@ -1774,12 +1807,15 @@ fn create_html_bundle(global_object: &JSGlobalObject, path: &[u8]) -> JSValue {
 fn is_input_static(vm: &VirtualMachine, args: &TranspileArgs<'_>) -> bool {
     let path = &args.extra.path;
     match args.virtual_source {
-        // The program itself, from `-e` or stdin. Any other is a plugin's text or a blob.
-        Some(source) => vm
-            .module_loader
-            .eval_source
-            .get()
-            .is_some_and(|eval_source| core::ptr::eq(&raw const **eval_source, source)),
+        // The program itself: from `-e` or stdin, or a file of the executable's graph. Any other is a plugin's text or a blob.
+        Some(source) => {
+            args.extra.contents == Contents::OfGraphFile
+                || vm
+                    .module_loader
+                    .eval_source
+                    .get()
+                    .is_some_and(|eval_source| core::ptr::eq(&raw const **eval_source, source))
+        }
         None => {
             VirtualMachine::is_file_on_disk_static(vm.standalone_module_graph.is_some(), path.text)
         }
@@ -1831,11 +1867,10 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
         | L::Yaml
         | L::Json5
         | L::Xml
+        | L::Binary
         | L::Text
         | L::Md => {
-            // `bun_ast::ASTMemoryAllocator::Scope`.
-            let mut _ast_scope = bun_ast::ast_memory_allocator::Scope::default();
-            _ast_scope.enter();
+            let _ast_scope = bun_ast::ast_memory_allocator::Scope::enter(None);
 
             // `Transpiler::reset_store`. Inline only the
             // block-store half; `AstAlloc` gets its own per-transpile state
@@ -1860,7 +1895,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 .unwrap_or_else(|| Box::new(bun_alloc::Arena::new()));
             // Captured before `arena` moves into `arena_guard` (the Box
             // interior is address-stable across the move).
-            let arena_heap: *mut bun_alloc::mimalloc::Heap = arena.heap_ptr();
+            let arena_heap = arena.heap_ptr();
             let give_back_arena = Cell::new(true);
             // Note: a scopeguard so `?`-early-returns still run the cleanup.
             let arena_guard = scopeguard::guard(
@@ -1942,21 +1977,20 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 bun_resolver::package_json::MacroMap::default()
             } else {
                 // Note: `MacroMap`'s value type
-                // (`StringArrayHashMap<Box<[u8]>>`) has only the fallible
-                // `clone() -> Result<_, AllocError>` (no trait `Clone`), so
+                // (`StringArrayHashMap<Box<[u8]>>`) has only an inherent
+                // `clone()` (no trait `Clone`), so
                 // the outer map can't be `clone()`d generically. Re-key
-                // shallowly here matching `bun_bundler::transpiler` and treat
-                // the inner OOM as a process-fatal alloc failure.
+                // shallowly here matching `bun_bundler::transpiler`.
                 let src = &jsc_vm.transpiler.get().options.macro_remap;
                 if src.is_empty() {
                     // Hot path: a module with no `--define`/`with { type: "macro" }`
-                    // remappings skips the per-entry re-key + per-value fallible
+                    // remappings skips the per-entry re-key + per-value
                     // `clone()` entirely.
                     bun_resolver::package_json::MacroMap::default()
                 } else {
                     let mut m = bun_resolver::package_json::MacroMap::default();
                     for (k, v) in src.iter() {
-                        m.insert(k, bun_core::handle_oom(v.clone()));
+                        m.insert(k, v.clone());
                     }
                     m
                 }
@@ -2019,16 +2053,19 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     opened_file: Some(&mut input_file),
                     macro_remappings,
                     jsx: options.jsx.clone(),
-                    emit_decorator_metadata: options.emit_decorator_metadata,
-                    experimental_decorators: options.experimental_decorators,
-                    use_define_for_class_fields: options.use_define_for_class_fields,
+                    ts_config: options.ts_config,
                     virtual_source,
                     data_url_body: Some(&mut data_url_body),
                     dont_bundle_twice: true,
                     allow_commonjs: true,
                     module_type: module_type_only_for_wrappables,
-                    inject_jest_globals: options.rewrite_jest_for_tests,
-                    is_test_entry_point: (is_main || is_preload) && options.rewrite_jest_for_tests,
+                    test_role: if !options.rewrite_jest_for_tests {
+                        TestRunRole::None
+                    } else if is_main || is_preload {
+                        TestRunRole::EntryPoint
+                    } else {
+                        TestRunRole::Import
+                    },
                     keep_json_and_toml_as_one_statement: true,
                     allow_bytecode_cache: true,
                     set_breakpoint_on_first_line,
@@ -2045,7 +2082,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     remove_cjs_module_wrapper: is_main
                         && jsc_vm.module_loader.eval_source.get().is_some(),
                     macro_last_argument: None,
-                    replace_exports: Default::default(),
+                    replace_exports: None,
                 };
                 let own = jsc_vm.log.redirect_to(args.log, || {
                     (jsc_vm.transpiler).with_mut(|t| t.find_aot_package_config(path.text, loader))
@@ -2057,7 +2094,8 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // Both the file-only and transpiled arms hit the same
                 // `parse_internal` body, so
                 // dispatch at runtime via the const-generic bool.
-                let return_file_only = disable_transpilying || loader == L::Json;
+                let return_file_only =
+                    disable_transpilying || matches!(loader, L::Json | L::Binary);
                 let parse_result: Option<ParseResult> = if DATA_ONLY {
                     // SAFETY: JS thread; a data file runs no script.
                     let transpiler = unsafe { &mut *transpiler };
@@ -2100,6 +2138,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         path: *path,
                         loader: Cell::new(L::Wasm),
                         module_type: Cell::new(ModuleType::Unknown),
+                        contents: extra.contents,
                     };
                     // Re-enter with `&parse_result.source` as `virtual_source`.
                     return transpile_source_code::<DATA_ONLY>(
@@ -2163,14 +2202,25 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 }
 
                 // disable_transpiling: return raw source.
-                if disable_transpilying {
-                    let source_code = match args.flags {
-                        FetchFlags::PrintSource => bun_core::String::clone_utf8(&source.contents),
-                        FetchFlags::Transpile => unreachable!(),
-                    };
+                match args.flags {
+                    FetchFlags::PrintSource => {
+                        return Ok(ResolvedSource {
+                            source_code: bun_core::String::clone_utf8(&source.contents),
+                            source_url: input_specifier.create_if_different(path.text),
+                            ..Default::default()
+                        });
+                    }
+                    FetchFlags::Transpile => {}
+                }
+
+                if loader == L::Binary {
                     return Ok(ResolvedSource {
-                        source_code,
+                        jsvalue_for_export: bun_jsc::JSUint8Array::from_bytes_copy(
+                            global_object,
+                            &source.contents,
+                        )?,
                         source_url: input_specifier.create_if_different(path.text),
+                        tag: ResolvedSourceTag::ExportDefaultOnly,
                         ..Default::default()
                     });
                 }
@@ -2280,13 +2330,19 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // RuntimeTranspilerCache hit: skip print.
                 if let Some(mut entry) = cache.entry.take() {
                     use bun_jsc::runtime_transpiler_cache::ModuleType as CacheModuleType;
+                    let system = if entry.metadata.module_type == CacheModuleType::Cjs {
+                        ModuleSystem::CommonJs
+                    } else {
+                        ModuleSystem::Esm
+                    };
                     // Register the cached sourcemap so error
                     // stacks remap to original positions even on a cache hit.
-                    let _ = jsc_vm.source_mappings.put_mappings(
+                    jsc_vm.source_mappings.put_mappings(
                         source,
                         bun_core::MutableString {
                             list: core::mem::take(&mut entry.sourcemap).into_vec(),
                         },
+                        system,
                     );
                     // Rebuild the cached ESM record for the
                     // isolation source-provider cache (same shape as
@@ -2301,7 +2357,6 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     } else {
                         None
                     };
-                    let is_commonjs_module = entry.metadata.module_type == CacheModuleType::Cjs;
                     // Node compile cache hook (transpiler-cache-hit path); must
                     // read `output_code` before it is consumed below. UTF-16
                     // output would hash differently than the print path — skip.
@@ -2312,7 +2367,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     {
                         bun_jsc::node_compile_cache::fetch(
                             source.path.text,
-                            is_commonjs_module,
+                            system,
                             entry.output_code.byte_slice(),
                         )
                     } else {
@@ -2323,7 +2378,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     // CJS but lives inside a `"type":"module"` package, emit
                     // `package_json_type_module` so the C++ loader applies the
                     // correct evaluation context on cache hits.
-                    let tag = if is_commonjs_module && source.path.is_file() {
+                    let tag = if system == ModuleSystem::CommonJs && source.path.is_file() {
                         let dir_info = jsc_vm.log.redirect_to(args.log, || {
                             // SAFETY: JS thread;
                             // `read_dir_info` is re-entrant on the JS
@@ -2350,7 +2405,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     return Ok(ResolvedSource {
                         source_code,
                         source_url: input_specifier.create_if_different(path.text),
-                        is_commonjs_module,
+                        is_commonjs_module: system == ModuleSystem::CommonJs,
                         module_info,
                         tag,
                         bytecode_cache: node_compile_cache_blob.unwrap_or_default(),
@@ -2369,17 +2424,17 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 )?;
 
                 let printed_ast = bun_jsc::resolved_source::PrintedAst::new(&parse_result.ast);
-                let is_commonjs_module = printed_ast.is_commonjs_module;
+                let system = printed_ast.system;
                 // Collect the ESM record while printing, for the isolation
                 // source-provider cache (same shape as `RuntimeTranspilerStore`).
                 let mut module_info: Option<
                     Box<bun_bundler::analyze_transpiled_module::ModuleInfo>,
                 > = if jsc_vm.use_isolation_source_provider_cache()
-                    && !is_commonjs_module
+                    && system == ModuleSystem::Esm
                     && loader.is_java_script_like()
                 {
                     Some(bun_bundler::analyze_transpiled_module::ModuleInfo::create(
-                        loader.is_type_script(),
+                        loader,
                     ))
                 } else {
                     None
@@ -2400,7 +2455,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     });
                 printer.ctx.reset();
                 {
-                    let mapper = jsc_vm.source_map_handler(&cache);
+                    let mapper = jsc_vm.source_map_handler(&cache, system);
                     let print_result = jsc_vm.transpiler.get().print_with_source_map(
                         // The arena of the AST, not that of the VM's transpiler.
                         &arena_guard.1,
@@ -2433,7 +2488,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         && path.is_file()
                         && loader.is_java_script_like()
                     {
-                        bun_jsc::node_compile_cache::fetch(path.text, is_commonjs_module, written)
+                        bun_jsc::node_compile_cache::fetch(path.text, system, written)
                     } else {
                         None
                     };
@@ -2489,7 +2544,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     && path.is_file()
                     && loader.is_java_script_like()
                 {
-                    bun_jsc::node_compile_cache::fetch(path.text, is_commonjs_module, written)
+                    bun_jsc::node_compile_cache::fetch(path.text, system, written)
                 } else {
                     None
                 };
@@ -2556,7 +2611,11 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
             // Recurse as `.file`.
             extra.loader.set(L::File);
             extra.module_type.set(ModuleType::Unknown);
-            transpile_source_code::<DATA_ONLY>(jsc_vm, args)
+            let mut resolved_source = transpile_source_code::<DATA_ONLY>(jsc_vm, args)?;
+            // `Bun__webAssemblyModuleSourceOfFile` reads the bytes again by the module key, so a module of other contents has no module source.
+            resolved_source.has_module_source =
+                extra.contents != Contents::Other && ModuleSourceBytes::at(path.text).is_some();
+            Ok(resolved_source)
         }
 
         // ────────────────────────────────────────────────────────────────────
@@ -2633,8 +2692,8 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
 
             // `export default <path string>`.
             use bun_jsc::resolved_source::Tag as ResolvedSourceTag;
-            if matches!(loader, L::Css) {
-                if bun_css::css_modules::is_module_path(path.text) {
+            if loader.is_css() || loader == L::Empty {
+                if bun_css::css_modules::is_module(loader, path.text) {
                     let exports = bun_removable_features::call_removable_or!(
                         Bundler,
                         Throw,
@@ -2649,6 +2708,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         jsc_vm,
                         global_object,
                         path.text,
+                        loader,
                         args.virtual_source,
                         args.log
                     )?;
@@ -2751,7 +2811,7 @@ fn auto_watch_file(jsc_vm: &VirtualMachine, path_text: &[u8]) {
 struct CssModuleHost<'a>(&'a VirtualMachine);
 
 impl bun_bundler::css_module_graph::Host for CssModuleHost<'_> {
-    fn transpiler(&mut self) -> &mut bun_bundler::Transpiler<'static> {
+    fn transpiler(&mut self) -> &mut Transpiler<'static> {
         // SAFETY: loading a CSS module runs no script, and `&mut self` bounds the borrow.
         unsafe { self.0.transpiler.get_mut() }
     }
@@ -2773,6 +2833,7 @@ fn css_module_exports(
     jsc_vm: &VirtualMachine,
     global: &JSGlobalObject,
     path_text: &[u8],
+    loader: Loader,
     virtual_source: Option<&bun_ast::Source<'_>>,
     log: &bun_ast::Log,
 ) -> crate::Result<JSValue> {
@@ -2782,7 +2843,7 @@ fn css_module_exports(
         Some(source) => std::borrow::Cow::Borrowed(&*source.contents),
         None => read(path_text, log).ok_or(crate::Error::ParseError)?.into(),
     };
-    let exports = match load_exports(&mut CssModuleHost(jsc_vm), path_text, &contents) {
+    let exports = match load_exports(&mut CssModuleHost(jsc_vm), path_text, loader, &contents) {
         Ok(exports) => exports,
         Err(Failure::StackOverflow) => return Err(global.throw_stack_overflow().into()),
         Err(Failure::Path(error)) => return Err(error.into()),
@@ -3001,14 +3062,11 @@ fn __bun_fetch_builtin_module(
     // `files.get` (no virtual-root prefix check), not `find_ref`.
     // The loader of its extension reads an asset of a compiled program: `Graph::find_at_source_path`, `Graph::find_asset_under_root`.
     // Of an entry point of a compiled program the graph holds the name and no text. The engine answers for it, and leaves it to this loader once a test has taken it out of `require.cache`: then it is read from disk.
-    if let Some(file) = bun_standalone_graph::Graph::get_ref().and_then(|graph| {
-        graph
-            .files
-            .get(spec)
-            .filter(|file| !graph.is_asset_of_compiled_program(spec, file))
-            .filter(|_| !bun_jsc::compiled_program::is_compiled_module(spec))
-            .filter(|_| !bun_jsc::compiled_program::is_entry_point_beside_thread(spec))
-    }) {
+    // A WebAssembly file is no module of the graph (`is_module_of_graph`): the loader of its path reads it from the executable (`contents_in_executable`).
+    if let Some(file) = bun_standalone_graph::Graph::get_ref()
+        .and_then(|graph| graph_file_of_key(graph, spec))
+        .filter(|file| is_module_of_graph(file, configured_loaders(jsc_vm)))
+    {
         use bun_standalone_graph::StandaloneModuleGraph::ModuleFormat;
 
         if matches!(file.loader, Loader::Sqlite | Loader::SqliteEmbedded) {
@@ -3064,16 +3122,14 @@ export default db;
             bytecode_cache: Bytecode::persistent_at(file.bytecode, file.bytecode_entry_offset),
             source_code_hash: file.source_hash,
             module_info: if !file.module_info.is_empty() {
-                let decoded = bun_bundler::analyze_transpiled_module::ModuleInfoSlotTable::parse(
+                bun_bundler::analyze_transpiled_module::ModuleInfoSlotTable::parse(
                     module_info_strings,
                 )
                 .ok()
                 .and_then(|table| {
                     bun_bundler::analyze_transpiled_module::ModuleInfoDeserialized
                             ::create_with_table(&table, file.module_info)
-                });
-                debug_assert!(decoded.is_some(), "embedded module_info does not decode");
-                decoded
+                })
             } else {
                 None
             },
@@ -3120,6 +3176,11 @@ fn force_loader_from_api_u8(api_loader: u8) -> Option<Loader> {
         20 => Some(L::Json5),
         21 => Some(L::Md),
         22 => Some(L::Xml),
+        23 => Some(L::Binary),
+        24 => Some(L::Empty),
+        25 => Some(L::Copy),
+        26 => Some(L::LocalCss),
+        27 => Some(L::GlobalCss),
         // 254 = `_none`; everything else is open-tail.
         _ => None,
     }
@@ -3136,9 +3197,9 @@ pub(crate) fn loader_for_path(
     }
     let name = path.name();
     let ext = name.ext;
-    let result = loaders
-        .get(ext)
-        .copied()
+    let result = Loader::from_file_extension(name.filename, |ext| loaders.get(ext).copied())
+        // The bundler leaves such a file to the runtime.
+        .filter(|&loader| loader != Loader::Copy)
         .or_else(|| Loader::from_string(ext));
     if result.is_none() || result == Some(Loader::Json) {
         let str = name.filename;
@@ -3174,8 +3235,8 @@ fn normalize_specifier_for_loader<'a>(
     }
     let host = origin.host;
     let opath = origin.path;
-    if slice.starts_with(host) {
-        slice = &slice[host.len()..];
+    if let Some(rest) = slice.strip_prefix(host) {
+        slice = rest;
     }
     if opath.len() > 1 && slice.starts_with(opath) {
         slice = &slice[opath.len()..];
@@ -3201,6 +3262,91 @@ struct LoaderResult<'a> {
     specifier: &'a [u8],
     /// Always `None` for non-JS-like loaders (not needed there).
     package_json: Option<&'a bun_resolver::package_json::PackageJSON>,
+    contents: Contents,
+}
+
+/// A file of the executable's graph under the very key that a module has.
+fn graph_file_of_key(
+    graph: &'static bun_standalone_graph::Graph,
+    key: &[u8],
+) -> Option<&'static bun_standalone_graph::File> {
+    graph
+        .files
+        .get(key)
+        .filter(|file| !graph.is_asset_of_compiled_program(key, file))
+        .filter(|_| !bun_jsc::compiled_program::is_compiled_module(key))
+        .filter(|_| !bun_jsc::compiled_program::is_entry_point_beside_thread(key))
+}
+
+/// Whether `__bun_fetch_builtin_module` serves a file of the executable's graph. The loader of a WebAssembly file reads it, as it reads a file on disk.
+fn is_module_of_graph(
+    file: &bun_standalone_graph::File,
+    loaders: Option<&bun_ast::LoaderHashTable>,
+) -> bool {
+    match file.loader {
+        Loader::Wasm => false,
+        // What `type: "file"` or `--asset` embedded is a WebAssembly file by its name.
+        Loader::File => {
+            let path = Fs::Path::init(file.name);
+            let loader = match loaders {
+                Some(loaders) => loader_for_path(&path, loaders),
+                None => Loader::from_string(path.name().ext),
+            };
+            loader != Some(Loader::Wasm)
+        }
+        _ => true,
+    }
+}
+
+/// `None` when nothing has needed the transpiler yet: reading them doesn't make it.
+fn configured_loaders(jsc_vm: &VirtualMachine) -> Option<&bun_ast::LoaderHashTable> {
+    let transpiler = jsc_vm.transpiler.get_if_made()?;
+    Some(&transpiler.options.loaders)
+}
+
+/// The contents of the file at `path` where the executable holds them, for `loader` to read. `None`: the file is on disk.
+fn contents_in_executable(
+    path: &[u8],
+    loader: Option<Loader>,
+    loaders: Option<&bun_ast::LoaderHashTable>,
+) -> Option<(std::borrow::Cow<'static, [u8]>, Contents)> {
+    let written = match loader {
+        Some(
+            Loader::Json
+            | Loader::Jsonc
+            | Loader::Json5
+            | Loader::Toml
+            | Loader::Yaml
+            | Loader::Xml
+            | Loader::Md
+            | Loader::Binary
+            | Loader::Text
+            | Loader::Css
+            | Loader::LocalCss
+            | Loader::GlobalCss,
+        ) => bun_standalone_graph::find_written_file(path),
+        _ => bun_standalone_graph::find_written_code(path),
+    };
+    if let Some(written) = written
+        && let Ok(contents) = bun_sys::File::read_from(bun_sys::Fd::cwd(), &*written)
+    {
+        // What the program has written is on the disk.
+        return Some((std::borrow::Cow::Owned(contents), Contents::OfFile));
+    }
+    let graph = bun_standalone_graph::Graph::get_ref()?;
+    // An executable compiled in place serves an embedded file that is no longer on disk, on every load of the module. Any other compiled program serves what is embedded under its own root.
+    if let Some(file) = graph
+        .find_at_source_path(path)
+        .or_else(|| graph.find_asset_under_root(path))
+    {
+        let contents = std::borrow::Cow::Borrowed(file.utf8_contents());
+        return Some((contents, Contents::OfFile));
+    }
+    let file = graph_file_of_key(graph, path).filter(|file| !is_module_of_graph(file, loaders))?;
+    Some((
+        std::borrow::Cow::Borrowed(file.utf8_contents()),
+        Contents::OfGraphFile,
+    ))
 }
 
 fn get_loader_and_virtual_source<'a>(
@@ -3221,7 +3367,8 @@ fn get_loader_and_virtual_source<'a>(
         loader_for_path(&path, &jsc_vm.transpiler.get().options.loaders)
     };
     let mut virtual_source: Option<&'a bun_ast::Source<'a>> = None;
-    let attribute_loader = type_attribute_str.and_then(Loader::from_string);
+    let mut contents = Contents::OfFile;
+    let attribute_loader = type_attribute_str.and_then(Loader::from_type_attribute);
     let suffix = match attribute_loader {
         Some(_) => None,
         None => options::ImportSuffix::find(query, loader),
@@ -3240,14 +3387,17 @@ fn get_loader_and_virtual_source<'a>(
         if is_eval || is_stdin {
             virtual_source = Some(eval_source);
             loader = Some(Loader::Tsx);
+            contents = Contents::Other;
         }
     }
 
     // `blob:` ObjectURL → in-memory virtual source.
     let is_blob = crate::webcore::object_url_registry::is_blob_url(specifier);
     if is_blob {
+        // The key names no file, also where the blob is a `Bun.file()`.
+        contents = Contents::Other;
         match crate::webcore::object_url_registry::ObjectURLRegistry::singleton()
-            .resolve_and_dupe(&specifier[b"blob:".len()..], jsc_vm.global())
+            .resolve_and_dupe(&specifier[b"blob:".len()..])
         {
             Some(blob) => {
                 // The caller's slot keeps the blob alive for `'a`.
@@ -3274,48 +3424,23 @@ fn get_loader_and_virtual_source<'a>(
         *virtual_source_to_use = Some(module);
         virtual_source = virtual_source_to_use.as_ref();
         path = Fs::Path::init(specifier);
+        contents = Contents::Other;
     } else if virtual_source.is_none()
-        && let Some(written) = match attribute_loader
-            .or_else(|| suffix.map(options::ImportSuffix::loader))
-            .or(loader)
-        {
-            Some(
-                Loader::Json
-                | Loader::Jsonc
-                | Loader::Json5
-                | Loader::Toml
-                | Loader::Yaml
-                | Loader::Xml
-                | Loader::Md
-                | Loader::Text
-                | Loader::Css,
-            ) => bun_standalone_graph::find_written_file(path.text),
-            _ => bun_standalone_graph::find_written_code(path.text),
-        }
-        && let Ok(contents) = bun_sys::File::read_from(bun_sys::Fd::cwd(), &*written)
+        && let Some((held, held_as)) = contents_in_executable(
+            path.text,
+            attribute_loader
+                .or_else(|| suffix.map(options::ImportSuffix::loader))
+                .or(loader),
+            Some(&jsc_vm.transpiler.get().options.loaders),
+        )
     {
-        // What the program has written is on the disk.
         *virtual_source_to_use = Some(bun_ast::Source {
             path: bun_paths::fs::Path::init(path.text),
-            contents: std::borrow::Cow::Owned(contents),
+            contents: held,
             ..Default::default()
         });
         virtual_source = virtual_source_to_use.as_ref();
-    } else if virtual_source.is_none()
-        && let Some(file) = bun_standalone_graph::Graph::get_ref().and_then(|graph| {
-            graph
-                .find_at_source_path(path.text)
-                .or_else(|| graph.find_asset_under_root(path.text))
-        })
-    {
-        // An executable compiled in place serves an embedded file that is no longer on disk, on every load of the module.
-        // Any other compiled program serves what is embedded under its own root.
-        *virtual_source_to_use = Some(bun_ast::Source {
-            path: bun_paths::fs::Path::init(path.text),
-            contents: std::borrow::Cow::Borrowed(file.utf8_contents()),
-            ..Default::default()
-        });
-        virtual_source = virtual_source_to_use.as_ref();
+        contents = held_as;
     }
 
     loader = attribute_loader
@@ -3342,9 +3467,11 @@ fn get_loader_and_virtual_source<'a>(
         is_blob,
         specifier,
         package_json,
+        contents,
     })
 }
 
+#[inline(never)]
 fn package_json_of<'a>(
     jsc_vm: &'a VirtualMachine,
     path: &Fs::Path<'_>,
@@ -3402,7 +3529,14 @@ pub(crate) extern "C" fn Bun__isESModuleByExtensionOrPackageType(
 ) -> bool {
     let path = path.to_utf8();
     let path = Fs::Path::init(path.slice());
-    let package_json = package_json_of(global.bun_vm(), &path);
+    // Only the code of `bun test` comes here.
+    let package_json = bun_removable_features::call_removable!(
+        FileResolution,
+        ReturnDefault,
+        package_json_of,
+        global.bun_vm(),
+        &path,
+    );
     module_type_of(&path, package_json) == ModuleType::Esm
 }
 
@@ -3458,6 +3592,8 @@ fn what_loading_gives(loader: Loader) -> Loaded {
         | Loader::Md => Loaded::Code,
         Loader::Sqlite | Loader::SqliteEmbedded | Loader::Html => Loaded::HostObject,
         Loader::Css
+        | Loader::LocalCss
+        | Loader::GlobalCss
         | Loader::File
         | Loader::Json
         | Loader::Jsonc
@@ -3467,6 +3603,9 @@ fn what_loading_gives(loader: Loader) -> Loaded {
         | Loader::Text
         | Loader::Yaml
         | Loader::Json5
+        | Loader::Binary
+        | Loader::Empty
+        | Loader::Copy
         | Loader::Xml => Loaded::Data,
     }
 }
@@ -3508,8 +3647,13 @@ fn loader_refusal_error<const DATA_ONLY: bool>(
     lr: &LoaderResult<'_>,
     log: &mut bun_ast::Log,
 ) -> Option<JSValue> {
-    let refusal =
-        refusal_of_what_loading_gives::<DATA_ONLY>(global, specifier, is_commonjs_require, loader)?;
+    let refusal = refusal_of_what_loading_gives::<DATA_ONLY>(
+        global,
+        specifier,
+        is_commonjs_require,
+        loader,
+        lr.is_main,
+    )?;
     let is_read_from_disk = loader.is_java_script_like()
         && lr.virtual_source.is_none()
         && !lr.path.text.starts_with(b"data:")
@@ -3528,6 +3672,7 @@ fn refusal_of_what_loading_gives<const DATA_ONLY: bool>(
     specifier: &bun_core::String,
     is_commonjs_require: bool,
     loader: Loader,
+    is_main: bool,
 ) -> Option<JSValue> {
     if !DATA_ONLY && bun_jsc::compiled_program::compiled_program().is_none() {
         return None;
@@ -3547,10 +3692,24 @@ fn refusal_of_what_loading_gives<const DATA_ONLY: bool>(
     if loaded == Loaded::Data {
         return None;
     }
+    // A test run bundles no pages: what serves one reads it from disk, as in plain `bun test`.
+    if !DATA_ONLY
+        && loader == Loader::Html
+        && bun_jsc::virtual_machine::isBunTest.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
     // Whether an executable holds a native addon is a matter of how it is packaged, which a test run cannot know.
     if loader == Loader::Napi
         && (bun_jsc::compiled_program::lets_test_run_load_addon(global, specifier)
             || bun_jsc::compiled_program::is_file_in_executable(specifier))
+    {
+        return None;
+    }
+    // As an entry point it loads as wasi-runner.js, which is code.
+    if loader == Loader::Wasm
+        && !is_main
+        && bun_jsc::compiled_program::has_web_assembly_file(specifier)
     {
         return None;
     }
@@ -3733,6 +3892,15 @@ fn transpile_file<const DATA_ONLY: bool>(
         return ptr::null_mut();
     }
 
+    if !DATA_ONLY
+        && jsc_vm.use_isolation_source_provider_cache()
+        && lr.virtual_source.is_none()
+        && lr.loader.is_none_or(|it| it.is_java_script_like())
+    {
+        let files = &jsc_vm.module_loader.source_files;
+        files.note_load(_specifier.slice(), lr.path.text);
+    }
+
     let module_type = module_type_of(&lr.path, lr.package_json);
     let pkg_name: Option<&[u8]> = lr
         .package_json
@@ -3764,7 +3932,9 @@ fn transpile_file<const DATA_ONLY: bool>(
             ModuleType::Cjs => ResolvedSourceTag::PackageJsonTypeCommonjs,
             ModuleType::Unknown => ResolvedSourceTag::Javascript,
         };
-        let loaded = crate::read_ahead::load(jsc_vm, specifier, &lr.path, loader, module_type, tag);
+        let loaded = removable_body_behind_value!(LintModuleLoading, {
+            crate::read_ahead::load(jsc_vm, specifier, &lr.path, loader, module_type, tag)
+        });
         if let Some(loaded) = loaded {
             *ret = ErrorableResolvedSource::ok(loaded);
             return ptr::null_mut();
@@ -3805,6 +3975,8 @@ fn transpile_file<const DATA_ONLY: bool>(
 
             let aot_package_config = (jsc_vm.transpiler)
                 .with_mut(|t| t.find_aot_package_config(lr.path.text, concurrent_loader));
+            let extra_cjs_extensions =
+                (jsc_vm.transpiler.get().resolver.opts.extra_cjs_extensions).clone();
             return jsc_vm.transpiler_store.transpile(
                 jsc_vm,
                 global,
@@ -3814,6 +3986,7 @@ fn transpile_file<const DATA_ONLY: bool>(
                 concurrent_loader,
                 lr.package_json,
                 aot_package_config,
+                extra_cjs_extensions,
                 module_loader,
             );
         }
@@ -3828,7 +4001,13 @@ fn transpile_file<const DATA_ONLY: bool>(
             break 'loader l;
         }
         let (has_loaded, is_in_preload) = (jsc_vm.has_loaded.get(), jsc_vm.is_in_preload.get());
-        if has_loaded || is_in_preload {
+        // The main module of an executable does not set `has_loaded`.
+        let is_copied_into_executable = || {
+            bun_standalone_graph::Graph::get_ref()
+                .and_then(|graph| graph.find_asset_under_root(lr.path.text))
+                .is_some_and(|file| file.loader == Loader::Copy)
+        };
+        if has_loaded || is_in_preload || is_copied_into_executable() {
             // Extensionless files in this context are treated as the JS loader.
             if lr.path.name().ext.is_empty() || lr.path.text.starts_with(b"data:") {
                 break 'loader Loader::Tsx;
@@ -3891,6 +4070,7 @@ fn transpile_file<const DATA_ONLY: bool>(
         path: lr.path,
         loader: Cell::new(synchronous_loader),
         module_type: Cell::new(module_type),
+        contents: lr.contents,
     };
     let args = TranspileArgs {
         specifier: lr.specifier,
@@ -3965,6 +4145,7 @@ pub(crate) fn transpile_as_loaded(
         path: fs_path,
         loader: Cell::new(loader),
         module_type: Cell::new(ModuleType::Unknown),
+        contents: Contents::Other,
     };
     let specifier = bun_core::StringView::from_bytes(path);
     let args = TranspileArgs {
@@ -3977,7 +4158,12 @@ pub(crate) fn transpile_as_loaded(
         flags: FetchFlags::Transpile,
         extra: &extra,
     };
-    transpile_source_code::<false>(jsc_vm, &args).ok()
+    let transpiled = transpile_source_code::<false>(jsc_vm, &args).ok()?;
+    if !transpiled.is_commonjs_module {
+        // The file has run, as compiled code.
+        jsc_vm.source_mappings.store_waiting(path);
+    }
+    Some(transpiled)
 }
 
 /// BunCompiledModules.cpp. An error of the class that `bun run` throws at the import of a file of data that its parser refuses, with the place that the parser named at the build. Empty where the build kept nothing under the path.
@@ -4016,7 +4202,6 @@ pub(crate) extern "C" fn Bun__compiledProgramErrorOfRefusedData(
         ..Default::default()
     };
     bun_jsc::BuildMessage::create(global, message)
-        .unwrap_or_else(|error| global.take_exception(error))
 }
 
 /// BunCompiledModules.cpp. The executable of a compiled program holds the file as it is, so the loader of its kind can read it.
@@ -4033,11 +4218,131 @@ pub(crate) extern "C" fn Bun__compiledProgramDataFileIsPrintedAsJavaScript(
     path: &bun_core::String,
 ) -> bool {
     let path = path.to_utf8();
-    let loaders = &global.bun_vm().transpiler.get().options.loaders;
-    matches!(
-        loader_for_path(&Fs::Path::init(path.slice()), loaders),
-        Some(Loader::Text | Loader::Md)
+    let path = Fs::Path::init(path.slice());
+    let loader =
+        (global.bun_vm().transpiler).with_loaders(|loaders| loader_for_path(&path, loaders));
+    matches!(loader, Some(Loader::Text | Loader::Md))
+}
+
+/// Where the bytes of a module are, by the path that the loader gave it, for `Bun__webAssemblyModuleSourceOfFile` to read them again.
+enum ModuleSourceBytes {
+    /// In the `data:` URL that the path is.
+    InDataUrl,
+    /// In the file at the path: in the executable or on disk.
+    InFile,
+}
+
+impl ModuleSourceBytes {
+    /// `None`: the path names no bytes that are the same in every working directory, so a module at it has no module source.
+    fn at(path: &[u8]) -> Option<Self> {
+        if path.starts_with(b"data:") {
+            Some(Self::InDataUrl)
+        } else if bun_paths::is_fully_qualified(path) {
+            Some(Self::InFile)
+        } else {
+            None
+        }
+    }
+}
+
+/// BunModuleSource.cpp. The module source object of a module that `has_module_source`: the `WebAssembly.Module` of the bytes that its key names, read at each call. Empty when it has thrown.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__webAssemblyModuleSourceOfFile(
+    global: &JSGlobalObject,
+    module_key: &bun_core::String,
+) -> JSValue {
+    bun_jsc::to_js_host_call(global, || {
+        web_assembly_module_source_of_file(global, module_key)
+    })
+}
+
+fn web_assembly_module_source_of_file(
+    global: &JSGlobalObject,
+    module_key: &bun_core::String,
+) -> JsResult<JSValue> {
+    bun_removable_features::call_removable_or!(
+        WebAssembly,
+        Throw,
+        {
+            Err(crate::removed_feature::throw_for_removed_feature(
+                global,
+                bun_removable_features::Feature::WebAssembly,
+            ))
+        },
+        compile_web_assembly_module_source,
+        global,
+        module_key
     )
+}
+
+#[inline(never)] // --trim cuts WebAssembly at the call.
+fn compile_web_assembly_module_source(
+    global: &JSGlobalObject,
+    module_key: &bun_core::String,
+) -> JsResult<JSValue> {
+    use bun_resolver::data_url::DataURL;
+    use bun_sys_jsc::ErrorJsc as _;
+    use std::borrow::Cow;
+    unsafe extern "C" {
+        fn Bun__createWebAssemblyModuleFromBytes(
+            global: &JSGlobalObject,
+            bytes: *const u8,
+            length: usize,
+            path: &bun_core::String,
+        ) -> JSValue;
+    }
+
+    let vm = VirtualMachine::get();
+    let module_key = module_key.to_utf8();
+    // The path that the loader gave the module: `./a.wasm?x` is another module of the same file.
+    let (path, _, _) = normalize_specifier_for_loader(&vm.origin, module_key.slice());
+    let contents = match ModuleSourceBytes::at(path) {
+        Some(ModuleSourceBytes::InDataUrl) => {
+            let body = DataURL::parse_without_check(path)
+                .map_err(|error| error.name())
+                .and_then(|url| url.decode_data().map_err(|error| error.name()));
+            match body {
+                Ok(body) => Cow::Owned(body),
+                Err(reason) => {
+                    return Err(global.throw(format_args!(
+                        "Could not decode the data URL \"{}\": {reason}",
+                        bstr::BStr::new(path),
+                    )));
+                }
+            }
+        }
+        Some(ModuleSourceBytes::InFile) => {
+            match contents_in_executable(path, Some(Loader::Wasm), configured_loaders(vm)) {
+                Some((contents, _)) => contents,
+                None => match bun_sys::File::read_from(bun_sys::Fd::cwd(), path) {
+                    Ok(contents) => Cow::Owned(contents),
+                    Err(error) => {
+                        return Err(global.throw_value(error.with_path(path).to_js(global)?));
+                    }
+                },
+            }
+        }
+        None => {
+            return Err(global
+                .err(
+                    bun_jsc::ErrCode::ERR_SOURCE_PHASE_NOT_DEFINED,
+                    format_args!(
+                        "Source phase import object is not defined for module '{}'",
+                        bstr::BStr::new(module_key.slice()),
+                    ),
+                )
+                .throw());
+        }
+    };
+    // SAFETY: `contents` and `path` outlive the call, which keeps no pointer into them.
+    bun_jsc::call_zero_is_throw(global, || unsafe {
+        Bun__createWebAssemblyModuleFromBytes(
+            global,
+            contents.as_ptr(),
+            contents.len(),
+            &bun_core::StringView::from_bytes(path),
+        )
+    })
 }
 
 /// Transpiles plugin-provided source, writing the result into `ret`.
@@ -4100,6 +4405,7 @@ pub(crate) extern "C" fn Bun__transpileVirtualModule(
         path,
         loader: Cell::new(loader),
         module_type: Cell::new(module_type),
+        contents: Contents::Other,
     };
     let args = TranspileArgs {
         specifier,
@@ -4138,73 +4444,312 @@ pub(crate) extern "C" fn Bun__transpileVirtualModule(
 /// The filename is a hash of the contents, so every `dlopen()` of the same
 /// embedded library — across calls, Worker VMs, and restarts — shares one
 /// file instead of leaking a copy per call (#29585). Returns `None` when the
-/// input is empty, absent from the graph, or a filesystem step fails.
-pub(crate) fn resolve_embedded_file(input_path: &[u8], extname: &[u8]) -> Option<bun_paths::Path> {
+/// input is empty or absent from the graph.
+pub(crate) fn resolve_embedded_file(
+    input_path: &[u8],
+    extname: &[u8],
+) -> bun_sys::Result<Option<bun_paths::Path>> {
     if input_path.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     if let Some(path) = bun_standalone_graph::find_written_code(input_path) {
-        return Some(bun_paths::Path::from(&path));
+        return Ok(Some(bun_paths::Path::from(&path)));
     }
-    let file = bun_standalone_graph::Graph::get_ref()?.find_library(input_path)?;
-    let file_contents: &[u8] = file.contents.as_bytes();
+    let graph = bun_standalone_graph::Graph::get_ref();
+    let Some(file) = graph.and_then(|graph| graph.find_library(input_path)) else {
+        return Ok(None);
+    };
+    let contents = file.contents();
+    // 0600: the file persists, only the owning euid ever dlopens it, and the
+    // embedded bytes may come from a binary that is not world-readable.
+    let written = write_embedded_file(contents, extname, 0o600);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let written = written.or_else(|err| copy_embedded_library_to_memory(contents).ok_or(err));
+    written.map(Some)
+}
 
+/// The message of `ERR_DLOPEN_FAILED` where `resolve_embedded_file` fails.
+pub(crate) fn describe_unwritten_library(err: &bun_sys::Error) -> String {
+    let (code, label) = err.uv_code_label().unwrap_or(("EUNKNOWN", "unknown error"));
+    format!(
+        "{code}: {label}, {} '{}'. Bun writes the libraries of an executable to {} before it loads them. Set BUN_TMPDIR or TMPDIR to another folder",
+        <&'static str>::from(err.syscall),
+        bstr::BStr::new(&err.path),
+        bstr::BStr::new(Fs::RealFS::tmpdir_path()),
+    )
+}
+
+/// A process can't be started from a file in the executable: this one is written to the folder for temporary files.
+/// An error says where in `dest`. No other error of a spawn has that, and node:child_process knows it by this.
+pub(crate) fn write_embedded_program(path: &[u8]) -> bun_sys::Result<Option<bun_paths::Path>> {
+    let graph = bun_standalone_graph::Graph::get_ref().filter(|_| bun_paths::is_absolute(path));
+    let file = graph.and_then(|graph| graph.find_library(path));
+    // The code of the executable itself, as in `process.argv[1]`, is no program.
+    let Some(file) = file.filter(|file| !file.loader.is_javascript_like()) else {
+        return Ok(None);
+    };
+    let extension = bun_paths::extension(path);
+    let extname = match cfg!(windows) {
+        true => extension.strip_prefix(b".").unwrap_or(extension),
+        false => b"exe",
+    };
+    write_embedded_file(file.contents(), extname, 0o700)
+        .map(Some)
+        .map_err(|err| err.with_path_dest(path, &err.path))
+}
+
+/// What a spawn throws where `write_embedded_program` fails.
+pub(crate) fn describe_unwritten_program(err: &bun_sys::Error) -> bun_jsc::SystemError {
+    let mut described = bun_jsc::SystemError::from(err.to_system_error());
+    let message = format!(
+        "{}. Bun writes the programs of an executable to {} before it starts them. Set BUN_TMPDIR or TMPDIR to another folder",
+        described.message,
+        bstr::BStr::new(Fs::RealFS::tmpdir_path()),
+    );
+    described.message = bun_core::String::clone_utf8(message.as_bytes());
+    described
+}
+
+/// Where the folder for temporary files is missing or can't be written. A folder that is mounted noexec says that no file
+/// of the program's may be run, so nothing goes around that.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cold]
+fn copy_embedded_library_to_memory(contents: &[u8]) -> Option<bun_paths::Path> {
+    // One file for a library, which the loader then loads only once.
+    static COPIES: bun_threading::Guarded<Vec<(u64, bun_sys::Fd)>> =
+        bun_threading::Guarded::new(Vec::new());
+
+    if is_tmpdir_mounted_noexec() || !bun_sys::exists(b"/proc/self/fd") {
+        return None;
+    }
+    let hash = bun_wyhash::hash(contents);
+    let mut copies = COPIES.lock();
+    let known = copies.iter().find(|copy| copy.0 == hash);
+    let descriptor = match known.map(|copy| copy.1) {
+        Some(descriptor) => descriptor,
+        None => {
+            let flags = bun_sys::MemfdFlags::Executable;
+            let descriptor = bun_sys::memfd_create(c"bun-embedded-library".into(), flags).ok()?;
+            let file = bun_sys::File::from_fd(descriptor);
+            file.write_all(contents).ok()?;
+            let descriptor = file.into_raw();
+            copies.push((hash, descriptor));
+            descriptor
+        }
+    };
+    let path = format!("/proc/self/fd/{}", descriptor.native());
+    Some(bun_paths::Path::from(path.as_bytes()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn is_tmpdir_mounted_noexec() -> bool {
+    let path = bun_core::ZBox::from_bytes(Fs::RealFS::tmpdir_path());
+    let mut stat = core::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the path ends with NUL, and a call that succeeds has written `stat`.
+    unsafe {
+        libc::statvfs(path.as_ptr().cast(), stat.as_mut_ptr()) == 0
+            && stat.assume_init().f_flag & libc::ST_NOEXEC != 0
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn is_tmpdir_mounted_noexec() -> bool {
+    false
+}
+
+/// A random number that stays the same for this process and all its threads.
+fn number_of_process() -> u64 {
+    static NUMBER: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *NUMBER.get_or_init(bun_core::fast_random)
+}
+
+/// Writes a file that other threads and processes may be writing too: under a name of its own, made by `name_own`, and `rename`
+/// puts it in its place. `None`: the whole file is in its place. Otherwise that can't be taken, and the file is where it was written.
+fn write_beside_others(
+    folder: bun_sys::Fd,
+    contents: &[u8],
+    mode: bun_sys::Mode,
+    name_own: &dyn Fn(&str) -> bun_core::ZBox,
+    rename: &dyn Fn(&bun_core::ZStr) -> bun_sys::Result<()>,
+    is_in_place: &dyn Fn() -> bool,
+) -> bun_sys::Result<Option<bun_sys::UnlinkOnDrop<bun_core::ZBox>>> {
+    #[cfg(unix)]
+    use bun_sys::close_on_fork::File;
+    use bun_sys::{E, O, UnlinkOnDrop};
+    use core::sync::atomic::{AtomicU32, Ordering};
+    #[cfg(windows)]
+    type File = bun_sys::File;
+    static FILES: AtomicU32 = AtomicU32::new(0);
+
+    let mut further_tries = 0..16;
+    loop {
+        // The threads of a process draw the same random numbers, and two containers that share the folder have processes of one id.
+        let own = name_own(&format!(
+            "{:x}-{:x}-{:016x}",
+            std::process::id(),
+            FILES.fetch_add(1, Ordering::Relaxed),
+            bun_core::fast_random()
+        ));
+        let flags = O::CREAT | O::EXCL | O::CLOEXEC | O::WRONLY;
+        let file = match File::openat(folder, &own, flags, mode) {
+            Err(err) if err.get_errno() == E::EEXIST && further_tries.next().is_some() => continue,
+            created => created?,
+        };
+        let written = UnlinkOnDrop::new(folder, own);
+        let is_complete = file.write_all(contents);
+        // Closed before others find it, in the children of other threads too: no process starts from a file that is open for writing.
+        drop(file);
+        is_complete?;
+        let Err(err) = rename(&written) else {
+            written.keep();
+            return Ok(None);
+        };
+        // Windows replaces no program that runs. Another process has put it there then.
+        if is_in_place() {
+            return Ok(None);
+        }
+        if err.get_errno() != E::ENOENT {
+            return Ok(Some(written));
+        }
+        // Something has removed it.
+        if further_tries.next().is_none() {
+            return Err(err);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_embedded_file(
+    file_contents: &[u8],
+    extname: &[u8],
+    mode: bun_sys::Mode,
+) -> bun_sys::Result<bun_paths::Path> {
     // `.bun-{uid}-{wyhash(contents)}.{ext}`: the hash dedupes; the uid keeps
     // users on a shared `/tmp` from colliding.
     let content_hash = bun_wyhash::hash(file_contents);
     let uid = extract_owner_uid();
-    let mut canonical_name_buf = [0u8; 64];
-    let canonical_name = bun_core::fmt::buf_print_z(
-        &mut canonical_name_buf,
-        format_args!(
-            ".bun-{}-{:x}.{}",
-            uid,
-            content_hash,
-            bun_core::fmt::s(extname)
-        ),
-    )
-    .ok()?;
+    let extname = bstr::BStr::new(extname);
+    let canonical_name =
+        bun_core::ZBox::from_vec(format!(".bun-{uid}-{content_hash:x}.{extname}").into_bytes());
+    let name_of_process = format!(
+        ".bun-{uid}-{content_hash:x}-{:x}.{extname}",
+        number_of_process()
+    );
+    let name_of_process = bun_core::ZBox::from_vec(name_of_process.into_bytes());
 
-    // Reuse the canonical file from a previous run if it is still ours with
-    // the right size. `lstatat` so a planted symlink fails the ISREG check
-    // instead of being followed.
-    let tmpdir = Fs::FileSystem::get().tmpdir().ok()?;
+    let tmpdir = Fs::FileSystem::get()
+        .tmpdir()
+        .map_err(|err| err.with_path(Fs::RealFS::tmpdir_path()))?;
     let tmpdir_fd: bun_sys::Fd = tmpdir.fd;
     let in_tmpdir = |name: &[u8]| {
         bun_paths::Path::resolve(&[bun_core::top_level_dir(), Fs::RealFS::tmpdir_path(), name])
     };
-    if let Ok(st) = bun_sys::lstatat(tmpdir_fd, canonical_name) {
+    // `lstatat` so a planted symlink fails the ISREG check instead of being
+    // followed.
+    let is_whole_and_ours = |name: &bun_core::ZStr| {
+        let Ok(st) = bun_sys::lstatat(tmpdir_fd, name) else {
+            return false;
+        };
         let size_ok = st.st_size as usize == file_contents.len();
-        #[cfg(unix)]
         let ours = st.st_uid == uid && bun_sys::S::ISREG(st.st_mode as u32);
-        #[cfg(windows)]
-        let ours = true;
-        // A relative one is in the working directory, where a file of ours can have any author.
-        if size_ok && ours && bun_paths::is_absolute(Fs::RealFS::tmpdir_path()) {
-            return Some(in_tmpdir(canonical_name));
-        }
+        size_ok && ours
+    };
+    // Reuse the canonical file from a previous run if it is still there.
+    // A relative one is in the working directory, where a file of ours can have any author.
+    let is_in_place =
+        || bun_paths::is_absolute(Fs::RealFS::tmpdir_path()) && is_whole_and_ours(&canonical_name);
+    if is_in_place() {
+        return Ok(in_tmpdir(canonical_name.as_bytes()));
+    }
+    if is_whole_and_ours(&name_of_process) {
+        return Ok(in_tmpdir(name_of_process.as_bytes()));
     }
 
-    // Write to a unique scratch name, then atomically rename it into place.
-    let mut scratch_buf = bun_paths::path_buffer_pool::get();
-    let scratch_name = Fs::FileSystem::tmpname(extname, &mut scratch_buf[..], content_hash).ok()?;
-
-    // 0600: the file persists, only the owning euid ever dlopens it, and the
-    // embedded bytes may come from a binary that is not world-readable.
-    let tmpfile = bun_sys::Tmpfile::create_with_mode(tmpdir_fd, scratch_name, 0o600).ok()?;
-    tmpfile.file.write_all(file_contents).ok()?;
-
-    // On sticky `/tmp` the rename fails EACCES/EPERM when another user owns
-    // the destination; fall back to the scratch file.
-    let final_name = match tmpfile.finish(canonical_name) {
-        Ok(()) => canonical_name,
-        Err((_, scratch)) => {
-            scratch.keep();
-            scratch_name
-        }
+    let elsewhere = write_beside_others(
+        tmpdir_fd,
+        file_contents,
+        mode,
+        &|own| bun_core::ZBox::from_vec(format!(".bun-{own}.{extname}").into_bytes()),
+        &|written| bun_sys::renameat(tmpdir_fd, written, tmpdir_fd, &canonical_name),
+        &is_in_place,
+    )
+    .or_else(|err| match is_in_place() {
+        true => Ok(None),
+        false => Err(err.with_path(in_tmpdir(canonical_name.as_bytes()).as_bytes())),
+    })?;
+    let Some(written) = elsewhere else {
+        return Ok(in_tmpdir(canonical_name.as_bytes()));
     };
-    Some(in_tmpdir(final_name))
+    // On sticky `/tmp` the rename fails EACCES/EPERM when another user owns
+    // the destination. This process keeps one file then, under a name that it finds again.
+    if bun_sys::renameat(tmpdir_fd, &written, tmpdir_fd, &name_of_process).is_ok() {
+        written.keep();
+    } else if !is_whole_and_ours(&name_of_process) {
+        return Ok(in_tmpdir(written.keep().as_bytes()));
+    }
+    Ok(in_tmpdir(name_of_process.as_bytes()))
+}
+
+/// The files lie in a folder of the user's own, and so do the libraries that a program looks for beside itself.
+#[cfg(windows)]
+fn write_embedded_file(
+    file_contents: &[u8],
+    extname: &[u8],
+    mode: bun_sys::Mode,
+) -> bun_sys::Result<bun_paths::Path> {
+    let folder = make_or_find_folder_for_embedded_files()?;
+    let extname = bstr::BStr::new(extname);
+    let in_folder = |name: String| bun_paths::Path::resolve(&[folder.as_bytes(), name.as_bytes()]);
+    let path = in_folder(format!("{:x}.{extname}", bun_wyhash::hash(file_contents)));
+    let is_whole = || {
+        bun_sys::lstat(&path).is_ok_and(|it| {
+            bun_sys::S::ISREG(it.st_mode as u32) && it.st_size as usize == file_contents.len()
+        })
+    };
+    if is_whole() {
+        return Ok(path);
+    }
+    let elsewhere = write_beside_others(
+        bun_sys::Fd::cwd(),
+        file_contents,
+        mode,
+        &|own| bun_core::ZBox::from_bytes(in_folder(format!("{own}.{extname}")).as_bytes()),
+        &|written| bun_sys::rename(written, &path),
+        &is_whole,
+    );
+    match elsewhere {
+        Ok(None) => Ok(path),
+        Ok(Some(written)) => Ok(bun_paths::Path::from(written.keep().as_bytes())),
+        Err(_) if is_whole() => Ok(path),
+        Err(err) => Err(err.with_path(path.as_bytes())),
+    }
+}
+
+/// In the folder for temporary files, one that only this user can access. Where the usual name is taken, the process has its own.
+#[cfg(windows)]
+fn make_or_find_folder_for_embedded_files() -> bun_sys::Result<bun_paths::Path> {
+    let tmpdir = Fs::RealFS::tmpdir_path();
+    Fs::FileSystem::get()
+        .tmpdir()
+        .map_err(|err| err.with_path(tmpdir))?;
+    let uid = extract_owner_uid();
+    let in_tmpdir = |name: String| {
+        bun_paths::Path::resolve(&[bun_core::top_level_dir(), tmpdir, name.as_bytes()])
+    };
+    let folder = in_tmpdir(format!(".bun-{uid}"));
+    // A relative one is in the working directory, where a folder of ours can have any author.
+    if bun_paths::is_absolute(tmpdir) && make_or_find_private_folder(folder.as_bytes(), uid) {
+        return Ok(folder);
+    }
+    let folder_of_process = in_tmpdir(format!(".bun-{uid}-{:x}", number_of_process()));
+    if make_or_find_private_folder(folder_of_process.as_bytes(), uid) {
+        return Ok(folder_of_process);
+    }
+    Err(
+        bun_sys::Error::from_code(bun_sys::E::EACCES, bun_sys::Tag::mkdir)
+            .with_path(folder_of_process.as_bytes()),
+    )
 }
 
 /// euid, not uid: `open(2)` sets the new file's owner to euid, so a
@@ -4232,36 +4777,39 @@ fn make_or_find_private_folder(path: &[u8], uid: u32) -> bool {
 
 #[cfg(windows)]
 fn make_or_find_private_folder(path: &[u8], _uid: u32) -> bool {
-    bun_sys::windows::private_folder::make_or_find(path)
+    // Where others can make folders too, only a new one is taken.
+    bun_sys::windows::private_folder::make_or_find(path, !Fs::RealFS::is_tmpdir_closed())
 }
 
 /// An addon may load libraries by a path relative to itself (`$ORIGIN/../lib`, `@loader_path/../lib`).
 fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
-    use bun_sys::O;
-
     let graph = bun_standalone_graph::Graph::get_ref()?;
     let addon = graph.find_library(addon_path)?;
     let mut files: Vec<(&[u8], &[u8])> = graph.preserved_shared_libraries().collect();
     if files.is_empty() {
         return None;
     }
-    let mut hash = bun_wyhash::hash(addon.contents.as_bytes());
+    let mut hash = bun_wyhash::hash(addon.contents());
     for (path, contents) in &files {
         hash = hash.rotate_left(7) ^ bun_wyhash::hash(path) ^ bun_wyhash::hash(contents);
     }
-    files.push((addon.name, addon.contents.as_bytes()));
+    files.push((addon.name, addon.contents()));
 
     let uid = extract_owner_uid();
     let name = format!(".bun-{uid}-{hash:x}");
+    let tmpdir = Fs::RealFS::tmpdir_path();
     let persistent_folder =
-        bun_paths::Path::from_parts(&[Fs::RealFS::tmpdir_path(), name.as_bytes()]).to_vec();
+        bun_paths::Path::resolve(&[bun_core::top_level_dir(), tmpdir, name.as_bytes()]).to_vec();
     let per_process_folder = [
         &persistent_folder[..],
-        format!("-{:x}", bun_core::fast_random()).as_bytes(),
+        format!("-{:x}", number_of_process()).as_bytes(),
     ]
     .concat();
-    let folder = [persistent_folder, per_process_folder]
+    // A relative one is in the working directory, where a folder of ours can have any author.
+    let persistent_folder = bun_paths::is_absolute(tmpdir).then_some(persistent_folder);
+    let folder = persistent_folder
         .into_iter()
+        .chain([per_process_folder])
         .find(|folder| make_or_find_private_folder(folder, uid))?;
     let written_path = |path: &[u8]| {
         let mut written = bun_paths::Path::from(&folder);
@@ -4287,27 +4835,22 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
             0o700,
         )
         .ok()?;
-        let scratch = bun_core::ZBox::from_vec(
-            [
-                to.as_bytes(),
-                format!(".{:x}", bun_core::fast_random()).as_bytes(),
-            ]
-            .concat(),
+        let elsewhere = write_beside_others(
+            bun_sys::Fd::cwd(),
+            contents,
+            0o600,
+            &|own| bun_core::ZBox::from_vec([to.as_bytes(), b".", own.as_bytes()].concat()),
+            &|written| bun_sys::rename(written, &to),
+            &is_written,
         );
-        let flags = O::WRONLY | O::CREAT | O::EXCL;
-        let scratch = bun_sys::Tmpfile::open(bun_sys::Fd::cwd(), scratch, flags, 0o600).ok()?;
-        let is_complete = scratch.file.write_all(contents).is_ok();
-        let scratch = scratch.close();
-        if is_complete && bun_sys::rename(&scratch, &to).is_ok() {
-            scratch.keep();
-        } else if !is_written() {
+        if !matches!(elsewhere, Ok(None)) && !is_written() {
             return None;
         }
     }
     Some(written_path(addon.name).to_vec())
 }
 
-/// Support embedded .node files. `Dead` when `path` is not an embedded file.
+/// Support embedded .node files. `Dead` when `path` is not an embedded file, or when this throws.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Bun__resolveEmbeddedNodeFile(path: &bun_core::String) -> bun_core::String {
     bun_jsc::mark_binding();
@@ -4319,9 +4862,87 @@ pub(crate) extern "C" fn Bun__resolveEmbeddedNodeFile(path: &bun_core::String) -
         return bun_core::String::clone_utf8(&path);
     }
     match resolve_embedded_file(input_path.slice(), b"node") {
-        Some(path) => bun_core::String::clone_utf8(&path),
-        None => bun_core::String::DEAD,
+        Ok(Some(path)) => bun_core::String::clone_utf8(&path),
+        Ok(None) => bun_core::String::DEAD,
+        Err(err) => {
+            let message = describe_unwritten_library(&err);
+            let code = bun_jsc::ErrCode::ERR_DLOPEN_FAILED;
+            let global = VirtualMachine::get().global();
+            let _ = global.err(code, format_args!("{message}")).throw();
+            bun_core::String::DEAD
+        }
     }
+}
+
+/// Loads the libraries that `write_next_to_libraries` wrote beside an addon, which then finds them by name. It may look for
+/// one through a symbolic link, as in pnpm's `node_modules`, and an executable has no links. Returns whether there are any.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__loadLibrariesBesideAddon(
+    name: &bun_core::String,
+    written_path: &bun_core::String,
+) -> bool {
+    use bun_sys::{DynLib, RTLD};
+
+    let Some(graph) = bun_standalone_graph::Graph::get_ref() else {
+        return false;
+    };
+    let Some(addon) = graph.find_library(name.to_utf8().slice()) else {
+        return false;
+    };
+    let written_path = written_path.to_utf8();
+    let Some(folder) = written_path.slice().strip_suffix(addon.name) else {
+        return false;
+    };
+    let mut waiting: Vec<bun_core::ZBox> = graph
+        .preserved_shared_libraries()
+        .map(|(path, _)| bun_core::ZBox::from_vec([folder, path].concat()))
+        .collect();
+    let has_libraries = !waiting.is_empty();
+    // One may need another, so as long as some load, the rest are tried again.
+    loop {
+        let count = waiting.len();
+        waiting.retain(|library| {
+            // SAFETY: the program brings its libraries, as it brings the addon that needs them.
+            let loaded = unsafe { DynLib::open_with_flags(library, RTLD::LAZY) };
+            loaded.map(DynLib::leak).is_none()
+        });
+        if waiting.is_empty() || waiting.len() == count {
+            return has_libraries;
+        }
+    }
+}
+
+/// What to add to the error of an addon that can't be loaded, if it's a file of the executable and the folder for temporary
+/// files is at fault. `is_written`: `Bun__resolveEmbeddedNodeFile` has given a path.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__describeUnusableTmpdir(
+    path: &bun_core::String,
+    is_written: bool,
+) -> bun_core::String {
+    let Some(graph) = bun_standalone_graph::Graph::get_ref() else {
+        return bun_core::String::DEAD;
+    };
+    if graph.find_library(path.to_utf8().slice()).is_none() {
+        return bun_core::String::DEAD;
+    }
+    let tmpdir = Fs::RealFS::tmpdir_path();
+    let is_whole = is_written && graph.preserved_shared_libraries().next().is_none();
+    let reason = if is_tmpdir_mounted_noexec() {
+        "is mounted noexec"
+    } else if !is_whole
+        && bun_sys::access(&bun_core::ZBox::from_bytes(tmpdir), bun_sys::posix::W_OK).is_err()
+    {
+        "can't be written"
+    } else {
+        return bun_core::String::DEAD;
+    };
+    let text = format!(
+        ". Bun writes the addons of an executable to {} before it loads them, and this folder {reason}. Set BUN_TMPDIR or TMPDIR to another one",
+        bun_core::fmt::s(tmpdir)
+    );
+    bun_core::String::clone_utf8(text.as_bytes())
 }
 
 /// C++ entry point: if `specifier` names a builtin module, writes its resolved

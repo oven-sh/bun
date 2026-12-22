@@ -1,11 +1,12 @@
 use super::bits::has_bit;
 use super::declaration_kinds::declaration_symbol;
-use super::storage::RuntimeDeclarationsIn;
+use super::storage::{ModuleGoal, RuntimeDeclarationsIn};
 use super::{
     AnnexBFunction, Binding, BindingInitializer, BindingKind, BindingStability, CodeUnit,
     CommonJsVariable, EarlyRedeclaration, EvalScope, FunctionFlags, ImplicitReference,
     ImplicitReferenceKind, InitialState, ParameterVarCopy, PrivateName, PrivateNameId,
-    RuntimeBindings, RuntimeBindingsIn, StoreKind, SymbolStore, has_mapped_arguments, stability,
+    RuntimeBindings, RuntimeBindingsIn, RuntimeTablesIn, StoreKind, SymbolStore,
+    has_mapped_arguments, stability,
 };
 use crate::atom::Atom;
 use crate::bind::{
@@ -13,8 +14,9 @@ use crate::bind::{
     ScopeKind, SymFlags, SymbolId, TableId,
 };
 use crate::hir::*;
+use crate::module_format::ModuleFormat;
 
-#[inline]
+#[inline(never)]
 pub(super) fn find_entry<K: Ord + Copy, V>(list: &[(K, V)], key: K) -> Option<&V> {
     let index = list.binary_search_by_key(&key, |entry| entry.0).ok()?;
     Some(&list[index].1)
@@ -59,8 +61,8 @@ impl BoundBuilder {
 
     #[inline(never)]
     fn find_in_large_table(&self, table: TableId, name: Atom) -> Option<SymbolId> {
-        let entry_index = *self.large_tables.get(&(table, name))?;
-        Some(self.entries[entry_index as usize].1)
+        let position = self.position_in_large_table(table, name)?;
+        Some(self.table(table)[position].1)
     }
 }
 
@@ -132,7 +134,7 @@ impl<S: Storage> BoundIn<S> {
         let stores = &references.stores[..];
         let first_store = stores.partition_point(|store| store.symbol < symbol);
         let mut own_declarations = self.symbol(symbol).decls.iter();
-        own_declarations.any(|declaration| matches!(declaration, Decl::Var(_)))
+        own_declarations.any(|declaration| matches!(declaration, Decl::Var(_) | Decl::Require(_)))
             || flags.intersects(other_ways)
             || has_bit(&references.eval_visible_symbols, symbol.idx())
             || (stores.get(first_store)).is_some_and(|store| store.symbol == symbol)
@@ -284,11 +286,13 @@ impl<S: Storage> BoundIn<S> {
     }
 
     /// The symbol under which the value of a local is exported. A type of the same name that conflicts with the value may have replaced the local's `export_symbol`.
-    #[inline]
+    #[inline(never)]
     pub fn exported_value(&self, local: SymbolId) -> SymbolId {
-        let replaced = &self.runtime.declarations.exported_values;
-        find_symbol(replaced, local)
-            .unwrap_or_else(|| self.export_symbol_of_value_symbol_if_exported(local))
+        let replaced = match self.runtime.computed() {
+            Some(runtime) => find_symbol(&runtime.declarations.exported_values, local),
+            None => None,
+        };
+        replaced.unwrap_or_else(|| self.export_symbol_of_value_symbol_if_exported(local))
     }
 
     #[inline(never)]
@@ -341,6 +345,12 @@ impl<S: Storage> RuntimeBindingsIn<S> {
     pub fn is_computed(&self) -> bool {
         self.tables.is_some()
     }
+
+    /// The tables of a file that was bound with `BindOptions::runtime`.
+    #[inline]
+    fn computed(&self) -> Option<&RuntimeTablesIn<S>> {
+        self.tables.as_deref()
+    }
 }
 
 impl RuntimeBindings<'_> {
@@ -348,9 +358,17 @@ impl RuntimeBindings<'_> {
         self.depends_on_sloppy_mode
     }
 
-    pub fn set_module_goal(&mut self, is_module: bool, has_sloppy_functions: bool) {
-        self.is_module = is_module;
-        self.are_all_scopes_strict = is_module && !has_sloppy_functions;
+    /// The goal of a file that was just bound.
+    pub fn reset_module_goal(&mut self) {
+        self.goal = ModuleGoal::default();
+    }
+
+    pub fn set_module_goal(&mut self, format: ModuleFormat, has_sloppy_functions: bool) {
+        self.goal = match format {
+            ModuleFormat::CommonJs => ModuleGoal::Script,
+            ModuleFormat::Esm if has_sloppy_functions => ModuleGoal::ModuleWithSloppyFunctions,
+            ModuleFormat::Esm => ModuleGoal::Module,
+        };
     }
 
     pub fn stores(&self) -> &[SymbolStore] {
@@ -409,9 +427,11 @@ impl RuntimeBindings<'_> {
     pub fn early_redeclarations(&self) -> &[EarlyRedeclaration] {
         let declarations = &self.declarations;
         let redeclarations = &declarations.early_redeclarations[..];
-        match self.is_module {
-            true => redeclarations,
-            false => &redeclarations[..declarations.goal_independent_redeclaration_count as usize],
+        match self.goal {
+            ModuleGoal::Module | ModuleGoal::ModuleWithSloppyFunctions => redeclarations,
+            ModuleGoal::Script => {
+                &redeclarations[..declarations.goal_independent_redeclaration_count as usize]
+            }
         }
     }
 
@@ -434,13 +454,16 @@ impl RuntimeBindings<'_> {
 impl Bound<'_> {
     fn binding_under_goal(&self, binding: Binding) -> Binding {
         match binding {
-            Binding::Arguments(CodeUnit::File) if self.runtime.is_module => Binding::Free,
+            Binding::Arguments(CodeUnit::File) if self.runtime.goal != ModuleGoal::Script => {
+                Binding::Free
+            }
             Binding::Symbol(_) | Binding::Arguments(_) | Binding::CommonJs(_) | Binding::Free => {
                 binding
             }
         }
     }
 
+    #[inline(never)]
     pub fn binding(&self, ident: ExprId) -> Binding {
         let run = ident.idx() / IDENTS_IN_RUN;
         match self.runtime.references.ident_binding_runs.get(run..run + 2) {
@@ -475,10 +498,10 @@ impl Bound<'_> {
 
     /// Whether an export specifier or an import-equals declaration names `symbol`.
     pub fn is_named_by_export(&self, symbol: SymbolId) -> bool {
-        let binding = Binding::Symbol(symbol);
-        let references = &self.runtime.references;
-        (references.exported_bindings.iter()).any(|entry| entry.1 == binding)
-            || (references.entity_root_bindings.iter()).any(|entry| entry.1 == binding)
+        has_bit(
+            &self.runtime.references.symbols_named_by_exports,
+            symbol.idx(),
+        )
     }
 
     pub fn exports_value(&self, statement: StmtId) -> bool {
@@ -507,9 +530,15 @@ impl Bound<'_> {
         (is_shown && self.has_runtime_value(local)).then_some(local)
     }
 
+    fn is_initialized_first(&self, symbol: SymbolId) -> bool {
+        let first = &self.runtime.stability.initialized_first;
+        first.binary_search(&symbol).is_ok()
+    }
+
     pub fn initial_state(&self, symbol: SymbolId) -> InitialState {
         match self.binding_kind(symbol) {
             BindingKind::Var => InitialState::Undefined,
+            BindingKind::Const if self.is_initialized_first(symbol) => InitialState::Undefined,
             BindingKind::TypeScriptContainer => {
                 let scope = self.scopes.get(self.symbol_scope(symbol).idx());
                 match scope.is_none_or(|scope| matches!(scope.kind, ScopeKind::File)) {
@@ -546,6 +575,15 @@ impl Bound<'_> {
 
     pub fn initialized_binding(&self, name: PatId) -> Binding {
         self.binding_under_goal(self.initialized_pattern_binding(name))
+    }
+
+    /// The variable that the declaration of `name` stores into, unless the object of a `with` may take the value.
+    pub fn static_initialized_symbol(&self, name: PatId) -> Option<SymbolId> {
+        let Binding::Symbol(symbol) = self.initialized_binding(name) else {
+            return None;
+        };
+        let is_static = self.dynamic_lookup_scope(NodeData::Pat(name)).is_none();
+        is_static.then_some(symbol)
     }
 
     /// The binding of a name that no object of a `with` and no variable of a direct eval may hide.
@@ -623,7 +661,7 @@ impl Bound<'_> {
     }
 
     pub fn is_strict_scope(&self, scope: ScopeId) -> bool {
-        self.runtime.are_all_scopes_strict || has_bit(&self.runtime.strict_scopes, scope.idx())
+        self.runtime.goal == ModuleGoal::Module || has_bit(&self.runtime.strict_scopes, scope.idx())
     }
 
     pub fn file_uses_arguments(&self) -> bool {
@@ -642,6 +680,13 @@ impl Bound<'_> {
         find: impl FnOnce() -> Option<SymbolId>,
     ) -> Option<SymbolId> {
         *self.runtime.redeclared_own_require.get_or_init(find)
+    }
+
+    pub fn redeclared_own_module(
+        &self,
+        find: impl FnOnce() -> Option<SymbolId>,
+    ) -> Option<SymbolId> {
+        *self.runtime.redeclared_own_module.get_or_init(find)
     }
 
     pub fn stores(&self) -> &[SymbolStore] {
@@ -675,8 +720,11 @@ impl Bound<'_> {
     pub fn stores_to(&self, symbol: SymbolId) -> &[SymbolStore] {
         let stores = &self.runtime.references.stores[..];
         let start = stores.partition_point(|store| store.symbol < symbol);
-        let len = stores[start..].partition_point(|store| store.symbol == symbol);
-        &stores[start..start + len]
+        let from = &stores[start..];
+        if from.first().is_none_or(|store| store.symbol != symbol) {
+            return &[];
+        }
+        &from[..from.partition_point(|store| store.symbol == symbol)]
     }
 
     #[inline]
@@ -799,21 +847,22 @@ impl Bound<'_> {
     }
 
     pub fn is_appended_symbol(&self, symbol: SymbolId) -> bool {
-        let runtime = &self.runtime;
-        (runtime.first_appended_symbol..runtime.appended_symbol_end).contains(&symbol.0)
+        self.runtime.computed().is_some_and(|runtime| {
+            (runtime.first_appended_symbol..runtime.appended_symbol_end).contains(&symbol.0)
+        })
     }
 
     pub fn is_early_error_redeclaration(&self, redeclaration: usize) -> bool {
-        self.runtime.is_computed() && {
-            let indexes = &self.runtime.early_error_redeclarations;
+        self.runtime.computed().is_some_and(|runtime| {
+            let indexes = &runtime.early_error_redeclarations;
             indexes.binary_search(&(redeclaration as u32)).is_ok()
-        }
+        })
     }
 
     pub fn names_taken_from_imports(&self) -> &[(SymbolId, SymbolId)] {
-        match self.runtime.is_computed() {
-            true => &self.runtime.declarations.names_taken_from_imports,
-            false => &[],
+        match self.runtime.computed() {
+            Some(runtime) => &runtime.declarations.names_taken_from_imports,
+            None => &[],
         }
     }
 

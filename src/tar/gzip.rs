@@ -88,7 +88,7 @@ pub struct Decoder {
     header_crc: u32,
     /// The current header started in an earlier piece of input.
     header_spilled: bool,
-    npm: bool,
+    dialect: Dialect,
     /// Something other than zeros was found behind the last member.
     left_data: bool,
     crc: u32,
@@ -107,7 +107,7 @@ impl Decoder {
             header_len: 0,
             header_crc: 0,
             header_spilled: false,
-            npm: dialect == Dialect::Npm,
+            dialect,
             left_data: false,
             crc: 0,
             size: 0,
@@ -116,7 +116,7 @@ impl Decoder {
 
     /// After [`Progress::Done`]: npm may find more to decompress. Always `false` in the other dialect.
     pub(crate) fn left_data_for_npm(&self) -> bool {
-        self.npm && self.left_data
+        self.dialect == Dialect::Npm && self.left_data
     }
 
     /// Gathers `want` bytes in `small`. `false` when `input` ran out first.
@@ -227,10 +227,9 @@ impl Decoder {
                     return Ok(starved(self));
                 }
                 let Some(flags) = fixed_header_flags(&self.small) else {
-                    self.state = if self.npm {
-                        State::Padding
-                    } else {
-                        State::Done
+                    self.state = match self.dialect {
+                        Dialect::Npm => State::Padding,
+                        Dialect::General => State::Done,
                     };
                     return Ok(None);
                 };
@@ -264,10 +263,9 @@ impl Decoder {
                     this.state = State::Done;
                     Ok(Some(Progress::Done))
                 };
-                let header_limit = if self.npm {
-                    usize::MAX
-                } else {
-                    SPILLED_HEADER_LIMIT
+                let header_limit = match self.dialect {
+                    Dialect::Npm => usize::MAX,
+                    Dialect::General => SPILLED_HEADER_LIMIT,
                 };
                 let looked_at = if self.header_spilled {
                     let room = header_limit

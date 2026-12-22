@@ -5,6 +5,7 @@ use bun_collections::index_sort::try_sort_slice_unstable_by as sort_by;
 use bun_paths::{OSPath, OSPathChar, Path, SEP};
 use bun_sys::{E, FileKind, Mode, S, Stat, Tag};
 use bun_tar::{Dialect, MemoryDecoder};
+use bun_zip::EntryKind;
 
 use super::{
     DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, destination_of, identity, is_excluded,
@@ -140,15 +141,15 @@ impl Detours {
         &mut self,
         disk: &Destination,
         path: &OSPath,
-        kind: FileKind,
+        kind: EntryKind,
         filter: Option<Filter<'_>>,
     ) -> Result<bool> {
         if self.has_followed && filter.is_none() {
             return Ok(false);
         }
         let folder = match kind {
-            FileKind::Directory => path,
-            _ => path.dirname().unwrap_or_default(),
+            EntryKind::Directory => path,
+            EntryKind::File | EntryKind::Symlink => path.dirname().unwrap_or_default(),
         };
         if folder != &**self.last_folder {
             self.last_folder.set(folder);
@@ -159,9 +160,9 @@ impl Detours {
             (None, _) | (_, None) => Ok(false),
             (Some(filter), Some(Ok(real))) => {
                 let real = Path::join(&[real, &Path::from(&path[folder.len()..])]);
-                Ok(is_excluded(filter, &real, kind == FileKind::File))
+                Ok(is_excluded(filter, &real, kind))
             }
-            (_, Some(Err(_))) if kind == FileKind::SymLink => Ok(true),
+            (_, Some(Err(_))) if kind == EntryKind::Symlink => Ok(true),
             (_, Some(Err(err))) => Err(Failure::Write(with_path(err, path))),
         }
     }
@@ -195,13 +196,14 @@ pub fn tarball(
     let (mut strategy, mut count) = (WriteStrategy::default(), 0u32);
 
     while let Some(entry) = reader.next_entry()? {
-        let kind = entry.kind();
-        let is_directory = kind == FileKind::Directory;
-        if !is_directory && kind != FileKind::File && kind != FileKind::SymLink {
-            continue;
-        }
+        let kind = match entry.kind() {
+            FileKind::File => EntryKind::File,
+            FileKind::Directory => EntryKind::Directory,
+            FileKind::SymLink => EntryKind::Symlink,
+            _ => continue,
+        };
         let name = display_path(entry)?;
-        let Some(destination) = destination_of(&name, is_directory)? else {
+        let Some(destination) = destination_of(&name, kind)? else {
             continue;
         };
         let perm = match entry.perm() & 0o777 {
@@ -217,13 +219,13 @@ pub fn tarball(
             Err(err) => return Err(Failure::Write(err)),
         };
         if !is_selected || (!was_empty && detours.lead_astray(&disk, &path, kind, filter)?) {
-            if is_directory {
+            if kind == EntryKind::Directory {
                 directories.pass_over(&disk, &path, perm)?;
             }
             continue;
         }
 
-        if kind == FileKind::SymLink {
+        if kind == EntryKind::Symlink {
             let target = entry.symlink().unwrap_or_default();
             if symlinks.add(&path, target, modified, filter)? {
                 directories.make_folder_of(&disk, &path)?;
@@ -231,13 +233,13 @@ pub fn tarball(
             continue;
         }
         // Behind a damaged extended header, the slash does not make it a directory.
-        if !is_directory && name.ends_with(b"/") {
+        if kind == EntryKind::File && name.ends_with(b"/") {
             let err = bun_sys::Error::from_code(E::EISDIR, Tag::open);
             return Err(Failure::Write(with_path(&err, &path)));
         }
         directories.make_folder_of(&disk, &path)?;
         count += 1;
-        if is_directory {
+        if kind == EntryKind::Directory {
             directories.make(&disk, &path, perm, modified)?;
             continue;
         }

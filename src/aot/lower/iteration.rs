@@ -2,11 +2,11 @@ use bun_sema::hir::{ExprId, StmtId, StmtKind, VarKind};
 use smallvec::SmallVec;
 
 use super::FunctionLowering;
-use super::control::{BreakTargetKind, CleanupLanding, CleanupPath};
+use super::control::BreakTargetKind;
 use crate::ir::generated::{
-    BlockRole, ForInStepResult, IteratorCompletion, IteratorKind, IteratorResumeResult, ResumeMode,
+    ForInStepResult, IteratorCompletion, IteratorKind, IteratorResumeResult, ResumeMode,
 };
-use crate::ir::{Edge, ValueId};
+use crate::ir::{Edge, HandlerRole, ValueId};
 
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct IteratorStep {
@@ -164,7 +164,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.continue_in(body_block);
 
         self.push_break_target(statement, BreakTargetKind::Loop, after);
-        self.begin_cleanup(BlockRole::IterationCleanup, Some(iterator));
+        self.begin_cleanup(HandlerRole::IterationCleanup(iterator));
         self.push_continue_target(statement, header);
         let stepped = self.expect_type_of_declared_head(left, step.value);
         self.lower_iteration_body(statement, left, stepped, body);
@@ -172,12 +172,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.pop_jump_target();
 
         self.set_position(self.file.loop_head_position(statement, left));
-        self.end_cleanup_per_exit(CleanupLanding::KeepsException, &mut |lowering, path| {
-            let completion = match path {
-                CleanupPath::Normal => IteratorCompletion::Normal,
-                CleanupPath::Rethrow => IteratorCompletion::Throw,
-                CleanupPath::Throw { .. } => unreachable!("an iterator close keeps the exception"),
-            };
+        self.end_cleanup_keeping_exception(&mut |lowering, completion| {
             lowering.emit_iterator_close(iterator, kind, completion);
         });
         self.builder.seal(header);

@@ -1,9 +1,5 @@
 //! `WTFTimer` — a timer created by WTF (WebKit) code and invoked by Bun's
 //! event loop. Backs `WTF::RunLoop::TimerBase` on the Bun runloop.
-//!
-//! jsc/runtime crate cycle: the low-tier `bun_jsc::VirtualMachine.timer` is a
-//! `()` placeholder, so this module resolves the timer heap through
-//! [`crate::jsc_hooks::runtime_state_ptr_of`] instead.
 
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -14,11 +10,11 @@ use bun_ptr::AliasableBox;
 use crate::jsc::virtual_machine::VirtualMachine;
 use crate::webcore::script_execution_context::Identifier as ScriptExecutionContextIdentifier;
 
-use super::{EventLoopTimer, EventLoopTimerState, EventLoopTimerTag};
+use super::{All, EventLoopTimer, EventLoopTimerState, EventLoopTimerTag};
 
 const NS_PER_S: i64 = bun_core::time::NS_PER_S as i64;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// This is `WTF::RunLoop::TimerBase` from WebKit — opaque FFI handle.
     pub(crate) struct RunLoopTimer;
 }
@@ -35,11 +31,8 @@ impl RunLoopTimer {
 
 /// A timer created by WTF code and invoked by Bun's event loop.
 pub(crate) struct WTFTimer {
-    // Backref to the owning VirtualMachine (captured from the thread-local VM
-    // in `WTFTimer__create`); never owned here. The C++ `RunLoop::TimerBase`
-    // that owns this wrapper lives on the VM's run loop, so the VM outlives
-    // the timer.
-    vm: NonNull<VirtualMachine>,
+    // The timers of the VM of the thread that created this timer.
+    timers: NonNull<All>,
     // FFI handle into WebKit's RunLoop::TimerBase; owned by C++.
     run_loop_timer: NonNull<RunLoopTimer>,
     pub(crate) event_loop_timer: EventLoopTimer,
@@ -50,8 +43,6 @@ pub(crate) struct WTFTimer {
     imminent: bun_ptr::BackRef<AtomicPtr<()>>,
     script_execution_context_id: ScriptExecutionContextIdentifier,
 }
-
-bun_event_loop::impl_timer_owner!(WTFTimer; from_timer_ptr => event_loop_timer);
 
 impl WTFTimer {
     /// Fire the underlying `RunLoop::TimerBase`,
@@ -132,14 +123,13 @@ impl WTFTimer {
             interval.nsec -= NS_PER_S;
         }
 
-        // SAFETY: `self.vm` owns this timer's heap; `wtf_arm` is safe from any thread.
+        // SAFETY: WTF arms a timer only while the VM that owns `timers` is live; `wtf_arm` is thread-safe.
         // `self` is pinned in the box that `WTFTimer__create` allocated.
         unsafe {
-            let state = crate::jsc_hooks::runtime_state_ptr_of(self.vm.as_ptr());
-            (*state)
-                .timer
-                .wtf_arm(&raw const (*this).event_loop_timer, &interval);
-        }
+            self.timers
+                .as_ref()
+                .wtf_arm(&raw const (*this).event_loop_timer, &interval)
+        };
     }
 
     #[bun_uws::uws_callback(export = "WTFTimer__cancel", no_catch)]
@@ -156,12 +146,9 @@ impl WTFTimer {
                 Ordering::SeqCst,
             );
 
-            // SAFETY: `self.vm` owns this timer's heap; `wtf_disarm` is safe from
-            // any thread and is a no-op for a node that is no longer linked.
-            unsafe {
-                let state = crate::jsc_hooks::runtime_state_ptr_of(self.vm.as_ptr());
-                (*state).timer.wtf_disarm(&self.event_loop_timer);
-            }
+            // SAFETY: the context is valid, so the VM that owns `timers` is live; `wtf_disarm` is thread-safe
+            // and is a no-op for a node that is no longer linked.
+            unsafe { self.timers.as_ref() }.wtf_disarm(&self.event_loop_timer);
         }
     }
 
@@ -188,7 +175,7 @@ impl WTFTimer {
     }
 }
 
-/// A `WTF::RunLoop` timer on this thread, backed by this thread's event loop. Null when the thread has no Bun
+/// A `WTF::RunLoop` timer backed by this thread's event loop. Null when the thread has no `RuntimeState` or no Bun
 /// `VirtualMachine` (a `JSC::VM` on a bundler thread generating bytecode, say): the timer then never fires, which
 /// `RunLoop::TimerBase` accepts.
 ///
@@ -200,7 +187,7 @@ unsafe extern "C" fn WTFTimer__create(
 ) -> Option<AliasableBox<WTFTimer>> {
     let vm = VirtualMachine::get_or_null()?;
     Some(AliasableBox::new(WTFTimer {
-        vm: NonNull::from(vm),
+        timers: NonNull::from(crate::jsc_hooks::try_timer_all()?),
         imminent: bun_ptr::BackRef::new(&vm.event_loop().imminent_gc_timer),
         event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::WTFTimer),
         run_loop_timer,

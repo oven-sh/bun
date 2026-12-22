@@ -3,7 +3,7 @@ use crate::react::{is_create_element_call, is_jsx};
 use crate::util_ast::name_of_key;
 use crate::util_is_create_element::is_create_element;
 use crate::util_pragma::get_from_context;
-use crate::util_prop_types::is_in_object_prototype;
+use bun_core::lexer_tables::is_in_object_prototype;
 use bun_core::strings;
 use bun_lint::language::Parser;
 use bun_lint::prelude::*;
@@ -67,14 +67,14 @@ impl Rule for ButtonHasType {
             on = on.calls_named(&["createElement"]);
         }
         // oxlint never has two reports at the same location, so it doesn't need the sort in `finish`.
-        if !file.language().is_oxlint {
+        if !file.language().is_oxlint() {
             on = on.finish();
         }
         on
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<State<'a>> {
-        let is_oxlint = file.language().is_oxlint;
+        let is_oxlint = file.language().is_oxlint();
         // oxlint only checks files that can contain JSX.
         if !file.mentions("button") || (is_oxlint && !is_jsx(file)) {
             return None;
@@ -112,9 +112,11 @@ impl ButtonHasType {
         let Some(identifier) = jsx.tag().filter(|it| it.is_ident("button")) else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         // oxlint doesn't look into `{...{ type: .. }}`.
-        let Some(type_prop) = (if is_oxlint { has_jsx_prop_ignore_case(jsx, "type") } else { get_prop(jsx) }) else {
+        let Some(type_prop) =
+            (if tool == Tool::Oxlint { has_jsx_prop_ignore_case(jsx, "type") } else { get_prop(jsx) })
+        else {
             report_missing(e, identifier.span(), cx);
             return;
         };
@@ -123,12 +125,14 @@ impl ButtonHasType {
             None => Some(Cow::Borrowed(&b"true"[..])),
             Some(value) if value.jsx_container_span().is_some() => None,
             // oxlint keeps `&amp;` as written, and only accepts a string.
-            Some(_) if is_oxlint => Some(Cow::Borrowed(get_string_literal_prop_value(type_prop).unwrap_or_default())),
+            Some(_) if tool == Tool::Oxlint => {
+                Some(Cow::Borrowed(get_string_literal_prop_value(type_prop).unwrap_or_default()))
+            }
             Some(value) => get_literal_prop_value(value, type_prop.is_jsx_attribute()),
         };
         match (literal, type_prop.value()) {
             (Some(literal), _) => {
-                if let Some(found) = self.check_value(e, literal, is_oxlint) {
+                if let Some(found) = self.check_value(e, literal, tool) {
                     self.report(found, type_prop, cx);
                 }
             }
@@ -141,17 +145,17 @@ impl ButtonHasType {
         let Some(call) = e.as_call() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         // oxlint's AST has a node for parentheses.
-        let is_plain = |it: &Expr<'a>| !is_oxlint || !it.is_parenthesized();
+        let is_plain = |it: &Expr<'a>| tool == Tool::Eslint || !it.is_parenthesized();
         let arguments = call.args();
         if !arguments.first().filter(is_plain).and_then(Expr::as_string).is_some_and(|it| it.is("button")) {
             return;
         }
         // oxlint accepts any `createElement` except `document.createElement`.
-        let is_creation = match is_oxlint {
-            true => is_create_element_call(call),
-            false => is_create_element(e, cx.state.pragma),
+        let is_creation = match tool {
+            Tool::Oxlint => is_create_element_call(call),
+            Tool::Eslint => is_create_element(e, cx.state.pragma),
         };
         if !is_creation {
             return;
@@ -162,9 +166,9 @@ impl ButtonHasType {
             return;
         };
         // oxlint also accepts `"type"`, but not `[type]`.
-        let is_type = |key: Key<'a>| match is_oxlint {
-            true => static_name(key).is_some_and(|name| name.is("type")),
-            false => name_of_key(key).is_some_and(|name| name == b"type"),
+        let is_type = |key: Key<'a>| match tool {
+            Tool::Oxlint => static_name(key).is_some_and(|name| name.is("type")),
+            Tool::Eslint => name_of_key(key).is_some_and(|name| name == b"type"),
         };
         let Some(type_prop) = properties.iter().find(|it| it.key().is_some_and(is_type)) else {
             report_missing(e, object.span(), cx);
@@ -191,7 +195,7 @@ impl ButtonHasType {
     /// `type_prop`: the attribute or the property.
     fn report<'a>(&self, found: Found<'a>, type_prop: Prop<'a>, cx: &mut Cx<'a, Self>) {
         // oxlint has a single message for every kind of bad value, and reports `type_prop`.
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             cx.report(type_prop, INVALID_TYPE_PROP).data("allowed_types", self.allowed_types_message());
         } else {
             cx.state.found.push(found);
@@ -206,7 +210,7 @@ impl ButtonHasType {
         expression: Expr<'a>,
         cx: &mut Cx<'a, Self>,
     ) {
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let mut pending: SmallVec<[Expr<'a>; 4]> = smallvec![expression];
         while let Some(expression) = pending.pop() {
             let value = match expression.kind() {
@@ -215,7 +219,9 @@ impl ButtonHasType {
                     continue;
                 }
                 // oxlint uses the cooked value, upstream the raw text.
-                ExprKind::Template(template) if is_oxlint => template.as_static().map(|it| Cow::Borrowed(it.bytes())),
+                ExprKind::Template(template) if tool == Tool::Oxlint => {
+                    template.as_static().map(|it| Cow::Borrowed(it.bytes()))
+                }
                 ExprKind::Template(template) if !template.exprs().is_empty() => None,
                 // In espree's `raw` every line break is a line feed.
                 ExprKind::Template(template) if cx.is_javascript() && cx.language().parser != Parser::TypeScript => {
@@ -225,7 +231,7 @@ impl ButtonHasType {
                 _ => ast_utils::get_static_string_value(expression),
             };
             let found = match value {
-                Some(value) => self.check_value(node, value, is_oxlint),
+                Some(value) => self.check_value(node, value, tool),
                 None => {
                     // A `JSXEmptyExpression` spans everything between the braces.
                     let braces = expression.jsx_container_span().filter(|_| expression.is_missing());
@@ -236,7 +242,7 @@ impl ButtonHasType {
             if let Some(found) = found {
                 self.report(found, type_prop, cx);
                 // oxlint reports it once.
-                if is_oxlint {
+                if tool == Tool::Oxlint {
                     return;
                 }
             }
@@ -244,13 +250,13 @@ impl ButtonHasType {
     }
 
     /// upstream's `checkValue`. Returns what it reports.
-    fn check_value<'a>(&self, node: Expr<'a>, value: Cow<'a, [u8]>, is_oxlint: bool) -> Option<Found<'a>> {
+    fn check_value<'a>(&self, node: Expr<'a>, value: Cow<'a, [u8]>, tool: Tool) -> Option<Found<'a>> {
         let configured = match &*value {
             b"button" => Some(self.button),
             b"submit" => Some(self.submit),
             b"reset" => Some(self.reset),
             // `value in configuration` is also true for `Object.prototype`'s properties. oxlint compares names.
-            name => (!is_oxlint && is_in_object_prototype(name)).then_some(true),
+            name => (tool == Tool::Eslint && is_in_object_prototype(name)).then_some(true),
         };
         let message = match configured {
             Some(true) => return None,
@@ -263,7 +269,7 @@ impl ButtonHasType {
 
 /// upstream's `reportMissing`. `oxlint_at`: the span oxlint reports.
 fn report_missing<'a>(node: Expr<'a>, oxlint_at: Span, cx: &mut Cx<'a, ButtonHasType>) {
-    if cx.language().is_oxlint {
+    if cx.language().is_oxlint() {
         cx.report(oxlint_at, MISSING_TYPE_PROP);
     } else {
         cx.state.found.push(Found { node: node.span(), at: node.span(), message: MISSING_TYPE, value: None });

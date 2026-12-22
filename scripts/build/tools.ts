@@ -13,7 +13,6 @@ import { delimiter, join, resolve } from "node:path";
 import { pins } from "./ci-images/spec.ts";
 import type { Arch, Config, OS, Toolchain } from "./config.ts";
 import { BuildError } from "./error.ts";
-import { writeIfChanged } from "./fs.ts";
 
 // ───────────────────────────────────────────────────────────────────────────
 // Version range checking
@@ -267,15 +266,15 @@ export function toolIdentityFile(cfg: Config, tool: IdentifiedTool): string {
   return resolve(cfg.buildDir, "toolchain-identity", `${tool}.txt`);
 }
 
-/** Called by configure, before the build runs. An unchanged tool keeps its file's mtime and rebuilds nothing. */
-export function writeToolIdentities(cfg: Config): void {
+/** The files of `toolIdentityFile()`. An unchanged tool keeps its file's mtime and rebuilds nothing. */
+export function toolIdentities(cfg: Config): [file: string, content: string][] {
   const tools: IdentifiedTool[] = ["cc", "cxx", "hostCc", "nasm", "ld"];
-  for (const tool of tools) {
+  return tools.flatMap(tool => {
     const path = cfg[tool];
     // Absent on this platform: no nasm, and `ld` is "" on macOS, where clang finds the linker itself.
-    if (path === undefined || path === "") continue;
-    writeIfChanged(toolIdentityFile(cfg, tool), toolIdentity(path) + "\n");
-  }
+    if (path === undefined || path === "") return [];
+    return [[toolIdentityFile(cfg, tool), toolIdentity(path) + "\n"]];
+  });
 }
 
 /**

@@ -1,5 +1,7 @@
 //! `Bun.FileSystemRouter` / `MatchedRoute` — Next.js-style file router.
 
+use core::cell::OnceCell;
+
 use bun_core::strings;
 
 use bun_ast as Log;
@@ -80,18 +82,18 @@ fn load_router(
         }
     };
 
-    let mut router = Router::Router::init(config).expect("unreachable");
+    let mut router = Router::Router::init(config);
     let config_dir = router.config.dir.clone();
-    let loaded = transpiler.with_mut(|t| {
+    transpiler.with_mut(|t| {
         router.load_routes(
             vm.log,
-            &root_dir_info,
+            root_dir_info,
             &mut RouterResolver(&mut t.resolver),
             &config_dir,
         )
     });
     let log = log.end();
-    if loaded.is_err() || (load == Load::Cached && log.has_any()) {
+    if load == Load::Cached && log.has_any() {
         let error = log.to_js(global, format_args!("loading routes"))?;
         return Err(global.throw_value(error));
     }
@@ -107,12 +109,12 @@ impl FileSystemRouter {
         };
 
         if let Some(dir_ref) = root_dir_info {
-            // Snapshot the cached `DirEntry`'s entries under `entries_mutex`
+            // Snapshot the cached `DirEntry`'s entries under the `entries` lock
             // (other threads rewrite the map in place under that lock), then drop
             // the guard: `bust_dir_cache` / the recursion below re-acquire it.
             let entries: Vec<&Fs::Entry> = {
-                let _entries_lock = Fs::FileSystem::get().fs.entries_mutex.lock_guard();
-                match dir_ref.get_entries_const() {
+                let mut entries_map = Fs::FileSystem::get().fs.entries.lock();
+                match dir_ref.get_cached_entries(&mut entries_map) {
                     Some(entries) => entries.data.values().copied().collect(),
                     None => Vec::new(),
                 }
@@ -237,7 +239,7 @@ impl FileSystemRouter {
         let mut path: Utf8Bytes<'static> = match input {
             Routable::Path(path) => path.into_utf8(),
             Routable::Request(req) => {
-                req.ensure_url().expect("unreachable");
+                req.ensure_url();
                 req.url.get().clone().into_utf8()
             }
             Routable::Response(resp) => resp.url().clone().into_utf8(),
@@ -290,7 +292,7 @@ impl FileSystemRouter {
             query_start: route.pathname.len() - route.query_string.len(),
             pathname: path,
             params_list,
-            param_map: JsCell::new(None),
+            param_map: OnceCell::new(),
             origin: self.origin.clone(),
             asset_prefix: self.asset_prefix.clone(),
             base_dir: self.base_dir.clone(),
@@ -342,7 +344,7 @@ pub(crate) struct MatchedRoute {
     /// Ranges into `name[1..]` and `pathname` after its leading slashes.
     params_list: route_param::List,
     /// Made by the first of `params` and `query` to need it.
-    param_map: JsCell<Option<QueryStringMap<'static>>>,
+    param_map: OnceCell<QueryStringMap<'static>>,
     origin: Option<WTFString>,
     asset_prefix: Option<WTFString>,
     base_dir: WTFString,
@@ -405,12 +407,12 @@ impl MatchedRoute {
             return Self::create_query_object(heap, None);
         }
 
-        if self.param_map.get().is_none() {
-            self.param_map
-                .set(QueryStringMap::init_with_scanner(self.scanner(b""))?);
-        }
-
-        Self::create_query_object(heap, self.param_map.get().as_ref())
+        let map = match self.param_map.get() {
+            Some(map) => Some(map),
+            None => QueryStringMap::init_with_scanner(self.scanner(b""))
+                .map(|map| self.param_map.get_or_init(|| map)),
+        };
+        Self::create_query_object(heap, map)
     }
 
     pub(crate) fn get_pathname(&self) -> impl AsRef<[u8]> {
@@ -424,9 +426,9 @@ impl MatchedRoute {
         }
 
         let map = if self.params_list.is_empty() {
-            QueryStringMap::init(query_string)?
+            QueryStringMap::init(query_string)
         } else {
-            QueryStringMap::init_with_scanner(self.scanner(query_string))?
+            QueryStringMap::init_with_scanner(self.scanner(query_string))
         };
         Self::create_query_object(heap, map.as_ref())
     }

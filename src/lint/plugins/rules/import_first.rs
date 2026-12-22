@@ -44,7 +44,7 @@ impl<const OLD_NAME: bool> Rule for First<OLD_NAME> {
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
         let file = cx.file();
-        let is_oxlint = file.language().is_oxlint;
+        let is_oxlint = file.language().is_oxlint();
         let (mut any_expressions, mut has_non_import, mut any_relative) = (false, false, false);
         let (mut last_legal_imp, mut previous) = (None, Span::default());
         let mut error_infos: SmallVec<[ErrorInfo; 4]> = SmallVec::new();

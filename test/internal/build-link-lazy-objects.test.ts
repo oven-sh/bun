@@ -7,7 +7,6 @@
  */
 import { describe, expect, test } from "bun:test";
 import { isWindows, tempDir } from "harness";
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { lazyDepObjects } from "../../scripts/build/bun.ts";
@@ -33,15 +32,11 @@ function emitLink(target: Target, buildDir: string) {
   });
   const edge = n.edges.find(edge => edge.rule === "link")!;
   const groupFile = join(buildDir, `bun${target.exeSuffix}.lazy.rsp`);
-  let group: string | undefined;
-  try {
-    group = readFileSync(groupFile, "utf8");
-  } catch {}
   return {
     explicit: edge.inputs.map(path => n.rel(path)),
     implicit: edge.implicitInputs.map(path => n.rel(path)),
     lazy: edge.vars.lazy,
-    group,
+    group: n.files.get(groupFile),
   };
 }
 

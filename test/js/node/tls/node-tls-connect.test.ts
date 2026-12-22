@@ -1,4 +1,4 @@
-import { setSocketOptions } from "bun:internal-for-testing";
+import { fakeLibraryTimers, setSocketOptions } from "bun:internal-for-testing";
 import { heapStats } from "bun:jsc";
 import { afterEach, describe, expect, it, jest } from "bun:test";
 import { once } from "events";
@@ -192,6 +192,44 @@ it("reports ECONNRESET when the peer closes during the handshake with a write pe
   await new Promise(resolve => socket.once("close", resolve));
   // As in Node.
   expect(events).toEqual(["end", "error ECONNRESET", "write ECANCELED"]);
+});
+describe("the message of a canceled write", () => {
+  // As in Node.
+  it("says that TLS was the reason when the handshake has not finished", async () => {
+    await using server = net.createServer(c => void c.on("error", () => {}).resume());
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const socket = tls.connect({ port: (server.address() as AddressInfo).port, host: "127.0.0.1" });
+    const messages: (string | undefined)[] = [];
+    const closed = once(socket, "close");
+    socket.write("one", err => messages.push(err?.message));
+    socket.write("two", err => messages.push(err?.message));
+    await once(socket, "connect");
+    socket.destroy();
+    await closed;
+    expect(messages).toEqual([
+      "write ECANCELED Canceled because of SSL destruction",
+      "write ECANCELED Canceled because of SSL destruction",
+    ]);
+  });
+
+  it("does not when the connection is secure", async () => {
+    const accepted = Promise.withResolvers<TLSSocket>();
+    await using server = tls.createServer(COMMON_CERT_, c => accepted.resolve(c.on("error", () => {}).pause()));
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const port = (server.address() as AddressInfo).port;
+    const socket = tls.connect({ port, host: "127.0.0.1", rejectUnauthorized: false });
+    await once(socket, "secureConnect");
+    const peer = await accepted.promise;
+    const messages: (string | undefined)[] = [];
+    const closed = once(socket, "close");
+    // More than the kernel takes from a client whose peer doesn't read.
+    socket.write(Buffer.alloc(32 * 1024 * 1024), err => messages.push(err?.message));
+    socket.write("two", err => messages.push(err?.message));
+    socket.destroy();
+    await closed;
+    peer.destroy();
+    expect(messages).toEqual(["write ECANCELED", "write ECANCELED"]);
+  });
 });
 it.each(["socket", "port"])(
   "write() and end() made before secureConnect call back when the connection is reset ({ %s })",
@@ -836,38 +874,32 @@ for (const { name, connect } of tests) {
       10_000,
     ); // 10 seconds because uWS sometimes is not that precise with timeouts
 
-    itNetwork("should be able to transfer data", done => {
-      const socket = connect(
-        {
-          port: 443,
-          host: "bun.com",
-          servername: "bun.com",
-        },
-        () => {
-          let data = "";
-          socket.on("data", chunk => {
-            data += chunk.toString();
-          });
-          socket.on("end", () => {
-            if (data.indexOf("HTTP/1.1 200 OK") !== -1) {
-              done();
-            } else {
-              done(new Error(`missing expected HTTP response, got: ${data.slice(0, 200)}`));
-            }
-          });
-          socket.write("GET / HTTP/1.1\r\n");
-          socket.write("Host: bun.com\r\n");
-          socket.write("User-Agent: Bun/1.0\r\n");
-          socket.write("Accept: */*\r\n");
-          socket.write("Accept-Encoding: identity\r\n");
-          socket.write("Connection: close\r\n");
-          socket.write("\r\n");
-        },
-      );
-      socket.on("error", err => {
-        socket.end();
-        done(err);
+    it("should be able to transfer data", async () => {
+      const body = Buffer.alloc(256 * 1024, "0123456789abcdef!").toString();
+      await using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: COMMON_CERT,
+        fetch: () => new Response(body),
       });
+      const socket = connect({ port: server.port!, host: "127.0.0.1", servername: "localhost", ca: COMMON_CERT.cert });
+      try {
+        await once(socket, "secureConnect");
+        let data = "";
+        socket.on("data", chunk => (data += chunk));
+        socket.write("GET / HTTP/1.1\r\n");
+        socket.write("Host: localhost\r\n");
+        socket.write("User-Agent: Bun/1.0\r\n");
+        socket.write("Accept: */*\r\n");
+        socket.write("Accept-Encoding: identity\r\n");
+        socket.write("Connection: close\r\n");
+        socket.write("\r\n");
+        await once(socket, "end");
+        expect(data).toStartWith("HTTP/1.1 200 OK\r\n");
+        expect(data.endsWith("\r\n\r\n" + body)).toBe(true);
+      } finally {
+        socket.destroy();
+      }
     });
   });
 }
@@ -901,6 +933,35 @@ it("setSession() after the handshake started is ignored on every node:tls door",
   expect(stderr).toBe("");
   expect(JSON.parse(stdout)).toEqual(expected);
   expect(exitCode).toBe(0);
+});
+
+it.each([
+  ["nothing", 1, (_socket: TLSSocket) => {}],
+  ["a write made before 'connect'", 2, (socket: TLSSocket) => void socket.write("x")],
+  ["a write made in 'connect'", 2, (socket: TLSSocket) => void socket.once("connect", () => socket.write("x"))],
+])("with %s behind a handshake that stalls, 'timeout' takes %d period(s), like in Node", async (_, expected, act) => {
+  jest.useFakeTimers();
+  // A socket's timeout is a timer of node:net, which fake timers leave on the real clock.
+  fakeLibraryTimers(true);
+  const server = net.createServer();
+  try {
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const socket = tlsConnect({ port: (server.address() as AddressInfo).port, host: "127.0.0.1" });
+    act(socket);
+    let timedOut = false;
+    socket.setTimeout(60_000, () => (timedOut = true));
+    const [[accepted]] = await Promise.all([once(server, "connection"), once(socket, "connect")]);
+    await once(accepted, "data");
+    let periods = 0;
+    for (; !timedOut && periods < 5; periods++) jest.advanceTimersByTime(60_000);
+    socket.destroy();
+    accepted.destroy();
+    expect(periods).toBe(expected);
+  } finally {
+    fakeLibraryTimers(false);
+    jest.useRealTimers();
+    server.close();
+  }
 });
 
 describe("a fatal post-handshake SSL error over a Duplex", () => {
@@ -6474,6 +6535,8 @@ describe("tls.connect() attaches onConnectEnd to 'end' exactly once", () => {
         port: portOf(server),
         rejectUnauthorized: false,
         autoSelectFamily: true,
+        // The refusal ends the first attempt, however late it is.
+        autoSelectFamilyAttemptTimeout: 2 ** 31 - 1,
         lookup: lookupIPv6LoopbackFirst,
       } as tls.ConnectionOptions);
       try {
@@ -7460,12 +7523,12 @@ describe("large writes and reads of a TLS socket over a Duplex", () => {
         return user + system;
       }
 
-      // The best of two to six interleaved runs each, so that a busy machine does not decide the ratio.
-      let small = Infinity;
-      let large = Infinity;
-      for (let run = 0; run < 2 || (run < 6 && large / small >= 4); run++) {
-        small = Math.min(small, await cpuTimeToReceive(64 * 1024));
-        large = Math.min(large, await cpuTimeToReceive(Infinity));
+      // Added up: a run takes about 10 ms, and Linux may count in ticks of 4.
+      let small = 0;
+      let large = 0;
+      for (let run = 0; run < 5; run++) {
+        small += await cpuTimeToReceive(64 * 1024);
+        large += await cpuTimeToReceive(Infinity);
       }
       // About 1 when the cost is linear in the chunk, 16 and up when it is quadratic.
       expect(large / small).toBeLessThan(4);

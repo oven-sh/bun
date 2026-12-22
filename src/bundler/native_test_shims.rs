@@ -20,7 +20,7 @@ macro_rules! not_called_by_tests {
 not_called_by_tests! {
     __bun_resolver_parse_dependency @ bun_resolver
     __bun_resolver_init_package_manager @ bun_resolver
-    __bun_macro_context_call @ bun_js_parser
+    __bun_call_macro @ bun_bundler
     __bun_jsc_wtf_string_hash @ bun_bundler
     __bun_jsc_host_builtins @ bun_bundler
     __bun_jsc_generate_internal_module_bytecode_from_source @ bun_bundler
@@ -48,14 +48,16 @@ not_called_by_tests! {
     __bun_dispatch__DevServerHandle__Bake__is_file_cached
     __bun_dispatch__DevServerHandle__Bake__handle_parse_task_failure
     __bun_dispatch__DevServerHandle__Bake__finalize_bundle
-    __bun_dispatch__DevServerHandle__Bake__current_bundle_start_data
+    __bun_dispatch__DevServerHandle__Bake__finish_async_bundle
     __bun_dispatch__DevServerHandle__Bake__barrel_needed_exports
     __bun_dispatch__DevServerHandle__Bake__asset_hash
     URL__getFileURLString
     JSBundlerPlugin__hasOnBeforeParsePlugins
     JSBundlerPlugin__freezeFilters
     JSBundlerPlugin__callOnBeforeParsePlugins
-    JSBundlerPlugin__anyMatches
+    JSBundlerPlugin__anyLoadMatches
+    JSBundlerPlugin__anyResolveMatches
+    Yarr__RegularExpression__deinit
 }
 
 #[unsafe(no_mangle)]
@@ -94,6 +96,12 @@ extern "C" fn URL__getHrefJoin(
     _relative: &bun_core::String,
     _exclude_fragment: bool,
 ) -> bun_core::String {
+    bun_core::String::DEAD
+}
+
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+extern "C" fn URL__pathFromFileURL(_url: &bun_core::String) -> bun_core::String {
     bun_core::String::DEAD
 }
 

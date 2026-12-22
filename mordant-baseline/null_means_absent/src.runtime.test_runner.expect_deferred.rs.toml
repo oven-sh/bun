@@ -1,0 +1,2 @@
+[bun_runtime]
+"null_means_absent:src/runtime/test_runner/expect_deferred.rs" = 1

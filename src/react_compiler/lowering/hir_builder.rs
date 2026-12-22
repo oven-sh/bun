@@ -178,7 +178,9 @@ impl<'a> FunctionNode<'a> {
             FunctionNode::Function(f) => f
                 .flags
                 .contains(ast::flags::Function::HasReactHooksSuppression),
-            FunctionNode::Arrow(a) => a.has_react_hooks_suppression,
+            FunctionNode::Arrow(a) => a
+                .flags
+                .contains(bun_ast::flags::Arrow::HasReactHooksSuppression),
         }
     }
 

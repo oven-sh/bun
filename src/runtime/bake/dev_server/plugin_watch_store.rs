@@ -66,9 +66,9 @@ impl PluginWatchStore {
         graph: bake::Graph,
         original_path: &[u8],
         is_html: bool,
-    ) -> crate::Result<()> {
+    ) {
         let modules = &mut self.modules[Self::graph_index(graph)];
-        let dependencies = modules.get_or_put(module)?.value_ptr;
+        let dependencies = modules.entry_ref(module).or_default();
         dependencies.is_virtual = true;
         let flags = if is_html {
             entry_point_list::Flags::CLIENT | entry_point_list::Flags::HTML
@@ -91,7 +91,6 @@ impl PluginWatchStore {
                 flags,
             });
         }
-        Ok(())
     }
 
     pub(crate) fn commit_entry_point(
@@ -128,7 +127,7 @@ impl PluginWatchStore {
         side: bake::Side,
         is_css: bool,
         entry_points: &mut EntryPointList,
-    ) -> crate::Result<()> {
+    ) {
         let graphs = match side {
             bake::Side::Client => &self.modules[..1],
             bake::Side::Server => &self.modules[1..],
@@ -137,14 +136,13 @@ impl PluginWatchStore {
             if let Some(dependencies) = modules.get(module) {
                 for entry in &dependencies.entry_points {
                     if is_css {
-                        entry_points.append_css(&entry.path)?;
+                        entry_points.append_css(&entry.path);
                     } else {
-                        entry_points.append(&entry.path, entry.flags)?;
+                        entry_points.append(&entry.path, entry.flags);
                     }
                 }
             }
         }
-        Ok(())
     }
 
     pub(crate) fn is_virtual(&self, module: &[u8], side: bake::Side) -> bool {
@@ -181,7 +179,7 @@ impl PluginWatchStore {
         event: &mut HotReloadEvent,
         watcher: &Watcher,
         directory_watchers: &DirectoryWatchStore,
-    ) -> Result<(), AllocError> {
+    ) {
         let mut modules = Vec::new();
         let mut released_directories = Vec::new();
         for graph in &mut self.modules {
@@ -235,12 +233,11 @@ impl PluginWatchStore {
             }
         }
         for module in modules {
-            event.files.put(&module, ())?;
+            event.files.put(&module, ());
         }
         for directory in released_directories {
             self.release_directory(&directory, watcher, directory_watchers);
         }
-        Ok(())
     }
 
     fn release_directory(
@@ -315,7 +312,7 @@ impl DevServer {
         graph: bake::Graph,
         original_path: &[u8],
         is_html: bool,
-    ) -> crate::Result<()> {
+    ) {
         self.plugin_watchers
             .track_entry_point(module, graph, original_path, is_html)
     }
@@ -327,7 +324,7 @@ impl DevServer {
         is_virtual: bool,
         files: &[Box<[u8]>],
         dirs: &[Box<[u8]>],
-    ) -> Result<(), AllocError> {
+    ) {
         let _graph_lock = self.graph_safety_lock.guard();
         let mut dependencies = Dependencies {
             is_virtual,
@@ -373,7 +370,6 @@ impl DevServer {
         if let Some(previous) = self.plugin_watchers.replace(module, graph, dependencies) {
             self.release_plugin_watch_dependencies(&previous);
         }
-        Ok(())
     }
 }
 

@@ -64,6 +64,7 @@ class Message {
     const refusal = body.refusal();
     if (refusal) return refusal;
     const { type } = body;
+    const mayBeNull = how === "json" && body.isDownload;
     body.lift();
     const header = (how === "blob" || how === "formData") && this.contentType;
     if (how === "formData") {
@@ -73,7 +74,7 @@ class Message {
       return form;
     }
     if (type) this.ensureFields();
-    return body.read(how, header ? typeOfHeader(header) : NO_TYPE);
+    return body.read(how, header ? typeOfHeader(header) : NO_TYPE, mayBeNull);
   }
   /** Makes the engine's object with the function, which takes the body and the headers. */
   move(o, make) {

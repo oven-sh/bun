@@ -172,6 +172,20 @@ const CASES = {
       log(outcomes, await reader.read().catch(error => error.name));
     }
   },
+  async emptyJSON() {
+    let waiting;
+    const server = http.createServer(({ url }, response) => {
+      if (url === "/late") (waiting = response).flushHeaders();
+      else ((response.statusCode = +url.slice(1)), response.end());
+    });
+    const origin = `http://${host}:${await portOf(server)}/`;
+    for (const path of ["200", "204", "404", "late"]) {
+      const parsed = (await fetch(origin + path)).json();
+      waiting?.end();
+      log(path, await parsed.catch(error => error.name));
+    }
+    log(await new Response("").json().catch(error => error.name));
+  },
   async inheritedNames() {
     Object.prototype.isHttp = Object.prototype.interned = 1;
     for (const module of [http, https]) {

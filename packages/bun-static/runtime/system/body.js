@@ -116,6 +116,10 @@ class Body {
   get isForeign() {
     return this.#kind === STREAM && !this.#inflow && (!this.#source || this.#source.hasMoved);
   }
+  /** Whether it has been fetched, and nothing has asked for its stream. If that is empty, its JSON is null in Bun. */
+  get isDownload() {
+    return !!this.#source && !!(this.#facts & NATIVE_STREAM) && !this.#stream;
+  }
   get isDisturbed() {
     if (this.#kind !== STREAM) return this.#kind === USED;
     if (this.#hasConsumer || this.#inflow) return this.#hasConsumer;
@@ -214,11 +218,12 @@ class Body {
     if (this.isLocked) return Promise.reject(invalidState("ReadableStream is locked"));
   }
   /** "how" is the name of the method. A Blob gets the type unless it has one. */
-  read(how, mime) {
+  read(how, mime, mayBeNull) {
     const kind = this.#kind;
-    if (kind === STREAM) return this.#readStream(how, mime);
+    if (kind === STREAM) return this.#readStream(how, mime, mayBeNull);
     if (how === "blob") return withUsualType(this.#takePart(), mime, true).read(how);
     const content = this.take();
+    if (mayBeNull && (kind === BLOB ? content.bytes : content)?.length === 0) return Promise.resolve(null);
     if (kind === BLOB) return content.read(how);
     try {
       if (kind !== TEXT) return Promise.resolve(valueOfBytes(content ?? NO_BYTES, how, true));
@@ -230,7 +235,7 @@ class Body {
       return Promise.reject(error);
     }
   }
-  #readStream(how, mime) {
+  #readStream(how, mime, mayBeNull) {
     const [source, facts] = [this.#source, this.#facts];
     this.#hasConsumer = true;
     if (this.#inflow) return this.#gather(how, mime);
@@ -239,7 +244,9 @@ class Body {
         how
       ]();
     const { consume, converted } = require("./consumers");
-    const promise = consume(source, how);
+    const promise = mayBeNull
+      ? converted(consume(source, "text"), text => (text ? jsonOf(text) : null))
+      : consume(source, how);
     source.markConsumed();
     if (how !== "blob") return promise;
     return converted(promise, blob => {

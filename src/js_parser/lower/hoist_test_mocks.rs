@@ -7,6 +7,7 @@ use bun_ast::runtime::TestRunRole;
 use bun_ast::stmt::Data as StmtData;
 use bun_ast::{self as js_ast, B, E, Expr, G, ImportKind, Ref, S, Stmt};
 use bun_collections::VecExt;
+use bun_resolve_builtins::Alias;
 
 use crate::p::P;
 use crate::parser::{Jest, RefMap};
@@ -357,8 +358,8 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     #[optimize(size)]
     pub(crate) fn lower_import_to_dynamic(&mut self, import: &S::Import, loc: js_ast::Loc) -> Stmt {
         let record = &self.import_records.items()[import.import_record_index as usize];
-        let (path, path_loc) = (record.path.text, record.range.loc);
-        let path = self.new_expr(E::String::init(path), path_loc);
+        let (specifier, path_loc) = (record.path.text, record.range.loc);
+        let path = self.new_expr(E::String::init(specifier), path_loc);
         let namespace = self.new_expr(
             E::Import {
                 expr: path,
@@ -370,6 +371,11 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         );
         let mut value = self.new_expr(E::Await { value: namespace }, loc);
         if self.options.features.test_role == TestRunRole::Import {
+            // For "bun:fs", the import record is changed to "fs" after parsing, and this argument isn't.
+            let path = match Alias::bun_prefixed_builtin(specifier) {
+                Some(builtin) => self.new_expr(E::String::init(builtin), path_loc),
+                None => path,
+            };
             value = self.import_without_waiting_or(path, value, loc);
         }
 

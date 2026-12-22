@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 
 const isolationFlags: [string[]][] = [[[]], [["--isolate"]], [["--isolate=modules"]]];
 
@@ -835,6 +835,51 @@ describe.concurrent("in a file that a test imports", () => {
         `,
       }),
     ).toEqual([["right"]]);
+  });
+
+  test("it can import a Node.js builtin as bun:", async () => {
+    expect(
+      await events({
+        ...dep,
+        "setup.ts": `
+          import { jest } from "bun:test";
+          import { sep } from "bun:path";
+          ${mocksDep}
+          export const copy = sep;
+        `,
+        "hoist.test.ts": `
+          import { test } from "bun:test";
+          import { copy } from "./setup";
+          test("print", () => console.log(JSON.stringify([copy])));
+        `,
+      }),
+    ).toEqual([[sep]]);
+  });
+
+  test.each([
+    ["is missing", {}, "error: Cannot find module './fails' from '"],
+    ["throws", { "fails.ts": `throw new Error("threw");` }, "error: threw\n"],
+    ["rejects", { "fails.ts": `await 1; throw new Error("rejected");` }, "error: rejected\n"],
+  ] as [string, Record<string, string>, string][])("an import that %s", async (_, files, error) => {
+    const { stdout, stderr, exitCode } = await run({
+      ...dep,
+      ...files,
+      "setup.ts": `
+        import { jest } from "bun:test";
+        import { fails } from "./fails";
+        ${mocksDep}
+        console.log("ran on", fails);
+      `,
+      "hoist.test.ts": `
+        import { test } from "bun:test";
+        import "./setup";
+        test("print", () => console.log("ran"));
+      `,
+    });
+    expect(stderr).toContain(error);
+    expect(stderr).toContain(" 1 error\n");
+    expect(stdout).not.toContain("ran");
+    expect(exitCode).toBe(1);
   });
 });
 

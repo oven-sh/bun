@@ -793,7 +793,7 @@ const textOfNativeFunction = name =>
 function bind(self, ...bound) {
   const target = this;
   if (typeof target !== "function") throwTypeError("|this| is not a function inside Function.prototype.bind");
-  if (needsRealBinding(target)) return engine("bind", target, self, ...bound);
+  if (needsRealBinding(target) && !hasCopied(self, ...bound)) return engine("bind", target, self, ...bound);
   const f = !canConstruct(target)
     ? bound.length
       ? (...args) =>
@@ -817,6 +817,16 @@ function mayPassOtherRealm(f) {
   while (isProxy(f)) f = f.$$target;
   return $is(f, "host") && $c_host_origin(idOf(f) | 0) !== Origin.MAIN;
 }
+/** A copy only follows its object if it crosses with each call. */
+function hasCopied(...values) {
+  "use shared";
+  "use rare";
+  for (let n = 0; n < values.length; n++) {
+    const x = values[n];
+    if ($is(x, "object") && !$is(x, "host") && isCopiedKind(x)) return true;
+  }
+  return false;
+}
 const canConstruct = f => (f.$$boundTarget ? canConstruct(f.$$boundTarget) : !!f.prototype && !f[Symbol.toStringTag]);
 const markBound = (f, target) =>
   Object.defineProperty(
@@ -837,7 +847,8 @@ __native(markBound, (f, target, count) => {
   );
   $c_dyn_put(f, "name", `bound ${textOnly(target.name)}`, UNLISTED | READ_ONLY);
   f.$$boundTarget = target;
-  const proto = $is(target, "host") && !__mentions.vm ? Function.prototype : prototypeOf(target);
+  const isUsual = $is(target, "host") && !__mentions.vm && !foreignTargetOf(target);
+  const proto = isUsual ? Function.prototype : prototypeOf(target);
   if (proto !== Function.prototype) $c_dyn_set_prototype(f, proto);
 });
 

@@ -1181,7 +1181,7 @@ Plain objects and arrays say so as they cross, and that holds until any exposed 
 For the same reason, a copy or a likeness has no prototype of the main realm where its object has none.
 
 The resolving functions of a thenable belong to the realm of its `then`. If that is another one, they are native functions of that realm, which pass the outcome to static code at once (`callThen`).
-The engine also binds the functions of another realm, since it does not find a realm past a wrapper.
+The engine also binds the functions of another realm, since it does not find a realm past a wrapper. It does not where a bound value crosses as a copy, which would go stale (`sendBound`).
 
 ### What a request costs inference
 

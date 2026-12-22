@@ -50,6 +50,18 @@ for (const f of [() => {}, vm.runInThisContext("() => {}")]) {
   console.log([f, inside("f => new Proxy(f, {})")(f)].map(target => Object.getPrototypeOf(bind.call(target)) === null));
 }
 
+// Each call sees the bound values as they are then.
+const [date, pattern, url] = [new Date(1), /a/g, new URL("http://a/")];
+const calls = [
+  bind.call(inside("(function () { this.setTime(this.getTime() + 1); })"), date),
+  bind.call(inside("(n, x) => x.lastIndex += n"), null, 1, pattern),
+  bind.call(inside("x => x.pathname += 'c'"), null, url),
+];
+(date.setTime(5), (pattern.lastIndex = 3), (url.pathname = "/b"));
+for (const call of calls) call();
+console.log("current", +date, pattern.lastIndex, url.href, calls.map(isInside));
+console.log(isInside(construct(inside("Array"), calls[0])));
+
 const listener = inside(
   "var seen = []; () => ({ then: (f, g) => seen.push(typeof f, g instanceof Function, g.name, g.length) })",
 );

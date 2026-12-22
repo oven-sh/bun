@@ -946,11 +946,13 @@ static JSObject* origin_of(JSObject* f) {
   }
 }
 BINDING(originOf) { return origin_of(JSC::asObject(ARGUMENT(0))) ?: JSC::jsUndefined(); }
-// That of objects or, with a second argument that is true, of functions, in the realm that an object leads to.
-BINDING(prototypeBeside) {
+static JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES do_nothing(JSC::JSGlobalObject*, JSC::CallFrame* frame) { return JSValue::encode(frame->jsCallee()); }
+// A new object of the realm that another one leads to. It is a function if the second argument says whether that constructs.
+BINDING(blankBeside) {
   JSObject* given = JSC::asObject(ARGUMENT(0));
   auto* other = (origin_of(given) ?: given)->structure()->realm() ?: realm;
-  return ARGUMENT(1).isTrue() ? JSValue(other->functionPrototype()) : JSValue(other->objectPrototype());
+  if (!ARGUMENT(1).isBoolean()) return JSC::constructEmptyObject(other);
+  return JSC::JSFunction::create(realm->vm(), other, 0, emptyString(), do_nothing, JSC::ImplementationVisibility::Private, JSC::NoIntrinsic, ARGUMENT(1).isTrue() ? do_nothing : JSC::callHostFunctionAsConstructor);
 }
 // As in host.js.
 enum class Outcome { Rejected, Resolved, Inspected };
@@ -1155,7 +1157,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
   X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
-  X(originOf) X(callThen) X(prototypeBeside)
+  X(originOf) X(callThen) X(blankBeside)
 #undef X
   return binding;
 }

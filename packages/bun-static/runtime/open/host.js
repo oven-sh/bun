@@ -119,6 +119,7 @@ function sendObject(o) {
   else if ($is(o, "array"))
     ($c_host_text(prototype === Array.prototype ? "usual array" : "array"), $c_host_number(o.length));
   else if ($hasOwn(o, "$$twinAt")) sendCopy("twin", o.$$twinIn, o.$$twinAt);
+  else if (typeof o === "function" && prototype !== Function.prototype && isForeign(innermostOf(o))) sendBound(o);
   else if (typeof o === "function") $c_host_text($c_dyn_is_constructor(o) ? "function" : "method");
   else if (prototype === Object.prototype) $c_host_text("usual object");
   else if ($hasOwn(o, "$$view")) sendView(o.$$view, "DataView");
@@ -136,6 +137,19 @@ function sendObject(o) {
   (sendPrimitive(!!($state(o) & CLOSED)), $c_host_number(Tag.END));
 }
 const isForeign = x => $is(x, "host") && $c_host_origin(x.$$id | 0) === Origin.FOREIGN;
+function innermostOf(f) {
+  "use reserve";
+  "use shared";
+  while (typeof f === "function" && !$is(f, "host") && $hasOwn(f, "$$boundTarget")) f = f.$$boundTarget;
+  return f;
+}
+/** The engine takes the realm of a wrapper from its target. */
+function sendBound(f) {
+  "use reserve";
+  "use shared";
+  "use rare";
+  ($c_host_text("bound"), send(innermostOf(f)), sendPrimitive(!!$c_dyn_is_constructor(f)), $c_host_number(Tag.END));
+}
 /** Once it has had some, the engine may have to remove them. */
 const mayBeDecorated = o =>
   $is(o, "list") ||

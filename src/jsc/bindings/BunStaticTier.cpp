@@ -24,7 +24,6 @@
 #include <JavaScriptCore/AOTWasmInterface.h>
 #include <JavaScriptCore/DeferTermination.h>
 #include <JavaScriptCore/DateInstance.h>
-#include <JavaScriptCore/FunctionPrototype.h>
 #include <JavaScriptCore/HeapIterationScope.h>
 #include <JavaScriptCore/JSArrayBuffer.h>
 #include <JavaScriptCore/JSBoundFunction.h>
@@ -42,7 +41,6 @@
 #include <JavaScriptCore/JSGlobalObjectInlines.h>
 #include <JavaScriptCore/MicrotaskQueueInlines.h>
 #include <JavaScriptCore/NumberPrototype.h>
-#include <JavaScriptCore/ObjectPrototype.h>
 #include <JavaScriptCore/Protect.h>
 #include <JavaScriptCore/StrongInlines.h>
 #include <JavaScriptCore/SubspaceInlines.h>

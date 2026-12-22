@@ -1310,7 +1310,7 @@ impl Run<'_> {
         } else if self.options.list_different {
             return;
         } else if self.options.check && different == 0 {
-            if !self.has_skipped_files {
+            if !self.has_skipped_files && self.out.exit_code == 0 {
                 self.log(b"All matched files use the correct format.");
             }
         } else if self.options.check {
@@ -1993,7 +1993,9 @@ impl Run<'_> {
                 // These print no errors about files.
                 _ if options.list_files || self.modules.is_some() => false,
                 Some(only) => only.has_any_in(&it.directory, |name| {
-                    files::language_of(name) == Language::Supported || embedded::has_scripts(name)
+                    files::language_of(name) == Language::Supported
+                        || files::is_toml(name)
+                        || embedded::has_scripts(name)
                 }),
                 // oxfmt goes on without it.
                 None => configs.conventions() == Conventions::Prettier,

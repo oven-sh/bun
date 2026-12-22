@@ -379,6 +379,8 @@ describe.concurrent.each(commands)("bun %s", command => {
   test.skipIf(isWindows || isRoot).each([
     ["logo.png", 0, 0],
     ["README.md", 0, 2],
+    ["a.toml", 0, 2],
+    ["Pipfile", 0, 2],
     ["a.vue", 2, 2],
   ])("a directory that can't be listed is an error by the name of what's staged: %s", async (name, lint, fmt) => {
     using repo = await repository({});
@@ -390,8 +392,10 @@ describe.concurrent.each(commands)("bun %s", command => {
     const { stderr, exitCode } = await bun(root, [command, "--staged"]).finally(() =>
       chmodSync(join(root, "locked"), 0o755),
     );
-    expect(stderr).toContain("EACCES: permission denied, scandir ");
-    expect(exitCode).toBe(command === "lint" ? lint : fmt);
+    const expected = command === "lint" ? lint : fmt;
+    const start = expected === 0 ? "warn: Skipped a directory" : "error";
+    expect(stderr).toStartWith(`${start}: EACCES: permission denied, scandir '${join(root, "locked")}'\n`);
+    expect(exitCode).toBe(expected);
   });
 
   test.skipIf(isWindows || isRoot)("a staged file in a directory that can't be searched is reported", async () => {
@@ -1038,6 +1042,20 @@ test.concurrent("bun fmt --staged doesn't count a file it skips", async () => {
   expect(stdout).toBe("whole.js\n");
   expect(stderr).toContain("Formatted 1 file, 1 unchanged ");
   expect(stderr).toContain("partly.js has both staged and unstaged changes, so it was not formatted\n");
+  expect(exitCode).toBe(2);
+});
+
+test.skipIf(isWindows || isRoot).concurrent("bun fmt --check --staged has no praise after an error", async () => {
+  using repo = await repository({ ".oxfmtrc.json": "{}\n" });
+  const locked = join(repo.root, "locked");
+  for (const name of ["a.js", "locked/b.js"]) write(repo.root, name, tidy);
+  await git(repo.root, "add", "-A");
+  chmodSync(locked, 0);
+  const { stdout, stderr, exitCode } = await bun(repo.root, ["fmt", "--check", "--staged"]).finally(() =>
+    chmodSync(locked, 0o755),
+  );
+  expect(stdout).toMatch(/^Checking formatting\.\.\.\n\nFinished in \d+ms on 1 files /);
+  expect(stderr).toBe(`error: EACCES: permission denied, scandir '${locked}'\n`);
   expect(exitCode).toBe(2);
 });
 

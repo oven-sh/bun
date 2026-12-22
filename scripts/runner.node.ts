@@ -300,12 +300,6 @@ const buildsManyExecutables = (testPath: string) =>
   /^(?:aot\/|cli\/aot-|cli\/run\/run-aot\.|cli\/crash-if-interpreter-is-used\.|cli\/inspect\/compile-aot-|cli\/test\/test-aot\.|bundler\/bundler_compile_aot\.|bundler\/compile-(?:aot|trim)-|bundler\/trim-(?:by-use|runtime-icu)\/)/.test(
     testPath.replaceAll("\\", "/"),
   );
-// These write many copies too. They take the stripped Bun, which only Linux has, and run in no bucket, which has one Bun for all its files.
-const copiesBun = (testPath: string) =>
-  isLinux &&
-  /^(?:cli\/compile\/|bundler\/(?:bundler_compile|bun-build-compile|bundler_html_server\.|compile-argv\.|compile-asset-bunfs\.)|js\/bun\/typescript\/type-export\.)/.test(
-    testPath,
-  );
 // Every test of the ahead-of-time compiler runs on every push, on x64 and on arm64. Two lanes share them, so that neither carries
 // all of it: Ubuntu runs the programs under test/aot/parallel and the test files that distroOfAotTest() names;
 // Debian runs the other test files. Their numbers of shards in .buildkite/ci.ts even the two. Nearly all that they cost is compiling,
@@ -521,7 +515,7 @@ const runsAlone = (testPath: string) => /^\/\/ Runs alone: /m.test(readFileSync(
 const withSymbols = (execPath: string) =>
   [...strippedBuns].find(([, stripped]) => stripped === execPath)?.[0] ?? execPath;
 const bunFor = (execPath: string, testPath: string) =>
-  ((buildsManyExecutables(testPath) || copiesBun(testPath)) && strippedBuns.get(execPath)) || execPath;
+  (buildsManyExecutables(testPath) && strippedBuns.get(execPath)) || execPath;
 // With AddressSanitizer what has failed is tried again on the Bun that has its debug information in it. An executable is a copy of it, so its reports too then name files, lines and inlined functions.
 const bunForTry = (execPath: string, testPath: string, attempt: number) =>
   attempt > 1 && basename(execPath).includes("asan") ? execPath : bunFor(execPath, testPath);
@@ -1847,7 +1841,6 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       !/stress/i.test(t) &&
       isParallelAllowlisted(t) &&
       !runsAlone(t) &&
-      !copiesBun(t) &&
       !needsDockerService(t) &&
       (!validationApplies || (shouldValidateExceptions(t) && shouldValidateLeakSan(t)));
 
@@ -3414,7 +3407,7 @@ function filesAtOnce(testPath: string) {
   const path = testPath.replaceAll("\\", "/");
   if (path.includes("js/node/test/parallel/") || path.includes("js/bun/test/parallel/")) return 3;
   if (!isTestStrict(path) || isNodeTest(path) || needsDockerService(path)) return 1;
-  const isInBucket = isParallelAllowlisted(path) && !/stress/i.test(path) && !copiesBun(path);
+  const isInBucket = isParallelAllowlisted(path) && !/stress/i.test(path);
   if ((!isInBucket && !waitsForChildProcesses(path)) || runsAlone(testPath)) return 1;
   return isInBucket ? 3 : 2;
 }

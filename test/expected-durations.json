@@ -7640,8 +7640,8 @@
   },
   "bundler/bun-build-compile.test.ts": {
     "default": 64400,
-    "asan": 60000,
-    "musl": 20000,
+    "asan": 118300,
+    "musl": 39500,
     "windows": 47100,
     "windows-aarch64": 44600
   },
@@ -7752,8 +7752,8 @@
   },
   "bundler/bundler_compile_splitting.test.ts": {
     "default": 13300,
-    "asan": 15000,
-    "musl": 6000,
+    "asan": 28100,
+    "musl": 11500,
     "windows": 31900,
     "windows-aarch64": 26100
   },
@@ -14123,8 +14123,8 @@
   },
   "js/bun/typescript/type-export.test.ts": {
     "default": 44400,
-    "asan": 6000,
-    "musl": 2000,
+    "asan": 102800,
+    "musl": 31300,
     "windows": 17200,
     "windows-aarch64": 11800
   },
@@ -49406,8 +49406,8 @@
   },
   "bundler/bundler_compile_prelinked.test.ts": {
     "default": 37300,
-    "asan": 20000,
-    "musl": 8000,
+    "asan": 66400,
+    "musl": 15400,
     "windows": 54300,
     "windows-aarch64": 37200
   },

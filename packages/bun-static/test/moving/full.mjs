@@ -348,5 +348,6 @@ const cases = {
     assert(timeOf(n => (huge[n] = n)) < 8 * timeOf(n => huge[n]));
   },
 };
-if (process.argv[2]) setTimeout(async () => (await cases[process.argv[2]](), console.log("done")));
+// A timeout would leave its time on the stack, and the lower half of that may keep a list that has been refused.
+if (process.argv[2]) setImmediate(async () => (await cases[process.argv[2]](), console.log("done")));
 else console.log(Object.keys(cases).join("\n"));

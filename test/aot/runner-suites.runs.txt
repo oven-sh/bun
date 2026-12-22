@@ -53,3 +53,11 @@ test/js/bun/test/mock/mock-module.test.ts: a running factory's imports don't wai
 test/js/bun/test/mock/mock-module.test.ts: a running factory's imports don't wait for its own mock > while the test loads a module that waits for that and imports the mock too
 # A mock of a compiled WebAssembly file replaces its exports and leaves its module source. Plain finds no source in the mock.
 test/js/bun/test/mock/mock-module.test.ts: source phase imports > a module that found no module source in a mock is loaded again once the mock has ended
+# The next one: jest.requireActual() of a package before the factory of its vi.doMock() has run. Compiled, the require() in the factory runs the package once more and gets an object of its own. Every test passes.
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > once Module._resolveFilename is assigned, as tsconfig-paths does > put back
+# These: compiled runs module.mjs once more. And require() returns the `default` of the mock, see runner-suites.known.txt.
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of jest.doMock()
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of jest.mock()
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of mock.module()
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of vi.doMock()
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of vi.mock()

@@ -1,7 +1,6 @@
 use rustc_hash::FxBuildHasher;
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::BuildHasher;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -37,6 +36,7 @@ use bun_sema_driver::host::{
 };
 use bun_sema_parser::{
     CompileParseOptions, JsDocComments, appears_to_be_binary, parse_for_compile,
+    parse_for_compile_with_literals,
 };
 use bun_threading::Guarded;
 
@@ -47,7 +47,7 @@ use crate::diagnostics::{
     FileDiagnostic, LoadMessages, log_diagnostic, range_of_node, syntax_errors_of,
 };
 use crate::load::builtin_uses::{self, BuiltinUseInput};
-use crate::load::bun_run_parser::parses_in_bun_run;
+use crate::load::bun_run_parser::{ReadText, find_text_read_differently, parses_in_bun_run};
 use crate::load::bundled_commonjs::{
     blank_commonjs_wrapper, blank_commonjs_wrapper_with_tail, is_bundled_commonjs,
 };
@@ -89,11 +89,12 @@ use crate::load::plugin_modules::{
 use crate::load::react_compiler::{self, ReactCompiler};
 use crate::load::runtime_modules::{RuntimeModules, RuntimeResolution};
 use crate::load::runtime_types;
-use crate::load::source_provider::{SourceFile, SourceProvider, is_short_blank_text};
+use crate::load::source_provider::{ModuleName, SourceFile, SourceProvider, is_short_blank_text};
 use crate::load::sources::{
     FileWithQuery, JSON_PARSE_ERROR_FOR_BLANK_TEXT, ParsedSource, PluginModuleName, SourceKind,
     parsed_source_mut,
 };
+use crate::load::stores_to_exports;
 use crate::load::test_runner_names;
 use crate::load::text_for_json_parse::is_taken_by_json_parse;
 use crate::load::top_level_constants::declare_constants;
@@ -104,13 +105,17 @@ use crate::statistics::{Stage, StepClock};
 const BUNDLE_MODULE: &[u8] = b"bun:bundle";
 const EMPTY_MODULE: &[u8] = b"export {};";
 const JSON_PARSE_ERROR: &[u8] = b"JSON Parse error: Unable to parse JSON string";
-const PAGE_NOT_NAMED_AS_ONE: &[u8] =
-    b"bun test --aot imports an HTML page only from a file that is named as one, like page.html";
+const PAGE_NOT_NAMED_AS_ONE: &[u8] = b"export default undefined;\n\
+    throw new Error(\"bun test --aot imports an HTML page only from a file that is named as one, like page.html\");\n";
 const EXTENSIONS_OF_ENTRY_POINT_SOURCES: [&[u8]; 7] =
     [b"ts", b"tsx", b"jsx", b"mjs", b"mts", b"cjs", b"cts"];
 
 fn describe_parse_failure(hir: &hir::File<'_>, text: &[u8]) -> Option<Vec<u8>> {
-    let first = syntax_errors_of(hir).next()?;
+    let types_in_javascript = || {
+        let mut diagnostics = hir.diagnostics.iter();
+        diagnostics.find(|it| it.kind == hir::DiagnosticKind::Js)
+    };
+    let first = syntax_errors_of(hir).next().or_else(types_in_javascript)?;
     let mut sentence = Vec::new();
     if let Some((_, template)) = bun_sema::messages::message(first.code) {
         bun_sema::messages::format(&mut sentence, template, &first.args);
@@ -202,6 +207,24 @@ impl FileTakenByType {
     }
 }
 
+/// The paths of files with the sizes that they had then, by the path of the module.
+pub(crate) type FilesReadByModules = FxHashMap<Vec<u8>, BTreeMap<Vec<u8>, u64>>;
+
+/// By the path of a file: the paths of the files that it has values from. See `CodeHost::note_value_source`.
+pub(crate) type ValueSources = FxHashMap<Vec<u8>, Vec<Vec<u8>>>;
+
+/// See `CodeHost::note_unreached_file`.
+#[derive(Clone)]
+pub(crate) struct UnreachedFile {
+    pub path: Vec<u8>,
+    pub display_path: Vec<u8>,
+    pub kind: SourceKind,
+    pub loader: Loader,
+    pub byte_count: usize,
+    pub loads: Vec<Vec<u8>>,
+    pub asked_for_by: Vec<Vec<u8>>,
+}
+
 pub(crate) struct LoadHost<'a> {
     disk: &'a Disk,
     input: LoadHostInput<'a>,
@@ -214,6 +237,12 @@ pub(crate) struct LoadHost<'a> {
     files_left_out_by_patterns: Guarded<FxHashSet<FileLeftOutByPattern>>,
     files_taken_by_types: Guarded<FxHashSet<FileTakenByType>>,
     sizes_of_embedded_texts: Guarded<FxHashMap<Vec<u8>, usize>>,
+    /// For a metafile: the files that the build has read to evaluate code of a module.
+    files_read_by_modules: Guarded<FilesReadByModules>,
+    /// For a metafile.
+    unreached_files: Guarded<Vec<UnreachedFile>>,
+    /// For a metafile.
+    value_sources: Guarded<ValueSources>,
     guesses_left_out: Guarded<Option<Option<Vec<u8>>>>,
     resolves_whose_folders_bring_nothing: Guarded<FxHashSet<ResolveWhoseFoldersBringNothing>>,
     found_entry_point_paths: Guarded<Vec<Vec<u8>>>,
@@ -416,6 +445,20 @@ impl<'a> LoadHost<'a> {
         *self.found_entry_point_paths.lock() = paths;
     }
 
+    /// The folder of the installed package that `file` lies in.
+    pub(crate) fn package_folder_of(&self, file: &[u8]) -> Option<Vec<u8>> {
+        let folder = self.input.provider.find_package_folder(to_native(file));
+        folder.map(|it| from_native(&it))
+    }
+
+    pub(crate) fn addons_of_package(&self, folder: &[u8]) -> Vec<Vec<u8>> {
+        let addons = self
+            .input
+            .provider
+            .list_addons_of_package(to_native(folder));
+        addons.iter().map(|it| from_native(it)).collect()
+    }
+
     pub(crate) fn note_files_of_packages_that_worker_may_start(&self, files: &[Vec<u8>]) {
         *self.files_of_packages_that_worker_may_start.lock() =
             collect_entry_point_paths(self.disk, self.input.options, files);
@@ -480,6 +523,9 @@ impl<'a> LoadHost<'a> {
             files_left_out_by_patterns: Guarded::new(FxHashSet::default()),
             files_taken_by_types: Guarded::new(FxHashSet::default()),
             sizes_of_embedded_texts: Guarded::new(FxHashMap::default()),
+            files_read_by_modules: Guarded::new(FilesReadByModules::default()),
+            unreached_files: Guarded::new(Vec::new()),
+            value_sources: Guarded::new(ValueSources::default()),
             guesses_left_out: Guarded::new(None),
             resolves_whose_folders_bring_nothing: Guarded::new(FxHashSet::default()),
             found_entry_point_paths: Guarded::new(Vec::new()),
@@ -537,6 +583,29 @@ impl<'a> LoadHost<'a> {
         let mut files: Vec<FileLeftOutByPattern> = files.iter().cloned().collect();
         files.shared_sort_unstable();
         files
+    }
+
+    pub(crate) fn files_read_by_modules(&self) -> FilesReadByModules {
+        self.files_read_by_modules.lock().clone()
+    }
+
+    pub(crate) fn unreached_files(&self) -> Vec<UnreachedFile> {
+        self.unreached_files.lock().clone()
+    }
+
+    pub(crate) fn value_sources(&self) -> ValueSources {
+        self.value_sources.lock().clone()
+    }
+
+    fn note_file_read(&self, module: &[u8], file: &[u8], size: usize) {
+        // As the paths of modules.
+        let file = match self.input.options.code.preserves_symlinks {
+            true => bun_paths::Path::resolve(&[to_native(file)]).to_vec(),
+            false => to_native(&self.disk.realpath(file)).to_vec(),
+        };
+        let mut of_modules = self.files_read_by_modules.lock();
+        let of_module = of_modules.entry(module.to_vec()).or_default();
+        of_module.insert(file, size as u64);
     }
 
     pub(crate) fn files_taken_by_types(&self) -> Vec<FileTakenByType> {
@@ -918,8 +987,10 @@ impl<'a> LoadHost<'a> {
         if let Some(loader) = plugin_loader.filter(|&loader| loader != Loader::File) {
             return self.refuse_plugin_answer_for_asset(path, Some(loader));
         }
+        let ModuleName { namespace, path } = self.plugins.module_name(path);
         let source = SourceFile {
-            path: self.plugins.provider_path(path),
+            namespace,
+            path,
             contents: &contents,
             loader: Loader::File,
         };
@@ -1205,19 +1276,13 @@ impl LoadHost<'_> {
         arena: &'s Arena,
         atoms: &Interner<'s>,
         (path, hir): (&[u8], &mut File<'s>),
-        source: &mut ParsedSource,
+        source: &ParsedSource,
         is_module: bool,
     ) -> TreeChange {
         let options = &self.input.options.aot;
-        let sources_of_texts = RefCell::new(Vec::new());
-        let note_source_of_text = |file: &[u8]| {
-            let file = self.disk.realpath(file);
-            sources_of_texts
-                .borrow_mut()
-                .push(to_native(&file).to_vec());
-        };
+        let note_file_read = |file: &[u8], size: usize| self.note_file_read(path, file, size);
         // A coverage report has no lines for what a string holds.
-        let change = match source.kind == SourceKind::Program
+        match source.kind == SourceKind::Program
             && options.code_generation_from_strings == CodeGenerationFromStrings::Allowed
             && !options.counts_executions
         {
@@ -1229,19 +1294,15 @@ impl LoadHost<'_> {
                         true => self.disk.read(file).map(Cow::into_owned),
                         false => None,
                     },
-                    note_source_of_text: match self.input.options.lists_modules {
-                        true => Some(&note_source_of_text),
+                    note_file_read: match self.input.options.lists_modules {
+                        true => Some(&note_file_read),
                         false => None,
                     },
                 };
                 known_evaluations::write_known_evaluations(arena, atoms, hir, is_module, &beside)
             }
             false => TreeChange::Unchanged,
-        };
-        source
-            .sources_of_texts
-            .extend(sources_of_texts.into_inner());
-        change
+        }
     }
 
     /// A coverage report counts the lines of a factory.
@@ -1497,6 +1558,13 @@ impl CodeHost for LoadHost<'_> {
         aot.runs_tests && !aot.checks_only && self.default_loader(path) == Loader::Html
     }
 
+    fn leaves_type_to_run_time(&self, type_attribute: &[u8]) -> bool {
+        let aot = &self.input.options.aot;
+        aot.runs_tests
+            && !aot.checks_only
+            && Loader::from_string(type_attribute) == Some(Loader::Html)
+    }
+
     fn names_file_with_side_effects(&self, directory: &[u8], entry: &[u8], path: &[u8]) -> bool {
         crate::modules::names_file_with_side_effects(directory, entry, path)
     }
@@ -1534,6 +1602,44 @@ impl CodeHost for LoadHost<'_> {
     fn note_guesses_left_out(&self, file_whose_loader_decides_its_kind: Option<&[u8]>) {
         let file = file_whose_loader_decides_its_kind.map(<[u8]>::to_vec);
         self.guesses_left_out.lock().get_or_insert(file);
+    }
+
+    fn notes_unreached_files(&self) -> bool {
+        self.input.options.lists_modules
+    }
+
+    fn note_unreached_file(
+        &self,
+        path: &[u8],
+        payload: Option<&HostPayload>,
+        loads: &mut dyn Iterator<Item = &[u8]>,
+        asked_for_by: &mut dyn Iterator<Item = &[u8]>,
+    ) {
+        let source = payload.and_then(|it| it.downcast_ref::<ParsedSource>());
+        let Some(source) = source else {
+            return;
+        };
+        let display_path = match &source.plugin_module {
+            Some(name) => [&name.namespace[..], b":", &name.path[..]].concat(),
+            None => self.display_path_of(path).into_vec(),
+        };
+        self.unreached_files.lock().push(UnreachedFile {
+            path: path.to_vec(),
+            display_path,
+            kind: source.kind,
+            loader: source.loader,
+            byte_count: source.byte_count,
+            loads: loads.map(<[u8]>::to_vec).collect(),
+            asked_for_by: asked_for_by.map(<[u8]>::to_vec).collect(),
+        });
+    }
+
+    fn note_value_source(&self, user: &[u8], source: &[u8]) {
+        let mut sources = self.value_sources.lock();
+        sources
+            .entry(user.to_vec())
+            .or_default()
+            .push(source.to_vec());
     }
 
     fn note_file_left_out(
@@ -1985,8 +2091,10 @@ impl CodeHost for LoadHost<'_> {
             let bytes = is_decoded
                 .then(|| self.plugins.read_file(file, loader))
                 .flatten();
+            let name = self.plugins.module_name(path);
             let source = SourceFile {
-                path: self.plugins.provider_path(path),
+                namespace: name.namespace,
+                path: name.path,
                 contents: bytes.as_deref().unwrap_or(text),
                 loader,
             };
@@ -1997,7 +2105,13 @@ impl CodeHost for LoadHost<'_> {
             }
             let said_of_text = LoadMessages::default();
             let (provider, messages) = (self.input.provider, &said_of_text);
-            let parsed = parse_data_module(provider, messages, &source, arena, atoms);
+            let note_file_read = |file: &[u8], size: usize| {
+                if self.input.options.lists_modules {
+                    self.note_file_read(path, &from_native(file), size);
+                }
+            };
+            let parsed =
+                parse_data_module(provider, messages, &source, arena, atoms, &note_file_read);
             let is_refused_under_type =
                 parsed.failure.is_some() && !is_from_plugin && loader != self.default_loader(path);
             if !is_refused_under_type && (!is_named_as_code || parsed.failure.is_none()) {
@@ -2046,9 +2160,7 @@ impl CodeHost for LoadHost<'_> {
                     && load.runs_tests()
                     && self.default_loader(path) != Loader::Html;
                 let failure = source.parse_failure.take();
-                let failure = failure
-                    .or_else(|| is_page_named_otherwise.then(|| PAGE_NOT_NAMED_AS_ONE.to_vec()));
-                if let Some(failure) = failure {
+                if failure.is_some() || is_page_named_otherwise {
                     let options = CompileParseOptions {
                         path,
                         script_kind: Some(ScriptKind::Js),
@@ -2058,12 +2170,16 @@ impl CodeHost for LoadHost<'_> {
                         accepts_legacy_octal: false,
                         ignores_pure_comments: false,
                     };
+                    let stand_in = match failure {
+                        Some(_) => EMPTY_MODULE,
+                        None => PAGE_NOT_NAMED_AS_ONE,
+                    };
                     return ParsedCode {
-                        hir: parse_for_compile(arena, &options, EMPTY_MODULE, atoms),
+                        hir: parse_for_compile(arena, &options, stand_in, atoms),
                         host_values: &[],
                         payload: Some(Box::new(ParsedSource {
                             plugin_module: source.plugin_module.take(),
-                            parse_failure: Some(failure),
+                            parse_failure: failure,
                             is_language_assumed: is_page_named_otherwise,
                             refused_at: (source.refused_at.take())
                                 .filter(|_| is_read_by_nobody_later),
@@ -2119,14 +2235,16 @@ impl CodeHost for LoadHost<'_> {
             false => None,
         };
         let parsed_text = body_of_bundle.as_deref().unwrap_or(text);
-        let mut hir = parse_for_compile(arena, &compile_options, parsed_text, atoms);
+        let (mut hir, mut literals) =
+            parse_for_compile_with_literals(arena, &compile_options, parsed_text, atoms);
         // A last line that begins with `//` may be a comment or the rest of a template, so then the parser finds the end.
         if is_bundled_commonjs
             && (body_of_bundle.is_none() || syntax_errors_of(&hir).next().is_some())
             && let Some(tail) = find_tail_of_bundled_function(&compile_options, text)
             && let Some(body) = blank_commonjs_wrapper_with_tail(text, tail)
         {
-            hir = parse_for_compile(arena, &compile_options, &body, atoms);
+            (hir, literals) =
+                parse_for_compile_with_literals(arena, &compile_options, &body, atoms);
             body_of_bundle = Some(body);
         }
         let parsed_text = body_of_bundle.as_deref().unwrap_or(text);
@@ -2157,6 +2275,22 @@ impl CodeHost for LoadHost<'_> {
             let what = b"a file that begins with \"// @bun @bun-cjs\" and does not go on with the function that bun build --format=cjs --target=bun writes";
             self.refuse_file(what, path);
         }
+        // A file that is nested too deeply for the stack is read up to there.
+        let is_compiled = !is_declaration_file_name(path)
+            && parse_failure.is_none()
+            && !hir.ran_out_of_stack
+            && syntax_errors_of(&hir).next().is_none();
+        let read_differently = is_compiled.then(|| {
+            let read = ReadText {
+                parsed: parsed_text,
+                literals: &literals,
+                comments: &hir.comments,
+            };
+            find_text_read_differently(path, text, loader, request.settings, read)
+        });
+        let diagnostics = (read_differently.flatten().into_iter())
+            .map(|range| FileDiagnostic::new(Code::TextIsReadDifferently, range, &[]))
+            .collect();
         let is_only_read_as_typescript = is_language_assumed
             && !script_kind.is_javascript()
             && parse_failure.is_none()
@@ -2178,6 +2312,7 @@ impl CodeHost for LoadHost<'_> {
                 parse_failure,
                 is_language_assumed,
                 byte_count: text.len(),
+                diagnostics,
                 ..ParsedSource::new(SourceKind::Program, loader)
             })),
         }
@@ -2290,6 +2425,26 @@ impl CodeHost for LoadHost<'_> {
             true => declare_constants(hir, bound),
             false => TreeChange::Unchanged,
         }
+    }
+
+    fn export_stored_names<'s>(
+        &self,
+        arena: &'s Arena,
+        atoms: &Interner<'s>,
+        hir: &mut File<'s>,
+        bound: &Bound<'s>,
+        decisions: &Decisions<'s>,
+        payload: &mut Option<HostPayload>,
+    ) -> TreeChange {
+        // `bun run` and `bun test` leave `exports` undefined in an ES module.
+        let options = self.input.options;
+        if options.load.runs_tests()
+            || options.aot.runs_in_place
+            || parsed_source_mut(payload).kind != SourceKind::Program
+        {
+            return TreeChange::Unchanged;
+        }
+        stores_to_exports::export_stored_names(arena, atoms, hir, bound, decisions)
     }
 
     fn copy_factories<'s>(

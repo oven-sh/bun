@@ -294,14 +294,16 @@ fn load_options(input: &OptionsInput<'_, '_, '_>) -> LoadOptions {
         .map(|(extension, &loader)| (extension.to_vec(), loader))
         .collect();
     loaders.shared_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let (in_memory_files, in_memory_files_over_disk) = in_memory_files(input);
     LoadOptions {
         project_root: bun_paths::without_trailing_sep(input.working_directory).to_vec(),
         loaders,
         externals: externals(options),
         react_compiler: options.react_compiler,
         react_compiler_filter: options.react_compiler_filter.map(PathFilter),
-        in_memory_files: in_memory_files(input),
+        in_memory_files,
         in_memory_file_keys: in_memory_file_keys(input),
+        in_memory_files_over_disk,
         entry_texts: Vec::new(),
         omits_builtin_modules: input.aot.omits_builtin_modules,
         test_run: input.aot.runs_tests.then_some(TestRunOptions {
@@ -324,15 +326,20 @@ fn paths_of_preloads(input: &OptionsInput<'_, '_, '_>) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn in_memory_files(input: &OptionsInput<'_, '_, '_>) -> Vec<(Vec<u8>, Vec<u8>)> {
+/// The files of `files` by path, and the paths of those whose key is the path of a file on disk.
+fn in_memory_files(input: &OptionsInput<'_, '_, '_>) -> (Vec<(Vec<u8>, Vec<u8>)>, Vec<Vec<u8>>) {
     let Some(file_map) = input.file_map else {
-        return Vec::new();
+        return Default::default();
     };
     let by_path = in_memory_files_by_path(file_map, input.working_directory);
-    let files = by_path.into_iter();
-    files
-        .map(|(path, (_, contents))| (path, contents.to_vec()))
-        .collect()
+    let mut over_disk = Vec::new();
+    let files = by_path.into_iter().map(|(path, (key, contents))| {
+        if file_map.names_file_on_disk(key) {
+            over_disk.push(path.clone());
+        }
+        (path, contents.to_vec())
+    });
+    (files.collect(), over_disk)
 }
 
 fn in_memory_file_keys(input: &OptionsInput<'_, '_, '_>) -> Vec<(Vec<u8>, Vec<u8>)> {

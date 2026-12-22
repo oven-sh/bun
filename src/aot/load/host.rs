@@ -1835,15 +1835,20 @@ impl CodeHost for LoadHost<'_> {
         (self.plugins).resolve_dir(self.modules_with_queries.file_behind(path))
     }
 
+    /// Not for a file that replaces the text of a file on disk: that one is compiled as the file on disk is.
     fn is_given_in_memory(&self, path: &[u8]) -> bool {
         let load = &self.input.options.load;
         if load.in_memory_file_keys.is_empty() {
             return false;
         }
         let native = to_native(path);
-        (load.in_memory_files)
+        let is_in_memory = (load.in_memory_files)
             .binary_search_by(|(file, _)| file[..].cmp(native))
-            .is_ok()
+            .is_ok();
+        is_in_memory
+            && (load.in_memory_files_over_disk)
+                .binary_search_by(|file| file[..].cmp(native))
+                .is_err()
     }
 
     fn directory_of_dynamic_imports<'p>(&self, path: &'p [u8]) -> Cow<'p, [u8]> {

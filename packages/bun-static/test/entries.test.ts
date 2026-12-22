@@ -131,6 +131,19 @@ describe.skipIf(!hasTier).each(Object.entries(MODES))("%s", (mode, flags) => {
     expect((await program.run([], { BUN_STATIC_STATS: "1" })).stderr).not.toContain("starting the engine");
   });
 
+  check("a primary has no cluster.worker, unless it is given one", async () => {
+    const tests = `import cluster from "node:cluster";
+      console.log("worker" in cluster ? cluster.worker.id : 0, Object.hasOwn(cluster, "worker"));
+      process.send ? process.exit() : cluster.fork();`;
+    const gives = `import cluster from "node:cluster";
+      cluster.worker ??= { id: 7 };
+      console.log(cluster.worker.id);`;
+    using testing = await build({ "main.mjs": tests }, flags);
+    await testing.agrees([], { stdout: "0 false\n1 true\n", stderr: "", exitCode: 0 });
+    using giving = await build({ "main.mjs": gives }, flags);
+    await giving.agrees([], { stdout: "7\n", stderr: "", exitCode: 0 });
+  });
+
   check("a worker of a cluster serves ws", async () => {
     const source = `import cluster from "node:cluster";
       import { once } from "node:events";

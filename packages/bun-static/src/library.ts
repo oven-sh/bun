@@ -26,6 +26,8 @@ export const NAMES_VM = /["'\x60](node:)?vm["'\x60]|\.runIn(New|This)Context\(/;
 /** A loader that is given something other than a literal, or is passed on. */
 export const COMPUTES_MODULES =
   /\b(import|\w*[rR]equire\d*)\((?!"[^"]*"[,)])|\bgetBuiltinModule\b(?!(\?\.)?\("[^"]*"[,)])|(?<!require = )import\.meta\.require\b(?!\()|[(,=:] ?_*require[,;)]|\beval\b/;
+/** Only the engine can tell whether node:cluster has that property. */
+export const TESTS_FOR_WORKER = /"worker" in \w*cluster|cluster[\w.]*(\(|, )"worker"\)/;
 /** In a string or as a key. */
 export const NAMES_MODULE = [
   `["'\`](node:[\\w/]+|${builtinModules.join("|")}|${PACKAGES})(?=\\\\?["'\`])`,

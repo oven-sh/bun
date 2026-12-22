@@ -32,10 +32,14 @@ for (const key of ["isMaster", "isPrimary", "isWorker"])
       return mayBeWorker() ? !!engine("get", this, key) : key !== "isWorker";
     },
   });
-if (__mixed && !__spells(/cluster\d*\.worker = /))
+let [hasGivenWorker, givenWorker] = [false];
+if (__mixed)
   Object.defineProperty(HOST["node:cluster"], "worker", {
     get() {
-      return mayBeWorker() ? hostOnly(engine("get", this, "worker")) : undefined;
+      return !hasGivenWorker && mayBeWorker() ? hostOnly(engine("get", this, "worker")) : givenWorker;
+    },
+    set(worker) {
+      [hasGivenWorker, givenWorker] = [true, worker];
     },
     configurable: true,
   });

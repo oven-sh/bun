@@ -25,6 +25,7 @@ import {
   propertiesIn,
   spelledPrelude,
   takesGifts,
+  TESTS_FOR_WORKER,
   TWINS,
   USES_HASHES,
 } from "./library";
@@ -1245,7 +1246,9 @@ export class Snapshot {
         }
       }
       // The build is a primary, which lacks it.
-      if (path === "node:cluster" && !Object.hasOwn(out, "worker")) {
+      if (path === "node:cluster" && this.mixed && this.text.has(TESTS_FOR_WORKER))
+        (delete out.worker, this.hosts.add(out));
+      else if (path === "node:cluster" && !Object.hasOwn(out, "worker")) {
         const name = `${path}.worker`;
         Object.defineProperty(out, "worker", { get: unsupported(name), set: unsupported(name), configurable: true });
       }

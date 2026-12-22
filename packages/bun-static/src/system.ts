@@ -15,6 +15,7 @@ import {
   NAMES_MODULE,
   replaceInCode,
   SUPPORT,
+  TESTS_FOR_WORKER,
   TWINS,
 } from "./library";
 import type { PartOptions } from "./parts/front";
@@ -330,7 +331,8 @@ export function systemLibrary(text?: string, options?: LibraryOptions): SystemLi
     ? deserialize(readFileSync(join(directory, "catalog")))
     : fixedCatalog(shares);
   const [{ providers, allModules, allMembers, requires, top }, needed] = [catalog, filesFor(catalog, program)];
-  const isIncluded = (key: string) => needed.has(providers.get(key) ?? key);
+  const isIncluded = (key: string) =>
+    needed.has(providers.get(key) ?? key) && !(key === "node:cluster.worker" && program?.has(TESTS_FOR_WORKER));
   const [modules, members] = [allModules.filter(isIncluded), allMembers.filter(isIncluded)];
   function optional(id: string) {
     if (isIncluded(withPrefix(id))) return `(${requires.get(id)})`;

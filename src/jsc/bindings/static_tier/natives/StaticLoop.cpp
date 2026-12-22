@@ -275,7 +275,8 @@ struct Pool {
     // Those that wait for their turn to compute, and how many have it.
     std::list<Job> deferred;
     unsigned computations = 0;
-    std::list<Job> finished;
+    // The loop takes all at once, and goes through them without the lock.
+    std::list<Job> finished, taken;
     // Of the files that the loop has yet to copy. And since when it could have copied the next.
     size_t bytesAhead = 0;
     MonotonicTime waitsSince;
@@ -421,7 +422,7 @@ static void* runJobs(void*)
 void eachTextOfJobs(const std::function<void(const void*)>& visit)
 {
     std::unique_lock locker(pool().lock);
-    for (auto* jobs : { &pool().waiting, &pool().running, &pool().deferred }) {
+    for (auto* jobs : { &pool().waiting, &pool().running, &pool().deferred, &pool().finished, &pool().taken }) {
         for (auto& job : *jobs) {
             for (auto& argument : job)
                 visit(argument.text.rawCharacters());
@@ -530,15 +531,15 @@ static Value takeJob(bool clearsSignal)
         resumeWatched();
     if (eventfd_t count; clearsSignal)
         eventfd_read(pool().signal, &count);
-    static NeverDestroyed<std::list<Job>> taken;
-    if (taken->empty()) {
+    auto& taken = pool().taken;
+    if (taken.empty()) {
         std::unique_lock locker(pool().lock);
         if (pool().finished.empty())
             return unlockAndWake(locker), Value();
-        taken->swap(pool().finished);
+        taken.swap(pool().finished);
     }
-    Finished job = std::move(taken->front().finished);
-    taken->pop_front();
+    Finished job = std::move(taken.front().finished);
+    taken.pop_front();
     if (!job.sizeOfFile)
         return std::move(job.result);
     if (keptBytes + job.sizeOfFile > maxKeptBytes)

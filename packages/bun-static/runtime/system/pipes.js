@@ -17,11 +17,25 @@ class Source {
   #isHeld = true;
   /** The most that a read takes. */
   limit;
+  lastSize = 0;
+  /** It gets "noteLag" for input without a read, and "goOn" for a read that does not keep the process alive. */
+  observer;
   constructor(fd, isShared) {
     this.fd = fd;
     this.isShared = isShared;
     this.#watch = new Watch(fd, () => this.#read());
     if (fd) this.#guard = guardOf(fd);
+  }
+  /** Asks for "noteLag" before the first read. */
+  watch() {
+    if (!this.#callback && this.fd >= 0) this.#watch.hold(false).want(READABLE);
+  }
+  isReadable() {
+    return this.fd >= 0 && !!$sys.awaitChild(0, this.fd, -1, -1);
+  }
+  /** Whether there is a read that does not keep the process alive. */
+  get waitsInBackground() {
+    return !!this.#callback && !this.#isHeld;
   }
   /** Calls back once, with bytes, null at the end, or null and an error. Without a callback, it withdraws the last. */
   pull(callback) {
@@ -29,20 +43,21 @@ class Source {
     if (this.fd < 0) return void (callback && $prelude.soon(callback, null));
     const errno = this.#watch.hold(this.#isHeld).want(callback ? READABLE : 0);
     if (errno) $prelude.soon(() => this.#read(errno === EPERM ? undefined : errno));
+    if (!this.#isHeld) this.observer?.goOn();
   }
   #read(errno) {
     const callback = this.#callback;
-    if (!callback) return void this.#watch.want(0);
+    if (!callback) return (this.#watch.want(0), this.observer?.noteLag());
     const result = errno ?? $sys.readSome(this.fd, this.isShared, false, this.limit);
     if (result === EAGAIN) return this.pull(callback);
     // The next pull mostly comes before the next event.
     this.#callback = void this.#watch.hold(false);
-    if (typeof result !== "number" && result.length) return callback(result);
+    if (typeof result !== "number" && (this.lastSize = result.length)) return callback(result);
     (this.close(), callback(null, typeof result === "number" ? failure(result, "read") : undefined));
   }
   /** Whether there was something for a reader that waits. */
   readNow() {
-    return !!this.#callback && this.fd >= 0 && !!$sys.awaitChild(0, this.fd, -1, -1) && (this.#read(), true);
+    return !!this.#callback && this.isReadable() && (this.#read(), true);
   }
   hold(isHeld) {
     this.#watch.hold((this.#isHeld = isHeld) && !!this.#callback);

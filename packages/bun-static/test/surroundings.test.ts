@@ -81,6 +81,33 @@ test.concurrent.skipIf(!hasTier)("process.stdin does not let go of a read that i
   expect(await run([program], cwd)).toMatchObject({ stdout: "7\n5\n", exitCode: 0 });
 });
 
+test.concurrent.skipIf(!hasTier)(
+  "a read of Bun.stdin.stream() that is not referenced gets the input that is there",
+  async () => {
+    using directory = tempDir("bun-static-unreferenced", {});
+    const cwd = `${directory}`;
+    const program = await buildInParts(join(import.meta.dir, "surroundings/unreferenced.js"), cwd, "--check");
+    // The program starts once the pipe has its input.
+    const script = 'rm -f go; mkfifo go; { printf abc; exec >&-; echo > go; } | { read _ < go; exec "$@"; }';
+    for (const [steps, stdout] of [
+      ["unref wait read", "3 true\n"],
+      ["pause wait read unref", "3 true\n"],
+      ["read unref wait", "3 true\n"],
+      ["resume pause unref sleep read", "3 true\n"],
+      ["lock sleep pause sleep read", "3 true\n"],
+      ["read unref", "0 false\n"],
+      ["read wait pause", "0 false\n"],
+    ]) {
+      const result = await run(["sh", "-c", script, "sh", program, ...steps.split(" ")], cwd);
+      expect({ steps, ...result }).toMatchObject({ steps, stdout, exitCode: 0 });
+    }
+    // A writer that never stops does not keep it alive.
+    for (const writer of ["yes", "{ seq 3000; while echo y; do sleep 0.02; done; }"])
+      for (const steps of ["first unref", "lock unref sleep read"])
+        expect(await run(["sh", "-c", `${writer} | "$0" ${steps}`, program], cwd)).toMatchObject({ exitCode: 0 });
+  },
+);
+
 test.concurrent.skipIf(!hasTier)("warnings follow the options of the process", async () => {
   using directory = tempDir("bun-static-warnings", {
     "main.js": `for (const name of ["Alpha", "Beta"]) process.emitWarning("text", name);`,

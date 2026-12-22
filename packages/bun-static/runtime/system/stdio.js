@@ -46,8 +46,9 @@ function input() {
     get locked() {
       return !!standardInput.stream?.locked;
     },
-    getReader: () => ({ read, releaseLock }),
-    $bunNativePtr: { updateRef },
+    getReader: () => ((standardInput.wasLocked = true), { read, releaseLock }),
+    // Each read of Readable.fromWeb undoes a pause.
+    $bunNativePtr: { updateRef, setFlowing: () => standardInput.isClaimed || standardInput.pipe?.notePause() },
   };
 }
 

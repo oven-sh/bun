@@ -14,6 +14,7 @@
  * - deferred() comes once a turn that has called askForDeferred() has no jobs left, as Bun's deferred tasks do.
  * - loading(name) comes before the program gets a module.
  * - tick(f, args) comes before a tick is queued.
+ * - takeInput() comes after immediates and after tasks, where Bun polls even if nothing keeps it alive.
  * - mail has the queues of mail.js.
  * - handOver() and shareChannels() come when the engine takes the lead.
  */
@@ -762,11 +763,14 @@ function runTimers() {
   if (hasMail) runMail();
   if (hasPosted) ((hasPosted = false), runTasks());
   hasJustEnded = false;
+  const hadImmediates = immediates.length > 0;
   runImmediates();
+  if (hadImmediates) SYSTEM_HOOKS.takeInput?.();
   if (hasMail) SYSTEM_HOOKS.mail.endYield();
   if (hasMail && rejections.length && !waitsForAnything()) rejectionsAwaitMail = true;
+  const hadTasks = tasks.length > 0;
   runTasks();
-  if (engineLeads || !isBusy()) return;
+  if (engineLeads || !isBusy()) return void (hadTasks && SYSTEM_HOOKS.takeInput?.());
   if (!immediates.length && !hasTasks()) $c_sys_hurry(0);
   $c_sys_pause();
   const now = $c_sys_clock(1);

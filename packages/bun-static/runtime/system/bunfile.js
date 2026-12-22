@@ -227,8 +227,7 @@ function piecesOfFile(fd, size, at, limit) {
   return { pull, close, status: () => guard.release && new Store(fd).status() };
 }
 /** The same of a pipe or a device. */
-function piecesOfPipe(fd, skipped, limit) {
-  const pipe = new (require("./pipes").Source)(fd);
+function piecesOfPipe(pipe, skipped, limit) {
   function pull(callback) {
     if (!limit) pipe.close();
     if (!callback) return pipe.pull();
@@ -241,6 +240,13 @@ function piecesOfPipe(fd, skipped, limit) {
     });
   }
   return { pull, close: () => pipe.close(), pipe };
+}
+function pipeOf(fd, source) {
+  const standardInput = require("./standardInput");
+  if (source !== standardInput.source) return new (require("./pipes").Source)(fd);
+  const pipe = (standardInput.pipe = new (require("./inputSource").InputSource)(fd));
+  [source.onLock, source.onRelease] = [() => pipe.noteLock(), () => pipe.source.pull()];
+  return (pipe.hold(standardInput.isHeld), pipe.source);
 }
 /** The feed of a stream. */
 class FileFeed {
@@ -270,20 +276,19 @@ class FileFeed {
   readsOnce() {
     return typeof this.#store.target === "number" || this.#store.yieldsOnce();
   }
-  #pieces() {
+  #pieces(source) {
     const [{ target }, from] = [this.#store, this.#from];
     const fd = typeof target === "number" ? $sys.fileDuplicate(target) : binding.openSync(target, WITHOUT_WAITING);
     if (fd < 0) throw Object.assign(require("./errors").systemError(fd, "dup"), { fd: target });
     const stats = binding.fstatSync(fd);
     if (stats.isDirectory()) throw ($sys.closeDescriptor(fd), require("./errors").systemError(-21, "fstat"));
-    if (!stats.isFile()) return piecesOfPipe(fd, stats.isCharacterDevice() ? 0 : from, this.#sizeOfPipe);
+    if (!stats.isFile())
+      return piecesOfPipe(pipeOf(fd, source), stats.isCharacterDevice() ? 0 : from, this.#sizeOfPipe);
     // Bun streams a descriptor from the start of its file, but the whole of stdin from where it is.
     return piecesOfFile(fd, stats.size, target === 0 && !this.#isSlice ? null : Math.min(from, 2 ** 50), this.#size);
   }
   open(source) {
-    const pieces = this.#pieces();
-    const standardInput = pieces.pipe && require("./standardInput");
-    if (source === standardInput?.source) (standardInput.pipe = pieces.pipe).hold(standardInput.isHeld);
+    const pieces = this.#pieces(source);
     source.limit = 0;
     source.onCancel = async () => void (await pieces.close());
     source.onCancel.statusOfFile = pieces.status;

@@ -790,12 +790,11 @@ impl ScannerStopsBuffer {
     pub fn find_again(&mut self, text: &[u8]) -> ScannerStops<'_> {
         if self.filled_for != Some((text.as_ptr().addr(), text.len())) {
             self.fill(text);
-        }
-        #[cfg(debug_assertions)]
-        {
-            let found = self.planes.clone();
+        } else if cfg!(debug_assertions) {
+            let len = 3 * Self::plane_len(text);
+            let found = self.planes[..len].to_vec();
             self.fill(text);
-            assert!(found == self.planes, "the text has changed");
+            assert!(found == self.planes[..len], "the text has changed");
         }
         self.filled(text)
     }

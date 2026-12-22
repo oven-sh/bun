@@ -2483,7 +2483,9 @@ describe.skipIf(!canBuildNodeAddons())("cleanup hooks", () => {
 
     // This addon keeps a thread in a static and stops it from a cleanup hook. Where the hook is
     // skipped the thread still runs when the process ends, and the destructor of a joinable
-    // std::thread calls std::terminate().
+    // std::thread calls std::terminate(). Node v26.3.0 ends with 134 at process.exit(0) and
+    // under --test-force-exit, because its exit() destroys the static. Bun differs on purpose:
+    // it ends the process without exit() (Global::exit).
     const staticThreadAddon = join(__dirname, "napi-app/build/Debug/test_static_thread_stopped_by_cleanup_hook.node");
     // Windows: ExitProcess() detaches the addon, which destroys the static (0xC0000409).
     // ASAN builds end with exit(), for the leak check, and exit() destroys it too.

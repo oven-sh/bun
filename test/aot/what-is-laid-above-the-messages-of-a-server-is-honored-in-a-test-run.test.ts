@@ -35,7 +35,8 @@ const wouldAddName = `test("never reached", () => {
 `;
 
 async function take(directory: string, file: string, ...flags: string[]) {
-  const { stdout } = await run([bunExe(), "test", ...flags, file], directory, bunEnv);
+  const { stdout, stderr, exitCode } = await run([bunExe(), "test", ...flags, file], directory, bunEnv);
+  expect(exitCode, stdout + stderr).toBe(0);
   return stdout.split("\n").filter(line => line !== "" && !line.startsWith("bun test"));
 }
 

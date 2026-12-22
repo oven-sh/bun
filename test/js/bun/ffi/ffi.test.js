@@ -1190,11 +1190,18 @@ describe.skipIf(!BUSY_AT_EXIT_FIXTURE_PATH || isASAN)("a process that ends besid
     "enter.js": `
       import { Worker } from "node:worker_threads";
 
-      // Resolves once the Worker is inside the library.
+      // Resolves once the Worker is inside the library. The library stores the flag, so nothing wakes a waiter.
       export async function workerInsideLibrary() {
         const entered = new Int32Array(new SharedArrayBuffer(4));
-        new Worker(new URL("./worker.js", import.meta.url), { workerData: entered }).unref();
-        while (Atomics.load(entered, 0) !== 1) await new Promise(resolve => setImmediate(resolve));
+        const worker = new Worker(new URL("./worker.js", import.meta.url), { workerData: entered });
+        worker.unref();
+        let failure;
+        worker.on("error", error => (failure = error));
+        worker.on("exit", code => (failure ??= new Error("the Worker ended with code " + code)));
+        while (Atomics.load(entered, 0) !== 1) {
+          if (failure) throw failure;
+          await new Promise(resolve => setImmediate(resolve));
+        }
       }
     `,
     "main.js": `

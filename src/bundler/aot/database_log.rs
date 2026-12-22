@@ -5,6 +5,7 @@ mod tests;
 
 const HEADER_LENGTH: usize = 32;
 const FRAME_HEADER_LENGTH: usize = 24;
+const SMALLEST_PAGE_SIZE: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ByteOrder {
@@ -55,8 +56,16 @@ pub fn read_database_with_log(path: &[u8], contents: &[u8]) -> bun_sys::Result<O
     match bun_sys::File::read_from(bun_sys::Fd::cwd(), &log_path) {
         Ok(log) => Ok(apply_log(contents, &log)),
         Err(err) if matches!(err.get_errno(), E::ENOENT | E::ENOTDIR | E::ENAMETOOLONG) => Ok(None),
+        Err(_) if has_no_frame(&log_path) => Ok(None),
         Err(err) => Err(err.with_path(&log_path)),
     }
+}
+
+fn has_no_frame(log_path: &[u8]) -> bool {
+    bun_sys::stat(&bun_core::ZBox::from_bytes(log_path)).is_ok_and(|it| {
+        bun_sys::is_regular_file(it.st_mode as _)
+            && (it.st_size as usize) < HEADER_LENGTH + FRAME_HEADER_LENGTH + SMALLEST_PAGE_SIZE
+    })
 }
 
 pub(crate) fn report_unreadable_database_log(err: &bun_sys::Error, log: &bun_ast::Log) {
@@ -77,7 +86,7 @@ fn apply_log(database: &[u8], log: &[u8]) -> Option<Vec<u8>> {
     let page_size = read_word(log, 8)? as usize;
     if magic & !1 != 0x377f_0682
         || !page_size.is_power_of_two()
-        || !(512..=1 << 16).contains(&page_size)
+        || !(SMALLEST_PAGE_SIZE..=1 << 16).contains(&page_size)
     {
         return None;
     }

@@ -698,27 +698,6 @@ export default function () {
     expect(exitCode).toBe(1);
   });
 
-  test("a built-in entry point of the framework wins over a file of that name", async () => {
-    const server = (html: string) => `export const prerender = () => ({ files: { "/index.html": "${html}" } });`;
-    const framework = {
-      builtInModules: [{ import: "framework/server.ts", code: server("built in") }],
-      fileSystemRouterTypes: [{ root: "routes", style: "nextjs-pages", serverEntryPoint: "framework/server.ts" }],
-    };
-    using dir = tempDir("bake-production-built-in-entry", {
-      "app.ts": `export default ${JSON.stringify({ app: { framework } })};`,
-      "framework/server.ts": server("on disk"),
-      "routes/index.ts": `export default 1;`,
-    });
-
-    const { stderr, exitCode } = await Bun.$`${bunExe()} build --app ./app.ts`
-      .env(bunEnv)
-      .cwd(String(dir))
-      .quiet()
-      .nothrow();
-    expect({ stderr: String(stderr), exitCode }).toMatchObject({ exitCode: 0 });
-    expect(await Bun.file(path.join(String(dir), "dist/index.html")).text()).toBe("built in");
-  });
-
   test("builds a framework without server components and keeps its client entry point", async () => {
     using dir = tempDir("bake-production-custom-framework", {
       "client.ts": `console.log("client loaded");`,

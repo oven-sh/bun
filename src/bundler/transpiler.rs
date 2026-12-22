@@ -270,26 +270,18 @@ impl<'a> Transpiler<'a> {
         }
     }
 
-    /// `keep` stores the `./` spelling, which the result may borrow.
     fn _resolve_entry_point<'e>(
         &mut self,
         entry_point: &'e [u8],
-        keep: impl FnOnce(Vec<u8>) -> &'e [u8],
+        dot_slash: Option<&'e OnceCell<Vec<u8>>>,
     ) -> crate::Result<resolver::Result<'e>> {
         let top_level_dir = Fs::FileSystem::get().top_level_dir();
-        let is_of_framework = (self.resolver.opts.framework.as_ref())
-            .is_some_and(|it| it.built_in_modules.contains(entry_point));
         let first = match self.resolver.resolve_with_framework(
             top_level_dir,
             entry_point,
             bun_ast::ImportKind::EntryPointBuild,
         ) {
-            Ok(r)
-                if !r.flags.is_external()
-                    && (is_of_framework || r.path_pair.primary.namespace != b"node") =>
-            {
-                return Ok(r);
-            }
+            Ok(r) if !r.flags.is_external() => return Ok(r),
             // A data: URL whose MIME type is not code; there is no module in it.
             Ok(r) if r.path_pair.primary.is_data_url() => {
                 Err(resolver::Error::ModuleNotFound.into())
@@ -301,10 +293,11 @@ impl<'a> Transpiler<'a> {
 
         // Relative entry points that were not resolved to a node_modules package are
         // interpreted as relative to the current working directory.
-        if !bun_paths::is_absolute(entry_point)
+        if let Some(dot_slash) = dot_slash
+            && !bun_paths::is_absolute(entry_point)
             && bun_paths::without_leading_dot_slash(entry_point) == entry_point
         {
-            let prefixed = keep([b"./", entry_point].concat());
+            let prefixed = dot_slash.get_or_init(|| [b"./", entry_point].concat());
             assert_eq!(&prefixed[2..], entry_point, "`dot_slash` was reused");
             if let Ok(r) = self.resolver.resolve(
                 top_level_dir,
@@ -329,8 +322,7 @@ impl<'a> Transpiler<'a> {
         dot_slash: &'e OnceCell<Vec<u8>>,
     ) -> crate::Result<resolver::Result<'e>> {
         let bust_count = Resolver::dir_cache_bust_count();
-        let keep = |spelling| &dot_slash.get_or_init(|| spelling)[..];
-        match self._resolve_entry_point(entry_point, keep) {
+        match self._resolve_entry_point(entry_point, Some(dot_slash)) {
             Ok(r) => self.reject_unbundleable_entry_point(r, entry_point),
             Err(err) => {
                 // Bust directory cache and try again
@@ -349,24 +341,20 @@ impl<'a> Transpiler<'a> {
 
                 // Only re-query if we previously had something cached.
                 if busted || Resolver::dir_cache_bust_count() != bust_count {
-                    if let Ok(result) = self._resolve_entry_point(entry_point, keep) {
+                    if let Ok(result) = self._resolve_entry_point(entry_point, Some(dot_slash)) {
                         return self.reject_unbundleable_entry_point(result, entry_point);
                     }
                     // ignore this error, we will print the original error
                 }
 
-                self.log_entry_point_failure(err, entry_point);
+                self.log().add_error_fmt(
+                    None,
+                    bun_ast::Loc::EMPTY,
+                    format_args!("{}", EntryPointFailure { err, entry_point }),
+                );
                 Err(err)
             }
         }
-    }
-
-    fn log_entry_point_failure(&self, err: crate::Error, entry_point: &[u8]) {
-        self.log().add_error_fmt(
-            None,
-            bun_ast::Loc::EMPTY,
-            format_args!("{}", EntryPointFailure { err, entry_point }),
-        );
     }
 
     /// A disabled module imports as `{}` and an external one stays an import. An entry point has
@@ -2272,18 +2260,44 @@ impl<'a> Transpiler<'a> {
         // snapshot entry points so the `&mut self` resolver call
         // does not conflict with the `&self.options` borrow.
         let entries: Vec<Box<[u8]>> = self.options.entry_points.to_vec();
+        let top_level_dir = Fs::FileSystem::get().top_level_dir();
+        let mut skipped: Vec<String> = Vec::new();
 
         self.resolve_queue.reserve(entries.len());
-        for typed in entries.iter() {
-            let entry = Self::normalize_entry_point_path(typed);
+        for entry_point in entries.iter() {
+            let entry = Self::normalize_entry_point_path(entry_point);
 
             let _reset = bun_ast::StoreResetGuard::new();
 
-            let Ok(result) = self
-                ._resolve_entry_point(entry, |spelling| crate::linker::dupe(&spelling))
-                .inspect_err(|err| self.log_entry_point_failure(*err, typed))
-                .and_then(|result| self.reject_unbundleable_entry_point(result, typed))
-            else {
+            let result = match self._resolve_entry_point(entry, None) {
+                Ok(r) => r,
+                Err(err) => {
+                    let failure = EntryPointFailure { err, entry_point };
+                    let path = bun_paths::Path::resolve(&[top_level_dir, entry_point]);
+                    // A shell passes on a pattern that matches nothing, and `src/*` matches more than files.
+                    if bun_glob::detect_glob_syntax(&bun_paths::to_portable(entry_point))
+                        || bun_sys::lstat(&path).is_ok()
+                    {
+                        skipped.push(failure.to_string());
+                    } else {
+                        (self.log()).add_error_fmt(
+                            None,
+                            bun_ast::Loc::EMPTY,
+                            format_args!("{failure}"),
+                        );
+                    }
+                    continue;
+                }
+            };
+
+            if result.path_const().is_none() && result.path_pair.primary.namespace != b"node" {
+                skipped.push(format!(
+                    "Cannot use \"{}\" as an entry point: the \"browser\" field in package.json disables it",
+                    bstr::BStr::new(entry_point),
+                ));
+                continue;
+            }
+            let Ok(result) = self.reject_unbundleable_entry_point(result, entry_point) else {
                 continue;
             };
 
@@ -2293,6 +2307,14 @@ impl<'a> Transpiler<'a> {
                 result,
             ) {
                 entry_point_i += 1;
+            }
+        }
+
+        for why in skipped {
+            if entry_point_i == 0 {
+                (self.log()).add_error_fmt(None, bun_ast::Loc::EMPTY, format_args!("{why}"));
+            } else {
+                (self.log()).add_warning_fmt(None, bun_ast::Loc::EMPTY, format_args!("{why}"));
             }
         }
 

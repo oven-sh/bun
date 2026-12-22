@@ -1537,19 +1537,26 @@ mod rule_parsers {
                         this.options.reject("@import is only valid at the top level", input.current_source_location(), Box::default());
                     },
                     b"layer" => {
-                        if input.is_exhausted() {
-                            break 'brk AtRulePrelude::Layer(SmallList::default());
-                        }
-                        match input.try_parse(|i| i.parse_comma_separated(LayerName::parse)) {
-                            Ok(names) => break 'brk AtRulePrelude::Layer(SmallList::from_list(names)),
-                            Err(e) if matches!(
-                                e.kind,
-                                errors_::ParserErrorKind::basic(BasicParseErrorKind::end_of_input)
-                            ) => {
-                                this.options.reject("Expected a layer name after the comma", e.location, Box::default());
-                            }
-                            Err(e) => return Err(e),
-                        }
+                        let is_anonymous = input.is_exhausted();
+                        let names: SmallList<LayerName, 1> =
+                            match input.parse_comma_separated(LayerName::parse) {
+                                Ok(vv) => SmallList::<LayerName, 1>::from_list(vv),
+                                Err(e) => {
+                                    if matches!(
+                                        e.kind,
+                                        errors_::ParserErrorKind::basic(BasicParseErrorKind::end_of_input)
+                                    ) {
+                                        if !is_anonymous {
+                                            let SourceLocation { line, column } = e.location;
+                                            this.options.warn_fmt(format_args!("Expected a layer name after the comma"), line, column);
+                                        }
+                                        SmallList::default()
+                                    } else {
+                                        return Err(e);
+                                    }
+                                }
+                            };
+                        break 'brk AtRulePrelude::Layer(names);
                     },
                     b"container" => {
                         let container_name: Option<ContainerName> =

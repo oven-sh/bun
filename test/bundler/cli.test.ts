@@ -1855,7 +1855,6 @@ describe.concurrent("modules that fail to print", () => {
   });
 });
 
-// The build fails and writes nothing, as it does for a bundle.
 describe.concurrent("--no-bundle with an entry point that gives no output", () => {
   const image = "data:image/png;base64,iVBORw0KGgo=";
   const files = {
@@ -1869,6 +1868,7 @@ describe.concurrent("--no-bundle with an entry point that gives no output", () =
 
   async function build(args: string[], more: Record<string, string> = {}) {
     using dir = tempDir("no-bundle-no-output", { ...files, ...more });
+    if (!isWindows) fs.symlinkSync("nowhere", path.join(String(dir), "link"));
     const list = () => fs.readdirSync(String(dir), { recursive: true }).map(name => name.replaceAll("\\", "/"));
     const before = list();
     await using proc = Bun.spawn({
@@ -1910,18 +1910,27 @@ describe.concurrent("--no-bundle with an entry point that gives no output", () =
       [notFound("./missing.ts")],
     ],
     ["two of them", ["./m1.ts", "./m2.ts", "--outdir=o"], [notFound("./m1.ts"), notFound("./m2.ts")]],
-    ["a folder, named as it was typed", ["folder.ts"], [notFound("folder.ts")]],
     ["a package that is not installed", ["not-installed"], [notFound("not-installed")]],
-    [
-      'a file that the "browser" field disables',
-      ["--target=browser", "./disabled.ts"],
-      ['Cannot use "./disabled.ts" as an entry point: the "browser" field in package.json disables it'],
-    ],
     ["a builtin with no polyfill for the browser", ["--target=browser", "fs"], [builtin("fs")]],
     ['an "imports" alias of a builtin', ["--target=bun", "./a.ts", "#fs", "--outdir=o"], [builtin("#fs")]],
     ["a data: URL that is not code", ["./a.ts", image, "--outdir=o"], [notFound(image)]],
-  ])("%s", async (_, args, messages) => {
+  ])("fails and writes nothing: %s", async (_, args, messages) => {
     expect(await build(args)).toEqual(failsWith(...messages));
+  });
+
+  test.each([
+    ["*.tsx", notFound("*.tsx")],
+    ["{b,c}.tsx", notFound("{b,c}.tsx")],
+    ["folder.ts", notFound("folder.ts")],
+    ...(isWindows ? [] : [["link", notFound("link")]]),
+    ["disabled.ts", 'Cannot use "disabled.ts" as an entry point: the "browser" field in package.json disables it'],
+  ])("what a glob can leave only fails if there is nothing else: %s", async (entryPoint, message) => {
+    const [beside, alone] = await Promise.all([
+      build(["--target=browser", "a.ts", entryPoint, "--outdir=o"]),
+      build(["--target=browser", entryPoint, "--outdir=o"]),
+    ]);
+    expect(beside).toMatchObject({ stderr: `warn: ${message}\n`, exitCode: 0, created: ["o", "o/a.js"] });
+    expect(alone).toEqual(failsWith(message));
   });
 
   test.each([
@@ -1961,21 +1970,6 @@ describe.concurrent("--no-bundle with an entry point that gives no output", () =
     });
   });
 
-  test.each([
-    ["a", "a.js", "bun"],
-    ["src/b", "b.js", "bun"],
-    ["util", "util.js", "bun"],
-    ["util", "util.js", "browser"],
-    ["fs", "fs.js", "browser"],
-  ])("%s, which is a file without its extension, is not one of them: %s for %s", async (entryPoint, output, target) => {
-    const more = { "src/b.ts": "", "util.ts": "", "fs.ts": "" };
-    expect(await build([`--target=${target}`, entryPoint, "--outdir=o"], more)).toMatchObject({
-      stderr: "",
-      exitCode: 0,
-      created: ["o", `o/${output}`],
-    });
-  });
-
   test("--watch prints the error", async () => {
     using dir = tempDir("no-bundle-no-output-watch", {});
     await using proc = Bun.spawn({
@@ -1989,19 +1983,6 @@ describe.concurrent("--no-bundle with an entry point that gives no output", () =
     const first = await Promise.race([forEachLine(proc.stdout).next(), forEachLine(proc.stderr).next()]);
     expect(first.value).toBe(`error: ${notFound("./missing.ts")}`);
   });
-});
-
-test.concurrent.each(["util", "fs"])("the entry point %s is the file, and not the builtin", async name => {
-  using dir = tempDir("entry-point-named-like-builtin", { [`${name}.ts`]: "console.log(1);" });
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "build", name],
-    env: bunEnv,
-    cwd: String(dir),
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const result = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(result).toEqual([`// ${name}.ts\nconsole.log(1);\n`, "", 0]);
 });
 
 describe.concurrent("diagnostic markup", () => {

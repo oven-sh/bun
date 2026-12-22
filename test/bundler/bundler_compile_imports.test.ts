@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { copyFileSync, readFileSync, rmSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { copyFileSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { bunEnv, bunExe, isRoot, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { BundlerTestInput, itBundled as itBundledBase } from "./expectBundled";
 
@@ -253,6 +253,24 @@ describe("bundler", () => {
       },
       120_000,
     );
+
+    // Mode 000 doesn't stop root, and Windows has no such mode.
+    test.skipIf(isWindows || isRoot).each([
+      [32 + 24 + 511, true],
+      [32 + 24 + 512, false],
+    ])("needs a log of %d bytes only if a commit fits", async (size, success) => {
+      using dir = tempDir("compile-sqlite-log-short", {
+        "entry.ts": `import db from "./a.sqlite" with { type: "sqlite", embed: "true" }; console.log(db);`,
+      });
+      {
+        using db = new Database(join(String(dir), "a.sqlite"));
+        db.run("pragma journal_mode = wal");
+      }
+      rmSync(join(String(dir), "a.sqlite-wal"), { force: true });
+      writeFileSync(join(String(dir), "a.sqlite-wal"), Buffer.alloc(size), { mode: 0 });
+      const entrypoints = [join(String(dir), "entry.ts")];
+      expect(await Bun.build({ entrypoints, target: "bun", throw: false })).toMatchObject({ success });
+    });
 
     test.each([[], ["--aot"]])(
       "is embedded with that commit as a database %j",

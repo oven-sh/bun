@@ -10,6 +10,15 @@ module.exports = {
     if (isNative && source.feed) source.isDisturbed = true;
     return isNative;
   },
+  /** If its file cannot be opened, the first read fails. */
+  readerOfNativeStream(stream) {
+    try {
+      return stream.getReader();
+    } catch (error) {
+      if (!$readableStateOf?.(stream)?.hasFailedToOpen) throw error;
+      return stream.getReader();
+    }
+  },
   SafePromiseAllReturnVoid: (items, f) => Promise.all(f ? items.map(f) : items).then(() => {}),
   SafeSet: Set,
   TypedArrayPrototypeGetBuffer: view => view.buffer,

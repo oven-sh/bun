@@ -40,6 +40,7 @@ export const patches: Area["patches"] = {
     ],
     [/const nativeReadable = .*/, "const nativeReadable = undefined;"],
     ["readableStream.$bunNativePtr !== undefined", `require("./adapters").claimNativeStream(readableStream)`],
+    ["? readableStream.getReader() :", `? require("./adapters").readerOfNativeStream(readableStream) :`],
   ],
 };
 

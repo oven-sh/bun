@@ -32,6 +32,11 @@ for (const options of [{ highWaterMark: -1 }, { signal: AbortSignal.abort() }]) 
   }
   log(child.stdout.locked, (await child.exited) > 0);
 }
+for (const path of ["missing", "."]) {
+  const stream = Bun.file(path).stream();
+  const [error] = await once(Readable.fromWeb(stream).resume(), "error");
+  log(error.code, stream.locked);
+}
 for (const blobOf of [stream => stream.blob(), stream => new Response(stream).blob()]) {
   // In Bun, the type depends on whether the output is complete by then.
   const child = Bun.spawn(["cat"], { stdin: "pipe" });

@@ -368,7 +368,13 @@ impl Files<'_> {
         }
     }
 
+    /// `referred_to`: for each file, the files whose trees its task reads although it doesn't import them. They keep
+    /// their trees until that task has ended. Call it before the tasks begin.
     pub fn refer_to_files_beside_imports(&self, referred_to: FxHashMap<FileId, Vec<FileId>>) {
+        for file in referred_to.values().flatten() {
+            let module: &Module<'_> = &self.modules[file.idx()];
+            module.is_referred_to_beside_imports.store(true, Relaxed);
+        }
         let _ = self.files_referred_to_beside_imports.set(referred_to);
     }
 

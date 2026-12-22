@@ -6,7 +6,7 @@ use bun_sema::check::aot::{BuiltinTypeSymbols, GaveUp, NamedValue, NamedValues, 
 use bun_sema::check::{Checker, Precedence, Requested};
 use bun_sema::hir::{ExprId, FnId};
 use bun_sema::program::{FileId, FileRole, Files, ReadingTask};
-use bun_sema::util::SharedSort;
+use bun_sema::util::{FxHashMap, SharedSort};
 use bun_threading::{Condvar, Guarded};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -579,6 +579,27 @@ fn is_tree_freed(frees_trees: bool) -> bool {
 fn trees_stay_without_frees_trees() {
     assert!(!is_tree_freed(false));
     assert!(is_tree_freed(true));
+}
+
+#[test]
+fn a_tree_stays_for_a_file_that_refers_to_it_beside_its_imports() {
+    let sources = [
+        ("main.ts", "import \"./other\";\nclass Main {}\n"),
+        ("other.ts", "export const other = 1;\n"),
+    ];
+    with_program(&sources, &["./main.ts"], 1, |program| {
+        let (files, main) = (program.files(), program.file("main.ts"));
+        assert!(files.module(main).is_leaf());
+        let other = program.file("other.ts");
+        files.refer_to_files_beside_imports(FxHashMap::from_iter([(other, vec![main])]));
+        assert!(!files.module(main).is_leaf());
+        let options = PassOptions {
+            frees_trees: true,
+            ..LOWERING_PASS
+        };
+        check_all_files(program, options, &|_, _| {});
+        assert!(!files.hir(main).stmts.is_empty());
+    });
 }
 
 #[test]

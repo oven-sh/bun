@@ -345,6 +345,8 @@ pub struct Module<'s> {
     /// through a step into a `node_modules`.
     pub is_from_external_library: bool,
     pub tree_readers: TreeReaders,
+    /// See `Files::refer_to_files_beside_imports`.
+    is_referred_to_beside_imports: AtomicBool,
     /// It imports from a file or an ambient module with an `export .. from` whose check doesn't resolve it (2439, 2858).
     /// Which names it imports is asked when that's checked: see `Checker::modules_is_imported_by_name`.
     pub imports_from_unresolved_reexports: bool,
@@ -805,10 +807,11 @@ impl Module<'_> {
         }
     }
 
-    /// `TreeReaders::OwnTask`
+    /// True if only the task that checks it reads its trees.
     #[inline]
     pub fn is_leaf(&self) -> bool {
         self.tree_readers == TreeReaders::OwnTask
+            && !self.is_referred_to_beside_imports.load(Ordering::Relaxed)
     }
 
     /// Returns the name whose extension says what language the file is in: `VirtualFileName` for a file that a content
@@ -9967,6 +9970,7 @@ impl<'s> Files<'s> {
             redirect_for_resolution,
             is_from_external_library: false,
             tree_readers: TreeReaders::Referrers,
+            is_referred_to_beside_imports: AtomicBool::new(false),
             imports_from_unresolved_reexports: false,
             adds_no_globals,
             has_conditional_or_mapped_type,

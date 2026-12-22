@@ -1,3 +1,6 @@
+//! This one is the rule of oxlint 1.94.0, not of 1.87: oxc#29174 (one report per assertion) and oxc#29576 (an arrow
+//! function's expression body is returned).
+
 use crate::jest::{self, AstKind, PossibleJestNode};
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
@@ -28,31 +31,73 @@ impl Rule for RequireAwaitedExpectPoll {
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
-        jest::iter_possible_jest_call_node(cx.file(), jest::Runner::Vitest)
-            .for_each(|node| run(node, cx))
+        // The list has a call twice when a key of its chain is computed from a jest name.
+        let mut reported = None;
+        for node in jest::iter_possible_jest_call_node(cx.file(), jest::Runner::Vitest) {
+            if reported != Some(node.node) && run(node, cx) {
+                reported = Some(node.node);
+            }
+        }
     }
 }
 
-fn run<'a>(possible_jest_node: PossibleJestNode<'a>, cx: &Cx<'a, RequireAwaitedExpectPoll>) {
+/// Returns true if it reported the call.
+fn run<'a>(
+    possible_jest_node: PossibleJestNode<'a>,
+    cx: &Cx<'a, RequireAwaitedExpectPoll>,
+) -> bool {
     let node = possible_jest_node.node;
     let Some(expect) = jest::parse_expect_and_typeof_vitest_fn_call(cx.file(), possible_jest_node)
     else {
-        return;
+        return false;
     };
     let member_name = expect.members.first().and_then(|it| it.name());
     let Some(member_name) = member_name.filter(|it| matches!(*it, b"poll" | b"element")) else {
-        return;
+        return false;
     };
-    let is_returned_or_awaited =
-        match skip_sequence_expressions(skip_matchers_and_modifiers(node)).parent() {
-            AstKind::Stmt(statement) => statement.tag() == StmtTag::Return,
-            AstKind::Expr(e) => e.tag() == ExprTag::Await,
-            _ => false,
+    if is_followed_by_call(node) {
+        return false;
+    }
+    let top_most_node = skip_sequence_expressions(skip_matchers_and_modifiers(node));
+    let is_returned_or_awaited = match top_most_node.parent() {
+        AstKind::Stmt(statement) => statement.tag() == StmtTag::Return,
+        AstKind::Expr(e) => e.tag() == ExprTag::Await || is_body_of_arrow(top_most_node, e),
+        _ => false,
+    };
+    if is_returned_or_awaited {
+        return false;
+    }
+    jest::note_turns(cx.file(), jest::Runner::Vitest);
+    cx.report(node, REQUIRE_AWAITED_EXPECT_POLL)
+        .data("member_name", member_name);
+    true
+}
+
+/// True for the `expect.poll(f)` of `expect.poll(f).not.toBe(1)`: a call follows in the member chain, and that call is
+/// the assertion to report. Not across parentheses, and not for `expect.poll(f)()`.
+fn is_followed_by_call(node: Expr<'_>) -> bool {
+    let mut current_node = node;
+    loop {
+        let parent = AstKind::Expr(current_node).parent();
+        let Some(member) = parent.as_expr().filter(|_| parent.is_member_expression_kind()) else {
+            return false;
         };
-    if !is_returned_or_awaited {
-        jest::note_turns(cx.file(), jest::Runner::Vitest);
-        cx.report(node, REQUIRE_AWAITED_EXPECT_POLL)
-            .data("member_name", member_name);
+        if member.object() != Some(current_node) {
+            return false;
+        }
+        let call = AstKind::Expr(member).parent().as_call();
+        if call.is_some_and(|it| it.callee() == member) {
+            return true;
+        }
+        current_node = member;
+    }
+}
+
+/// True if `node` is the body of `() => node`, which returns it.
+fn is_body_of_arrow<'a>(node: AstKind<'a>, arrow: Expr<'a>) -> bool {
+    match arrow.as_fn().map(Func::body) {
+        Some(FnBody::Expr(body)) => node.innermost_expr() == Some(body),
+        _ => false,
     }
 }
 

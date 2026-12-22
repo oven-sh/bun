@@ -438,6 +438,73 @@ C.propTypes = {
   });
 });
 
+// This rule follows oxlint 1.94.0 and not 1.87 (oxc#29174, oxc#29576). Its recorded cases are only linted with an oxlint
+// config.
+describe.concurrent("vitest/require-awaited-expect-poll", () => {
+  const rule = "vitest/require-awaited-expect-poll";
+  const code = `import { expect, test } from "vitest";
+declare const [a, c, side]: any[];
+export const returned = () => expect.poll(() => 1).toBe(1);
+export const returnedAsync = async () => expect.poll(() => 2).toBe(2);
+export const last = () => (side(), expect.element(a).toBeVisible());
+export const either = () => (c ? expect.poll(() => 3).toBe(3) : 0);
+export const parameter = (b = expect.poll(() => 4).toBe(4)) => b;
+test("statements", () => {
+  expect.poll(() => 5).toBe(5);
+  expect.element(a).not.toBeVisible();
+  (expect.poll(() => 6)).toBe(6);
+  expect.poll(() => 7).toBe(7)();
+});
+`;
+  type Span = { line: number; column: number; length: number };
+  // With an oxlint config, `-f json` is oxlint's format.
+  const ofOxlint = (output: { diagnostics: { code: string; labels: { span: Span }[] }[] }): Span[] =>
+    output.diagnostics.filter(it => it.code === "vitest(require-awaited-expect-poll)").map(it => it.labels[0].span);
+  type Message = { ruleId: string | null; line: number; column: number; endColumn: number };
+  const ofEslint = (output: { messages: Message[] }[]): Span[] =>
+    output
+      .flatMap(it => it.messages)
+      .filter(it => it.ruleId === rule)
+      .map(it => ({ line: it.line, column: it.column, length: it.endColumn - it.column }));
+
+  test.each<[string, Record<string, string>, (output: any) => Span[]]>([
+    [
+      "an oxlint config",
+      { ".oxlintrc.json": JSON.stringify({ plugins: ["vitest"], rules: { [rule]: "error" } }) },
+      ofOxlint,
+    ],
+    ["bunfig.toml", { "bunfig.toml": `[lint.rules]\n"${rule}" = "error"\n` }, ofEslint],
+  ])(
+    "with %s, an arrow function without braces returns its assertion and an assertion is reported once",
+    async (_, config, spansOf) => {
+      using dir = tempDir("bun-lint-rules", { ...config, "a.test.ts": code });
+      await using proc = spawn({
+        cmd: [bunExe(), "lint", "-f", "json", "a.test.ts"],
+        env,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      if (exitCode !== 1) throw new Error(`exit code ${exitCode}\n${stdout}\n${stderr}`);
+      const lines = code.split("\n");
+      const reported = spansOf(JSON.parse(stdout))
+        // The order of two reports that start at the same place isn't checked.
+        .sort((a, b) => a.line - b.line || a.column - b.column || a.length - b.length)
+        .map(it => `${it.line}:${it.column} ${lines[it.line - 1].slice(it.column - 1, it.column - 1 + it.length)}`);
+      expect(reported).toEqual([
+        "6:34 expect.poll(() => 3).toBe(3)",
+        "7:31 expect.poll(() => 4).toBe(4)",
+        "9:3 expect.poll(() => 5).toBe(5)",
+        "10:3 expect.element(a).not.toBeVisible()",
+        "11:4 expect.poll(() => 6)",
+        "12:3 expect.poll(() => 7).toBe(7)",
+        "12:3 expect.poll(() => 7).toBe(7)()",
+      ]);
+    },
+  );
+});
+
 // Most of the paths tried while resolving an import don't exist: `./b.tsx`, `./b.d.ts`, `./b/package.json`.
 test("looking up a missing file doesn't get slower as the directory gets larger", async () => {
   const count = 6_000;

@@ -698,6 +698,8 @@ const modulesByName = () =>
 const spelledModule = name => $fold(modulesByName)[textOnly(name)];
 /** That package only adds its exports to the class. */
 function loadInEngine(name) {
+  // Its classes extend these, and it is only the engine's if the program does not spell its name.
+  if (twins.length && (name === "http2" || name === "node:http2")) engine("list", ...twins);
   if (!__mentions.abortController || name !== "abort-controller") return engine("load", name);
   const module = ($runtimeOnly(), AbortController);
   if (!module.default) Object.assign(module, { AbortSignal, AbortController: module, default: module });

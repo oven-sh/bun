@@ -11,7 +11,7 @@
 mod measure;
 mod output;
 
-use self::measure::Measure;
+use self::measure::{EntryFits, Measure};
 use self::output::Out;
 use super::element::{
     BestFitting, Condition, CursorMark, DedentMode, Fallback, Flat, FlatFlags, FormatElement,
@@ -1014,14 +1014,21 @@ impl<'d> Printer<'d> {
         // the line breaks.
         let is_too_long =
             !self.options.flavor.is_oxfmt() && measure.is_past(self.options.print_width);
-        if is_too_long || !self.fill_entry_fits(&mut measure)? {
+        if is_too_long {
+            return Ok((0, FillPairLayout::Expanded));
+        }
+        let mut item = self.fill_entry_fits(&mut measure)?;
+        if item == EntryFits::No {
             return Ok((0, FillPairLayout::Expanded));
         }
         // Continue to the first item or separator that doesn't fit, so no item is measured twice.
         loop {
             if !self.is_measure_at_start_entry(&measure) {
-                // The item that has just fit is the last one.
-                if is_before_text && !self.text_after_fill_fits(&mut measure)? {
+                // The item that has just fit is the last one, unless the measurement has stopped in it.
+                if is_before_text
+                    && item == EntryFits::Whole
+                    && !self.text_after_fill_fits(&mut measure)?
+                {
                     return Ok(match flat_pairs.checked_sub(1) {
                         Some(flat_pairs) => (flat_pairs, FillPairLayout::ItemFlatSeparatorExpanded),
                         None => (0, FillPairLayout::Expanded),
@@ -1029,13 +1036,14 @@ impl<'d> Printer<'d> {
                 }
                 return Ok((flat_pairs, FillPairLayout::Flat));
             }
-            if !self.fill_entry_fits(&mut measure)? {
+            if self.fill_entry_fits(&mut measure)? == EntryFits::No {
                 return Ok((flat_pairs, FillPairLayout::ItemFlatSeparatorExpanded));
             }
             if !self.is_measure_at_start_entry(&measure) {
                 return Ok((flat_pairs, FillPairLayout::Flat));
             }
-            if !self.fill_entry_fits(&mut measure)? {
+            item = self.fill_entry_fits(&mut measure)?;
+            if item == EntryFits::No {
                 return Ok((flat_pairs, FillPairLayout::ItemFlatSeparatorExpanded));
             }
             flat_pairs += 1;

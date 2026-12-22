@@ -18,6 +18,9 @@ use smallvec::SmallVec;
 pub(crate) enum Separator {
     /// A space. At the end of a line it has to be printed as `{" "}`.
     JsxWhitespace,
+    /// A space before a word that [`starts_with_edge_whitespace`]. If the line is full, the line break is before the
+    /// space, which is `{" "}` then: after it, the word would be first on its line.
+    JsxWhitespaceBeforeEdge,
     Line,
     SoftLine,
     HardLine,
@@ -36,6 +39,13 @@ impl<'a> Format<'a> for Separator {
     fn fmt(&self, f: &mut Formatter<'a>) {
         match self {
             Separator::JsxWhitespace => JsxSpace.fmt(f),
+            Separator::JsxWhitespaceBeforeEdge => write!(
+                f,
+                [
+                    if_group_breaks(&format_args!(soft_line_break(), JsxRawSpace)),
+                    if_group_fits_on_line(&space())
+                ]
+            ),
             Separator::Line => soft_line_break_or_space().fmt(f),
             Separator::SoftLine => soft_line_break().fmt(f),
             Separator::HardLine | Separator::PinnedLine => hard_line_break().fmt(f),
@@ -170,6 +180,13 @@ fn keeps_space_at_end(text: &[u8]) -> bool {
     lines
         .last()
         .is_none_or(|last| !is_all_edge_whitespace(last))
+}
+
+/// The same for a space before `text` and its first line.
+fn keeps_space_at_start(text: &[u8]) -> bool {
+    let mut lines = bun_core::strings::js_lines(text);
+    let first = lines.next().unwrap_or_default();
+    lines.next().is_none() || !is_all_edge_whitespace(first)
 }
 
 fn split_leading_whitespace(text: &[u8]) -> (&[u8], &[u8]) {
@@ -348,6 +365,30 @@ impl<'a, N: ChildNode> Children<'a, N> {
         true
     }
 
+    /// Writes `{" "}` that is before a word that [`Self::is_pinned_at_start`], on the line of that word, as a space,
+    /// which is what Prettier prints where the line isn't full. False if only `{" "}` can be there.
+    fn push_space_before_edge_whitespace(&mut self) -> bool {
+        self.meta.has_edge_whitespace = true;
+        let is_empty = |part: &Part| part.is_empty_content();
+        match &mut self.parts[..] {
+            // It's the first child: the tag, the space and the word stay on one line.
+            [only] if is_empty(only) => self.meta.start = TagEdge::Glued,
+            // So do the child before it, to which nothing but a line break may come between, and the word.
+            [.., last] if !is_empty(last) => {}
+            [.., before, Part::Separator(line), last]
+                if !is_empty(before)
+                    && is_empty(last)
+                    && matches!(line, Separator::SoftLine | Separator::HardLine) =>
+            {
+                *line = Separator::JsxWhitespaceBeforeEdge;
+                return true;
+            }
+            _ => return false,
+        }
+        self.push(Item::Word(GLUE_SPACE));
+        true
+    }
+
     fn push_text(&mut self, text: &'a [u8], next: Option<Child<'a, N>>) -> TextEnd {
         if !is_meaningful_jsx_text(text) {
             // Keep at most one empty line between two children.
@@ -458,13 +499,17 @@ impl<'a, N: ChildNode> Children<'a, N> {
             previous = match child {
                 Child::Text(text) => children.push_text(text, next),
                 // Prettier breaks the line after `{" "}`, which is before the word, or prints a space, which is dropped
-                // with the whitespace before it.
+                // with the whitespace before or after it.
                 Child::Space(node)
                     if previous == (TextEnd::Glued { keeps_space: false })
                         || matches!(next, Some(Child::Text(next)) if children.follows_previous_child(next)) =>
                 {
                     children.meta.contains_text = true;
-                    children.push(Item::Node(node));
+                    let keeps_space = previous != (TextEnd::Glued { keeps_space: false })
+                        && matches!(next, Some(Child::Text(next)) if keeps_space_at_start(next));
+                    if !(keeps_space && children.push_space_before_edge_whitespace()) {
+                        children.push(Item::Node(node));
+                    }
                     TextEnd::Free
                 }
                 Child::Space(_) => children.push_text(b" ", next),

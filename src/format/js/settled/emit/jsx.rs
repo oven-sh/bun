@@ -275,6 +275,13 @@ impl<'a> Emitter<'a, '_> {
                 });
                 self.if_fits(None, Self::space);
             }
+            Separator::JsxWhitespaceBeforeEdge => {
+                self.if_breaks(None, |e| {
+                    e.soft_line();
+                    e.jsx_raw_space();
+                });
+                self.if_fits(None, Self::space);
+            }
             Separator::Line => self.line(),
             Separator::SoftLine => self.soft_line(),
             Separator::HardLine | Separator::PinnedLine => self.hard_line(),

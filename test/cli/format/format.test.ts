@@ -3043,6 +3043,8 @@ describe.concurrent("bun fmt", () => {
       // What Prettier itself prints for `{a} \u3000{b}` and `{a}\u3000 {b}` that are too long.
       [`x = <p>\n  {a}{" "}\n  \u3000{b}\n</p>;\n`, broken([`{a}{" "}`, "\u3000{b}"]), broken(["{a} \u3000{b}"])],
       [`x = <p>\n  {a}\u3000\n  {" "}{b}\n</p>;\n`, broken(["{a}\u3000", `{" "}{b}`]), broken(["{a}\u3000 {b}"])],
+      // The U+3000 is a line of its text by itself, which is dropped, and the space that Prettier prints goes with it.
+      [`x = <p>\n  {a}{" "}\u3000\n  {b}\n</p>;\n`, broken([`{a}{" "}\u3000`, "{b}"]), broken(["{a} \u3000{b}"])],
     ])("%j", async (before, after, byPrettier) => {
       expect(childrenOf(after)).toBe(childrenOf(before));
       expect(childrenOf(byPrettier)).not.toBe(childrenOf(before));
@@ -3098,9 +3100,35 @@ describe.concurrent("bun fmt", () => {
       };
       expect(await different(files, [])).toEqual([]);
       expect(await different({ ...files, ...oxfmt }, [])).toEqual([]);
-      // Spaces and tabs next to the character are one space, as everywhere else.
-      const result = await formatChecked({ "a.tsx": "x = <p>a\u3000 \t b</p>;\n" }, [], { reads: ["a.tsx"] });
-      expect(result.files).toEqual({ "a.tsx": "x = <p>a\u3000 b</p>;\n" });
+      // Spaces and tabs next to the character are one space, as everywhere else, and so is `{" "}` before it where the
+      // line is not full.
+      const spaces = {
+        "a.tsx": "x = <p>a\u3000 \t b</p>;\n",
+        "b.tsx": `x = <p>{a}{" "}\u3000{b}</p>;\n`,
+        "c.tsx": `x = <p>{" "}\u3000text</p>;\n`,
+        "d.tsx": `x = <p>word{" "}\u3000{b}</p>;\n`,
+        "e.tsx": `x = <p><br />\n{" "}\u3000text</p>;\n`,
+      };
+      const result = await formatChecked(spaces, [], { reads: Object.keys(spaces) });
+      expect(result.files).toEqual({
+        "a.tsx": "x = <p>a\u3000 b</p>;\n",
+        "b.tsx": broken(["{a} \u3000{b}"]),
+        "c.tsx": "x = <p> \u3000text</p>;\n",
+        "d.tsx": "x = <p>word \u3000{b}</p>;\n",
+        "e.tsx": broken(["<br /> \u3000text"]),
+      });
+    });
+
+    // The closing tag follows the last child, and a child before it is printed as it is written, on several lines.
+    test("a child under `prettier-ignore` before a text that the closing tag follows", async () => {
+      const files = { "a.jsx": "x = <p>\n{/* prettier-ignore */}\n<b\n a>x</b> some text\u00a0</p>;\n" };
+      const after = "x = (\n  <p>\n    {/* prettier-ignore */}\n    <b\n a>x</b> some text\u00a0</p>\n);\n";
+      const [result, asOxfmt] = await Promise.all([
+        formatChecked(files, [], { reads: ["a.jsx"] }),
+        formatChecked({ ...files, ...oxfmt }, [], { reads: ["a.jsx"] }),
+      ]);
+      expect([result.files, asOxfmt.files]).toEqual([{ "a.jsx": after }, { "a.jsx": after }]);
+      expect([result.exitCode, asOxfmt.exitCode]).toEqual([0, 0]);
     });
 
     // `--debug-check` compares none of these: it does not look at code in another file's language.

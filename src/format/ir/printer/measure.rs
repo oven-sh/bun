@@ -69,6 +69,16 @@ impl<'d> Measure<'d> {
     }
 }
 
+/// What [`Printer::fill_entry_fits`] has found.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(super) enum EntryFits {
+    No,
+    /// All of it, and the measurement is behind it.
+    Whole,
+    /// What is before a forced line break in it, where the measurement has stopped.
+    FirstLine,
+}
+
 /// Tells when to stop measuring.
 trait FitsEndPredicate {
     fn is_end(&mut self, element: &FormatElement) -> PrintResult<bool>;
@@ -191,22 +201,27 @@ impl<'d> Printer<'d> {
         self.fits(&mut measure, &mut AllPredicate)
     }
 
-    /// True if the next fill item or separator fits on the line.
-    pub(super) fn fill_entry_fits(&mut self, measure: &mut Measure<'d>) -> PrintResult<bool> {
+    /// Says how much of the next fill item or separator fits on the line.
+    pub(super) fn fill_entry_fits(&mut self, measure: &mut Measure<'d>) -> PrintResult<EntryFits> {
         if !self.is_measure_at_start_entry(measure) {
             return Err(PrintError::InvalidDocument);
         }
         self.measure_push(measure, FrameKind::Fill, PrintMode::Flat);
         let mut predicate = SingleEntryPredicate::Entry { depth: 0 };
         let fits = self.fits(measure, &mut predicate)?;
-        if matches!(predicate, SingleEntryPredicate::Done) {
+        let is_at_end = matches!(predicate, SingleEntryPredicate::Done);
+        if is_at_end {
             self.measure_pop(measure, FrameKind::Fill)?;
         }
-        Ok(fits)
+        Ok(match (fits, is_at_end) {
+            (false, _) => EntryFits::No,
+            (true, true) => EntryFits::Whole,
+            (true, false) => EntryFits::FirstLine,
+        })
     }
 
-    /// Call after the last item of a [`Tag::StartFillBeforeText`] has fit. True if what follows the fill fits too, up
-    /// to the next line break.
+    /// Call after the last item of a [`Tag::StartFillBeforeText`] has fit as a [`EntryFits::Whole`], so that the
+    /// measurement is at the end of the fill. True if what follows the fill fits too, up to the next line break.
     #[cold]
     pub(super) fn text_after_fill_fits(&mut self, measure: &mut Measure<'d>) -> PrintResult<bool> {
         measure.must_be_flat = false;

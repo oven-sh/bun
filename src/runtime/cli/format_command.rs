@@ -50,6 +50,23 @@ impl FormatCommand {
             }
             Global::exit(0);
         }
+        // `--debug-check-pairs <before> <after> ..`, for `test/cli/format/debug-check-tree-kinds.test.ts`: the
+        // comparison of `--debug-check` for two JavaScript or TypeScript files. Prints one line per pair.
+        if HAS_TEST_RUNNER
+            && let [flag, pairs @ ..] = args
+            && flag.as_bytes() == b"--debug-check-pairs"
+        {
+            let read = |path: &ZStr| bun_format_conformance::read_file(path.as_bytes());
+            for [before, after] in pairs.as_chunks::<2>().0 {
+                let is_same = matches!((read(before), read(after)), (Some(text), Some(formatted))
+                    if bun_lint_driver::fmt::is_same_program_for_tests(before.as_bytes(), &text, &formatted));
+                bun_format_conformance::output_line!(
+                    "{}",
+                    if is_same { "same" } else { "different" }
+                );
+            }
+            Global::exit(0);
+        }
         // `--debug-comments <directory> <file> ..`, for the tests. Writes which node owns each
         // comment of a file to `<directory>/<file>.txt`. `--debug-unprinted-comments` lists the
         // comments that no printer printed instead. A `-oxfmt` suffix selects the oxfmt flavor.

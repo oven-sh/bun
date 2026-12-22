@@ -562,7 +562,8 @@ impl<'d> Printer<'d> {
                         }
                     }
                     Tag::EndGroup => self.pop(FrameKind::Group)?,
-                    Tag::StartFill => self.print_fill_entries()?,
+                    Tag::StartFill => self.print_fill_entries(false)?,
+                    Tag::StartFillBeforeText => self.print_fill_entries(true)?,
                     Tag::EndFill => self.pop(FrameKind::Fill)?,
                     Tag::StartEntry => {
                         if ENTRY {
@@ -948,7 +949,9 @@ impl<'d> Printer<'d> {
     /// - All three fit: the item and the separator are printed flat.
     /// - The item fits, the separator or the next item doesn't: the item is printed flat and the separator expanded.
     /// - The item doesn't fit: both are printed expanded.
-    fn print_fill_entries(&mut self) -> PrintResult<()> {
+    ///
+    /// `is_before_text`: see [`Tag::StartFillBeforeText`].
+    fn print_fill_entries(&mut self, is_before_text: bool) -> PrintResult<()> {
         let mode = self.mode;
 
         if self.measured_group_fits && mode.is_flat() {
@@ -959,8 +962,8 @@ impl<'d> Printer<'d> {
         self.push(FrameKind::Fill, mode);
 
         'entries: while self.is_at_start_entry() {
-            let (flat_pairs, last_pair_layout) = match self.measure_fill(true) {
-                Err(PrintError::MeasureAgain) => self.measure_fill(false)?,
+            let (flat_pairs, last_pair_layout) = match self.measure_fill(true, is_before_text) {
+                Err(PrintError::MeasureAgain) => self.measure_fill(false, is_before_text)?,
                 measured => measured?,
             };
 
@@ -997,7 +1000,11 @@ impl<'d> Printer<'d> {
     }
 
     /// Returns how many item/separator pairs fit on the line, and how to print the pair after them.
-    fn measure_fill(&mut self, uses_flat: bool) -> PrintResult<(usize, FillPairLayout)> {
+    fn measure_fill(
+        &mut self,
+        uses_flat: bool,
+        is_before_text: bool,
+    ) -> PrintResult<(usize, FillPairLayout)> {
         let mut measure = Measure::new(self, uses_flat);
         measure.must_be_flat = true;
 
@@ -1013,6 +1020,13 @@ impl<'d> Printer<'d> {
         // Continue to the first item or separator that doesn't fit, so no item is measured twice.
         loop {
             if !self.is_measure_at_start_entry(&measure) {
+                // The item that has just fit is the last one.
+                if is_before_text && !self.text_after_fill_fits(&mut measure)? {
+                    return Ok(match flat_pairs.checked_sub(1) {
+                        Some(flat_pairs) => (flat_pairs, FillPairLayout::ItemFlatSeparatorExpanded),
+                        None => (0, FillPairLayout::Expanded),
+                    });
+                }
                 return Ok((flat_pairs, FillPairLayout::Flat));
             }
             if !self.fill_entry_fits(&mut measure)? {

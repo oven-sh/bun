@@ -2001,10 +2001,14 @@ impl Walk<'_, '_> {
         )
     }
 
-    /// Allowed: whitespace in JSX text and `{" "}` change. The words stay the same.
+    /// Allowed: whitespace in JSX text and `{" "}` change. The words stay the same, as each [`JsxReading`] has them.
     #[optimize(size)]
     fn jsx_children(&mut self, a: &Jsx, b: &Jsx) -> Same {
-        let (mut xs, mut ys) = (JsxChildren::new(self.a, a), JsxChildren::new(self.b, b));
+        let reading = JsxReading::Bun;
+        let (mut xs, mut ys) = (
+            JsxChildren::new(self.a, a, reading),
+            JsxChildren::new(self.b, b, reading),
+        );
         loop {
             match (xs.next(), ys.next()) {
                 (Some(JsxChild::Word(x)), Some(JsxChild::Word(y))) => {
@@ -2017,6 +2021,31 @@ impl Walk<'_, '_> {
                     )?;
                     self.expr(x, y)?;
                 }
+                (None, None) => break,
+                _ => return self.differ_somewhere("the children of an element"),
+            }
+        }
+        if xs.has_other_readings || ys.has_other_readings {
+            self.jsx_words(a, b, JsxReading::Babel)?;
+            self.jsx_words(a, b, JsxReading::TypeScript)?;
+        }
+        Ok(())
+    }
+
+    /// The words of the children once more, as another transform has them. The nodes between them have been compared.
+    #[cold]
+    #[optimize(size)]
+    fn jsx_words(&mut self, a: &Jsx, b: &Jsx, reading: JsxReading) -> Same {
+        let (mut xs, mut ys) = (
+            JsxChildren::new(self.a, a, reading),
+            JsxChildren::new(self.b, b, reading),
+        );
+        loop {
+            match (xs.next(), ys.next()) {
+                (Some(JsxChild::Word(x)), Some(JsxChild::Word(y))) => {
+                    self.check(x == y, "a word of the text of an element")?
+                }
+                (Some(JsxChild::Node(_)), Some(JsxChild::Node(_))) => {}
                 (None, None) => return Ok(()),
                 _ => return self.differ_somewhere("the children of an element"),
             }
@@ -2527,18 +2556,75 @@ const NON_CONSTRUCTOR_FLAGS: Flags = Flags::STATIC
     .union(Flags::GENERATOR);
 
 enum JsxChild<'p> {
-    /// A run of non-whitespace in JSX text.
+    /// A run of text without a space or a tab in it, on one line.
     Word(&'p [u8]),
     /// An element or a `{..}` expression.
     Node(ExprId),
+}
+
+/// What a JSX transform makes of a text: it splits the text into lines, drops whitespace at the start of each line but
+/// the first and at the end of each but the last, drops the lines that are then empty, and joins the rest with a
+/// space. They differ in what a line break is and what whitespace is. A character that only some of them drop stays
+/// where it is when a file is formatted, so the words of a text are the same before and after for each of them.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum JsxReading {
+    /// A line ends at CR and LF. Space and tab are whitespace. Babel trims the text once its character references
+    /// are decoded, so `&#32;` at the end of a line is whitespace to it. Here the text is read as it is written.
+    Babel,
+    /// A line also ends at U+2028 and U+2029. ECMAScript's `WhiteSpace` is whitespace. esbuild has the same.
+    Bun,
+    /// The same, and U+0085 and U+200B are whitespace.
+    TypeScript,
+}
+
+impl JsxReading {
+    /// The first line of `text`, and what follows its line break.
+    #[optimize(size)]
+    fn split_line(self, text: &[u8]) -> (&[u8], Option<&[u8]>) {
+        let line_break = match self {
+            JsxReading::Babel => {
+                bun_core::strings::index_of_any(text, b"\r\n").map(|at| (at as usize, 1))
+            }
+            JsxReading::Bun | JsxReading::TypeScript => bun_core::strings::find_js_line_break(text),
+        };
+        match line_break {
+            Some((at, len)) => (
+                text.get(..at).unwrap_or_default(),
+                Some(text.get(at + len..).unwrap_or_default()),
+            ),
+            None => (text, None),
+        }
+    }
+
+    /// The length of the whitespace character that `text` starts with, or ends with if `at_end`. 0 if there is none.
+    #[optimize(size)]
+    fn whitespace_len(self, text: &[u8], at_end: bool) -> usize {
+        let is_typescript = self == JsxReading::TypeScript;
+        match (at_end, text) {
+            (false, [b' ' | b'\t', ..]) | (true, [.., b' ' | b'\t']) => 1,
+            _ if self == JsxReading::Babel => 0,
+            (false, [0xC2, 0x85, ..]) | (true, [.., 0xC2, 0x85]) if is_typescript => 2,
+            (false, [0xE2, 0x80, 0x8B, ..]) | (true, [.., 0xE2, 0x80, 0x8B]) if is_typescript => 3,
+            (false, _) => bun_core::strings::js_whitespace_len(text),
+            (true, _) => bun_core::strings::js_whitespace_len_back(text),
+        }
+    }
 }
 
 /// An element's children, without the whitespace between them.
 struct JsxChildren<'p> {
     program: &'p Program<'p>,
     children: std::slice::Iter<'p, u32>,
-    /// The rest of the text that's being split into words.
-    text: &'p [u8],
+    reading: JsxReading,
+    /// The rest of the line that's being split into words.
+    line: &'p [u8],
+    /// The lines after it in the same text.
+    lines: Option<&'p [u8]>,
+    /// `line` is the first line of its text.
+    is_first_line: bool,
+    /// Another [`JsxReading`] may find other words: one drops a character at the end of a line that this one doesn't
+    /// drop, or the other way around.
+    has_other_readings: bool,
     /// The child after that text.
     next: Option<ExprId>,
     /// The end of the last child, and the start of the closing tag.
@@ -2547,11 +2633,15 @@ struct JsxChildren<'p> {
 
 impl<'p> JsxChildren<'p> {
     #[optimize(size)]
-    fn new(program: &'p Program<'p>, element: &Jsx) -> Self {
+    fn new(program: &'p Program<'p>, element: &Jsx, reading: JsxReading) -> Self {
         JsxChildren {
             program,
             children: program.ids_of(element.children).iter(),
-            text: &[],
+            reading,
+            line: &[],
+            lines: None,
+            is_first_line: false,
+            has_other_readings: false,
             next: None,
             rest: (
                 element.opening_end,
@@ -2563,6 +2653,54 @@ impl<'p> JsxChildren<'p> {
             ),
         }
     }
+
+    /// `text` is all of a JSX text.
+    #[optimize(size)]
+    fn start_text(&mut self, text: &'p [u8]) {
+        (self.lines, self.is_first_line) = (Some(text), true);
+    }
+
+    /// Goes on to the next line of the text. False if there is none.
+    #[optimize(size)]
+    fn next_line(&mut self) -> bool {
+        let Some(text) = self.lines else {
+            return false;
+        };
+        let (line, rest) = self.reading.split_line(text);
+        // U+2028 or U+2029
+        self.has_other_readings |= text.get(line.len()) == Some(&0xE2);
+        let is_first_line = std::mem::take(&mut self.is_first_line);
+        let line = self.without_whitespace(line, !is_first_line, false);
+        self.line = self.without_whitespace(line, rest.is_some(), true);
+        self.lines = rest;
+        true
+    }
+
+    /// `line` without the whitespace at its start, or at its end if `at_end`, if that end `is_trimmed`.
+    #[optimize(size)]
+    fn without_whitespace(
+        &mut self,
+        mut line: &'p [u8],
+        is_trimmed: bool,
+        at_end: bool,
+    ) -> &'p [u8] {
+        if !is_trimmed {
+            return line;
+        }
+        let edge = |line: &[u8]| if at_end { line.last() } else { line.first() }.copied();
+        while let len @ 1.. = self.reading.whitespace_len(line, at_end) {
+            // Only space and tab are whitespace for every reading.
+            self.has_other_readings |= !matches!(edge(line), Some(b' ' | b'\t'));
+            line = match at_end {
+                true => line.get(..line.len() - len),
+                false => line.get(len..),
+            }
+            .unwrap_or_default();
+        }
+        self.has_other_readings |= edge(line).is_some_and(|it| it >= 0x80)
+            && JsxReading::TypeScript.whitespace_len(line, at_end) != 0;
+        line
+    }
 }
 
 impl<'p> Iterator for JsxChildren<'p> {
@@ -2570,17 +2708,18 @@ impl<'p> Iterator for JsxChildren<'p> {
 
     #[optimize(size)]
     fn next(&mut self) -> Option<JsxChild<'p>> {
+        let is_blank = |it: &u8| matches!(it, b' ' | b'\t');
         loop {
-            self.text = self.text.trim_ascii_start();
-            if !self.text.is_empty() {
-                let len = self
-                    .text
-                    .iter()
-                    .take_while(|it| !it.is_ascii_whitespace())
-                    .count();
-                let (word, rest) = self.text.split_at(len);
-                self.text = rest;
+            let blanks = self.line.iter().take_while(|it| is_blank(it)).count();
+            let line = self.line.get(blanks..).unwrap_or_default();
+            if !line.is_empty() {
+                let len = line.iter().take_while(|it| !is_blank(it)).count();
+                let (word, rest) = line.split_at(len);
+                self.line = rest;
                 return Some(JsxChild::Word(word));
+            }
+            if self.next_line() {
+                continue;
             }
             let Some(child) = self.next.take() else {
                 // The parser drops text from the children if it's all whitespace and contains a line break.
@@ -2606,7 +2745,7 @@ impl<'p> Iterator for JsxChildren<'p> {
                     None if self.rest.0 < self.rest.1 => (self.rest.1, self.rest.1),
                     None => return None,
                 };
-                self.text = self.program.slice(self.rest.0, span.0);
+                self.start_text(self.program.slice(self.rest.0, span.0));
                 (self.next, self.rest.0) = (next, span.1);
                 continue;
             };
@@ -2615,13 +2754,13 @@ impl<'p> Iterator for JsxChildren<'p> {
                     kind: ExprKind::JsxText(_),
                     pos,
                     end,
-                }) => self.text = self.program.slice(*pos, *end),
+                }) => self.start_text(self.program.slice(*pos, *end)),
                 Some(Expr {
                     kind: ExprKind::String(value),
                     pos,
                     end,
                 }) => match self.program.is_in_braces(child) {
-                    false => self.text = self.program.slice(*pos, *end),
+                    false => self.start_text(self.program.slice(*pos, *end)),
                     true if *end == *pos + 3 && self.program.atoms.bytes(*value) == b" " => {}
                     true => return Some(JsxChild::Node(child)),
                 },

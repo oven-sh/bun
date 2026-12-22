@@ -205,6 +205,14 @@ impl<'d> Printer<'d> {
         Ok(fits)
     }
 
+    /// Call after the last item of a [`Tag::StartFillBeforeText`] has fit. True if what follows the fill fits too, up
+    /// to the next line break.
+    #[cold]
+    pub(super) fn text_after_fill_fits(&mut self, measure: &mut Measure<'d>) -> PrintResult<bool> {
+        measure.must_be_flat = false;
+        self.fits(measure, &mut AllPredicate)
+    }
+
     pub(super) fn is_measure_at_start_entry(&self, measure: &Measure<'d>) -> bool {
         let queue = &self.buffers.queue;
         let own = std::iter::once(measure.elements.run())
@@ -425,7 +433,9 @@ impl<'d> Printer<'d> {
                 }
                 // The end of a line suffix that's being printed.
                 Tag::EndLineSuffix => self.measure_pop(measure, FrameKind::LineSuffix)?,
-                Tag::StartFill => self.measure_push(measure, FrameKind::Fill, mode),
+                Tag::StartFill | Tag::StartFillBeforeText => {
+                    self.measure_push(measure, FrameKind::Fill, mode)
+                }
                 Tag::StartEntry => {
                     // After an item that's being printed, `mode` is the separator's mode.
                     let _ = self.measure_pop(measure, FrameKind::FillSeparator);

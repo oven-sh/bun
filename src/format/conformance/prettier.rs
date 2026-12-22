@@ -22,6 +22,7 @@ const ONLY_BABEL_TS_REJECTS: &str = "an input that only `babel-ts` rejects: Pret
 const HTML_LIKE_COMMENT: &str = "`babel` rejects HTML-like comments, but the snapshots of js/comments/html-like and of jsx/jsx-test-suite, made with `acorn`, have them formatted";
 const PLUGIN: &str = "formatted by a plugin of Prettier";
 const CHANGES_A_VALUE: &str = "Prettier's output is another value: it drops the blanks at the end of a block scalar (prettier#19764)";
+const CHANGES_JSX_TEXT: &str = "Prettier's output is another text for Bun, esbuild and TypeScript: it has a no-break space first or last on a line of JSX text, where they drop it";
 
 /// Skipped cases and why. A case is skipped if its path contains the text.
 const EXCLUDED: &[(&str, &str)] = &[
@@ -85,6 +86,11 @@ const EXCLUDED: &[(&str, &str)] = &[
         ONLY_BABEL_TS_REJECTS,
     ),
     ("yaml/block-folded/block-folded-strip.yml", CHANGES_A_VALUE),
+    ("js/unicode/nbsp-jsx.js", CHANGES_JSX_TEXT),
+    (
+        "jsx/whitespace/inline-outputs/snippet: #11",
+        CHANGES_JSX_TEXT,
+    ),
 ];
 
 /// Not idempotent in Prettier either: `unstableTests` in `tests/config/format-test/failed-format-tests.js`.

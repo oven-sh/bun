@@ -273,6 +273,30 @@ describe.concurrent.skipIf(!hasTier).each(["parts", "closed,parts", "inference"]
       reuse().then(() => console.log(addresses.map(address => read.u8(address, 63)).join()));`;
     expect(await outputOf(source)).toBe("1,1,1");
   }, 600_000);
+
+  test.each(["", "new WeakRef(process.argv);"])(
+    "a caller keeps its parameters while it waits %s",
+    async other => {
+      const source = `${REUSE}
+      async function write(bytes, { header }, ...rest) {
+        const addresses = [ptr(bytes), ptr(header), ...rest.map(x => ptr(x))];
+        await reuse();
+        return addresses.map(address => read.u8(address, 63));
+      }
+      class Request {
+        body = make(1e5);
+        async send() {
+          const address = Bun.FFI.ptr(this.body);
+          await reuse();
+          return read.u8(address, 63);
+        }
+      }
+      ${other}
+      console.log([await write(make(1e5), { header: make(1e5) }, make(1e5)), await new Request().send()].join());`;
+      expect(await outputOf(source)).toBe("1,1,1,1");
+    },
+    600_000,
+  );
 });
 
 test.concurrent.skipIf(!hasTier)(

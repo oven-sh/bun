@@ -6,6 +6,7 @@ import type { Fn, Node, PrivateName, Scope, Var } from "./scope";
 import {
   afterSuper,
   awaitsIn,
+  boundNames,
   brandOf,
   children,
   contains,
@@ -17,6 +18,7 @@ import {
   needsCell,
   originalNames,
   privateMembers,
+  takesAddresses,
 } from "./scope";
 import { UNREACHED } from "./signatures";
 import type { Closure, Global, Key, Snapshot } from "./snapshot";
@@ -1369,8 +1371,24 @@ export class Lowering {
     const isStep = async && generator && !isJob && this.#sharesJobs;
     if (async) this.emit("mov", [this.const(isJob)], null, this.isJob);
     for (const r of new Set(this.keptRegisters())) this.emit("not", [r], "keeps");
+    // Native code may use their bytes in the meantime, so these are not idle.
+    if (
+      async &&
+      this.suspensions.length > 1 &&
+      !this.fn.prelude &&
+      this.fn.parent &&
+      (this.fn.node.takesAddresses ??= takesAddresses(this.fn.node))
+    )
+      for (const r of new Set(this.parameterRegisters())) this.emit("not", [r]);
     if (isStep) (this.fallInto(), this.move(this.isJob, this.helper("takeStep")));
     return this.emit("mov", [this.sentValue]);
+  }
+  protected parameterRegisters() {
+    const { fn } = this;
+    const parameters: Node[] = fn.node.params.flatMap(boundNames).slice(0, 64);
+    return [implicitVar(fn, "this"), ...parameters.map(id => id.v)].flatMap(v =>
+      this.initialized.has(v) && !this.isGlobal(v) ? this.reg(v.record ?? v) : [],
+    );
   }
   /** What a suspension keeps, whether or not it is used again. */
   protected keptRegisters(): Reg[] {

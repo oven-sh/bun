@@ -88,6 +88,13 @@ export function takesAddress(n?: Node) {
   const callee = n?.callee?.expressions?.at(-1) ?? n?.callee;
   return !!callee && /^ptr\d*$/.test((callee.property ?? callee).name);
 }
+export function takesAddresses(root: Node) {
+  for (let left = [root], n; (n = left.pop());) {
+    if (takesAddress(n)) return true;
+    for (const child of children(n)) left.push(child);
+  }
+  return false;
+}
 export const isClass = (n: Node) => n?.type === "ClassDeclaration" || n?.type === "ClassExpression";
 export function says({ body }: Node, directive: string) {
   for (const s of body?.type === "BlockStatement" ? body.body : [])

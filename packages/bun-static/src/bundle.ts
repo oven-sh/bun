@@ -311,6 +311,17 @@ function resolveAsBun({ path: name, importer, kind }: Bun.OnResolveArgs) {
   } catch {}
 }
 
+/** What another package may call that file. */
+function namesInPackage(path: string) {
+  const [name, inner] = [packageOf(path), path.split("/node_modules/").pop()!];
+  if (!name) return [];
+  const exported = nearest("package.json", homeOf(path) + "package.json")
+    .matchAll(/"\.(\/[^"*]+)"\s*:/g)
+    .map(([, key]) => name + key)
+    .filter(other => [true, false].some(isRequired => resolveName(other, path, isRequired) === path));
+  return [name, inner, inner.replace(/(\/index)?\.\w+$/, ""), ...exported];
+}
+
 /** The workers and the data, which are there although nothing loads them. */
 function unloadedIn(contents: Contents, entries: string[]) {
   const loaded = new Set([...entries, ...contents.values().flatMap(list => list.map(({ file }) => file))]);
@@ -630,7 +641,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       // The program has these paths anyway.
       for (const { file, kind } of asked) if (kind === "require-resolve" && graph.has(file)) names.push(file);
       lessons.present = new Set([...graph.keys(), ...(lessons.contents?.keys() ?? []), ...lessons.entries]);
-      lessons.drivers = [...new Set([...names, ...lessons.entries.slice(1).flatMap(path => packageOf(path) ?? [])])];
+      lessons.drivers = [...new Set([...names, ...lessons.entries.slice(1).flatMap(namesInPackage)])];
       findsMore ||= lessons.drivers.some(name => revealer.askers.values().some(other => other !== name));
     }
     if (revealer.wishes.size && !lessons.words) {

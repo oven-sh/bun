@@ -184,6 +184,19 @@ console.log(old === require, old.main.require("os").EOL);`,
       "node_modules/driver/index.js": `module.exports = "driver";`,
     },
   ],
+  "further entries that a package loads by their paths in another": [
+    {
+      "main.js": `console.log(["driver/promise", "driver/promise.js", "@a/b/lib", "c/promise"].map(require("p")));`,
+      "node_modules/p/index.js": `module.exports = name => require(name);`,
+      "node_modules/driver/promise.js": `module.exports = "promise";`,
+      "node_modules/@a/b/lib/index.js": `module.exports = "lib";`,
+      "node_modules/c/package.json": `{ "name": "c", "exports": { "./promise": "./dist/p.js" } }`,
+      "node_modules/c/dist/p.js": `module.exports = "exported";`,
+    },
+    "node_modules/c/dist/p.js",
+    "node_modules/driver/promise.js",
+    "node_modules/@a/b/lib/index.js",
+  ],
   "packages that a bundler has made": [
     {
       "main.mjs": `import p from "p"; console.log(p, import.meta.resolve("p").endsWith("/p/index.mjs"));`,

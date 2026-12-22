@@ -61,6 +61,12 @@ impl Pin {
     };
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    /// The files that the task on this thread visits. `None` outside of tasks.
+    static VISITED: RefCell<Option<Vec<*const ModuleCell<'static>>>> = const { RefCell::new(None) };
+}
+
 thread_local! {
     static READ: RefCell<Vec<*const ModuleCell<'static>>> = const { RefCell::new(Vec::new()) };
 }
@@ -146,10 +152,27 @@ impl<'s> ModuleCell<'s> {
 
     #[inline(always)]
     pub(crate) fn trees(&self) -> &ModuleTrees<'s> {
+        #[cfg(debug_assertions)]
+        self.assert_is_visited_if_leaf();
         match self.unwatched_trees() {
             Some(trees) => trees,
             None => self.read_watched(),
         }
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_is_visited_if_leaf(&self) {
+        let is_visited = || {
+            VISITED.with_borrow(|visited| {
+                let visited = visited.as_ref();
+                visited.is_none_or(|visited| visited.contains(&self.erased()))
+            })
+        };
+        assert!(
+            !self.is_leaf() || TASK.get() == KEEPS_NOTHING || is_visited(),
+            "a task reads the trees of {}, which it doesn't visit: see `Files::refer_to_files_beside_imports`",
+            bstr::BStr::new(self.file_name())
+        );
     }
 
     #[inline(always)]
@@ -476,6 +499,25 @@ impl Files<'_> {
         }
     }
 
+    /// False once the statements of `file` are freed. Any task may ask, also about a leaf that it doesn't visit.
+    #[cfg(any(test, feature = "test_support"))]
+    pub fn has_tree(&self, file: FileId) -> bool {
+        let trees = self.modules[file.idx()].unwatched_trees();
+        trees.is_some_and(|trees| !trees.hir.stmts.is_empty())
+    }
+
+    /// The task on this thread visits `file` from now on, so it may read the trees of `file` even if that's a leaf.
+    #[inline]
+    pub fn note_visit(&self, file: FileId) {
+        debug_assert!(file.idx() < self.modules.len());
+        #[cfg(debug_assertions)]
+        VISITED.with_borrow_mut(|visited| {
+            if let Some(visited) = visited {
+                visited.push(self.modules[file.idx()].erased());
+            }
+        });
+    }
+
     pub fn is_tree_gone(&self, file: FileId) -> bool {
         self.modules[file.idx()].state.load(SeqCst) == GONE
     }
@@ -584,6 +626,8 @@ pub struct ReadingTask {
     outer: Bit,
     outer_pin: Pin,
     read_by_outer: Vec<*const ModuleCell<'static>>,
+    #[cfg(debug_assertions)]
+    visited_by_outer: Option<Vec<*const ModuleCell<'static>>>,
 }
 
 impl ReadingTask {
@@ -602,6 +646,8 @@ impl ReadingTask {
             outer: TASK.replace(bit),
             outer_pin: PIN.replace(tasks.pin()),
             read_by_outer: READ.take(),
+            #[cfg(debug_assertions)]
+            visited_by_outer: VISITED.replace(Some(Vec::new())),
         }
     }
 
@@ -624,6 +670,8 @@ impl ReadingTask {
 
 impl Drop for ReadingTask {
     fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        VISITED.set(self.visited_by_outer.take());
         let read = READ.replace(std::mem::take(&mut self.read_by_outer));
         TASK.set(self.outer);
         let (word, bit) = self.bit;

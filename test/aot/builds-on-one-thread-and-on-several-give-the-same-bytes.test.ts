@@ -151,6 +151,40 @@ console.log(run());
   };
 }
 
+// Each entry passes a class of its own to a mixin in another file. While that file is compiled, the build asks for the class.
+function writeClassesPassedToMixins() {
+  const files: Record<string, string> = {};
+  for (let entry = 0; entry < 3; entry++) {
+    const functions = Array.from(
+      { length: 25 * entry },
+      (_, index) =>
+        `export function pad${index}(list: { n: number }[]) { return list.map(it => ({ ...it, n: it.n + ${index} })).filter(it => it.n > 3).length; }`,
+    );
+    files[`mixin${entry}.ts`] = `${functions.join("\n")}
+export function Counted<B extends new (...args: any[]) => { sum(): number }>(Base: B) {
+  return class extends Base {
+    count = 1;
+    total() { return this.sum() + super.sum() + this.count++; }
+  };
+}
+`;
+    files[`entry${entry}.ts`] = `import { Counted } from "./mixin${entry}";
+class Point { x = ${entry}; y = 2; sum() { return this.x + this.y; } }
+class CountedPoint extends Counted(Point) { own = 3; }
+const point = new CountedPoint();
+console.log(point.total(), point.total(), Object.keys(point).join());
+`;
+    files[`mixin${entry}.test.ts`] = `import { expect, test } from "bun:test";
+import { Counted } from "./mixin${entry}";
+class Pair { left = ${entry}; right = 4; sum() { return this.left + this.right; } }
+test("a class of this file in a mixin", () => {
+  expect(new (class extends Counted(Pair) {})().total()).toBe(${2 * (entry + 4) + 1});
+});
+`;
+  }
+  return files;
+}
+
 // `{ ...record }` keeps the layouts of `record` where it holds only literals, and the build lists them for each copy, as a type. Each function here copies a pair that no other type names.
 // The threads that looked for the copies once made those types themselves, all in the one table of the build: a build on two threads or more ended with `panic: abort() called`,
 // with `Segmentation fault`, or not at all (#51275). The method laid on a second prototype makes the build unite two sets of layouts when the copies are listed, which is where it aborted.
@@ -208,6 +242,7 @@ describe.skipIf(!!unsupported)("compile/aot/builds-on-one-thread-and-on-several-
   const folderOfVariances = String(tempDir("aot-same-bytes-by-threads-variances", writeRingOfVariances()));
   const folderOfComparators = String(tempDir("aot-same-bytes-by-threads-comparators", writeComparators()));
   const folderOfCopies = String(tempDir("aot-same-bytes-by-threads-copies", writeCopiesOfRecords()));
+  const folderOfMixins = String(tempDir("aot-same-bytes-by-threads-mixins", writeClassesPassedToMixins()));
   afterAll(() => {
     for (const each of [
       folder,
@@ -218,6 +253,7 @@ describe.skipIf(!!unsupported)("compile/aot/builds-on-one-thread-and-on-several-
       folderOfVariances,
       folderOfComparators,
       folderOfCopies,
+      folderOfMixins,
     ])
       rmSync(each, { recursive: true, force: true });
   });
@@ -348,6 +384,23 @@ describe.skipIf(!!unsupported)("compile/aot/builds-on-one-thread-and-on-several-
       });
     });
   });
+
+  test("builds of classes that are passed to mixins in other files are equal on one thread and on many", async () => {
+    await slot(async () => {
+      for (let entry = 0; entry < 3; entry++) {
+        const hashes = await hashBuilds(folderOfMixins, `./entry${entry}.ts`, [1, 2, 4, 8]);
+        expect(hashes).toEqual(hashes.map(() => hashes[0]));
+      }
+    });
+  }, 600_000);
+
+  test("test files that each pass a class to a mixin in another file run together", async () => {
+    await slot(async () => {
+      const run = await spawned([bunExe(), "test", "--aot"], folderOfMixins, bunEnv);
+      expect(run.stderr).toContain(" 3 pass\n 0 fail\n");
+      expect(run.exitCode).toBe(0);
+    });
+  }, 600_000);
 
   test("an alias that a package declares is trusted through no value, on any number of threads", async () => {
     await slot(async () => {

@@ -6907,6 +6907,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     checker.set_precedence(precedence_of(index, &final_files));
                     checker.set_first_in_round(is_first_in_round(index, &final_files));
                 }
+                program.files.note_visit(file);
                 if let Some(work) = file_work {
                     checker.set_requested((work.requested)(file));
                 }

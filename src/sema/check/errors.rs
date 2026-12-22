@@ -450,6 +450,7 @@ impl Checker<'_, '_> {
             self.flow_memo.let_kept_walks_go();
         }
         self.recent_symbol_types.begin_visit();
+        self.files().note_visit(file);
         self.task
             .begin_file(file, !self.files().module(file).is_leaf());
         // From here on the task counts as a reader of the file's trees.

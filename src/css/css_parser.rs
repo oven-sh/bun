@@ -1085,6 +1085,8 @@ pub struct StyleSheetParser<'i, 't, 'bump, P: AtRuleParser<'bump> + QualifiedRul
     pub input: &'i mut Parser<'t, 'bump>,
     pub(crate) parser: &'i mut P,
     pub(crate) any_rule_so_far: bool,
+    /// The label of the `@charset` that starts the sheet.
+    charset: Option<(&'bump [u8], SourceLocation)>,
 }
 
 impl<'i, 't, 'bump, P> StyleSheetParser<'i, 't, 'bump, P>
@@ -1097,6 +1099,7 @@ where
             input,
             parser,
             any_rule_so_far: false,
+            charset: None,
         }
     }
 
@@ -1132,9 +1135,12 @@ where
                     && strings::eql_case_insensitive_ascii(name, b"charset", true)
                 {
                     let delimiters = Delimiters::SEMICOLON | Delimiters::CLOSE_CURLY_BRACKET;
-                    let _ = self
+                    let label = self
                         .input
-                        .parse_until_after(delimiters, Parser::parse_empty);
+                        .parse_until_after(delimiters, |input| input.expect_string());
+                    self.charset = label.ok().map(|label| (label, start.source_location()));
+                    let tokenizer = &mut self.input.input.tokenizer;
+                    tokenizer.comments.skip_charset(tokenizer.position);
                 } else {
                     return Some(parse_at_rule(&start, name, self.input, self.parser));
                 }
@@ -1554,21 +1560,19 @@ mod rule_parsers {
                         this.options.reject("@import is only valid at the top level", input.current_source_location(), Box::default());
                     },
                     b"layer" => {
-                        let names: SmallList<LayerName, 1> =
-                            match input.parse_comma_separated(LayerName::parse) {
-                                Ok(vv) => SmallList::<LayerName, 1>::from_list(vv),
-                                Err(e) => {
-                                    if matches!(
-                                        e.kind,
-                                        errors_::ParserErrorKind::basic(BasicParseErrorKind::end_of_input)
-                                    ) {
-                                        SmallList::default()
-                                    } else {
-                                        return Err(e);
-                                    }
-                                }
-                            };
-                        break 'brk AtRulePrelude::Layer(names);
+                        if input.is_exhausted() {
+                            break 'brk AtRulePrelude::Layer(SmallList::default());
+                        }
+                        match input.try_parse(|i| i.parse_comma_separated(LayerName::parse)) {
+                            Ok(names) => break 'brk AtRulePrelude::Layer(SmallList::from_list(names)),
+                            Err(e) if matches!(
+                                e.kind,
+                                errors_::ParserErrorKind::basic(BasicParseErrorKind::end_of_input)
+                            ) => {
+                                this.options.reject("Expected a layer name after the comma", e.location, Box::default());
+                            }
+                            Err(e) => return Err(e),
+                        }
                     },
                     b"container" => {
                         let container_name: Option<ContainerName> =
@@ -2356,6 +2360,7 @@ pub struct StyleSheet<'bump, AtRule> {
     pub rules: CssRuleList<'bump, AtRule>,
     pub(crate) sources: Vec<Box<[u8]>>,
     pub comments: Comments<'bump>,
+    pub encoding: Encoding,
     /// [`ParserOptions::css_modules`] of the parse.
     pub(crate) css_modules: Option<css_modules::Config>,
     /// [`ParserOptions::flags`] of the parse.
@@ -2379,6 +2384,7 @@ impl<AtRule> StyleSheet<'_, AtRule> {
             rules: CssRuleList::default(),
             sources: Vec::new(),
             comments: Comments::default(),
+            encoding: Encoding::Unstated,
             css_modules: None,
             flags: ParserFlags::default(),
             layer_names: Vec::new(),
@@ -2388,6 +2394,37 @@ impl<AtRule> StyleSheet<'_, AtRule> {
             composes: ComposesMap::default(),
         }
     }
+}
+
+/// Has an effect only as the first bytes of a file, and only in this spelling.
+pub const CHARSET_RULE: &[u8] = b"@charset \"UTF-8\";";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Encoding {
+    /// Reads right as UTF-8, and has no `@charset` that says so.
+    Unstated,
+    Utf8,
+    /// Its bytes are printed as they are, so [`CHARSET_RULE`] would garble them.
+    Other,
+}
+
+/// A browser that can read the rule as ASCII takes UTF-16 for UTF-8.
+const UTF8_LABELS: [&[u8]; 5] = [b"utf-8", b"utf8", b"utf-16", b"utf-16le", b"utf-16be"];
+
+fn is_utf8_outside_comments(code: &[u8], arena: &Bump) -> bool {
+    if strings::is_valid_utf8(code) {
+        return true;
+    }
+    let mut tokenizer = Tokenizer::init_with_arena(code, arena);
+    let mut start = 0;
+    while let Ok(token) = tokenizer.next() {
+        let text = tokenizer.slice_from(start);
+        if !matches!(token, Token::Comment(_)) && !strings::is_valid_utf8(text) {
+            return false;
+        }
+        start = tokenizer.position;
+    }
+    true
 }
 
 /// Positions are `i32`, and a column at the end of the input is `len + 1`.
@@ -2491,6 +2528,14 @@ mod stylesheet_impl {
             Ok(())
         }
 
+        fn charset_to_css(&self, printer: &mut Printer<'_>) -> Result<(), PrintErr> {
+            if self.encoding == Encoding::Utf8 {
+                printer.write_str(CHARSET_RULE)?;
+                printer.newline()?;
+            }
+            Ok(())
+        }
+
         /// Prints what precedes the rules, and sets `printer` up for them.
         pub fn header_to_css<'a>(
             &'a self,
@@ -2535,7 +2580,8 @@ mod stylesheet_impl {
             );
             printer.mappings = options.add_source_mappings.then_some(&mut mappings);
             let printed = self
-                .header_to_css(&mut printer, options.project_root)
+                .charset_to_css(&mut printer)
+                .and_then(|()| self.header_to_css(&mut printer, options.project_root))
                 .and_then(|()| self.rules.to_css(&mut printer, None));
             printer.finish(printed)?;
             return Ok(ToCssResult {
@@ -2632,10 +2678,34 @@ mod stylesheet_impl {
                     return Err(Err::from_parse_error(e));
                 }
             }
+            let charset = rule_list_parser.charset;
             if parser.input.out_of_stack {
                 let e = parser.new_custom_error(ParserError::maximum_nesting_depth);
                 return Err(Err::from_parse_error(e));
             }
+
+            // An imported sheet falls back on the encoding of the one that imports it.
+            let has_imports = || rules.v.iter().any(|it| matches!(it, CssRule::Import(_)));
+            let is_utf8 = is_utf8_outside_comments(code, arena);
+            let encoding = match charset {
+                None if is_utf8 => Encoding::Unstated,
+                None => Encoding::Other,
+                Some((label, _))
+                    if is_utf8 && strings::eql_any_case_insensitive_ascii(label, &UTF8_LABELS) =>
+                {
+                    Encoding::Utf8
+                }
+                Some(_) if strings::is_all_ascii(code) && !has_imports() => Encoding::Unstated,
+                Some((label, at)) => {
+                    let label = bun_core::fmt::quote(label);
+                    options.warn_fmt(
+                        format_args!("@charset {label} is left out. Save this file as UTF-8"),
+                        at.line,
+                        at.column,
+                    );
+                    Encoding::Other
+                }
+            };
 
             let sources: Vec<Box<[u8]>> = vec![Box::<[u8]>::from(options.filename)];
 
@@ -2652,6 +2722,7 @@ mod stylesheet_impl {
                     rules,
                     sources,
                     comments,
+                    encoding,
                     css_modules: options.css_modules,
                     flags: options.flags,
                     layer_names,

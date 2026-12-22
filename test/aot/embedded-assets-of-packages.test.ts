@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, dtUnknownReaddir, isLinux, isWindows, tempDir } from "harness";
 import { cpSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { bothWays, bothWaysIn, plainAndBeside, run, say, warnings } from "./harness/embedded-files";
@@ -143,6 +143,27 @@ for (const [label, load] of Object.entries(tool.loads)) say(label, load);
         exitCode: 0,
       });
       expect(built.stderr.split("outside.cjs:")).toHaveLength(3);
+    },
+    120_000,
+  );
+
+  test.skipIf(!dtUnknownReaddir.available)(
+    "a folder that a package reads from, where readdir reports no kinds",
+    async () => {
+      using dir = tempDir("aot-package-files-dt-unknown", {
+        "app/node_modules/tool/package.json": `{ "name": "tool", "main": "index.cjs" }`,
+        "app/node_modules/tool/index.cjs": `const fs = require("node:fs"), path = require("node:path");
+exports.font = name => fs.readFileSync(path.join(__dirname, "fonts", name), "utf8");
+`,
+        "app/node_modules/tool/fonts/a.flf": "a font",
+        "app/main.cjs": `console.log(require("tool").font(process.argv[2]));`,
+      });
+      const [app, outfile] = [join(String(dir), "app"), join(String(dir), "built.exe")];
+      const command = [bunExe(), "build", "--compile", "--aot", "./main.cjs", "--outfile", outfile];
+      const built = await run(app, command, await dtUnknownReaddir.env());
+      expect(built).toMatchObject({ stderr: expect.stringContaining(dtUnknownReaddir.marker), exitCode: 0 });
+      renameSync(app, join(String(dir), "moved-away"));
+      expect(await run(String(dir), [outfile, "a.flf"])).toEqual({ stdout: "a font\n", stderr: "", exitCode: 0 });
     },
     120_000,
   );

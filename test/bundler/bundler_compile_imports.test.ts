@@ -215,6 +215,45 @@ describe("bundler", () => {
       return { onDisk, stdout, stderr, exitCode };
     };
 
+    test.each([
+      ["error", "--target=bun", "imports.ts", "--outdir=out"],
+      ["error", "--compile", "--aot", "imports.ts"],
+      ["error", "--compile", "--aot", "--asset=node_modules/a/messages.sqlite", "empty.ts"],
+      ["warn", "--compile", "--aot", "package.ts"],
+    ])(
+      "gives this if the log cannot be read: %s, for %s %s %s",
+      async (level, ...args) => {
+        using dir = tempDir("compile-sqlite-log-unreadable", {
+          "imports.ts": `import db from "a/messages.sqlite" with { type: "sqlite", embed: "true" }; console.log(db);`,
+          "empty.ts": "",
+          "package.ts": `import "a";`,
+          "node_modules/a/package.json": `{ "name": "a" }`,
+          "node_modules/a/index.js": `require("fs").readFileSync(require("path").join(__dirname, "messages.sqlite"));`,
+          "node_modules/a/messages.sqlite-wal": {},
+        });
+        const cwd = String(dir);
+        {
+          using db = new Database(join(cwd, "open.sqlite"));
+          db.run("pragma journal_mode = wal");
+          db.run("create table messages (message text)");
+          copyFileSync(join(cwd, "open.sqlite"), join(cwd, "node_modules/a/messages.sqlite"));
+        }
+        await using build = Bun.spawn({
+          cmd: [bunExe(), "build", ...args],
+          cwd,
+          env: bunEnv,
+          stdout: "ignore",
+          stderr: "pipe",
+        });
+        const [errors, built] = await Promise.all([build.stderr.text(), build.exited]);
+        expect({ errors, built }).toEqual({
+          errors: expect.stringMatching(new RegExp(`^${level}: .*messages\\.sqlite-wal`, "m")),
+          built: level === "error" ? 1 : 0,
+        });
+      },
+      120_000,
+    );
+
     test.each([[], ["--aot"]])(
       "is embedded with that commit as a database %j",
       async (...flags) => {

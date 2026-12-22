@@ -8,7 +8,7 @@ use bun_resolver::compiled_program::is_shared_library_name;
 use bun_sema::util::SharedSort;
 use bun_threading::Guarded;
 
-use super::database_log::read_database_with_log;
+use super::database_log::{read_database_with_log, report_unreadable_database_log};
 use super::paths::{relative_path, report_long_path};
 use super::services::BuildContext;
 use crate::ContentHasher;
@@ -98,7 +98,10 @@ fn create_embedded_file(
     file: &SourceFile<'_>,
     log: &mut Log,
 ) -> Result<(OutputFile, Vec<u8>), Failed> {
-    let with_log = read_database_with_log(file.path, file.contents);
+    let with_log = read_database_with_log(file.path, file.contents).map_err(|err| {
+        report_unreadable_database_log(&err, log);
+        Failed
+    })?;
     let file = &SourceFile {
         contents: with_log.as_deref().unwrap_or(file.contents),
         ..*file

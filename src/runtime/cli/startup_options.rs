@@ -1,6 +1,8 @@
 use bstr::BStr;
 use bun_aot::ir::generated::AdmittedCode;
 use bun_clap as clap;
+use bun_clap::args::ArgIter as _;
+use bun_clap::streaming::ArgError;
 use bun_core::strings::const_bytes_eq;
 use bun_core::{CodeGenerationFromStrings, Global, Output};
 use bun_options_types::context::ContextData;
@@ -216,17 +218,30 @@ pub(crate) struct WrittenOption<'w> {
     pub value: Option<&'w [u8]>,
 }
 
-pub(crate) fn walk_option_words<'w>(words: &'w [&'w [u8]]) -> Vec<WrittenOption<'w>> {
+/// An executable that has it among its options exits before the program starts.
+pub(crate) struct MalformedOption {
+    pub word: Box<[u8]>,
+    pub error: ArgError,
+}
+
+fn walk_option_words<'w>(
+    words: &'w [&'w [u8]],
+) -> (Vec<WrittenOption<'w>>, Option<MalformedOption>) {
     // `AUTO_PARAMS` would retain the help texts in a trimmed executable.
     let params = AUTO_TABLE.params();
     let mut iterator = clap::args::SliceIterator::new(words);
     let mut stream =
         clap::streaming::StreamingClap::over_words(params, &mut iterator, NODE_SHORT_ALIASES);
     let mut options = Vec::new();
-    while let Ok(Some(arg)) = stream.next() {
+    let error = loop {
+        let arg = match stream.next() {
+            Ok(Some(arg)) => arg,
+            Ok(None) => break None,
+            Err(error) => break Some(error),
+        };
         let names = &arg.param.names;
         if names.long.is_none() && names.short.is_none() {
-            break;
+            break None;
         }
         let index = params
             .iter()
@@ -235,8 +250,12 @@ pub(crate) fn walk_option_words<'w>(words: &'w [&'w [u8]]) -> Vec<WrittenOption<
             index: index.expect("the stream returns parameters of its table"),
             value: arg.value,
         });
-    }
-    options
+    };
+    let malformed = error.map(|error| MalformedOption {
+        word: words[words.len() - iterator.remain().len() - 1].into(),
+        error,
+    });
+    (options, malformed)
 }
 
 fn label_of(index: usize) -> Vec<u8> {
@@ -262,6 +281,7 @@ pub(crate) struct ExecArgvOptions {
     pub code_generation_from_strings: CodeGenerationFromStrings,
     /// `--unhandled-rejections`, whatever its mode: each mode but the default makes the run time print a warning for some rejection.
     pub warns_of_rejections: bool,
+    pub malformed: Option<MalformedOption>,
 }
 
 impl ExecArgvOptions {
@@ -339,7 +359,7 @@ fn read_option_words(words: &[&[u8]]) -> ExecArgvOptions {
         let label = [&b"--"[..], bootstrap_flag_name(flag)].concat();
         add_requirement(&mut requirements, RuntimeRequirement::WholeRuntime, label);
     }
-    let options = walk_option_words(words);
+    let (options, malformed) = walk_option_words(words);
     for option in &options {
         let requirement = requirement_of(option);
         if requirement != RuntimeRequirement::Nothing {
@@ -359,6 +379,7 @@ fn read_option_words(words: &[&[u8]]) -> ExecArgvOptions {
             .unwrap_or(CodeGenerationFromStrings::Allowed),
         warns_of_rejections: (options.iter())
             .any(|option| option.index == UNHANDLED_REJECTIONS_PARAM),
+        malformed,
     }
 }
 
@@ -541,7 +562,7 @@ fn find_unhandled_rejections_without_warnings(words: &[&[u8]]) -> Option<Unusabl
 /// The certificates also leave a program without TLS, where the option changes nothing.
 fn find_bundled_ca_without_certificates(words: &[&[u8]]) -> Option<UnusableOption> {
     let is_refused = removal_of(Feature::BundledRootCerts) == Removal::Requested
-        && (walk_option_words(words).iter()).any(|option| option.index == BUNDLED_CA_PARAM);
+        && (walk_option_words(words).0.iter()).any(|option| option.index == BUNDLED_CA_PARAM);
     is_refused.then(|| UnusableOption {
         origin: OptionOrigin::Flag(label_of(BUNDLED_CA_PARAM).into_boxed_slice()),
         obstacle: Obstacle::FeatureRemoved,

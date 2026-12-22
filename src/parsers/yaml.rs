@@ -1764,7 +1764,7 @@ impl<Enc: Encoding> Token<Enc> {
 
 pub enum ParseResultError {
     Oom,
-    StackOverflow,
+    StackOverflow { pos: Pos },
     UnexpectedEof { pos: Pos },
     UnexpectedToken { pos: Pos },
     UnexpectedCharacter { pos: Pos },
@@ -1791,7 +1791,10 @@ impl ParseResultError {
     ) -> Result<(), YamlParseError> {
         match self {
             ParseResultError::Oom => return Err(YamlParseError::OutOfMemory),
-            ParseResultError::StackOverflow => return Err(YamlParseError::StackOverflow),
+            ParseResultError::StackOverflow { pos } => {
+                log.add_error(Some(source), pos.loc(), b"Nesting is too deep");
+                return Err(YamlParseError::StackOverflow);
+            }
             ParseResultError::UnexpectedEof { pos } => {
                 log.add_error(Some(source), pos.loc(), b"Unexpected EOF");
             }
@@ -1864,7 +1867,9 @@ impl ParseResultError {
     ) -> Self {
         match err {
             ParseError::OutOfMemory => ParseResultError::Oom,
-            ParseError::StackOverflow => ParseResultError::StackOverflow,
+            ParseError::StackOverflow => ParseResultError::StackOverflow {
+                pos: parser.token.start,
+            },
             ParseError::UnexpectedToken => ParseResultError::UnexpectedToken {
                 pos: parser.token.start,
             },

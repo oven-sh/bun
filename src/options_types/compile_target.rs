@@ -122,6 +122,13 @@ impl CompileTarget {
         self.is_host_platform() && self.version.eql(CompileTarget::default().version)
     }
 
+    /// One version has one set of command line options on every platform.
+    pub fn has_options_of_this_bun(&self) -> bool {
+        self.is_this_bun()
+            || (self.version.eql(CompileTarget::default().version)
+                && env_var::BUN_COMPILE_TARGET_TARBALL_URL.get().is_none())
+    }
+
     pub fn to_npm_registry_url<'a>(&self, buf: &'a mut [u8]) -> crate::Result<&'a [u8]> {
         if let Some(url) = env_var::BUN_COMPILE_TARGET_TARBALL_URL.get() {
             if strings::has_prefix(url, b"http://") || strings::has_prefix(url, b"https://") {

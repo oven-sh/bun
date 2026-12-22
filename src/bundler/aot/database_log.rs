@@ -44,14 +44,31 @@ fn read_word(bytes: &[u8], at: usize) -> Option<u32> {
 }
 
 /// The database `contents`, the file at `path`, with what its log has committed. Returns `None` for any other file, and where the log holds nothing.
-pub fn read_database_with_log(path: &[u8], contents: &[u8]) -> Option<Vec<u8>> {
+pub fn read_database_with_log(path: &[u8], contents: &[u8]) -> bun_sys::Result<Option<Vec<u8>>> {
+    use bun_sys::E;
     let is_in_write_ahead_mode =
         contents.starts_with(b"SQLite format 3\0") && contents.get(19) == Some(&2);
     if !is_in_write_ahead_mode {
-        return None;
+        return Ok(None);
     }
-    let log = bun_sys::File::read_from(bun_sys::Fd::cwd(), &[path, b"-wal"].concat()).ok()?;
-    apply_log(contents, &log)
+    let log_path = [path, b"-wal"].concat();
+    match bun_sys::File::read_from(bun_sys::Fd::cwd(), &log_path) {
+        Ok(log) => Ok(apply_log(contents, &log)),
+        Err(err) if matches!(err.get_errno(), E::ENOENT | E::ENOTDIR | E::ENAMETOOLONG) => Ok(None),
+        Err(err) => Err(err.with_path(&log_path)),
+    }
+}
+
+pub(crate) fn report_unreadable_database_log(err: &bun_sys::Error, log: &bun_ast::Log) {
+    log.add_error_fmt(
+        None,
+        bun_ast::Loc::EMPTY,
+        format_args!(
+            "Could not read {}: {}",
+            bun_core::fmt::quote(&err.path),
+            bun_core::coreutils_error_map::Described(err.name()),
+        ),
+    );
 }
 
 /// What a checkpoint would write.

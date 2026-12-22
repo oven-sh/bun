@@ -5,6 +5,7 @@
 import { cssInternals } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { SourceMap } from "node:module";
 import { join } from "path";
 import {
   cssTest,
@@ -8588,6 +8589,55 @@ describe("skipping to a delimiter passes over whole blocks", () => {
   minify_test(".a:is(.c, .b % (x, .z)) { color: red }", ".a.c{color:red}");
 });
 
+describe("@charset", () => {
+  minify_test('@charset "UTF-8"; .a { color: red }', '@charset "UTF-8";.a{color:red}');
+  minify_test("/*! a */ @CHARSET 'utf8'; .a { color: red }", '@charset "UTF-8";/*! a */.a{color:red}');
+  minify_test('@charset "UTF-16"; /*! a */ .a { color: red }', '@charset "UTF-8";/*! a */.a{color:red}');
+  minify_test('@charset "ISO-8859-1"; .a { color: red }', ".a{color:red}");
+  minify_test('.a { color: red } @charset "UTF-8";', ".a{color:red}");
+
+  test("starts a bundle, ahead of its imports, and moves the source map", async () => {
+    using dir = tempDir("css-charset", {
+      "in.css": '@import "https://example.com/a.css";\n@import "./b.css";\n',
+      "b.css": '@charset "utf-8";\n.b { content: "é" }\n',
+    });
+    const entrypoints = [join(String(dir), "in.css")];
+    const [css, map] = (await Bun.build({ entrypoints, minify: true, sourcemap: "external" })).outputs;
+    const before = '@charset "UTF-8";@import "https://example.com/a.css";';
+    expect(await css.text()).toStartWith(before + '.b{content:"é"}\n');
+    expect(new SourceMap(await map.json()).findEntry(0, before.length)).toMatchObject({
+      generatedColumn: before.length,
+      originalLine: 1,
+    });
+  });
+
+  const label = (name: string) => `@charset "${name}" is left out. Save this file as UTF-8`;
+  const mixed = expect.stringMatching(
+    /^@charset "UTF-8" is left out, since ".*a\.css" in the same output is not UTF-8$/,
+  );
+  test.concurrent.each([
+    ['@charset "ISO-8859-1";', '.a{content:"cafe"}', []],
+    ["", '/*! \xa9 */.a{content:"cafe"}', []],
+    ['@charset "utf-8";', '/*! \xa9 */.a{content:"cafe"}', []],
+    ["", '.a{content:"caf\xe9"}', [mixed]],
+    ['@charset "utf-8";', '.a{content:"caf\xe9"}', [label("utf-8"), mixed]],
+    ['@charset "ISO-8859-1";', '.a{content:"caf\xe9"}', [label("ISO-8859-1"), mixed]],
+    // These bytes are UTF-8 as well.
+    ['@charset "GBK";', '.a{content:"\xcd\xa8"}', [label("GBK"), mixed]],
+    ['@charset "GBK";', '@import "https://example.com/gbk.css";', [label("GBK"), mixed]],
+  ])("says UTF-8 only if that garbles no other file: %s %j", async (charset, rules, warnings) => {
+    using dir = tempDir("css-charset", {
+      "in.css": '@charset "utf-8"; @import "./a.css";',
+      "a.css": Buffer.from(charset + rules, "latin1"),
+    });
+    const { logs, outputs } = await Bun.build({ entrypoints: [join(String(dir), "in.css")], minify: true });
+    expect(logs.map(it => it.message)).toEqual(warnings);
+    expect(Buffer.from(await outputs[0].arrayBuffer()).toString("latin1")).toBe(
+      (warnings.length ? "" : '@charset "UTF-8";') + rules + "\n",
+    );
+  });
+});
+
 describe("position.lineText of a CSS error", () => {
   test.concurrent.each([
     ["LF", 'a { color: red; }\n  @import "x";\nb {}\n', 2, '  @import "x";'],
@@ -10414,6 +10464,7 @@ describe("a size with var() stays behind its fallback", () => {
 describe("alignment keywords without safe / unsafe", () => {
   minify_test(".a{align-items:center}", ".a{align-items:center}");
   minify_test(".a{place-content:center start}", ".a{place-content:center start}");
+  minify_test(".a{place-content:center var(--x)}", ".a{place-content:center var(--x)}");
   minify_test(".a{place-self:center unsafe start}", ".a{place-self:center unsafe start}");
 });
 

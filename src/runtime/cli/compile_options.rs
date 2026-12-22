@@ -3,6 +3,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use bun_aot::engine::{self, RejectedOptionWord, StoredStringsForm};
 use bun_clap as clap;
+use bun_clap::streaming::ArgError;
 use bun_core::{CodeGenerationFromStrings, Global, strings};
 use bun_options_types::aot_options::CompiledOutput;
 use bun_options_types::aot_options::{AotOptions, ExplainSet, HeapSize};
@@ -17,7 +18,7 @@ use super::compile_command::{
     CompileFailure, RequestOrigin, print_error_and_notes, print_stored_strings_and_exit,
 };
 use super::run_compiled::PROGRAM_FILE_FLAG;
-use super::startup_options::read_exec_argv;
+use super::startup_options::{MalformedOption, read_exec_argv};
 use super::{run_compiled, script_or_command};
 use crate::cli::arguments::{
     AUTO_PARAMS, BASE_PARAMS_, BUILD_ONLY_PARAMS, COMPILE_HELP_PARAMS, COMPILE_ONLY_PARAMS,
@@ -247,6 +248,7 @@ pub(crate) struct CompileFlags<'a> {
     pub trim: TrimFlags<'a>,
     pub developer_words: Vec<(&'static str, Option<&'a [u8]>)>,
     pub is_cross_compile: bool,
+    pub target_has_same_options: bool,
     pub exec_argv: &'a [u8],
 }
 
@@ -268,6 +270,7 @@ pub(crate) enum OptionError<'a> {
         option: Box<[u8]>,
         excluded_by: OptionName,
     },
+    EmbeddedOptionIsMalformed(MalformedOption),
     BothAotAndNoAot,
     Watch,
     Declarations,
@@ -399,6 +402,16 @@ impl OptionError<'_> {
                     b" because the executable only runs code that was compiled into it",
                 );
             }
+            OptionError::EmbeddedOptionIsMalformed(MalformedOption { word, error }) => {
+                out.extend_from_slice(word);
+                out.extend_from_slice(b" in ");
+                write_spelling(OptionName::ExecArgv, origin, out);
+                out.extend_from_slice(match error {
+                    ArgError::DoesntTakeValue => b" does not take a value",
+                    ArgError::MissingValue => b" requires a value",
+                    ArgError::InvalidArgument => b" is not an option of Bun",
+                });
+            }
             OptionError::BothAotAndNoAot => {
                 out.extend_from_slice(b"Cannot use both --aot and --no-aot")
             }
@@ -504,10 +517,16 @@ pub(crate) fn resolve<'a>(flags: &CompileFlags<'a>) -> Result<CompileSettings, O
     check_combination(flags)?;
     let explain = explain_set(&flags.explain)?;
     let trim = resolve_trim(flags)?;
+    let embedded = read_exec_argv(flags.exec_argv);
+    if !flags.has_executable_path
+        && flags.target_has_same_options
+        && let Some(option) = embedded.malformed
+    {
+        return Err(OptionError::EmbeddedOptionIsMalformed(option));
+    }
     if flags.aot == AotRequest::Off {
         return Ok(CompileSettings { aot: None, trim });
     }
-    let embedded = read_exec_argv(flags.exec_argv);
     let obfuscates = flags.obfuscates || flags.has_external_source_map;
     // The source text has every name that an obfuscated build leaves out.
     let embeds_function_source = !flags.omits_function_source && !obfuscates;
@@ -1124,6 +1143,7 @@ fn read_build_flags<'c>(
         },
         developer_words: read_developer_words(args),
         is_cross_compile: !options.compile_target.is_this_bun(),
+        target_has_same_options: options.compile_target.has_options_of_this_bun(),
         exec_argv: options.compile_exec_argv.as_deref().unwrap_or_default(),
     }
 }

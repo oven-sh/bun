@@ -857,6 +857,30 @@ describe.concurrent("the thread that runs macros", () => {
   });
 
   test.each([
+    ["Headers", `new Headers({ a: "b" })`],
+    ["FormData", `[new FormData(), new FormData()]`],
+    ["TextDecoder", `({ a: new TextDecoder() })`],
+    ["BunFile", `Bun.file(import.meta.dir + "/entry.ts", { type: "text/plain" })`],
+    ["S3File", `Bun.s3.file("a.txt", { type: "text/plain" })`],
+  ])("warns once of a %s, which it cannot inline", async (name, value) => {
+    const { lines, stderr, exitCode } = await run({
+      "m.ts": `export const m = () => ${value};`,
+      "entry.ts": `import { m } from "./m.ts" with { type: "macro" };\nconsole.log(m());`,
+      "index.ts": `
+        for (const it of (await Bun.build({ entrypoints: ["./entry.ts"] })).logs) console.log(it.level, it.message);
+        // It throws what is in its log.
+        const code = await Bun.file("./entry.ts").text();
+        console.log(new Bun.Transpiler({ loader: "ts" }).transformSync(code).includes('""'));
+      `,
+    });
+    expect({ lines, stderr, exitCode }).toEqual({
+      lines: [`warn A macro cannot return a ${name}: it is replaced by an empty value`, "true"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.each([
     `throw new Error("thrown");`,
     `return Bun.sleep(1).then(() => ({ get a() { throw new Error("thrown"); } }));`,
   ])("prints what a macro throws: %s", async body => {

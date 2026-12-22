@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   bunEnv,
   bunExe,
+  compileFixture,
   isArm64,
   isASAN,
   isDebug,
@@ -2282,6 +2283,26 @@ export function inOther() {
     expect(stderr).toBe("");
     expect(readdirSync(cwd).sort()).toEqual(["app", "app.js"]);
     expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(!isLinux || !(Bun.which("cc") || Bun.which("clang") || Bun.which("gcc"))).each([
+    ["022", 0o755, ""],
+    ["177", 0o600, "warn: failed to make app executable: EPERM\n"],
+  ])("where fchmod() is refused, the umask %s decides on the mode", async (umask, mode, warning) => {
+    using dir = tempDir("build-compile-no-fchmod", {
+      "app.js": "",
+      "shim.c": `#include <errno.h>\n#include <unistd.h>\nint fchmod(void) { write(2, "refused\\n", 8); return errno = EPERM, -1; }`,
+    });
+    const shim = compileFixture(join(String(dir), "shim.c"));
+    await using build = Bun.spawn({
+      cmd: ["sh", "-c", `umask ${umask} && exec "$0" build --compile app.js`, bunExe()],
+      env: { ...bunEnv, LD_PRELOAD: [shim, bunEnv.LD_PRELOAD].filter(Boolean).join(":") },
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    expect(await Promise.all([build.stderr.text(), build.exited])).toEqual(["refused\n" + warning, 0]);
+    expect(statSync(join(String(dir), "app")).mode & 0o777).toBe(mode);
   });
 
   test("compile with embedded resources uses correct module prefix", async () => {

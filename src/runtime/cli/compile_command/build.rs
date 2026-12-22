@@ -884,7 +884,7 @@ fn list_in(folder: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     let (mut files, mut folders) = (Vec::new(), Vec::new());
     while let Some(entry) = entries.next().ok()? {
         let name = entry.name.slice_u8().to_vec();
-        match entry.kind() {
+        match entry.kind_in(directory.fd()).ok()? {
             bun_sys::EntryKind::File => files.push(name),
             bun_sys::EntryKind::Directory => folders.push(name),
             _ => return None,
@@ -1179,7 +1179,26 @@ fn add_assets_under_root(
                 file.dest_path[asset_name.len().min(file.dest_path.len())..].to_vec();
             let path_on_disk = [asset_path, &path_below_asset].concat();
             let contents = file.value.as_slice();
-            if let Some(contents) = read_database_with_log(&path_on_disk, contents) {
+            let with_log = match read_database_with_log(&path_on_disk, contents) {
+                Ok(with_log) => with_log,
+                Err(error) if origin == AssetOrigin::Implicit => {
+                    log.add_warning_fmt(
+                        None,
+                        bun_ast::Loc::EMPTY,
+                        format_args!(
+                            "the executable embeds a database without the commits in {}: {}",
+                            bun_core::fmt::quote(&error.path),
+                            bun_core::coreutils_error_map::Described(error.name()),
+                        ),
+                    );
+                    None
+                }
+                Err(error) => {
+                    let asset = asset.clone();
+                    return Err(AssetError::Unreadable { asset, error });
+                }
+            };
+            if let Some(contents) = with_log {
                 file = asset_output_file(file.dest_path.into_vec(), contents);
                 file.includes_database_log = true;
             }

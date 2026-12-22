@@ -4621,7 +4621,7 @@ patchedDependencies:
 
       const { stderr, exitCode } = await run(String(dir), "install");
 
-      expect(stderr).toContain("error: pnpm-workspace.yaml is nested too deeply");
+      expect(stderr).toMatch(/error: Nesting is too deep\s+at .*pnpm-workspace\.yaml:/);
       expect(await Bun.file(join(String(dir), "package.json")).text()).toBe(packageJson);
       expect(existsSync(join(String(dir), "bun.lock"))).toBe(false);
       expect(exitCode).toBe(1);

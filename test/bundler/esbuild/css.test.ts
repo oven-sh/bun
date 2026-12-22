@@ -834,6 +834,8 @@ describe("css parser", () => {
     ["MissingColon", "a { color red }", "Unexpected token: red"],
     ["StrayBrace", "a { top: 0 } } b { top: 0 }", "Invalid selector. Empty selector is not allowed"],
     ["NestedImport", 'a { @import "b.css"; }', "@import is only valid at the top level"],
+    ["LayerTrailingComma", "@layer a, { b { top: 0 } }", "Expected a layer name after the comma"],
+    ["NestedLayerTrailingComma", "a { @layer b, { top: 0 } }", "Expected a layer name after the comma"],
     ["SassSuffix", ".a { &:hover &-b { top: 0 } }", typeAfterNesting],
     ["SassElement", ".a { &__b { top: 0 } }", typeAfterNesting],
   ]) {
@@ -847,6 +849,14 @@ describe("css parser", () => {
   test.concurrent("a rule that has no effect is not an error in node_modules", async () => {
     const files = { "node_modules/pkg/a.css": `a { @import "b.css"; } .a { &-b { top: 0 } }` };
     expect(await minify(`@import "./node_modules/pkg/a.css";`, files)).toEqual({ css: expect.any(String), logs: [] });
+  });
+
+  test.concurrent("@layer with a trailing comma in node_modules stays a rule that has no effect", async () => {
+    const files = { "node_modules/pkg/a.css": `@layer a, { b { top: 0 } }` };
+    expect(await minify(`@import "./node_modules/pkg/a.css";`, files)).toEqual({
+      css: "@layer a,{b {top: 0}}",
+      logs: [],
+    });
   });
 
   test.concurrent("a rule that has no effect is an error in what a plugin loads", async () => {
@@ -1042,7 +1052,8 @@ describe("esbuild-bundler", () => {
     },
     outfile: "/out/out.css",
     onAfterBundle(api) {
-      api.expectFile("/out/out.css").toEqualIgnoringWhitespace(/* css */ `@import "./external1.css";
+      api.expectFile("/out/out.css").toEqualIgnoringWhitespace(/* css */ `@charset "UTF-8";
+@import "./external1.css";
 @import "./external2.css";
 @import "./external4.css";
 @import "./external5.css";

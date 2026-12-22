@@ -73,7 +73,7 @@ bun_core::declare_linked! {
         import_range: bun_ast::Range,
         caller: bun_ast::Expr,
         function_name: &[u8],
-    ) -> Result<bun_ast::Expr, js_ast::Error>;
+    ) -> Result<js_ast::MacroResult, js_ast::Error>;
 }
 
 impl js_ast::Host for ParserHost<'_, '_> {
@@ -87,7 +87,7 @@ impl js_ast::Host for ParserHost<'_, '_> {
         import_range: bun_ast::Range,
         caller: bun_ast::Expr,
         function_name: &[u8],
-    ) -> Result<bun_ast::Expr, js_ast::Error> {
+    ) -> Result<js_ast::MacroResult, js_ast::Error> {
         __bun_call_macro(
             self,
             arena,
@@ -270,10 +270,11 @@ impl<'a> Transpiler<'a> {
         }
     }
 
+    /// `keep` stores the `./` spelling, which the result may borrow.
     fn _resolve_entry_point<'e>(
         &mut self,
         entry_point: &'e [u8],
-        dot_slash: &'e OnceCell<Vec<u8>>,
+        keep: impl FnOnce(Vec<u8>) -> &'e [u8],
     ) -> crate::Result<resolver::Result<'e>> {
         let top_level_dir = Fs::FileSystem::get().top_level_dir();
         let first = match self.resolver.resolve_with_framework(
@@ -281,7 +282,9 @@ impl<'a> Transpiler<'a> {
             entry_point,
             bun_ast::ImportKind::EntryPointBuild,
         ) {
-            Ok(r) if !r.flags.is_external() => return Ok(r),
+            Ok(r) if !r.flags.is_external() && r.path_pair.primary.namespace != b"node" => {
+                return Ok(r);
+            }
             // A data: URL whose MIME type is not code; there is no module in it.
             Ok(r) if r.path_pair.primary.is_data_url() => {
                 Err(resolver::Error::ModuleNotFound.into())
@@ -296,7 +299,7 @@ impl<'a> Transpiler<'a> {
         if !bun_paths::is_absolute(entry_point)
             && bun_paths::without_leading_dot_slash(entry_point) == entry_point
         {
-            let prefixed = dot_slash.get_or_init(|| [b"./", entry_point].concat());
+            let prefixed = keep([b"./", entry_point].concat());
             assert_eq!(&prefixed[2..], entry_point, "`dot_slash` was reused");
             if let Ok(r) = self.resolver.resolve(
                 top_level_dir,
@@ -321,7 +324,8 @@ impl<'a> Transpiler<'a> {
         dot_slash: &'e OnceCell<Vec<u8>>,
     ) -> crate::Result<resolver::Result<'e>> {
         let bust_count = Resolver::dir_cache_bust_count();
-        match self._resolve_entry_point(entry_point, dot_slash) {
+        let keep = |spelling| &dot_slash.get_or_init(|| spelling)[..];
+        match self._resolve_entry_point(entry_point, keep) {
             Ok(r) => self.reject_unbundleable_entry_point(r, entry_point),
             Err(err) => {
                 // Bust directory cache and try again
@@ -340,20 +344,24 @@ impl<'a> Transpiler<'a> {
 
                 // Only re-query if we previously had something cached.
                 if busted || Resolver::dir_cache_bust_count() != bust_count {
-                    if let Ok(result) = self._resolve_entry_point(entry_point, dot_slash) {
+                    if let Ok(result) = self._resolve_entry_point(entry_point, keep) {
                         return self.reject_unbundleable_entry_point(result, entry_point);
                     }
                     // ignore this error, we will print the original error
                 }
 
-                self.log().add_error_fmt(
-                    None,
-                    bun_ast::Loc::EMPTY,
-                    format_args!("{}", EntryPointFailure { err, entry_point }),
-                );
+                self.log_entry_point_failure(err, entry_point);
                 Err(err)
             }
         }
+    }
+
+    fn log_entry_point_failure(&self, err: crate::Error, entry_point: &[u8]) {
+        self.log().add_error_fmt(
+            None,
+            bun_ast::Loc::EMPTY,
+            format_args!("{}", EntryPointFailure { err, entry_point }),
+        );
     }
 
     /// A disabled module imports as `{}` and an external one stays an import. An entry point has
@@ -2259,39 +2267,20 @@ impl<'a> Transpiler<'a> {
         // snapshot entry points so the `&mut self` resolver call
         // does not conflict with the `&self.options` borrow.
         let entries: Vec<Box<[u8]>> = self.options.entry_points.to_vec();
-        let top_level_dir = Fs::FileSystem::get().top_level_dir();
 
         self.resolve_queue.reserve(entries.len());
-        for _entry in entries.iter() {
-            let entry = Self::normalize_entry_point_path(_entry);
+        for typed in entries.iter() {
+            let entry = Self::normalize_entry_point_path(typed);
 
             let _reset = bun_ast::StoreResetGuard::new();
 
-            let result = match self.resolver.resolve(
-                top_level_dir,
-                entry,
-                bun_ast::ImportKind::EntryPointBuild,
-            ) {
-                Ok(r) => r,
-                Err(err) => {
-                    bun_core::pretty_error!(
-                        "{}\n",
-                        EntryPointFailure {
-                            err: err.into(),
-                            entry_point: entry,
-                        },
-                    );
-                    continue;
-                }
-            };
-
-            if result.path_const().is_none() {
-                bun_core::pretty_error!(
-                    "Cannot use \"{}\" as an entry point: the \"browser\" field in package.json disables it\n",
-                    bstr::BStr::new(entry),
-                );
+            let Ok(result) = self
+                ._resolve_entry_point(entry, |spelling| crate::linker::dupe(&spelling))
+                .inspect_err(|err| self.log_entry_point_failure(*err, typed))
+                .and_then(|result| self.reject_unbundleable_entry_point(result, typed))
+            else {
                 continue;
-            }
+            };
 
             if crate::linker::Linker::enqueue_resolve_result(
                 &mut self.resolve_results,
@@ -2491,10 +2480,6 @@ impl<'a> Transpiler<'a> {
         import_path_format: options::ImportPathFormat,
         others: &mut no_bundle::OtherOutputs,
     ) -> crate::Result<Option<options::OutputFile>> {
-        if resolve_result.flags.is_external() {
-            return Ok(None);
-        }
-
         let Some(file_path_ref) = resolve_result.path_const() else {
             return Ok(None);
         };

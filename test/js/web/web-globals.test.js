@@ -662,6 +662,30 @@ test.concurrent.skipIf(isWindows).each([
   expect(await proc.exited).toBe(0);
 });
 
+test.concurrent.skipIf(isWindows)("Enter in raw mode does not swallow the next one in line mode", async () => {
+  const answers = { "First?": "n\r", "Second?": "\r" };
+  let output = "";
+  await using proc = spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `process.stdin.setRawMode(true); confirm("First?"); process.stdin.setRawMode(false); alert("Second?");`,
+    ],
+    env: bunEnv,
+    terminal: {
+      data(terminal, chunk) {
+        output += Buffer.from(chunk);
+        for (const question in answers) {
+          if (!output.includes(question)) continue;
+          terminal.write(answers[question]);
+          delete answers[question];
+        }
+      },
+    },
+  });
+  expect(await proc.exited).toBe(0);
+});
+
 // The child's end of an extra pipe is overlapped. `ReadFile` waits for the signal of such a handle, which the end of any request on it sets.
 test.skipIf(!isWindows)("prompt waits on an overlapped stdin that another process writes to", async () => {
   const sharesItsPipe = `

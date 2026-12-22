@@ -2142,9 +2142,9 @@ impl StdinReader {
         BUFFERED_STDIN.lock().read_byte(1)
     }
 
-    /// After a `\r` that ended a line. A terminal in raw mode sends no `\n`, so this can't wait for one.
+    /// After a `\r` that ended a line, without waiting for a `\n`. From a Unix terminal that would be the next Enter.
     pub fn skip_newline(&mut self) {
-        BUFFERED_STDIN.lock().skips_newline = true;
+        BUFFERED_STDIN.lock().skips_newline = cfg!(windows) || !is_stdin_tty();
     }
 }
 

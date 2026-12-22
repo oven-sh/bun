@@ -327,14 +327,19 @@ describe("echo | bun run -", () => {
   group(run);
 });
 
-test.concurrent.skipIf(!isLinux).each([
-  [["-"], "console.log(1 + 1)", "2\n"],
-  [["run", "-"], "console.log(1 + 1)", "2\n"],
+test.concurrent.skipIf(isWindows).each([
   [["repl"], "40 + 2\n", expect.stringContaining("42")],
   [["-p", "prompt()"], "answer\n", "Prompt answer\n"],
   [["-p", "confirm()"], "y\n", "Confirm [y/N] true\n"],
   [["-p", "alert(), prompt()"], "\nanswer\n", "Alert [Enter] Prompt answer\n"],
-  [["fmt", "--stdin-filepath", "a.ts"], "const   a = 1", "const a = 1;\n"],
+  // These print nothing first, so only Linux tells when they read.
+  ...(isLinux
+    ? [
+        [["-"], "console.log(1 + 1)", "2\n"],
+        [["run", "-"], "console.log(1 + 1)", "2\n"],
+        [["fmt", "--stdin-filepath", "a.ts"], "const   a = 1", "const a = 1;\n"],
+      ]
+    : []),
 ])("bun %j waits for input on a stdin that does not block", async (args, input, output) => {
   using dir = tempDir("stdin-does-not-block", {});
   const fifo = join(String(dir), "stdin");
@@ -348,11 +353,17 @@ test.concurrent.skipIf(!isLinux).each([
     cwd: String(dir),
     stdio: ["ignore", "pipe", "pipe", reader.fd],
   });
-  // Until it has found no input and sleeps, or has given up.
-  while (/\) [RD] /.test(await readFile(`/proc/${proc.pid}/stat`, "utf8").catch(() => ""))) await Bun.sleep(1);
+  const [asks, prints] = proc.stdout.tee();
+  if (isLinux) {
+    const polls = process.arch === "x64" ? /^(7|271) / : /^73 /;
+    const syscall = () => readFile(`/proc/${proc.pid}/syscall`, "utf8").catch(() => "");
+    while (proc.exitCode === null && proc.signalCode === null && !polls.test(await syscall())) await Bun.sleep(1);
+  } else {
+    await asks.getReader().read();
+  }
   await writer.write(input);
   await writer.close();
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const [stdout, stderr, exitCode] = await Promise.all([prints.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: output, stderr: "", exitCode: 0 });
 });
 

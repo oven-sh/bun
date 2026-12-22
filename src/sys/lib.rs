@@ -8239,25 +8239,23 @@ pub fn write_all_to_stdio(fd: Fd, mut bytes: &[u8]) -> Maybe<()> {
 fn waiting_for_stdin(mut read: impl FnMut() -> Maybe<usize>) -> Maybe<usize> {
     loop {
         match read() {
-            #[cfg(unix)]
-            Err(err) if err.is_retry() => {
-                let mut pfd = [posix::PollFd {
-                    fd: Fd::stdin().native(),
-                    events: posix::POLL_IN,
-                    revents: 0,
-                }];
-                // macOS misses the end of a FIFO, and can't watch /dev/tty.
-                posix::poll(&mut pfd, if cfg!(target_os = "macos") { 100 } else { -1 })?;
-                if pfd[0].revents & libc::POLLNVAL != 0 {
-                    std::thread::sleep(core::time::Duration::from_millis(10));
-                }
-            }
-            #[cfg(windows)]
-            Err(err)
-                if err.is_retry()
-                    && windows::named_pipe::set_blocking(Fd::stdin().native()).is_ok() => {}
+            Err(err) if err.is_retry() => {}
             result => return result,
         }
+        #[cfg(unix)]
+        {
+            let mut pfd = [posix::PollFd {
+                fd: Fd::stdin().native(),
+                events: posix::POLL_IN,
+                revents: 0,
+            }];
+            // macOS misses the end of a FIFO, and can't watch /dev/tty.
+            posix::poll(&mut pfd, if cfg!(target_os = "macos") { 100 } else { -1 })?;
+            if pfd[0].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+                continue;
+            }
+        }
+        std::thread::sleep(core::time::Duration::from_millis(10));
     }
 }
 

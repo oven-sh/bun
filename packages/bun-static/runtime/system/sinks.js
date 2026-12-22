@@ -304,8 +304,7 @@ function unusualChunk(sink, args) {
   return chunk ?? refuse("write", sink, args);
 }
 
-const bytesIn = x =>
-  x instanceof Uint8Array && ArrayBuffer.isView(x) && !$prelude.isHost(x) ? x : require("./interfaces").bytesIn(x);
+const bytesIn = x => ($prelude.tellsItsLength(x) ? x : require("./interfaces").bytesIn(x));
 function writeInPieces(writer, data) {
   let result;
   for (const piece of require("./interfaces").piecesOf(data)) {

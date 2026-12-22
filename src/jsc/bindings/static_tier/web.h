@@ -14,9 +14,10 @@ static V part_try_react(V promise, V fulfilled, V rejected) {
 
 // Bytes
 
-// No other thread can change them.
+// No other thread can change them, and their "length" is the true one.
 static V part_are_usual_bytes(V v) {
-  return boolean(is_bytes(v) && (((Body*)(v + 16))->proto == parts.bytes_prototype || ((Body*)(v + 16))->proto == parts.buffer_prototype) && !is_connected());
+  Body* b = (Body*)(v + 16);
+  return boolean(is_bytes(v) && (b->proto == parts.bytes_prototype || b->proto == parts.buffer_prototype) && !is_connected() && shape_find(SHAPE(b), REALM->length_key) < 0);
 }
 // Writes bytes or a short text, if all of it fits, and returns the count.
 static V part_put_chunk(V room, V start, V chunk) {

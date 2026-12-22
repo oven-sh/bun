@@ -308,6 +308,44 @@ for (const [mode, flags] of Object.entries(MODES))
     900_000,
   );
 
+check(
+  "all bytes of a subclass of Uint8Array are written and sent",
+  `import { mkdtempSync, rmSync } from "node:fs";
+  import { tmpdir } from "node:os";
+  class Text extends Uint8Array { constructor(text) { super(Buffer.from(String(text))); } }
+  class Bits extends Text { get length() { return 8 * super.length; } }
+  class Stack extends Text { length = 2; }
+  function Own(text) { return Object.defineProperty(Buffer.from(" " + text + " ").subarray(1, -1), "length", { value: 2 }); }
+  const directory = mkdtempSync(tmpdir() + "/bytes-");
+  let count = 0;
+  const inFile = async (write, path = directory + "/" + count++) => (await write(path), Bun.file(path).text());
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: async request => (server.upgrade(request) ? undefined : new Response(await request.bytes())),
+    websocket: { message: (socket, bytes) => socket.send(String(bytes)) },
+  });
+  const post = async body => (await fetch(server.url, { method: "POST", body })).text();
+  const uses = {
+    write: bytes => inFile(path => Bun.write(path, bytes)),
+    writer: bytes => inFile((path, sink = Bun.file(path).writer()) => (sink.write(bytes), sink.end())),
+    spawn: stdin => Bun.spawn(["cat"], { stdin }).stdout.text(),
+    post,
+    stream: bytes => post(new ReadableStream({ start: c => (c.enqueue(bytes), c.close()) })),
+    socket: bytes => new Promise(resolve => {
+      const socket = new WebSocket("ws://127.0.0.1:" + server.port);
+      socket.onopen = () => socket.send(bytes);
+      socket.onmessage = ({ data }) => (socket.close(), resolve(data));
+    }),
+  };
+  for (const name in uses)
+    for (const C of [Text, Bits, Stack, Own])
+      for (const text of ["abc", "abc".repeat(2e5)]) console.log(name, C.name, (await uses[name](new C(text))) === text);
+  server.stop(true);
+  rmSync(directory, { recursive: true });`,
+  ["--without", "inference"],
+);
+
 const WITHOUT_PROC = `unshare -rm sh -c 'mount -t tmpfs none /proc && exec "$0" "$@"'`;
 const startsWithoutProc =
   hasTier && !(await run(["bash", "-c", WITHOUT_PROC + ' "$0" --version', process.execPath])).code;

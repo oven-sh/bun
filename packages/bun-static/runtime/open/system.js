@@ -980,6 +980,11 @@ const SYSTEM = {
   /** Whether it is a Uint8Array that natives can take as it is. */
   isPlainBytes: x => !engineLeads && tellsItsLength(x),
   tellsItsLength,
+  /** The same bytes, without the "length", the constructor and the methods of a subclass. */
+  plainViewOf(x) {
+    if (!$is(x, "typed") || !x.length) return new Uint8Array(0);
+    return attach(new Uint8Array(0), bufferOf(x), $c_bytes_offset(x, bufferOf(x).$$bytes), x.length * x.$$size);
+  },
   copyOfRange(bytes, from, to) {
     // The range may end behind the bytes.
     const copy = allocZeroed(to - from);

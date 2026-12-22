@@ -1,7 +1,8 @@
 /** What a native function can take for the bytes of a view or a buffer, or undefined. Those of the engine are copied. */
 function $readableBytes(x) {
+  if ($prelude.tellsItsLength(x)) return x;
   if (typeof x !== "object" || x === null) return;
-  if (!$prelude.isHost(x) && x instanceof Uint8Array && ArrayBuffer.isView(x)) return x;
+  if ($prelude.isTypedArray(x) && x instanceof Uint8Array) return $prelude.plainViewOf(x);
   const isView = ArrayBuffer.isView(x);
   if (!isView && !require("node:util/types").isAnyArrayBuffer(x)) return;
   const bytes = isView ? new Uint8Array(x.buffer, x.byteOffset, x.byteLength) : new Uint8Array(x);

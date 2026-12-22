@@ -9,11 +9,7 @@ const { tag, listStatics, codedTypeError, piecesOf } = require("./interfaces");
 const { OPEN, CLOSED, DONE, react, asPromise, quietly, Lock } = require("./readable");
 
 function writeTo(sink, chunk) {
-  if (
-    typeof chunk === "string" ||
-    (chunk instanceof Uint8Array && ArrayBuffer.isView(chunk) && !$prelude.isHost(chunk))
-  )
-    return sink.write(chunk);
+  if (typeof chunk === "string" || $prelude.tellsItsLength(chunk)) return sink.write(chunk);
   const valid = require("./direct").validChunk(chunk);
   if (!$prelude.isHost(valid)) return sink.write(valid);
   let count = 0;

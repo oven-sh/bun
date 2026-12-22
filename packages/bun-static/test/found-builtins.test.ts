@@ -77,6 +77,12 @@ for (const flags of ["--without inference --check", "--sealed"])
     async () => void (await agrees(pathOf("stores.js"), flags.split(" "))),
     600_000,
   );
+for (const flags of ["--without parts --check", "--without inference"])
+  test.concurrent.skipIf(!hasTier)(
+    `replacing the keyed combinators of Promise with ${flags}`,
+    async () => void (await agrees(pathOf("keyed.js"), flags.split(" "))),
+    600_000,
+  );
 test.concurrent.skipIf(!hasTier)(
   "cloning a pattern leaves the layout of the others",
   async () => {

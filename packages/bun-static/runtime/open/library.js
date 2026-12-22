@@ -440,22 +440,13 @@ class Promise {
   static race(items) {
     return combine(this, items, "race");
   }
-}
-/** Polyfills look at these, and only a call should start the engine. */
-const KEYED = {
-  __proto__: null,
-  allKeyed(promises) {
-    return $call(engine("get", Promise, "allKeyed"), this, promises);
-  },
-  allSettledKeyed(promises) {
-    return $call(engine("get", Promise, "allSettledKeyed"), this, promises);
-  },
-};
-function otherMemberOfPromise(key) {
-  let member = KEYED[key];
-  for (let i = 0, entry; (entry = $c_sys_environment(i)) !== undefined; i++)
-    if (entry.startsWith("BUN_JSC_useAwaitDictionary=")) member = undefined;
-  return member ?? engine("get", Promise, key);
+  // Polyfills look at these and replace them, and only a call should start the engine.
+  static allKeyed(promises) {
+    return forward(engine("original", "Promise.allKeyed"), this, promises);
+  }
+  static allSettledKeyed(promises) {
+    return forward(engine("original", "Promise.allSettledKeyed"), this, promises);
+  }
 }
 globalThis.queueMicrotask = function queueMicrotask(job) {
   $runtimeOnly();

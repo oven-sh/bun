@@ -2761,13 +2761,10 @@ function gather(C, items, each, finish) {
   if (!promises.length && all.$$state === PENDING) finish(all, promises);
   return all;
 }
-function otherMemberOfPromise(key) {
-  return engine("get", Promise, key);
-}
 for (const key of Reflect.ownKeys(globalThis.Promise))
   if (!(key in Promise))
     Object.defineProperty(Promise, key, {
-      get: () => (__mixed ? otherMemberOfPromise(key) : $unsupported("this member of Promise")),
+      get: () => (__mixed ? engine("get", Promise, key) : $unsupported("this member of Promise")),
     });
 tagged(Promise, "Promise");
 

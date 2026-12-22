@@ -167,7 +167,6 @@ noteSpecies open/parts.js open/patterns.js
 noteTables open/host.js open/parts.js
 onlyWrapped host.js open/host.js
 otherDecoder open/signals.js text.js
-otherMemberOfPromise open/library.js prelude.js
 ourVersionOf host.js open/signals.js
 ownKeys library.js open/objects.js
 ownNames library.js open/objects.js

@@ -95,17 +95,23 @@ test/cli/test/test-changed.test.ts: bun test --changed --watch > trigger file pa
 test/cli/test/test-environment.test.ts: test environment > without --isolate > switching environments works even if a file leaves builtins patched
 test/cli/test/test-shard.test.ts: --timings > --parallel with --timings cuts chunks by duration and dispatches each chunk slowest-first
 test/cli/test/test-shard.test.ts: --timings > --shard with --timings cuts path-sorted files into runs of equal total time
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a CommonJS module is left as it is, and jest.requireActual() returns its exports
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a chain of jest.mock()
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a factory before jest.requireActual()
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a factory below an await of its file
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a factory that ends its own mock in the second call leaves the module as it is
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a factory that fails in the second call is reported
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a factory that rejects over the patch of an earlier mock patches in place, and the end of the mocks restores the module
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a factory that vi.fn() made
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a file that exports from the module
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a file with mocks of two modules, of which the first imports the second
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a later const
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a module that a preload has mocked: a factory that rejects patches it for the test file
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a module that the file imports below the call is loaded with the mock
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a module that the test file imports is linked to both: bun:test
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a module that the test file imports is linked to both: vitest, which runs its imports one at a time
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a test file without a mock call imports the file and the module
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a variable of the factory itself
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > an async factory after vi.importActual()
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > an async factory before its first await
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > an async factory before vi.importActual()

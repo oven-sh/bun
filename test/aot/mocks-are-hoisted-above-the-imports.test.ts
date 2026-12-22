@@ -15,17 +15,23 @@ const inAnImportedFile = "a factory in a file that a test imports reads what tha
 // A case that comes to agree turns this test red: take it out of its list.
 const differs = {
   "a compiled file throws what its factory threw at the mock call, and the factory is not called again": [
+    "a CommonJS module is left as it is, and jest.requireActual() returns its exports",
     "a chain of jest.mock()",
     "a factory before jest.requireActual()",
+    "a factory below an await of its file",
     "a factory that ends its own mock in the second call leaves the module as it is",
+    "a factory that fails in the second call is reported",
+    "a factory that rejects over the patch of an earlier mock patches in place, and the end of the mocks restores the module",
     "a factory that vi.fn() made",
     "a file that exports from the module",
     "a file with mocks of two modules, of which the first imports the second",
     "a later const",
+    "a module that a preload has mocked: a factory that rejects patches it for the test file",
     "a module that the file imports below the call is loaded with the mock",
     "a module that the test file imports is linked to both: bun:test",
     "a module that the test file imports is linked to both: vitest, which runs its imports one at a time",
     "a test file without a mock call imports the file and the module",
+    "a variable of the factory itself",
     "an async factory after vi.importActual()",
     "an async factory before its first await",
     "an async factory before vi.importActual()",
@@ -106,6 +112,6 @@ test.each(Object.entries(sections))(
     expect(named("fail")).toEqual(differing.sort());
     expect(named("pass")).toHaveLength(passing);
     // A section that is not listed here would run in no case.
-    expect(Number(/^ *(\d+) filtered out$/m.exec(stderr)?.[1])).toBe(127 + 47 - passing - differing.length);
+    expect(Number(/^ *(\d+) filtered out$/m.exec(stderr)?.[1])).toBe(127 + 53 - passing - differing.length);
   },
 );

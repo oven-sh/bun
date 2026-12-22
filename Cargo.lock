@@ -1278,6 +1278,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bun_lint_lanes"
+version = "0.0.0"
+
+[[package]]
 name = "bun_lint_markdown"
 version = "0.0.0"
 dependencies = [

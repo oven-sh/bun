@@ -39,6 +39,7 @@ members = [
   "src/lint/react",
   "src/lint/jest",
   "src/lint/svelte",
+  "src/lint/lanes",
   "src/lint/json",
   "src/lint/markdown",
   "src/lint/graph",

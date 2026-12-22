@@ -2292,7 +2292,55 @@ impl Data {
         }
     }
 
+    /// With operators, `a * b`, `a < b` and `-a` take Decimals, but not beside a primitive. Leaves out `==`, whose operands nothing takes for primitives.
+    pub fn may_operate_on_decimals(&self) -> bool {
+        use crate::OpCode::*;
+        let may_be_object = |operand: Expr| {
+            let unsigned = operand.data.e_unary().map_or(operand, |sign| sign.value);
+            !unsigned.unwrap_inlined().is_primitive_literal()
+        };
+        let may_operate = match self {
+            Data::EUnary(e) => {
+                matches!(e.op, UnNeg | UnPreDec | UnPreInc | UnPostDec | UnPostInc)
+                    && may_be_object(e.value)
+            }
+            Data::EBinary(e) => {
+                matches!(
+                    e.op,
+                    BinAdd
+                        | BinSub
+                        | BinMul
+                        | BinDiv
+                        | BinRem
+                        | BinAddAssign
+                        | BinSubAssign
+                        | BinMulAssign
+                        | BinDivAssign
+                        | BinRemAssign
+                        | BinLt
+                        | BinGt
+                        | BinLe
+                        | BinGe
+                ) && may_be_object(e.left)
+                    && may_be_object(e.right)
+            }
+            _ => false,
+        };
+        may_operate && E::Decimal::has_operators()
+    }
+
+    #[inline]
     fn known_primitive_with_check(&self, stack_check: bun_core::StackCheck) -> PrimitiveType {
+        match self.known_primitive_without_operators(stack_check) {
+            PrimitiveType::Mixed if self.may_operate_on_decimals() => PrimitiveType::Unknown,
+            known => known,
+        }
+    }
+
+    fn known_primitive_without_operators(
+        &self,
+        stack_check: bun_core::StackCheck,
+    ) -> PrimitiveType {
         if !stack_check.is_safe_to_recurse() {
             return PrimitiveType::Unknown;
         }

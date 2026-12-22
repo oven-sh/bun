@@ -3,6 +3,7 @@
 // The tests that build executables are in test/bundler/compile-aot-decimal.test.ts.
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { readdirSync } from "node:fs";
 import path from "node:path";
 
 const env = { ...bunEnv, BUN_JSC_useDecimal: "1", NO_COLOR: "1" };
@@ -723,22 +724,180 @@ test.concurrent("there is no literal without its option", async () => {
   expect(await evaluate("", [`(0, eval)("1.5m")`])).toEqual(["throws SyntaxError"]);
 });
 
-test.concurrent("bytecode is used with the BUN_JSC_useDecimalLiterals it was made with", async () => {
-  using dir = tempDir("decimal-bytecode", {
-    "write.js": `require("fs").writeFileSync(process.argv[2], new (require("vm").Script)("1 + 1").createCachedData());`,
-    "read.js": `
+describe.concurrent("BUN_JSC_useDecimalStructuredClone", () => {
+  const option = { BUN_JSC_useDecimalStructuredClone: "1" };
+  const values = ["NaN", "Infinity", "-Infinity", "0", "-0", "1", "-1.5", "1e-7", "1e34", "-1e6144", "1e-6176"];
+  values.push("1.234567890123456789012345678901234", "-1.234567890123456789012345678901234e-6143");
+
+  test.each(Object.entries(clones))("%s", async (_, setup) => {
+    const expressions: string[] = [];
+    const expected: unknown[] = [];
+    for (const text of values) {
+      expressions.push(`clone(d("${text}")).then(exact)`, `clone({ a: [d("${text}")] }).then(x => exact(x.a[0]))`);
+      expressions.push(`exact(d("${text}"))`);
+    }
+    expressions.push(
+      // Identity, and that the numbering of other objects stays right.
+      `(async () => {
+        const x = d("1.5"), o = {}, big = Object(1n);
+        const c = await clone([x, o, x, d("1.5"), big, o, x, big, new Map([[x, x]])]);
+        const [[key, value]] = [...c[8]];
+        return [c[0] === c[2], c[0] === c[6], c[0] !== c[3], c[1] === c[5], c[4] === c[7], key === c[0], value === c[0]];
+      })()`,
+      `clone(Object.assign(new (class extends Decimal {})("2"), { own: 1 })).then(x => [exact(x), x.constructor === Decimal, "own" in x])`,
+      `clone([null, Object.prototype].map(it => Object.setPrototypeOf(d("3"), it))).then(it => it.map(exact))`,
+      // structuredClone() copies directly, and starts again with bytes at an Error, at a getter, and 1000 levels down.
+      ...[
+        ["0", "{ a: x }", 10],
+        ["0", "{ a: x }", 1500],
+        [`new Error("e")`, "{ a: x }", 10],
+        ["0", "{ get a() { return x; } }", 10],
+      ].map(
+        ([second, holder, levels]) => `(async () => {
+          const x = d("1.5"), o = {};
+          let deep = [x, o];
+          for (let i = 0; i < ${levels}; i++) deep = [deep];
+          const c = await clone([x, ${second}, o, ${holder}, new Set([x]), deep]);
+          let found = c[5];
+          while (found.length === 1) found = found[0];
+          return [exact(c[0]), c[0] !== x, c[3].a === c[0], c[4].has(c[0]), found[0] === c[0], found[1] === c[2]];
+        })()`,
+      ),
+    );
+    const results = await evaluate(setup, expressions, option);
+    for (let i = 0; i < values.length; i++) {
+      expected.push(results[3 * i + 2], results[3 * i + 2], results[3 * i + 2]);
+      expect(results[3 * i + 2]).not.toBe("not a Decimal");
+    }
+    expected.push([true, true, true, true, true, true, true], ["2e0", true, false]);
+    expected.push(["3e0", "3e0"], ...Array(4).fill(["1.5e0", true, true, true, true, true]));
+    expect(results).toEqual(expected);
+  });
+
+  test("Worker", async () => {
+    using dir = tempDir("decimal-worker", {
+      "main.js": `
+        const worker = new Worker(new URL("./worker.js", import.meta.url));
+        worker.onmessage = event => {
+          console.write(event.data.sum instanceof Decimal ? event.data.sum.toString() : "not a Decimal");
+          worker.terminate();
+        };
+        worker.postMessage({ a: new Decimal("0.1"), b: new Decimal("0.2") });
+      `,
+      "worker.js": `onmessage = event => postMessage({ sum: event.data.a.add(event.data.b) });`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.js"],
+      env: { ...env, ...option },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(stdout).toBe("0.3");
+    expect(exitCode).toBe(0);
+  });
+
+  test("the context of a macro", async () => {
+    using dir = tempDir("decimal-macro", {
+      "macro.ts": `export const sum = ({ a, b }) => a.add(b).toString();`,
+      "main.ts": `
+        const code = 'import { sum } from "./macro.ts" with { type: "macro" }; f(sum());';
+        console.log(new Bun.Transpiler().transformSync(code, { a: new Decimal("0.1"), b: new Decimal("0.2") }));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await spawn([bunExe(), "main.ts"], String(dir), { ...env, ...option });
+    expect(stderr).toBe("");
+    expect(stdout).toContain(`f("0.3");`);
+    expect(exitCode).toBe(0);
+  });
+
+  test("bytes cut short or changed are rejected", async () => {
+    const invalid = "TypeError: Unable to deserialize data.";
+    expect(
+      await evaluate(
+        `const { serialize, deserialize } = require("bun:jsc");`,
+        [
+          `(() => {
+          const bytes = new Uint8Array(serialize({ a: d("12345.6789") }));
+          let accepted = 0;
+          for (let length = 1; length < bytes.length; length++) {
+            try { deserialize(bytes.slice(0, length).buffer); accepted++; } catch {}
+          }
+          return accepted;
+        })()`,
+          `(() => {
+          const bytes = new Uint8Array(serialize(d("12345.6789")));
+          const text = Buffer.from("1.23456789e4");
+          const at = Buffer.from(bytes).indexOf(text);
+          bytes[at] = 0x78;
+          return [at > 0, (() => { try { deserialize(bytes.buffer); return "accepted"; } catch { return "rejected"; } })()];
+        })()`,
+          // No Decimal has a text of more than 42 characters.
+          `[0, 1, 42, 43, 5000].map(length => {
+          const bytes = Buffer.alloc(9 + length, "0");
+          bytes.set(new Uint8Array(serialize(d("1")), 0, 5));
+          bytes.writeUInt32LE(length, 5);
+          try { return exact(deserialize(bytes)); } catch (error) { return String(error); }
+        })`,
+        ],
+        option,
+      ),
+    ).toEqual([0, [true, "rejected"], [invalid, "0e+0", "0e+0", invalid, invalid]]);
+  });
+
+  test.each([
+    ["Decimal", { ...off, ...option }],
+    ["the option", env],
+  ])("bytes with a Decimal are rejected by a process without %s", async (_, variables) => {
+    const { stdout } = await run(
+      `console.write(Buffer.from(require("bun:jsc").serialize({ a: new Decimal("1.5") })).toString("hex"))`,
+      option,
+    );
+    expect(stdout.length).toBeGreaterThan(20);
+    const read = `try { console.write(String(require("bun:jsc").deserialize(Buffer.from("${stdout}", "hex")))) } catch { console.write("rejected") }`;
+    expect(await spawn([bunExe(), "-e", read], import.meta.dir, variables)).toEqual({
+      stdout: "rejected",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
+describe.concurrent("BUN_JSC_useDecimalToJSON", () => {
+  const option = { BUN_JSC_useDecimalToJSON: "1" };
+
+  test("the formats write the exact value", async () => {
+    const text = "1.234567890123456789012345678901234";
+    const results = await evaluate(`const x = d("${text}");`, formats, option);
+    for (const result of results) expect(result).toContain(text);
+  });
+
+  test("a Decimal is still not an indent", async () => {
+    expect(await evaluate(`const x = { a: { b: 1 } };`, indents, option)).toEqual([true, true, true]);
+  });
+});
+
+test.concurrent.each(["Operators", "Literals"])(
+  "bytecode is used with the BUN_JSC_useDecimal%s it was made with",
+  async option => {
+    using dir = tempDir("decimal-bytecode", {
+      "write.js": `require("fs").writeFileSync(process.argv[2], new (require("vm").Script)("1 + 1").createCachedData());`,
+      "read.js": `
       const isRejected = file => new (require("vm").Script)("1 + 1", { cachedData: require("fs").readFileSync(file) }).cachedDataRejected;
       console.write(isRejected("0") + " " + isRejected("1"));
     `,
-  });
-  const runWith = (value: string, ...args: string[]) =>
-    spawn([bunExe(), ...args], String(dir), { ...env, BUN_JSC_useDecimalLiterals: value });
-  await Promise.all([runWith("0", "write.js", "0"), runWith("1", "write.js", "1")]);
-  expect(await Promise.all([runWith("0", "read.js"), runWith("1", "read.js")])).toEqual([
-    { stdout: "false true", stderr: "", exitCode: 0 },
-    { stdout: "true false", stderr: "", exitCode: 0 },
-  ]);
-});
+    });
+    const runWith = (value: string, ...args: string[]) =>
+      spawn([bunExe(), ...args], String(dir), { ...env, ["BUN_JSC_useDecimal" + option]: value });
+    await Promise.all([runWith("0", "write.js", "0"), runWith("1", "write.js", "1")]);
+    expect(await Promise.all([runWith("0", "read.js"), runWith("1", "read.js")])).toEqual([
+      { stdout: "false true", stderr: "", exitCode: 0 },
+      { stdout: "true false", stderr: "", exitCode: 0 },
+    ]);
+  },
+);
 
 // 1.5m. It is not in the proposal.
 const literals = { ...env, BUN_JSC_useDecimalLiterals: "1" };
@@ -1053,6 +1212,149 @@ describe.concurrent("literals", () => {
     expect(stdout).toBe("");
     expect(stderr).toContain("SyntaxError");
     expect(exitCode).toBe(1);
+  });
+
+  test.each(["--minify", "--minify-restructure"])("with operators, also behind %s", async flag => {
+    using dir = tempDir("decimal-literal", {
+      "main.js": `const a = 0.1m; console.log([a + 0.2m, -a, a * a, 1m == 1.0m, 1m === 1m, 1m < 2m, typeof (a - a)].join());`,
+    });
+    const variables = { ...literals, BUN_JSC_useDecimalOperators: "1" };
+    const expected = { stdout: "0.3,-0.1,0.01,true,false,true,object\n", stderr: "", exitCode: 0 };
+    expect(await spawn([bunExe(), "main.js"], String(dir), variables)).toEqual(expected);
+    const built = await spawn([bunExe(), "build", flag, "--outdir=out", "main.js"], String(dir), variables);
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(await spawn([bunExe(), "out/main.js"], String(dir), variables)).toEqual(expected);
+  });
+
+  test("with operators, bun check lets == compare one", async () => {
+    using dir = tempDir("decimal-literal", {
+      "tsconfig.json": `{ "compilerOptions": { "strict": true, "skipLibCheck": true, "types": [], "lib": ["es5"] } }`,
+      "a.ts": `export const f = (a: any) => [a == 1m, 1m != a, a == -1m, a === 1m, a == {}, 1m == {}];\n`,
+    });
+    const variables = { ...literals, BUN_JSC_useDecimalOperators: "1" };
+    const { stdout, stderr, exitCode } = await spawn([bunExe(), "check"], String(dir), variables);
+    expect((stdout + stderr).match(/TS\d+/g)).toEqual(["TS2839", "TS2839", "TS2839"]);
+    expect(exitCode).toBe(1);
+  });
+
+  test.each([
+    ["0", "===", "no-constant-binary-expression"],
+    ["1", "==", "eqeqeq"],
+  ])("bun lint --fix and == between two, BUN_JSC_useDecimalOperators=%s", async (operators, fixed, left) => {
+    using dir = tempDir("decimal-literal", {
+      "eslint.config.js": `export default [{ rules: { "eqeqeq": "error", "no-constant-binary-expression": "error" } }];`,
+      "a.js": "f(1m == 1.0m);\nf(1m == null);\nf(1m == {});\n",
+    });
+    const variables = { ...literals, BUN_JSC_useDecimalOperators: operators };
+    const { stdout } = await spawn([bunExe(), "lint", "--fix", "--format=json", "a.js"], String(dir), variables);
+    expect(await Bun.file(path.join(String(dir), "a.js")).text()).toBe(
+      `f(1m ${fixed} 1.0m);\nf(1m === null);\nf(1m == {});\n`,
+    );
+    expect(JSON.parse(stdout)[0].messages.map(({ line, ruleId }) => [line, ruleId])).toEqual([
+      [1, left],
+      [2, "no-constant-binary-expression"],
+      [3, "no-constant-binary-expression"],
+      [3, "eqeqeq"],
+    ]);
+  });
+
+  test("with operators, bun lint reports == where one side is never a Decimal", async () => {
+    const compared = ["-1m != 1m", "(a ? 1m : {}) == 1m", "(a, 1m) == (b = -1m)"];
+    const reported = ["1m == []", "[] == -1m", "(a ? 1m : {}) != []", "1m === -1m"];
+    using dir = tempDir("decimal-literal", {
+      "eslint.config.js": `export default [{ rules: { "no-constant-binary-expression": "error" } }];`,
+      "a.js": [...compared, ...reported].map(it => `f(${it});`).join("\n"),
+    });
+    const lines = async (operators: string) => {
+      const variables = { ...literals, BUN_JSC_useDecimalOperators: operators };
+      const { stdout } = await spawn([bunExe(), "lint", "--format=json", "a.js"], String(dir), variables);
+      return JSON.parse(stdout)[0].messages.map(it => it.line);
+    };
+    expect(await Promise.all([lines("0"), lines("1")])).toEqual([
+      [1, 2, 3, 4, 5, 6, 7],
+      [4, 5, 6, 7],
+    ]);
+  });
+
+  const binary = ["+", "-", "*", "/", "%", "+=", "-=", "*=", "/=", "%="].map(operator => `a ${operator} b`);
+  const arithmetic = [...binary, "-a", "- -a", "++a", "--a", "a++", "a--"];
+
+  test("with operators, a comparison that is not used still throws, whatever the transpiler cache holds", async () => {
+    const values = [...arithmetic, "a - b ?? 1", "b ? a - b : 1", "b, a - b", "a = a - b"];
+    using dir = tempDir("decimal-literal", {
+      "main.js": `
+        const one = process.argv[2] ? new Decimal(1) : 1;
+        const throws = f => { try { f(one, one); } catch { return true; } return false; };
+        console.log([${values.map(value => `(a, b) => { (${value}) < 1; }`)}].filter(throws).length);
+        // ${Buffer.alloc(60_000, "x")}`,
+    });
+    const variables = {
+      ...env,
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: path.join(String(dir), "cache"),
+      BUN_DEBUG_ENABLE_RESTORE_FROM_TRANSPILER_CACHE: "1",
+    };
+    const without = await spawn([bunExe(), "main.js"], String(dir), variables);
+    expect(without).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+    expect(readdirSync(variables.BUN_RUNTIME_TRANSPILER_CACHE_PATH)).toHaveLength(1);
+    const operators = { ...variables, BUN_JSC_useDecimalOperators: "1" };
+    const result = await spawn([bunExe(), "main.js", "Decimal"], String(dir), operators);
+    expect(result).toEqual({ stdout: values.length + "\n", stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    ["0", "f(()=>{a-b,~a,a**b,a*2,2*a});"],
+    ["1", "f(()=>{`${a-b}`,~a,a**b,a*2,2*a});"],
+  ])("--minify-restructure and a text that is not used, BUN_JSC_useDecimalOperators=%s", async (operators, printed) => {
+    using dir = tempDir("decimal-literal", { "in.js": "f(() => { `${a - b}${~a}${a ** b}${a * 2}${2 * a}`; });" });
+    const cmd = [bunExe(), "build", "--no-bundle", "--minify-restructure", "--minify-whitespace", "in.js"];
+    const result = await spawn(cmd, String(dir), { ...env, BUN_JSC_useDecimalOperators: operators });
+    expect(result).toEqual({ stdout: printed, stderr: "", exitCode: 0 });
+  });
+
+  test("with operators, bun lint --fix leaves - -a", async () => {
+    using dir = tempDir("decimal-literal", {
+      ".oxlintrc.json": `{ "rules": { "no-implicit-coercion": "error" } }`,
+      "a.js": "f(- -a, +a);",
+    });
+    await spawn([bunExe(), "lint", "--fix", "a.js"], String(dir), { ...env, BUN_JSC_useDecimalOperators: "1" });
+    expect(await Bun.file(path.join(String(dir), "a.js")).text()).toBe("f(- -a, Number(a));");
+  });
+
+  test.each([
+    ["0", []],
+    ["1", ["2 todo", "3 todo", "4 todo", "5 todo"]],
+  ])("bun lint and the rules of the React Compiler, BUN_JSC_useDecimalOperators=%s", async (operators, lacking) => {
+    const rules = { "react/todo": "error", "react/purity": "error", "react/immutability": "error" };
+    using dir = tempDir("decimal-literal", {
+      ".oxlintrc.json": JSON.stringify({ plugins: ["react"], categories: { correctness: "off" }, rules }),
+      "a.jsx": [
+        "export const A = ({ a }) => <b c={-1} d={a * -1} e={a > -1} />;",
+        "export const B = ({ a }) => <b c={-a} />;",
+        "export const C = ({ a }) => <b c={Date.now() - a} />;",
+        "export const D = props => { props.a += props.b; return <b />; };",
+        "export const E = props => { props.a++; return <b />; };",
+      ].join("\n"),
+    });
+    const variables = { ...env, BUN_JSC_useDecimalOperators: operators };
+    const { stdout } = await spawn([bunExe(), "lint", "--format=unix", "a.jsx"], String(dir), variables);
+    const found = [...stdout.matchAll(/a\.jsx:(\d).*react\((\w+)\)/g)].map(([, line, rule]) => `${line} ${rule}`);
+    expect(found.sort()).toEqual(["3 purity", "4 immutability", "5 immutability", ...lacking].sort());
+  });
+
+  test.each(["0", "1"])("the React Compiler, BUN_JSC_useDecimalOperators=%s", async operators => {
+    const onDecimals = [...arithmetic, "a < b", "a > b", "a <= b", "a >= b", "a.value++", "a.value += b"];
+    onDecimals.push("() => a * b", "`${a * b}`", "a?.[a * b]", "<b c={a * b} />", "{ ...(a * b) }");
+    onDecimals.push("() => { for (let c = b; c; c--); }", "() => { switch (a * b) { case 1: return a; } }");
+    onDecimals.push("() => { const { c = -rate } = b; return c; }");
+    const others = ["a + 1", "2 * a", "a < 1", "a.value += 1", "a == b", "a === b", "a ** b", "~a", "!a"];
+    const hook = (value: string, i: number) =>
+      `export function useValue${i}(one) { "use memo"; let a = { value: one }, b = one; return [${value}]; }`;
+    using dir = tempDir("decimal-literal", { "in.jsx": [...onDecimals, ...others].map(hook).join("\n") });
+    const cmd = [bunExe(), "build", "--react-compiler", "--target=browser", "--external=react/*", "in.jsx"];
+    const { stdout, exitCode } = await spawn(cmd, String(dir), { ...env, BUN_JSC_useDecimalOperators: operators });
+    const isCompiled = stdout.split("function useValue").map(text => text.includes("$["));
+    expect([...onDecimals, ...others].filter((_, i) => !isCompiled[i + 1])).toEqual(+operators ? onDecimals : []);
+    expect(exitCode).toBe(0);
   });
 
   test("the highlighter colors the suffix, but not without the variable", async () => {

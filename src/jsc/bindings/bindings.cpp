@@ -2764,6 +2764,8 @@ extern "C" JSC::EncodedJSValue JSC__JSValue__unwrapBoxedPrimitive(JSGlobalObject
 
     // The formats would all write an empty object. They call no toJSON() of the program, as they call none of other objects.
     if (Bun::isDecimal(object)) [[unlikely]] {
+        if (JSC::Options::useDecimalToJSON())
+            return JSValue::encode(Bun::jsTextOfDecimal(globalObject->vm(), object));
         throwTypeError(globalObject, scope, "Decimal cannot be serialized. Use its toString()"_s);
         return {};
     }
@@ -6190,6 +6192,22 @@ extern "C" [[ZIG_EXPORT(nothrow)]] bool Bun__JSValue__textOfDecimal(JSC::Encoded
         return false;
     *out = Bun::toStringRef(Bun::textOfDecimal(value)).leak();
     return true;
+}
+
+extern "C" bool Bun__CloneableDecimal__isInstance(JSC::EncodedJSValue value)
+{
+    return value && JSC::DecimalObject::canBeCloned() && Bun::isDecimal(JSC::JSValue::decode(value));
+}
+
+extern "C" NEVER_INLINE BunString Bun__CloneableDecimal__text(JSC::DecimalObject* decimal)
+{
+    BUN_REMOVABLE_DEFINITION(Decimal, Bun__CloneableDecimal__text);
+    return Bun::toStringRef(decimal->textForClone()).leak();
+}
+
+extern "C" JSC::DecimalObject* Bun__CloneableDecimal__tryCreate(JSC::JSGlobalObject* globalObject, const FfiSlice<uint8_t>& text)
+{
+    return JSC::DecimalObject::tryCreateFromCloneText(globalObject, byteCast<Latin1Character>(text.span()));
 }
 
 extern "C" [[ZIG_EXPORT(nothrow)]] JSC::TemporalType Bun__JSValue__temporalType(JSC::EncodedJSValue encodedValue)

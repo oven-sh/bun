@@ -15,6 +15,8 @@ const sandboxes = {
   function: o => Object.setPrototypeOf(() => {}, o),
   array: o => Object.assign([], o),
   error: o => Object.assign(new Error(), o),
+  "child of an error": o => Object.create(sandboxes.error(o)),
+  "error without a stack": o => ((o = sandboxes.error(o)), delete o.stack, o),
   map: o => Object.assign(new Map([[1, 2]]), o),
   nested: o => Object.create(vm.runInNewContext("this", Object.create(o))),
 };
@@ -26,6 +28,9 @@ const texts = [
   "held",
   "computed",
   "size",
+  "typeof stack",
+  "'stack' in this",
+  "'use strict'; stack = 2",
   "typeof Array",
   "'held' in this",
   "held = 2, 'held' in this",

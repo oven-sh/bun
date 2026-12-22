@@ -760,6 +760,11 @@ function bridge(roots, units, open) {
     // For BunStaticTierGuard.h, these three do what involves no prototype, accessor or other receiver. Otherwise they return INHERITED,
     // with null in it for a key that is missing, the accessor to call, or false if it takes a descriptor.
     hasOwn(_, key) {
+      // An error only gets it at the first read.
+      if (key === "stack" && Error.isError(this.proxy) && this.flags(key) < 0) {
+        if (!open) return true;
+        request(Op.LOOKUP, this.proxy, key, this.proxy);
+      }
       return this.isClosure ? leave(false) : this.flags(key) >= 0 || leave(null);
     }
     getOwn(_, key) {

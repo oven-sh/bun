@@ -119,7 +119,8 @@ builder
   .onEnd(() => ({ errors: [{ text: "a" }] }));
 
 async function callPlugin(onResolve: Bun.OnResolveCallback, onLoad: Bun.OnLoadCallback, metafile: Bun.BuildMetafile) {
-  for (const { path, kind } of metafile.outputs.a!.imports) {
+  for (const { path, kind, external } of metafile.outputs.a!.imports) {
+    external satisfies boolean | undefined;
     const resolved = await onResolve({ path, kind, importer: "", namespace: "file", resolveDir: "" });
     const loaded = await onLoad({ path: resolved!.path, namespace: "file", loader: "js", defer: async () => {} });
     loaded satisfies Bun.OnLoadResult;

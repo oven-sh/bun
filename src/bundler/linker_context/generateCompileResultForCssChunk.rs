@@ -70,6 +70,8 @@ pub(crate) fn generate_compile_result_for_css_chunk(
     };
 
     let mut mappings = Vec::new();
+    let mut external_imports = Vec::new();
+    let lists_external_imports = c.options.lists_external_imports;
     let mut removable_rules = None;
     let source_index = match &css_import.kind {
         CssImportOrderKind::Layers(layers) => {
@@ -92,6 +94,11 @@ pub(crate) fn generate_compile_result_for_css_chunk(
         CssImportOrderKind::ExternalPath(path) => {
             let options = printer_options(c.options.minify_whitespace);
             let mut printer = new_printer(c, arena, &mut allocating_writer, &options, None);
+            // The path of a copied file is a placeholder here, also inside a `data:` URL that wraps the rule.
+            let is_external = !strings::contains(path.pretty, c.unique_key_prefix);
+            if lists_external_imports && is_external {
+                printer.external_imports = Some(&mut external_imports);
+            }
             let outermost = conditions.first().map(|c| &**c);
             let printed = import::rule_to_css(path.pretty, outermost, &mut printer);
             if printer.finish(printed).is_err() {
@@ -120,6 +127,7 @@ pub(crate) fn generate_compile_result_for_css_chunk(
             if c.options.css_source_maps != SourceMapOption::None {
                 printer.mappings = Some(&mut mappings);
             }
+            printer.external_imports = lists_external_imports.then_some(&mut external_imports);
             let printed = sheet.header_to_css(&mut printer, None).and_then(|()| {
                 if has_rules {
                     blocks_to_css(conditions, &mut printer, &|d| {
@@ -173,6 +181,7 @@ pub(crate) fn generate_compile_result_for_css_chunk(
                 c.input_source_map(source_index.get()),
             ),
             code: output,
+            external_imports,
         }),
         source_index: source_index.get(),
     }

@@ -106,6 +106,8 @@ pub(crate) struct LinkerContext<'l, 'a> {
     pub(crate) renamer_rows: Option<&'a [u32]>,
     /// What `generate_chunks_in_parallel` printed, in chunk order. Empty without `options.metafile`.
     pub(crate) compile_results: Vec<crate::CompileResult>,
+    /// The external imports in each chunk's entry point tail, which is no compile result. Empty without `options.metafile`.
+    pub(crate) entry_tail_imports: Vec<Vec<bun_js_printer::ExternalImport>>,
 
     /// User entry points (by source index) that reach a split browser `import()`: their chunk registers the chunk graph.
     pub(crate) preload_entries: AutoBitSet,
@@ -401,6 +403,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             cross_chunk_names: Default::default(),
             renamer_rows: None,
             compile_results: Vec::new(),
+            entry_tail_imports: Vec::new(),
             preload_entries: AutoBitSet::init_empty(0).expect("static AutoBitSet"),
             copied_css_stubs: Default::default(),
             inits_already_done: None,
@@ -1072,6 +1075,9 @@ pub(crate) struct LinkerOptions<'l> {
     pub(crate) target: Target,
     pub(crate) compile_mode: CompileMode,
     pub(crate) metafile: bool,
+    /// The printers list the external imports that they write, for `metafile_builder`.
+    /// `aot::page_bundles` sets `metafile` alone, which keeps the compile results.
+    pub(crate) lists_external_imports: bool,
 
     pub(crate) mode: LinkerOptionsMode,
 
@@ -1129,6 +1135,7 @@ impl<'l> LinkerOptions<'l> {
             target: options.target,
             compile_mode: options.compile_mode,
             metafile: options.metafile,
+            lists_external_imports: options.metafile,
             mode: LinkerOptionsMode::Bundle,
             public_path: &options.public_path,
         }
@@ -1979,6 +1986,7 @@ impl<'a> LinkerContext<'_, 'a> {
             },
             mangled_props: Some(&self.mangled_props),
             module_info,
+            lists_external_imports: self.options.lists_external_imports,
             ..Default::default()
         };
 

@@ -3,7 +3,7 @@
 use core::ops::Range;
 
 use bun_collections::HashMap;
-use bun_css::printer::Mapping;
+use bun_css::printer::{ExternalImport, Mapping};
 
 use super::generate_compile_result_for_css_chunk::generate_compile_result_for_css_chunk;
 use crate::chunk::{Content, CssImportOrder};
@@ -22,6 +22,8 @@ pub struct PrintedCss {
     pub(crate) code: Box<[u8]>,
     pub(crate) source_map: Option<bun_sourcemap::Chunk>,
     pub(crate) removable: Option<Box<RemovableRules>>,
+    /// Empty without `LinkerOptions::lists_external_imports`.
+    pub(crate) external_imports: Vec<ExternalImport>,
 }
 
 /// Goes with code that is not final yet: it has duplicate rules, no line limit and no source map.
@@ -64,10 +66,19 @@ fn find_duplicates(order: &[CssImportOrder], results: &mut [CompileResult]) {
 }
 
 impl RemovableRules {
-    fn cut_out_of(&mut self, code: &mut Box<[u8]>) {
+    fn cut_out_of(&mut self, code: &mut Box<[u8]>, external_imports: &mut Vec<ExternalImport>) {
         if self.rules.is_empty() {
             return;
         }
+        let mut rules = self.rules.as_slice();
+        external_imports.retain(|import| {
+            while let [rule, rest @ ..] = rules
+                && rule.text.end <= import.generated_offset
+            {
+                rules = rest;
+            }
+            (rules.first()).is_none_or(|rule| import.generated_offset < rule.text.start)
+        });
         let mut bytes = core::mem::take(code).into_vec();
         let (mut len, mut start) = (0, 0);
         let texts = self.rules.iter().map(|rule| rule.text.clone());
@@ -113,6 +124,7 @@ pub(crate) fn remove_duplicate_css_rules(
                     code,
                     source_map,
                     removable,
+                    external_imports,
                 }),
             source_index,
         } = result
@@ -137,7 +149,7 @@ pub(crate) fn remove_duplicate_css_rules(
             *result = wrapped;
             continue;
         }
-        duplicates.cut_out_of(code);
+        duplicates.cut_out_of(code, external_imports);
         let input_source_map = c.input_source_map(*source_index);
         *source_map = css_source_map_chunk(code, &duplicates.mappings, input_source_map);
     }

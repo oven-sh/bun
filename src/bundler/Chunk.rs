@@ -242,6 +242,8 @@ pub struct ChunkOutput<'r, 'a> {
     pub(crate) isolated_hash: u64,
     /// Unserialized ModuleInfo for deferred serialization (after chunk paths are resolved)
     pub(crate) module_info: Option<Box<analyze_transpiled_module::ModuleInfo>>,
+    /// For `LinkerContext::entry_tail_imports`.
+    pub(crate) entry_tail_imports: Vec<bun_js_printer::ExternalImport>,
 }
 
 /// The compile results of each chunk. `results` is in chunk order.

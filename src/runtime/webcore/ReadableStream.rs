@@ -7,10 +7,12 @@ use crate::webcore::jsc::{self as jsc, JSGlobalObject, JSValue, JsResult};
 // `bun_jsc` not yet a dep; alias to local shim so `bun_jsc::Strong` etc. resolve.
 use crate::webcore::jsc as bun_jsc;
 use bun_ptr::{BackRef, RefPtr};
+use bun_removable_features::removable_body_behind_value;
 use bun_sys as syscall;
 
 use crate::webcore::blob::BodyFacts;
-use crate::webcore::streams;
+use crate::webcore::sink::ReadableSinkController;
+use crate::webcore::streams::{self, SourceHandle};
 use crate::webcore::{self, Blob, ByteBlobLoader, ByteStream, FileReader};
 
 #[derive(Copy, Clone)]
@@ -97,6 +99,17 @@ impl Strong {
     }
 }
 
+/// What a stream is made from, as far as Bun can see.
+#[derive(Default)]
+pub(crate) struct Origin {
+    /// The file that is read for it.
+    pub(crate) file: Option<NativeRef<FileReader>>,
+    /// Whether JavaScript carries the chunks on the way.
+    pub(crate) is_pumped: bool,
+    /// Whether an `HTMLRewriter` is at work. Its handlers can fail at any time.
+    pub(crate) is_rewritten: bool,
+}
+
 // ─── extern fns ──────────────────────────────────────────────────────────────
 
 unsafe extern "C" {
@@ -111,7 +124,9 @@ unsafe extern "C" {
     ) -> bool;
     /// A held `JSReadableStream`'s tag and native source (`Invalid` if `value` is anything else). Pure.
     safe fn ReadableStreamTag__taggedStream(value: JSValue, ptr: &mut *mut c_void) -> Tag;
-    /// The same, but `JavaScript` for a stream that something has started or locked. Pure.
+    /// The same, whether or not the stream has failed. Pure.
+    safe fn ReadableStreamTag__source(value: JSValue, ptr: &mut *mut c_void) -> Tag;
+    /// As `taggedStream`, but `JavaScript` for a stream that something has started or locked. Pure.
     safe fn ReadableStreamTag__unstarted(value: JSValue, ptr: &mut *mut c_void) -> Tag;
     /// `possible_readable_stream` is read+overwritten in place; `ptr` is a
     /// stack out-param. Reference params discharge the only preconditions.
@@ -136,6 +151,8 @@ unsafe extern "C" {
         global_object: &JSGlobalObject,
     ) -> bool;
     safe fn ReadableStream__storedError(possible_readable_stream: JSValue) -> JSValue;
+    /// The stream that `tee()`, `clone()`, `textStream()` or `pipeThrough()` makes this one from. Empty for any other.
+    safe fn ReadableStream__streamBefore(possible_readable_stream: JSValue) -> JSValue;
     safe fn ReadableStream__empty(global: &JSGlobalObject) -> JSValue;
     safe fn ReadableStream__used(global: &JSGlobalObject, consumed: bool) -> JSValue;
     safe fn ReadableStream__errored(global: &JSGlobalObject, reason: JSValue) -> JSValue;
@@ -154,6 +171,62 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         native_ptr: JSValue,
     ) -> JSValue;
+}
+
+impl Origin {
+    fn go_back(&mut self, stream: &ReadableStream) {
+        // Pipes can form a ring. `met` moves up to the current stream after 1, 2, 4, 8... steps, so a ring of any length leads back to it.
+        let mut met = stream.value;
+        let (mut steps, mut steps_to_move) = (0usize, 1usize);
+        let mut before = self.go_back_in_native(stream);
+        while let Some(stream) = before {
+            self.is_pumped = true;
+            if stream.value == met {
+                return;
+            }
+            steps += 1;
+            if steps == steps_to_move {
+                met = stream.value;
+                (steps, steps_to_move) = (0, steps_to_move * 2);
+            }
+            before = self.go_back_in_native(&stream);
+        }
+    }
+
+    /// Returns the stream before `stream`, or before the rewriter that makes it.
+    fn go_back_in_native(&mut self, stream: &ReadableStream) -> Option<ReadableStream> {
+        let source = stream.source();
+        let mut handle = match source.get() {
+            Source::File(reader) => {
+                self.file = Some(reader.ref_guard());
+                return None;
+            }
+            Source::Bytes(bytes) => bytes.producer.get(),
+            _ => SourceHandle::None,
+        };
+        loop {
+            handle = match handle {
+                SourceHandle::FileReader(reader) => {
+                    self.file = Some(reader.ref_guard());
+                    return None;
+                }
+                SourceHandle::ByteStream(bytes) => bytes.producer.get(),
+                SourceHandle::HTMLRewriter(pipe) => {
+                    self.is_rewritten = true;
+                    removable_body_behind_value!(HtmlRewriter, { pipe.input_source() })
+                }
+                SourceHandle::JSController(controller) => {
+                    return ReadableSinkController::stream(controller);
+                }
+                _ => break,
+            };
+        }
+        let before = ReadableStream__streamBefore(stream.value);
+        match before.is_empty() {
+            true => None,
+            false => ReadableStream::from_js_direct(before),
+        }
+    }
 }
 
 // ─── ReadableStream methods ──────────────────────────────────────────────────
@@ -184,6 +257,17 @@ impl ReadableStream {
         let mut ptr = core::ptr::null_mut();
         let tag = ReadableStreamTag__unstarted(self.value, &mut ptr);
         Self::from_tag(tag, self.value, ptr)
+    }
+
+    /// For a producer that stops, also if the stream has failed.
+    pub(crate) fn clear_producer(&self) {
+        let mut ptr = core::ptr::null_mut();
+        let tag = ReadableStreamTag__source(self.value, &mut ptr);
+        if let Some(stream) = Self::from_tag(tag, self.value, ptr)
+            && let Some(bytes) = stream.source().bytes()
+        {
+            bytes.producer.set(streams::SourceHandle::None);
+        }
     }
 
     /// An unread stream of a file ends at the size that somebody has asked for. This lets it end where the file does now, or the slice, for
@@ -222,13 +306,11 @@ impl ReadableStream {
         }
     }
 
-    /// Of the file that this stream still reads, itself or for an `HTMLRewriter`.
-    pub(crate) fn stat_file(&self) -> Option<bun_sys::Stat> {
-        match self.source().get() {
-            Source::File(reader) => reader.stat_file(),
-            Source::Bytes(bytes) => bytes.producer.get().stat_file(),
-            _ => None,
-        }
+    /// Goes back through `HTMLRewriter`, `tee()`, `clone()`, `textStream()` and `pipeThrough()`.
+    pub(crate) fn origin(&self) -> Origin {
+        let mut origin = Origin::default();
+        origin.go_back(self);
+        origin
     }
 
     /// The error of a stream that has failed before anybody has read it.
@@ -240,14 +322,6 @@ impl ReadableStream {
             }
             _ => None,
         }
-    }
-
-    /// All of a file has been read for this output of an `HTMLRewriter`, but a handler can still fail.
-    pub(crate) fn waits_for_handler_only(&self) -> bool {
-        let source = self.source();
-        source
-            .bytes()
-            .is_some_and(|bytes| bytes.producer.get().waits_for_handler_only())
     }
 
     /// Lift the whole payload out of an unread stream. On success the stream is spent (closed, disturbed, locked).
@@ -638,6 +712,7 @@ impl ReadableStream {
                         max_size: Cell::new(limit(webcore::blob::part_of_stream(blob))),
                         max_size_of_pipe: limit(webcore::blob::part_of_pipe(blob)),
                         is_file_slice: webcore::blob::is_slice_of_its_own(blob),
+                        was_empty: Cell::new(webcore::blob::was_empty(blob)),
                         lazy: bun_jsc::JsCell::new(webcore::file_reader::Lazy::Blob(store.clone())),
                         ..Default::default()
                     },

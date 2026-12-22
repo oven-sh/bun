@@ -340,6 +340,23 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
         }
     }
 
+    // "var require = __require;"
+    if flags.wrap == WrapKind::Cjs
+        && let Some(runtime_require_ref) = runtime_require_ref
+        && let Some(require) = c.require_for_direct_eval(source_index as u32)
+    {
+        let loc = Loc::EMPTY;
+        let declaration = G::Decl {
+            binding: Binding::alloc(temp_arena, B::Identifier { r#ref: require }, loc),
+            value: Some(Expr::init_identifier(runtime_require_ref, loc)),
+        };
+        let local = S::Local {
+            decls: G::DeclList::from_slice(&[declaration]),
+            ..Default::default()
+        };
+        (stmts.inside_wrapper_prefix).append_non_dependency(Stmt::alloc(local, loc));
+    }
+
     let parts_live = &c.graph.parts_live[source_index];
     let is_page = c.parse_graph().input_files.items_loader()[source_index] == Loader::Html;
 

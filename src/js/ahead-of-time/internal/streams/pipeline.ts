@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/pipeline.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 666cd503a1ca0d3ec0e2acfd00c8861aa4d026d815da69e6a265da31e79b1b49.
+// Written against that file with the SHA-256 1563067a8766374fa0230a81f9e331dc5b4bade8965d401a5f09575eb6047ed2.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Ported from https://github.com/mafintosh/pump with
@@ -22,6 +22,7 @@ const {
   isWebStream,
   isReadableStream,
   isReadableFinished,
+  streamsKeptForReader,
 } = require("internal/streams/utils");
 
 const { isReadableState } = require("internal/streams/state");
@@ -94,11 +95,16 @@ function areControllersAsBuilt(): boolean {
   return true;
 }
 
+function isKeptForReader(stream: unknown, error: (Error & { code?: string }) | null | undefined) {
+  return error?.code === "ERR_STREAM_PREMATURE_CLOSE" && streamsKeptForReader.has(stream as object);
+}
+
 function destroyer(stream: $Node.AnyStream, reading: boolean, writing: boolean) {
   let finished = false;
-  stream.on("close", () => {
+  const onclose = () => {
     finished = true;
-  });
+  };
+  stream.on("close", onclose);
 
   const cleanup = eos(
     stream,
@@ -114,6 +120,10 @@ function destroyer(stream: $Node.AnyStream, reading: boolean, writing: boolean) 
     destroy: (err?: Error | null) => {
       if (finished) return;
       finished = true;
+      if (isKeptForReader(stream, err)) {
+        stream.removeListener("close", onclose);
+        return;
+      }
       destroyImpl.destroyer(stream, err || $ERR_STREAM_DESTROYED("pipe"));
     },
     cleanup,
@@ -309,6 +319,7 @@ function pipelineImpl(streams, callback: PipelineCallback, opts?: PipelineOption
       return;
     }
 
+    if (isKeptForReader(streams[streams.length - 1], error)) lastStreamCleanup.forEach(fn => fn());
     while (destroys.length) {
       destroys.shift()?.(error);
     }
@@ -506,12 +517,13 @@ function pipe(
   { end }: { end: boolean },
 ) {
   let ended = false;
-  dst.on("close", () => {
+  const onclose = () => {
     if (!ended) {
       // Finish if the destination closes before the source has completed.
       finishOnlyHandleError($ERR_STREAM_PREMATURE_CLOSE());
     }
-  });
+  };
+  dst.on("close", onclose);
 
   src.pipe(dst, { end: false }); // If end is true we already will have a listener to end dst.
 
@@ -561,11 +573,15 @@ function pipe(
       }
     },
   );
-  return eos(
+  const cleanup = eos(
     dst,
     IS_COMPILED_AHEAD_OF_TIME && !CAN_REPLACE_BUILT_INS ? writableSide! : { readable: false, writable: true },
     finish,
   );
+  return () => {
+    cleanup();
+    if (streamsKeptForReader.has(dst)) dst.removeListener("close", onclose);
+  };
 }
 
 export default { pipelineImpl, pipeline };

@@ -75,8 +75,10 @@ impl Rule for NoMeaninglessVoidOperator {
                 }
                 let is_statement =
                     matches!(node.parent(), Node::Stmt(parent) if parent.tag() == StmtTag::Expr);
+                // `void "use strict"` would become a directive.
+                let is_string = argument.tag() == ExprTag::String;
                 cx.report(node, MEANINGLESS_VOID_ON_NON_CALL)
-                    .fix(|fixer| is_statement.then(|| fix(fixer, node)));
+                    .fix(|fixer| (is_statement && !is_string).then(|| fix(fixer, node)));
                 return;
             }
         }

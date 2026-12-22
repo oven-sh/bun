@@ -547,6 +547,45 @@ impl Parser<'_> {
                 }
             }
 
+            // Check for a leaf block of the consumer's own, which can start with a tag
+            if let Some(extensions) = self.extensions
+                && line.indent < self.code_indent_offset
+                && off < self.size
+                && self.starts_extension_leaf.has(self.text[off as usize])
+            {
+                let interrupts_paragraph = effective_pivot_type == LineType::Text;
+                let end = (extensions.leaf)(&types::LeafStart {
+                    text: self.text,
+                    off,
+                    indent: line.indent,
+                    is_in_container: if interrupts_paragraph && n_brothers + n_children == 0 {
+                        self.n_containers > 0
+                    } else {
+                        n_parents + n_brothers + n_children > 0
+                    },
+                    interrupts_paragraph,
+                    starts_container: &|line_beg| self.starts_container_in_paragraph(line_beg),
+                });
+                if let Some(end) = end {
+                    self.html_block_type = None;
+                    line.data = types::BLOCK_EXTENSION | types::BLOCK_CLOSED;
+                    line.enforce_new_block = true;
+                    line.r#type = LineType::Html;
+                    let end = end.clamp(off, self.size);
+                    while let Some(track) = &mut self.track
+                        && let Some(len) = bun_core::strings::index_of_char_usize(
+                            &self.text[off as usize..end as usize],
+                            b'\n',
+                        )
+                    {
+                        off += len as OFF + 1;
+                        track.line_starts.push(off);
+                    }
+                    off = end;
+                    break;
+                }
+            }
+
             // Check for HTML block start
             if line.indent < self.code_indent_offset
                 && off < self.size
@@ -589,45 +628,6 @@ impl Parser<'_> {
                     }
                     line.enforce_new_block = true;
                     line.r#type = LineType::Html;
-                    break;
-                }
-            }
-
-            // Check for a leaf block of the consumer's own
-            if let Some(extensions) = self.extensions
-                && line.indent < self.code_indent_offset
-                && off < self.size
-                && self.starts_extension_leaf.has(self.text[off as usize])
-            {
-                let interrupts_paragraph = effective_pivot_type == LineType::Text;
-                let end = (extensions.leaf)(&types::LeafStart {
-                    text: self.text,
-                    off,
-                    indent: line.indent,
-                    is_in_container: if interrupts_paragraph && n_brothers + n_children == 0 {
-                        self.n_containers > 0
-                    } else {
-                        n_parents + n_brothers + n_children > 0
-                    },
-                    interrupts_paragraph,
-                    starts_container: &|line_beg| self.starts_container_in_paragraph(line_beg),
-                });
-                if let Some(end) = end {
-                    self.html_block_type = None;
-                    line.data = types::BLOCK_EXTENSION | types::BLOCK_CLOSED;
-                    line.enforce_new_block = true;
-                    line.r#type = LineType::Html;
-                    let end = end.clamp(off, self.size);
-                    while let Some(track) = &mut self.track
-                        && let Some(len) = bun_core::strings::index_of_char_usize(
-                            &self.text[off as usize..end as usize],
-                            b'\n',
-                        )
-                    {
-                        off += len as OFF + 1;
-                        track.line_starts.push(off);
-                    }
-                    off = end;
                     break;
                 }
             }

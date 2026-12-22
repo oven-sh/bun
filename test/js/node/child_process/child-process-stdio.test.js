@@ -25,6 +25,19 @@ describe("process.stdout", () => {
   });
 });
 
+describe("child.stdout", () => {
+  it("emits 'readable' again after a read(n) of all that was buffered", async () => {
+    const script = `process.stdout.write(Buffer.alloc(5_000_000))`;
+    const child = spawn(bunExe(), ["-e", script], { env: bunEnv, stdio: ["ignore", "pipe", "inherit"] });
+    let length = 0;
+    child.stdout.on("readable", () => {
+      length += child.stdout.read(child.stdout.readableLength || undefined)?.length ?? 0;
+    });
+    expect(await once(child, "close")).toEqual([0, null]);
+    expect(length).toBe(5_000_000);
+  });
+});
+
 describe("process.stdin", () => {
   it("should allow us to read from stdin in readable mode", done => {
     const input = "hello there\n";

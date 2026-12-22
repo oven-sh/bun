@@ -39,7 +39,11 @@ export function holdBothWays(
   equalAtLeast: Record<string, number>,
   equalBehindAnotherFileAtLeast: Record<string, number>,
   reachedSoFar: { equal?: Record<string, number>; equalBehindAnotherFile?: Record<string, number> } = {},
-  fallenTo: { equal?: Record<string, number>; equalBehindAnotherFile?: Record<string, number>; why?: string } = {},
+  fallenTo: {
+    equal?: Record<string, number>;
+    equalBehindAnotherFile?: Record<string, number>;
+    why?: Record<string, string>;
+  } = {},
 ) {
   const servers = Object.keys(equalAtLeast);
   // The forms are the same on every platform. The bytes are not, and neither are the files that a package loads.
@@ -125,7 +129,7 @@ export function holdBothWays(
           const held = name in reached ? reached[name] - 1 : atLeast[name];
           if (name in fallen) {
             test.failing(
-              `${name}${where}: what is reached: ${fallen[name]}% for a floor of ${held}%: ${fallenTo.why}`,
+              `${name}${where}: what is reached: ${fallen[name]}% for a floor of ${held}%: ${fallenTo.why?.[name]}`,
               holdsAtLeast(held),
             );
             test(`${name}${where}: what is reached today`, holdsAtLeast(fallen[name] - 1));

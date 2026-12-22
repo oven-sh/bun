@@ -2985,9 +2985,10 @@ pub(crate) mod __gated_printer {
         #[cold]
         #[inline(never)]
         pub(crate) fn print_require_error(&mut self, text: &[u8]) {
-            self.print(b"(()=>{throw new Error(\"Cannot require module \"+");
-            self.print_string_literal_utf8(text, false);
-            self.print(b");})()");
+            let message = [b"Cannot find module '".as_slice(), text, b"'"].concat();
+            self.print(b"(()=>{var e=new Error(");
+            self.print_string_literal_utf8(&message, false);
+            self.print(b");throw e.code=\"MODULE_NOT_FOUND\",e})()");
         }
 
         #[inline]
@@ -3152,7 +3153,7 @@ pub(crate) mod __gated_printer {
                     self.print_symbol(self.options.hmr_ref);
                     self.print(b".require(");
                     let path = &input_files[record.source_index.get() as usize].path;
-                    self.print_string_literal_utf8(path.pretty, false);
+                    self.print_string_literal_lossy(path.pretty, false);
                     self.print(b")");
                 } else if !has_side_effects && record.kind != ImportKind::Dynamic {
                     // An operand of a comma cannot be left out
@@ -3162,7 +3163,7 @@ pub(crate) mod __gated_printer {
                     // Call the wrapper
                     if meta.wrapper_ref.is_valid() {
                         self.print_space_before_identifier();
-                        if (record.flags).contains(ImportRecordFlags::KEEPS_ERROR_OF_COMMONJS) {
+                        if (record.flags).contains(ImportRecordFlags::IMPORTS_COMMONJS_ONCE) {
                             self.print_symbol(self.options.import_once_ref);
                             self.print(b"(");
                             self.print_symbol(meta.wrapper_ref);
@@ -3272,7 +3273,7 @@ pub(crate) mod __gated_printer {
                         self.print(b".require(");
                     }
                     let path = &record.path;
-                    self.print_string_literal_utf8(path.pretty, false);
+                    self.print_string_literal_lossy(path.pretty, false);
                     self.print(b")");
                     if wrap {
                         self.print(b")");
@@ -3361,7 +3362,7 @@ pub(crate) mod __gated_printer {
                 }
                 self.print_symbol(self.options.module_preload_ref);
                 self.print(b"(");
-                self.print_string_literal_utf8(record.path.pretty, false);
+                self.print_string_literal_lossy(record.path.pretty, false);
                 self.print(b"),");
                 self.print_space();
             }
@@ -3377,7 +3378,7 @@ pub(crate) mod __gated_printer {
             } else {
                 self.print_dev_server_import_call_start(record.phase);
                 let path = &record.path;
-                self.print_string_literal_utf8(path.pretty, false);
+                self.print_string_literal_lossy(path.pretty, false);
             }
 
             // A bundled target is now a JavaScript chunk: attributes such as
@@ -3543,7 +3544,11 @@ pub(crate) mod __gated_printer {
                 true
             }
             debug_assert!(is_valid_wtf8(str));
+            self.print_string_literal_lossy(str, allow_backtick);
+        }
 
+        /// Writes U+FFFD for bytes that are not UTF-8. The name of a file can have such bytes.
+        pub(crate) fn print_string_literal_lossy(&mut self, str: &[u8], allow_backtick: bool) {
             let quote = if self.dialect != Dialect::Json {
                 best_quote_char_for_string(str, allow_backtick)
             } else {
@@ -3958,7 +3963,7 @@ pub(crate) mod __gated_printer {
                         debug_assert!(
                             self.options.module_type == bundle_opts::Format::InternalBakeDev
                         );
-                        self.print_string_literal_utf8(
+                        self.print_string_literal_lossy(
                             self.import_record(*index as usize).path.pretty,
                             true,
                         );
@@ -4127,7 +4132,7 @@ pub(crate) mod __gated_printer {
                     }
 
                     self.print(b"(");
-                    self.print_string_literal_utf8(
+                    self.print_string_literal_lossy(
                         self.import_record(e.import_record_index as usize).path.text,
                         true,
                     );
@@ -7541,7 +7546,7 @@ pub(crate) mod __gated_printer {
             self.indent();
             self.print_indent();
 
-            self.print_string_literal_utf8(source.path.pretty, false);
+            self.print_string_literal_lossy(source.path.pretty, false);
 
             let stmts = slice_of(part.stmts);
             let func = &stmts[0]
@@ -7608,7 +7613,7 @@ pub(crate) mod __gated_printer {
                         DevServerWasmFile::Fetched => {}
                         DevServerWasmFile::OnDisk => {
                             self.print(b", wasmPath: ");
-                            self.print_string_literal_utf8(source.path.text, false);
+                            self.print_string_literal_lossy(source.path.text, false);
                         }
                         DevServerWasmFile::Base64(contents) => {
                             self.print(b", wasmBase64: ");
@@ -7635,9 +7640,9 @@ pub(crate) mod __gated_printer {
                         if record.phase == ImportPhase::Source {
                             // The prefix is `sourceIdPrefix` of hmr-module.ts.
                             let id = [b"bun:source:", record.path.pretty].concat();
-                            self.print_string_literal_utf8(&id, false);
+                            self.print_string_literal_lossy(&id, false);
                         } else {
-                            self.print_string_literal_utf8(record.path.pretty, false);
+                            self.print_string_literal_lossy(record.path.pretty, false);
                         }
 
                         let item_count = u32::from(import.default_name.is_some())
@@ -7703,7 +7708,7 @@ pub(crate) mod __gated_printer {
                     had_any_stars = true;
                     self.print_newline();
                     self.print_indent();
-                    self.print_string_literal_utf8(record.path.pretty, false);
+                    self.print_string_literal_lossy(record.path.pretty, false);
                     self.print(b",");
                 }
                 self.unindent();

@@ -4,7 +4,7 @@ import { closeSync, existsSync, constants as fsConstants, openSync, readSync, re
 import { bunEnv, bunExe, isLinux, isMacOS, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { constants } from "os";
 import { join } from "path";
-import { openFifo, untilWatched } from "../io/fifo-helpers";
+import { openFifo, untilReading, untilWatched } from "../io/fifo-helpers";
 
 // Reading a Bun.file() backed by a file descriptor goes through
 // ReadFile::open, which derives the expected size from fstat. That
@@ -259,10 +259,129 @@ describe.skipIf(!isLinux || !existsSync("/dev/pts/ptmx"))("a terminal that hangs
       closeSync(terminal.master);
       results.add(await text.catch(error => `rejected: ${error.code}`));
     }
-    // What read() returns in the moment between close() and the hangup.
-    results.delete("rejected: EIO");
     expect([...results]).toEqual(["typed\n"]);
   });
+
+  // Where read() fails with EIO from then on. On the other side it does so only for a moment, which the test above
+  // can miss.
+  test("ends a read of the side that a terminal emulator has", async () => {
+    const terminal = openTerminal();
+    try {
+      const text = Bun.file(terminal.master).text();
+      await untilWatched(terminal.master);
+      writeSync(terminal.fd, "printed");
+      closeSync(terminal.fd);
+      expect(await text).toBe("printed");
+    } finally {
+      closeSync(terminal.master);
+    }
+  });
+
+  // Both sides are open without O_NONBLOCK, as the terminal of a program is.
+  test.each(["program", "terminal emulator"])("ends a stream of the side that the %s has", async side => {
+    const terminal = openTerminal();
+    const [fd, other] = side === "program" ? [terminal.fd, terminal.master] : [terminal.master, terminal.fd];
+    using _ = { [Symbol.dispose]: () => closeSync(fd) };
+    const reader = Bun.file(fd).stream().getReader();
+    const first = reader.read();
+    // A read() that waits would keep the timer from firing.
+    await Bun.sleep(1);
+    writeSync(other, "first\n");
+    expect(new TextDecoder().decode((await first).value).trim()).toBe("first");
+    const end = reader.read();
+    closeSync(other);
+    expect(await end).toEqual({ value: undefined, done: true });
+  });
+
+  test("gives a slice of its input as a stream", async () => {
+    using terminal = openTerminal();
+    writeSync(terminal.master, "typed\n");
+    expect(await new Response(Bun.file(terminal.fd).slice(0, 3).stream()).text()).toBe("typ");
+    closeSync(terminal.master);
+  });
+
+  /** Closes `fd` once: when the test does, or else at the end of its scope. */
+  function owned(fd: number) {
+    let open = true;
+    const close = () => void (open && ((open = false), closeSync(fd)));
+    return { fd, close, [Symbol.dispose]: close };
+  }
+
+  // On the side of the program, a read() that sleeps in the kernel when the terminal emulator closes fails with EIO
+  // every time, also after the hangup.
+  test("ends the read that is inside read()", async () => {
+    const { dup, dup2 } = dlopen(libcPathForDlopen(), {
+      dup: { args: ["i32"], returns: "i32" },
+      dup2: { args: ["i32", "i32"], returns: "i32" },
+    }).symbols;
+    using dir = tempDir("bun-file-fd-read", {});
+    using fifo = openFifo(String(dir));
+    using terminal = openTerminal();
+    using master = owned(terminal.master);
+    writeSync(fifo.writer, "kept");
+    const text = Bun.file(fifo.reader).text();
+    await untilWatched(fifo.reader);
+    // Keeps the pipe open, and with it the entry that epoll has for the wait. Its number is the terminal's now.
+    using pipe = owned(dup(fifo.reader));
+    expect(dup2(terminal.fd, fifo.reader)).toBe(fifo.reader);
+    // The wait ends, and nothing asks the terminal if it has input.
+    writeSync(fifo.writer, "x");
+    await untilReading(fifo.reader);
+    master.close();
+    expect(await text.catch(error => `rejected: ${error.code}`)).toBe("kept");
+  });
+
+  // A program in the background that ignores SIGTTIN gets EIO from a read of its controlling terminal.
+  test("does not end a read that fails with EIO on a terminal that is still there", async () => {
+    using terminal = openTerminal();
+    using master = owned(terminal.master);
+    // With input, the read does not wait.
+    writeSync(master.fd, "typed\n");
+    const reader = `
+      import { dlopen } from "bun:ffi";
+      const { setpgid, signal } = dlopen(${JSON.stringify(libcPathForDlopen())}, {
+        setpgid: { args: ["i32", "i32"], returns: "i32" },
+        signal: { args: ["i32", "ptr"], returns: "ptr" },
+      }).symbols;
+      const SIGTTIN = 21, SIG_IGN = 1;
+      // A process group of its own, which is not the one in the foreground of the terminal.
+      if (setpgid(0, 0) !== 0) throw new Error("setpgid failed");
+      signal(SIGTTIN, SIG_IGN);
+      console.log(await Bun.stdin.text().then(JSON.stringify, error => "rejected: " + error.syscall + " " + error.code));
+    `;
+    // The leader of a session gets the terminal that it opens for its controlling terminal.
+    const leader = `
+      import { openSync } from "fs";
+      const terminal = openSync(process.argv[1], "r+");
+      const reader = Bun.spawn({ cmd: [process.execPath, "-e", ${JSON.stringify(reader)}], stdio: [terminal, "inherit", "inherit"] });
+      process.exitCode = await reader.exited;
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", leader, String(libc().ptsname(master.fd))],
+      env: bunEnv,
+      detached: true,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "rejected: read EIO\n", stderr: "", exitCode: 0 });
+  });
+});
+
+// Devices that never make a read() wait.
+test.skipIf(isWindows).each([
+  ["/dev/null", 0],
+  ["/dev/zero", 200_000],
+  ["/dev/urandom", 200_000],
+])("a stream of a descriptor of %s gives %d bytes", async (path, size) => {
+  const fd = openSync(path, "r");
+  try {
+    const stream = Bun.file(fd).slice(0, 200_000).stream();
+    expect((await new Response(stream).bytes()).length).toBe(size);
+  } finally {
+    closeSync(fd);
+  }
 });
 
 // epoll keeps the entry while the pipe is open elsewhere, and only the closed number could remove it.

@@ -17,6 +17,8 @@
 #ifndef WIN32
 #include <errno.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <netdb.h>
@@ -431,6 +433,28 @@ private:
 
 const ClassInfo TTYWrapConstructor::s_info = { "TTY"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(TTYWrapConstructor) };
 
+#if !OS(WINDOWS)
+extern "C" bool Bun__pathOfTerminal(int32_t fd, char* path, size_t size);
+#endif
+
+// A read on the thread pool can't be taken back once it waits for a key. One through this path can.
+JSC_DEFINE_HOST_FUNCTION(jsPathOfTerminal, (JSC::JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    int fd = callFrame->argument(0).toInt32(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+#if !OS(WINDOWS)
+    char path[PATH_MAX + 1];
+    int flags = fcntl(fd, F_GETFL);
+    if (flags != -1 && (flags & O_ACCMODE) != O_WRONLY && Bun__pathOfTerminal(fd, path, sizeof(path)) && !access(path, R_OK))
+        return JSValue::encode(jsString(vm, String::fromUTF8(path)));
+#else
+    UNUSED_PARAM(fd);
+#endif
+    return JSValue::encode(jsUndefined());
+}
+
 JSValue createBunTTYFunctions(Zig::GlobalObject* globalObject)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -441,6 +465,8 @@ JSValue createBunTTYFunctions(Zig::GlobalObject* globalObject)
     obj->putDirect(vm, PropertyName(Identifier::fromString(vm, "setRawMode"_s)), JSFunction::create(vm, globalObject, 0, "ttySetMode"_s, jsTTYSetMode, ImplementationVisibility::Public), 0);
 
     obj->putDirect(vm, PropertyName(Identifier::fromString(vm, "getWindowSize"_s)), JSFunction::create(vm, globalObject, 0, "getWindowSize"_s, Bun::Process_functionInternalGetWindowSize, ImplementationVisibility::Public), 0);
+
+    obj->putDirect(vm, PropertyName(Identifier::fromString(vm, "pathOfTerminal"_s)), JSFunction::create(vm, globalObject, 0, "pathOfTerminal"_s, jsPathOfTerminal, ImplementationVisibility::Public), 0);
 
     obj->putDirect(vm, PropertyName(Identifier::fromString(vm, "rawModeStateSize"_s)), jsNumber(static_cast<unsigned>(Bun__ttyStateSize())), 0);
 

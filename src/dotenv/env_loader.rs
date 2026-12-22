@@ -259,7 +259,12 @@ impl Loader {
         self.get_node_env() == Some(b"test")
     }
 
-    pub fn get_node_path(&mut self, fs: &bun_paths::fs::FileSystem) -> Option<Path> {
+    /// The Node.js that is installed. `bun_stand_in` is the `node` that `bun run` provides where there is none: scripts have it in `NODE`.
+    pub fn get_node_path(
+        &mut self,
+        fs: &bun_paths::fs::FileSystem,
+        bun_stand_in: fn() -> Option<&'static ZStr>,
+    ) -> Option<Path> {
         // Check NODE or npm_node_execpath env var, but only use it if the file actually exists.
         if let Some(node) = self
             .get(b"NODE")
@@ -267,7 +272,9 @@ impl Loader {
             .filter(|n| !n.is_empty())
         {
             let node = Path::from(node);
-            if bun_sys::is_executable_file_path(&node) {
+            if bun_sys::is_executable_file_path(&node)
+                && bun_stand_in().is_none_or(|it| it.as_bytes() != node.as_bytes())
+            {
                 return Some(node);
             }
         }
@@ -485,6 +492,7 @@ impl Loader {
         &mut self,
         fs: &bun_paths::fs::FileSystem,
         override_node: &[u8],
+        bun_stand_in: fn() -> Option<&'static ZStr>,
     ) -> bool {
         let node_path_to_use: Box<[u8]> = if !override_node.is_empty() {
             Box::from(override_node)
@@ -497,7 +505,7 @@ impl Loader {
             if let Some(c) = cached {
                 c
             } else {
-                let Some(node) = self.get_node_path(fs) else {
+                let Some(node) = self.get_node_path(fs, bun_stand_in) else {
                     return false;
                 };
                 Box::from(node.as_bytes())

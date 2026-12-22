@@ -518,7 +518,6 @@ impl<'a> Coordinator<'a> {
         let elapsed_ns = rd.u64();
         let (growth_of_worker, largest_child) = (rd.u32(), rd.u32());
         self.max_worker_peak_rss_mb = self.max_worker_peak_rss_mb.max(rd.u32());
-        rd.str().clone_into(&mut self.workers[slot].first_loads);
         // Of the two views of the children, one sees the short-lived and one sees those that run at once.
         let growth = growth_of_worker + largest_child.max(self.take_highest_of_children(slot));
         if let Some(file) = self.test_records.get_mut(idx) {
@@ -597,6 +596,8 @@ impl<'a> Coordinator<'a> {
                     if self.workers[slot].ipc.corrupt_frame.get() && !panicked {
                         let cause = "corrupt IPC frame, something wrote to fd 3";
                         self.print_unfinished(file, format_args!("worker killed: {cause}"));
+                    } else if let Some(err) = self.workers[slot].ipc.write_error.take() {
+                        self.print_unfinished(file, format_args!("worker killed: {err}"));
                     } else {
                         let status = describe_status(status);
                         self.print_unfinished(file, format_args!("worker crashed: {status}"));
@@ -620,6 +621,12 @@ impl<'a> Coordinator<'a> {
             Phase::WaitingForRoom | Phase::Idle => {
                 if panicked && !is_after_panic {
                     self.abort_on_worker_panic(phase, status);
+                } else if let Some(err) = self.workers[slot].ipc.write_error.take() {
+                    // It was not told to shut down, and is killed ahead of its last report: the coverage, and the lines to repeat.
+                    self.break_dots();
+                    Output::err(err, "could not write to a test worker", ());
+                    Output::flush();
+                    (self.reporter.jest.unhandled_errors_between_tests).update(|n| n + 1);
                 }
             }
         }

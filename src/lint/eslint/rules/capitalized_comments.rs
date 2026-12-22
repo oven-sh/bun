@@ -203,7 +203,7 @@ impl CapitalizedComments {
 }
 
 impl Rule for CapitalizedComments {
-    const META: Meta = Meta::eslint("capitalized-comments", Kind::Suggestion).fixable(Fixable::Code);
+    const META: Meta = Meta::eslint("capitalized-comments", Kind::Suggestion).fixable(Fixable::Code).changes_comments();
     const ON: On = On::new().finish();
     no_state!();
 

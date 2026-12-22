@@ -57,6 +57,9 @@ enum Origin {
 const REACHABLE: u32 = 1;
 /// Only used segments are part of the graph.
 const USED: u32 = 2;
+/// It isn't used, but a list of its code path has it. After `try { yield a }`, `returnedSegments` has the segment between
+/// the `a` and the `yield`, which never becomes current.
+const LISTED: u32 = 4;
 
 struct Walker<'t, 's, 'a> {
     file: &'a File<'a>,
@@ -604,24 +607,33 @@ pub(crate) fn analyze<'a>(file: &'a File<'a>, tree: Tree<'_, 'a>) -> Vec<u32> {
             children[upper as usize].push(id);
         }
     }
+    let mut is_listed = vec![false; segments.len()];
     let mut lists = vec![0];
     let mut records = Vec::with_capacity(paths.len() * 7 + segments.len() * 8);
     for ((path, &(origin, upper)), children) in paths.iter().zip(&started).zip(&children) {
         records.extend_from_slice(&[origin as u32, upper, path.initial_segment]);
-        for list in [
+        let lists_of_segments = [
             &path.final_segments,
             &path.returned_segments,
             &path.thrown_segments,
-            children,
-        ] {
+        ];
+        for list in lists_of_segments {
+            for &id in list {
+                is_listed[id as usize] = true;
+            }
             records.push(push_list(&mut lists, list));
         }
+        records.push(push_list(&mut lists, children));
     }
-    for segment in segments.iter() {
-        let flags = if segment.is_reachable { REACHABLE } else { 0 }
-            | if segment.is_used { USED } else { 0 };
+    for (segment, is_listed) in segments.iter().zip(is_listed) {
+        let usage = match (segment.is_used, is_listed) {
+            (true, _) => USED,
+            (false, true) => LISTED,
+            (false, false) => 0,
+        };
+        let flags = usage | if segment.is_reachable { REACHABLE } else { 0 };
         records.extend_from_slice(&[segment.path, segment.number, flags]);
-        if !segment.is_used {
+        if usage == 0 {
             records.extend_from_slice(&[0; 5]);
             continue;
         }

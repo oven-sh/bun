@@ -2999,6 +2999,31 @@ enum class SpyAccess : uint8_t {
     Set,
 };
 
+// Returns true if the object is a module namespace object. Its exports are replaced in the module that declares them.
+static bool replaceExport(Zig::GlobalObject* globalObject, JSC::CallFrame* callframe, JSObject* object, const Identifier& propertyKey, JSValue replacement)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    UNUSED_PARAM(callframe);
+    if (auto* moduleNamespaceObject = tryJSDynamicCast<JSModuleNamespaceObject*>(object)) {
+        Bun::saveBuiltinExport(defaultGlobalObject(globalObject), moduleNamespaceObject, propertyKey);
+        RETURN_IF_EXCEPTION(scope, true);
+        scope.release();
+        moduleNamespaceObject->overrideExportValue(globalObject, propertyKey, replacement);
+        return true;
+    }
+#if ENABLE(AOT)
+    if (JSC::AOT::isModuleNamespace(object)) {
+        bool isReplaced = JSC::AOT::tryReplaceExport(object, propertyKey.impl(), replacement);
+        RETURN_IF_EXCEPTION(scope, true);
+        if (!isReplaced)
+            throwTypeError(globalObject, scope, JSC::AOT::spyOnExportErrorMessage(object, propertyKey.impl(), Bun::uncompiledCallerFile(vm, callframe)));
+        return true;
+    }
+#endif
+    return false;
+}
+
 __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callframe, bool isVitest)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
@@ -3156,24 +3181,6 @@ __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* l
 
 #endif
 
-    // True if the object is a module namespace object. Its exports are replaced in the module that declares them.
-    auto replaceExport = [&](JSValue replacement) {
-        if (JSModuleNamespaceObject* moduleNamespaceObject = tryJSDynamicCast<JSModuleNamespaceObject*>(object)) {
-            moduleNamespaceObject->overrideExportValue(globalObject, propertyKey, replacement);
-            return true;
-        }
-#if ENABLE(AOT)
-        if (JSC::AOT::isModuleNamespace(object)) {
-            bool isReplaced = JSC::AOT::tryReplaceExport(object, propertyKey.impl(), replacement);
-            RETURN_IF_EXCEPTION(scope, true);
-            if (!isReplaced)
-                throwTypeError(globalObject, scope, JSC::AOT::spyOnExportErrorMessage(object, propertyKey.impl(), Bun::uncompiledCallerFile(vm, callframe)));
-            return true;
-        }
-#endif
-        return false;
-    };
-
     // easymode: regular property or missing property
     if (isEasy) {
         JSValue value = jsUndefined();
@@ -3212,7 +3219,9 @@ __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* l
             RETURN_IF_EXCEPTION(scope, {});
 
             ThroughLockOfBuiltins throughLock(vm, isOpaque);
-            if (!replaceExport(mock))
+            bool isExport = replaceExport(globalObject, callframe, object, propertyKey, mock);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (!isExport)
                 putOwnPropertyStorage(globalObject, object, propertyKey, mock, attributes, isOpaque);
             RETURN_IF_EXCEPTION(scope, {});
         } else {
@@ -3227,7 +3236,9 @@ __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* l
             RETURN_IF_EXCEPTION(scope, {});
 
             ThroughLockOfBuiltins throughLock(vm, isOpaque);
-            if (!replaceExport(mock))
+            bool isExport = replaceExport(globalObject, callframe, object, propertyKey, mock);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (!isExport)
                 putOwnPropertyStorage(globalObject, object, propertyKey, JSC::GetterSetter::create(vm, globalObject, mock, mock), attributes | PropertyAttribute::Accessor, isOpaque);
             RETURN_IF_EXCEPTION(scope, {});
         }

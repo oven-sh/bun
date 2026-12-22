@@ -216,7 +216,7 @@ const replaceableFunction = (callback: b.UseSpec, call: b.FunctionField) =>
     call,
   });
 
-// constructStdioWriteStream() in BunProcess.cpp: where the code that makes the stream throws, as it does when the stack is full, it reports the error and the property is undefined from then on.
+// constructStdioWriteStream() in BunProcess.cpp: where the code that makes the stream throws, as it does when the stack is full, whoever reads the property gets the error, and the next read makes the stream.
 // runtime-dependencies.builtins.ts says what makes the stream and puts it in the cell.
 const standardStream = (cell: string) => ({
   createdOnFirstRead: { capability: "heap" as const, throws: true, uses: { this: [b.returnedFrom(cell)] } },

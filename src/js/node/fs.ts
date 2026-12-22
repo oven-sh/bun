@@ -1389,7 +1389,7 @@ var exports = {
     materializeStream("FileReadStream", value);
   },
   get Utf8Stream() {
-    return materializeStream("Utf8Stream", require("internal/streams/fast-utf8-stream"));
+    return materializeStream("Utf8Stream", require("internal/streams/fast-utf8-stream")(write));
   },
   set Utf8Stream(value) {
     materializeStream("Utf8Stream", value);

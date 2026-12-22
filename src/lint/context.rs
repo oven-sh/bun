@@ -5,8 +5,9 @@ use crate::fix::{Fix, Fixer, IntoFix, SuggestionKind};
 use crate::language::Tool;
 use crate::oxlint_help::{self, Edits, Found, Help, Part};
 use crate::oxlint_messages;
-use crate::rule::{Message, Meta, Plugin, Rule, When};
+use crate::rule::{Kind, Message, Meta, Plugin, Rule, When};
 use crate::span::{Position, Span, Spanned};
+use crate::utils::ast_utils::keep_apart;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -338,6 +339,14 @@ impl<'a> CxBase<'a> {
             data: SmallVec::new(),
             reads_data: wants_text && message.may_have_placeholders || help.is_some(),
             reads_hints: self.meta.has_hints && !language.is_oxlint() && sink.wants_help.get(),
+            is_about_code: self.meta.languages.is_empty()
+                && !matches!(self.meta.kind, Kind::Layout),
+            if_comment_is_dropped: match self.meta.changes_comments
+                || !self.meta.languages.is_empty()
+            {
+                true => DroppedComment::Fix,
+                false => DroppedComment::Suggest,
+            },
             diagnostic: Some(diagnostic),
         }))
     }
@@ -393,6 +402,18 @@ type Data<'a> = SmallVec<[(&'static str, Cow<'a, [u8]>); 2]>;
 /// A report being built. See [`Cx::report`].
 pub struct Report<'a>(Box<Building<'a>>);
 
+/// What happens to a fix that drops a comment.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum DroppedComment {
+    /// It stays a fix, because of [`Meta::changes_comments`], or because the rule is about another
+    /// [language](crate::rule::Meta::languages).
+    Fix,
+    /// It becomes a suggestion.
+    Suggest,
+    /// The report has such a suggestion.
+    HasSuggested,
+}
+
 #[doc(hidden)]
 pub struct Building<'a> {
     file: &'a File<'a>,
@@ -402,6 +423,10 @@ pub struct Building<'a> {
     reads_data: bool,
     /// True if hints are shown. See [`Report::hint`].
     reads_hints: bool,
+    /// False for a rule about another [language](crate::rule::Meta::languages), such as Markdown, and for the rules that
+    /// report what a formatter would change.
+    is_about_code: bool,
+    if_comment_is_dropped: DroppedComment,
     diagnostic: Option<Diagnostic>,
 }
 
@@ -672,6 +697,9 @@ impl<'a> Report<'a> {
     /// which must not overlap and are applied together.
     ///
     /// It's only called if the fix will be applied or shown, or if oxlint derives its help from it.
+    ///
+    /// `--fix` never deletes a comment, whatever the original tool's `--fix` does. A fix that would is offered as a
+    /// suggestion instead, unless the rule [is about comments](crate::rule::Meta::changes_comments).
     pub fn fix<F: IntoFix>(mut self, fix: impl FnOnce(Fixer<'a>) -> F) -> Self {
         if self.reads_fixes() {
             let fix = fix(Fixer::new(self.file));
@@ -683,6 +711,20 @@ impl<'a> Report<'a> {
 
     #[inline(never)]
     fn set_fix(&mut self, fix: Option<Fix>) {
+        if self.if_comment_is_dropped != DroppedComment::Fix
+            && let Some(fix) = fix
+                .as_ref()
+                .filter(|it| !Fixer::new(self.file).keeps_comments(it))
+        {
+            self.if_comment_is_dropped = DroppedComment::HasSuggested;
+            let message = const { &Message::new("", "") };
+            return self.push_suggestion(
+                SuggestionKind::Suggestion,
+                message,
+                &[],
+                Some(fix.clone()),
+            );
+        }
         let fix = fix.map(|it| self.without_unread_text(it));
         if self.file.sink.wants_fixes.get()
             && let Some(diagnostic) = &mut self.diagnostic
@@ -711,16 +753,23 @@ impl<'a> Report<'a> {
         help.is_some_and(Help::is_fix_description)
     }
 
-    /// [`IntoFix::into_fix`], plus the help that oxlint derives from the fix.
+    /// [`IntoFix::into_fix`] with [`keep_apart`], plus the help that oxlint derives from the fix.
     #[inline(never)]
     fn merged<F: IntoFix>(&mut self, fix: F) -> Option<Fix> {
         if !self.derives_help_from_fix() {
-            return fix.into_fix(self.file);
+            return fix.into_fix(self.file).map(|it| self.keep_apart(it));
         }
         self.set_help_from_fix(fix.first_fix(), Edits::First);
         let fix = fix.into_fix(self.file);
         self.set_help_from_fix(fix.as_ref(), Edits::All);
-        fix
+        fix.map(|it| self.keep_apart(it))
+    }
+
+    fn keep_apart(&self, fix: Fix) -> Fix {
+        match self.is_about_code {
+            true => keep_apart(self.file, fix),
+            false => fix,
+        }
     }
 
     /// oxlint's `LintContext::finish_create_fix`: a diagnostic without a help gets `RuleFixer`'s description of the
@@ -798,6 +847,16 @@ impl<'a> Report<'a> {
         // The message is copied in when the report is submitted.
         self.suggest_as(
             SuggestionKind::DangerousFix,
+            const { &Message::new("", "") },
+            &[],
+            fix,
+        )
+    }
+
+    /// oxlint's `diagnostic_with_suggestion`: a suggestion with the same message as the report.
+    pub fn suggest_fix<F: IntoFix>(self, fix: impl FnOnce(Fixer<'a>) -> F) -> Self {
+        self.suggest_as(
+            SuggestionKind::Suggestion,
             const { &Message::new("", "") },
             &[],
             fix,
@@ -904,7 +963,10 @@ impl Drop for Report<'_> {
             }
         }
         for suggestion in &mut diagnostic.suggestions {
-            if suggestion.kind == SuggestionKind::DangerousFix {
+            if suggestion.kind == SuggestionKind::DangerousFix
+                || this.if_comment_is_dropped == DroppedComment::HasSuggested
+                    && suggestion.message.is_empty()
+            {
                 suggestion.message = diagnostic.message.to_vec();
             }
         }

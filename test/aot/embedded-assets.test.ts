@@ -967,7 +967,7 @@ await say("a package that is given the URL", () => glue.load(new URL("./given.wa
 await say("CommonJS", () => common.read());
 await say("a workspace package", () => read());
 await say("no WebAssembly", () => fs.readFileSync(new URL("./text.wasm", import.meta.url), "utf8"));
-// The build cannot see this name.
+// The build compiles this module, and does not see that it is read.
 await say("a name made at run time", () => fs.readFileSync(path.join(import.meta.dirname, Buffer.from("unseen.wasm").toString())).length);
 `,
       ...Object.fromEntries(
@@ -1019,6 +1019,7 @@ a workspace package 8
       "src/file.wasm",
       "src/given.wasm",
       "src/joined.wasm",
+      "src/unseen.wasm",
       "src/url.wasm",
       "src/wasm/folder.wasm",
     ]);

@@ -39,7 +39,7 @@ fn list_to_stmts<'a>(list: StmtList<'a>) -> StmtNodeList {
 // a direct `impl P` block. The 30+ per-variant `s_*` helpers are private; only
 // `visit_and_append_stmt` is surfaced. Full draft body preserved under  mod _draft below.
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     pub(crate) fn visit_and_append_stmt(&mut self, stmts: &mut StmtList<'a>, stmt: &mut Stmt) {
         // Statements nest arbitrarily deep (e.g. hundreds of `{` blocks), and each
         // level stacks a `visit_stmts` + `s_*` frame, so guard here like
@@ -189,7 +189,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // Silently strip exports of non-local symbols in TypeScript, since
                     // those likely correspond to type-only exports. But report exports of
                     // non-local symbols as errors in JavaScript.
-                    if !TYPESCRIPT {
+                    if !p.options.ts {
                         let r = js_lexer::range_of_identifier(p.source, items[i].name.loc);
                         p.log().add_range_error_fmt(
                             Some(p.source),
@@ -219,7 +219,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // Silently strip exports of non-local symbols in TypeScript, since
                     // those likely correspond to type-only exports. But report exports of
                     // non-local symbols as errors in JavaScript.
-                    if !TYPESCRIPT {
+                    if !p.options.ts {
                         let r = js_lexer::range_of_identifier(p.source, items[i].name.loc);
                         p.log().add_range_error_fmt(
                             Some(p.source),
@@ -270,7 +270,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             ReplaceableExport::Replace(_) => {
                 // In TypeScript, `declare_symbol` lets a declaration replace an import with the same name.
                 // Report a conflict here instead.
-                if TYPESCRIPT
+                if p.options.ts
                     && let Some(import) = p
                         .current_scope
                         .get_member_with_hash(alias, js_ast::Scope::get_member_hash(alias))
@@ -471,7 +471,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 // Discard type-only export default statements
-                if TYPESCRIPT {
+                if p.options.ts {
                     if let js_ast::ExprData::EIdentifier(ident) = expr.data {
                         if !ident.ref_.is_source_contents_slice() {
                             let symbol = &p.symbols[ident.ref_.inner_index() as usize];
@@ -1401,6 +1401,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let is_super_call = (data.value.data.e_call())
             .is_some_and(|call| matches!(call.target.data, js_ast::ExprData::ESuper(_)));
         p.visit_expr(&mut data.value);
+        p.clear_assigned_value(&mut data.value);
         if is_super_call && p.current_scope.kind == js_ast::scope::Kind::FunctionBody {
             p.fn_only_data_visit.is_this_possibly_uninitialized = false;
         }
@@ -1883,6 +1884,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.push_scope_for_visit_pass(js_ast::scope::Kind::Block, stmt.loc);
             p.visit_loop_head(|p| p.visit_for_loop_init(data.init, true));
             p.visit_loop_head(|p| p.visit_expr(&mut data.value));
+            if let StmtData::SExpr(target) = data.init.data {
+                p.make_implicit_globals_of_loop(&target.value, &mut data.value);
+            }
             data.body = p.visit_loop_body(data.body);
 
             // Check for a variable initializer
@@ -1927,6 +1931,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.push_scope_for_visit_pass(js_ast::scope::Kind::Block, stmt.loc);
         p.visit_loop_head(|p| p.visit_for_loop_init(data.init, true));
         p.visit_loop_head(|p| p.visit_expr(&mut data.value));
+        if let StmtData::SExpr(target) = data.init.data {
+            p.make_implicit_globals_of_loop(&target.value, &mut data.value);
+        }
         data.body = p.visit_loop_body(data.body);
 
         if let StmtData::SLocal(_) = data.init.data {

@@ -368,7 +368,7 @@ impl Request {
         callback.is_some()
     }
 
-    /// For a read that completed synchronously. On `Ok` the callback does not run.
+    /// For a read or a write that completed synchronously. On `Ok` the callback does not run.
     pub fn take_sync_completion(self) -> Result<Completion, Request> {
         let requests = &self.port.requests;
         let slot = match requests.get(self.token) {
@@ -567,22 +567,22 @@ impl OverlappedFile {
         )
     }
 
-    /// Reads a chunk of `len` available bytes that are slow to process, so timers run before the last chunk's `done`.
+    /// Reads a chunk of `len` available bytes that are slow to process, so timers run before `done`.
     pub fn read_large(
         &self,
         len: usize,
         done: impl FnOnce(Completion) + 'static,
     ) -> Result<Request, Completion> {
-        let sync_completion = if len > CHUNK_LEN {
-            SyncCompletion::Defer
-        } else {
-            SyncCompletion::DeferToNextIteration
-        };
         let buffer = IoBuffer::Destination {
             buffer: Vec::with_capacity(len.min(CHUNK_LEN)),
             max_len: len,
         };
-        self.submit(Operation::Read, buffer, sync_completion, Box::new(done))
+        self.submit(
+            Operation::Read,
+            buffer,
+            SyncCompletion::DeferToNextIteration,
+            Box::new(done),
+        )
     }
 
     /// Writes some of `buffer[start..]`.

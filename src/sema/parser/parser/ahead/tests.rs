@@ -112,6 +112,20 @@ fn shares_of_any_size_give_what_one_thread_gives() {
 }
 
 #[test]
+fn a_long_run_of_comments_is_skipped_once() {
+    let lines = "//}\n".repeat(300_000);
+    for text in [
+        format!("interface A {{}}\n{lines}"),
+        format!("interface A {{}}\n{lines}//"),
+        format!("interface A {{\n{lines}}}\n"),
+    ] {
+        let began = std::time::Instant::now();
+        assert!(super::place_from(text.as_bytes(), 20).is_none());
+        assert!(began.elapsed().as_secs() < 10);
+    }
+}
+
+#[test]
 fn modules() {
     let text = format!(
         "import {{ a }} from \"a\";\n{}export {{ A }};\nexport default e;\nexport * as b from \"b\";\n",

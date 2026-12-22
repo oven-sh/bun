@@ -1057,7 +1057,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
             if needs_another {
                 start_another();
             }
-            if !loader.load(LoadSteps::ReadAndProcess, true) {
+            if !loader.load(LoadSteps::ReadAndProcess, WorkUntil::NextStep) {
                 return;
             }
             state = self.state.lock();

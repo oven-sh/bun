@@ -1,6 +1,6 @@
 use super::module_list::collect_module_list;
 use super::summary::{collect_entry_point_paths, collect_folder_paths, collect_source_texts};
-use super::{BoundBuild, Build, FrontEndOutput, LoadedBuild};
+use super::{AdjacentWebAssembly, BoundBuild, Build, FrontEndOutput, LoadedBuild};
 use crate::builtins::{BuiltinId, table};
 use crate::emit::FunctionsWithoutCode;
 use crate::ir::generated::{
@@ -83,10 +83,19 @@ impl Build<'_> {
                 return Err(Stage::LinkAndEmit);
             }
         };
-        for (file, bytes) in core::mem::take(&mut self.adjacent_web_assembly) {
-            let project = ProjectId::Application;
-            let named_by = Some(ProgramFile { project, file });
+        let mut web_assembly_files: Vec<(Vec<u8>, u64)> = Vec::new();
+        for adjacent in core::mem::take(&mut self.adjacent_web_assembly) {
+            let AdjacentWebAssembly {
+                named_by,
+                path,
+                bytes,
+            } = adjacent;
+            let named_by = Some(ProgramFile {
+                project: ProjectId::Application,
+                file: named_by,
+            });
             if let Some(index) = modules.iter().position(|it| it.file() == named_by) {
+                web_assembly_files.push((path, bytes.len() as u64));
                 let module = ModuleId::new(index);
                 let modules = &mut program.web_assembly_modules;
                 modules.push(WebAssemblyModule { module, bytes });
@@ -296,8 +305,8 @@ impl Build<'_> {
                             collect_module_list(
                                 &loaded,
                                 &bound,
-                                &program,
                                 &modules,
+                                &web_assembly_files,
                                 project_root,
                                 runs_tests,
                             )

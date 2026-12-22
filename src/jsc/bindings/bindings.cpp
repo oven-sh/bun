@@ -6605,14 +6605,21 @@ bool Bun::takeTerminationOutsideScript(JSC::VM& vm, JSC::TopExceptionScope& scop
     auto* exception = scope.exception();
     if (!exception || !vm.isTerminationException(exception))
         return false;
+    auto* clientData = WebCore::clientData(vm);
     // Every termination that unwinds past the outermost script frame is the VM's stop (node:vm withdraws its own
-    // beneath script), and the stop closed the gate before firing the trap.
-    ASSERT(!WebCore::clientData(vm)->scriptAllowed());
+    // beneath script), and the stop closed the gate before firing the trap. Or it's the limit's, which leaves the gate open.
+    bool isCloseLimit = clientData->testEnvironmentCloseLimit && clientData->scriptAllowed();
+    ASSERT(isCloseLimit || !clientData->scriptAllowed());
     scope.clearException();
     // Thrown by a trap check out here, no VM entry exit will reset this for JSC (VM::executeEntryScopeServicesOnExit).
     if (vm.hasTerminationRequest() && !vm.traps().needHandling(JSC::VMTraps::NeedTermination))
         vm.clearHasTerminationRequest();
-    vm.setExecutionForbidden();
+    if (isCloseLimit) {
+        // Whatever else runs before the wait is over is stopped at once.
+        clientData->didTestEnvironmentCloseLimitEndTurn = true;
+        clientData->testEnvironmentCloseLimit = vm.addTerminationDeadline(MonotonicTime::now());
+    } else
+        vm.setExecutionForbidden();
     return true;
 }
 

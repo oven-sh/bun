@@ -486,8 +486,7 @@ fn extract_namespace(specifier: &[u8]) -> &[u8] {
         && colon == 1
         && specifier.len() > 3
         && bun_paths::is_sep(specifier[2])
-        && ((specifier[0] > b'a' && specifier[0] < b'z')
-            || (specifier[0] > b'A' && specifier[0] < b'Z'))
+        && specifier[0].is_ascii_alphabetic()
     {
         return b"";
     }

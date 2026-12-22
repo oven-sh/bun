@@ -666,9 +666,6 @@ impl CreateCommand {
                         }
                         #[cfg(windows)]
                         pkg.seek_to(prev_file_pos)?;
-                        // The printer doesn't truncate, so we must do so manually
-                        let _ = bun_sys::ftruncate(pkg.handle(), 0);
-
                         bun_ast::initialize_store();
                     }
                 }
@@ -915,9 +912,18 @@ impl CreateCommand {
                     break 'process_package_json;
                 }
                 let written = package_json_writer.ctx.get_written();
-                if let Err(err) = package_json_file.write_all(written).and_then(|()| {
-                    bun_sys::ftruncate(package_json_file.handle, written.len() as i64)
-                }) {
+                let package_json_path = Path::from_parts(&[destination, b"package.json"]);
+                let mut result = bun_sys::File::replace_text(&package_json_path, written);
+                // The template can make the file read-only, but here it's open for writing.
+                let is_refused = |err: &bun_sys::Error| {
+                    matches!(err.get_errno(), bun_sys::E::EACCES | bun_sys::E::EPERM)
+                };
+                if result.as_ref().is_err_and(is_refused) {
+                    result = package_json_file.write_all(written).and_then(|()| {
+                        bun_sys::ftruncate(package_json_file.handle, written.len() as i64)
+                    });
+                }
+                if let Err(err) = result {
                     bun_core::pretty_errorln!(
                         "<r><red>error<r><d>:<r> could not write package.json: {}",
                         bstr::BStr::new(err.name()),

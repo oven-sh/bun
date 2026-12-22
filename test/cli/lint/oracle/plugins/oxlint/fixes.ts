@@ -22,7 +22,18 @@ export interface Case {
    * does or can leave a type error. `true`: all of them.
    */
   heldBack?: true | number[];
+  /**
+   * The lines of `text`, from 1, where oxlint's fix drops a comment. `bun lint --fix` leaves them as they are, and
+   * `--fix-suggestions` applies the fix.
+   */
+  losesComment?: number[];
+  /** oxlint 1.87 fixes it, and newer versions only suggest it, like `bun lint`. */
+  isSuggestion?: true;
+  /** What `bun lint` writes, where the code that oxlint writes is different code or doesn't parse. */
+  written?: Record<Flags, string>;
 }
+
+export type Flags = "fix" | "suggestions" | "dangerously";
 
 export const flagSets = { fix: ["--fix"], suggestions: ["--fix-suggestions"], dangerously: ["--fix-dangerously"] };
 
@@ -67,7 +78,7 @@ export const cases: Case[] = [
   js("prefer-const", "let a = 1; a;"),
   js("curly", "if (a) b();"),
   js("no-useless-escape", "a = '\\d';"),
-  js("valid-typeof", "typeof a == undefined;"),
+  { ...js("valid-typeof", "typeof a == undefined;"), isSuggestion: true },
   js("no-implicit-coercion", "a = !!b; a = +b;"),
   js("func-names", "a = function () {};"),
   { ...js("sort-keys", "a = { c: 1, b: 2 };"), heldBack: true },
@@ -103,7 +114,10 @@ export const cases: Case[] = [
     "no-else-return",
     "export function o(a) {\n  if (a) { return 1; } else { let p = 2; return p; }\n  function q() { return p; }\n}",
   ),
-  js("no-else-return", "export function r(a) {\n  if (a) { return 1; } /* s */ else /* t */ { return 2; }\n}"),
+  {
+    ...js("no-else-return", "export function r(a) {\n  if (a) { return 1; } /* s */ else /* t */ { return 2; }\n}"),
+    losesComment: [2],
+  },
   js("no-else-return", "export function w(a) {\n  if (a) return 1\n  else (b)\n}"),
   js("no-else-return", "export function x(a) {\n  if (a) { return 1; } else { b }\n  [c]\n}"),
   js("no-var", "var a = 1; a;"),
@@ -119,7 +133,15 @@ export const cases: Case[] = [
   js("no-var", "export var a = 1;\na;"),
   js("no-var", "export var a = 1;"),
   { ...js("no-var", "a; var a = 1;"), heldBack: true },
-  js("no-var", "var a = 1; var a = 2;"),
+  {
+    ...js("no-var", "var a = 1; var a = 2;"),
+    // oxlint 1.87 writes `const a` twice. oxlint 1.89 leaves it too.
+    written: {
+      fix: "var a = 1; var a = 2;\n",
+      suggestions: "var a = 1; var a = 2;\n",
+      dangerously: "var a = 1; var a = 2;\n",
+    },
+  },
   js("no-var", "switch (x) { case 1: var a = 1; a; break; case 2: a; }"),
   js("no-var", "switch (x) { case 1: var a = 1; a; }"),
   js("no-var", "var a = 1, /* c */ b = 2 // d\n;a; b;"),
@@ -176,10 +198,18 @@ export const cases: Case[] = [
   js("yoda", "a = ['b' === c,d]; if (1<e) {}"),
   js("eqeqeq", "typeof a=='b'; c /* d */ == 'e';"),
   js("prefer-object-has-own", "if (!Object.prototype.hasOwnProperty.call(a, b)) {} c = {}.hasOwnProperty.call(d, e);"),
-  js("no-new-wrappers", "a = new String('b'); c = new Number(d); e = new Boolean;"),
+  { ...js("no-new-wrappers", "a = new String('b'); c = new Number(d); e = new Boolean;"), isSuggestion: true },
   js("prefer-exponentiation-operator", "a = Math.pow(b, c); d = Math.pow(e + f, -g) * 2; h = -Math.pow(i, j);"),
   js("no-empty", "try { a(); } catch {}\nif (b) {}\ntry { c(); } catch (e) { f(); } finally {}\nswitch (d) {}"),
-  js("no-implicit-coercion", "a = '' + b; c += ''; d = +(e, f); g = typeof+h; i = ~j.indexOf(k);"),
+  {
+    ...js("no-implicit-coercion", "a = '' + b; c += ''; d = +(e, f); g = typeof+h; i = ~j.indexOf(k);"),
+    // `'' + b` and `String(b)` can differ for an object. oxlint writes `Number(e, f)` and `typeofNumber(h)`.
+    written: {
+      fix: "a = '' + b; c += ''; d = Number((e, f)); g = typeof Number(h); i = ~j.indexOf(k);\n",
+      suggestions: "a = String(b); c += ''; d = +(e, f); g = typeof+h; i = ~j.indexOf(k);\n",
+      dangerously: "a = String(b); c += ''; d = Number((e, f)); g = typeof Number(h); i = ~j.indexOf(k);\n",
+    },
+  },
   js(
     "no-console",
     "if (a) console.log(1); b = () => console.log(2); c = d ? console.log(3) : 4; console.log(5)\ne(console.log);",
@@ -188,12 +218,22 @@ export const cases: Case[] = [
     "prefer-arrow-callback",
     "a(function () { b(function () {}); }); c(function () { return this; }.bind(this)); d(e || async function f(g) {});",
   ),
-  js("use-isnan", "a === NaN; b != Number.NaN; c < NaN; d.indexOf(NaN);"),
-  js("no-useless-rename", "import { a as a } from 'b'; const { c /* d */: c, e: e = 1 } = f; export { c as c };"),
+  { ...js("use-isnan", "a === NaN; b != Number.NaN; c < NaN; d.indexOf(NaN);"), isSuggestion: true },
+  {
+    ...js("no-useless-rename", "import { a as a } from 'b'; const { c /* d */: c, e: e = 1 } = f; export { c as c };"),
+    written: {
+      fix: "import { a } from 'b'; const { c /* d */: c, e = 1 } = f; export { c };\n",
+      suggestions: "import { a as a } from 'b'; const { c, e: e = 1 } = f; export { c as c };\n",
+      dangerously: "import { a } from 'b'; const { c, e = 1 } = f; export { c };\n",
+    },
+  },
   { rule: "no-useless-rename", file: "a.ts", text: "import { type a as a } from 'b'; export { type a as a };\n" },
   js("no-compare-neg-zero", "a < -0; -0 == b; c !== -0;"),
-  js("no-unused-labels", "A: /* b */ for (;;) {}\nC: D: e();"),
-  js("no-unsafe-negation", "!a in b; !(c) instanceof  d;"),
+  {
+    ...js("no-unused-labels", "A: /* b */ for (;;) {}\nC: D: e();"),
+    losesComment: [1],
+  },
+  { ...js("no-unsafe-negation", "!a in b; !(c) instanceof  d;"), isSuggestion: true },
   js("no-iterator", "a.__iterator__ = b; c['__iterator__'];"),
   js("no-empty-static-block", "class A { static {} }"),
   js("no-debugger", "if (a) debugger; else debugger\nfor (;;) debugger;"),
@@ -202,7 +242,14 @@ export const cases: Case[] = [
     "for (let i = 0; i < 1; i--) {} for (let j = 0; j < 1; j -= 1) {} for (let k = 1; k > 0; ++k) {}",
   ),
   js("no-useless-escape", "a = /[\\*\\?]/; b = '\\d\\e';"),
-  js("prefer-destructuring", "const a = (b || c).a; const d = e['d']; const f /* g */ = (h.i).f;"),
+  {
+    ...js("prefer-destructuring", "const a = (b || c).a; const d = e['d']; const f /* g */ = (h.i).f;"),
+    written: {
+      fix: "const {a} = (b || c); const {d} = e; const f /* g */ = (h.i).f;\n",
+      suggestions: "const a = (b || c).a; const d = e['d']; const {f} = h.i;\n",
+      dangerously: "const {a} = (b || c); const {d} = e; const {f} = h.i;\n",
+    },
+  },
   js(
     "no-unneeded-ternary",
     "a = (b !== c) ? true : false; d = e & f ? true : false; g = h == i ? false : true; j = k[l] ? false : true;",
@@ -212,17 +259,27 @@ export const cases: Case[] = [
   { rule: "one-var", file: "a.ts", text: "declare const a: number; const b = 2; const c = 3;\n" },
   js("prefer-template", "a = `${b}` + c; d = e +\n  (f ? 'g' : 'h') + 'i';\n'j' + k"),
   ts("no-explicit-any", "let a: any; type B = keyof any; function c(...d: any) {}"),
-  ts("ban-ts-comment", "// @ts-ignore\nlet a: number = 'b';\n/* @ts-ignore: @ts-ignore */\nlet c: number = 'd';"),
+  {
+    ...ts("ban-ts-comment", "// @ts-ignore\nlet a: number = 'b';\n/* @ts-ignore: @ts-ignore */\nlet c: number = 'd';"),
+    isSuggestion: true,
+  },
   ts("consistent-type-assertions", "a = <B>c; d(<E>f); g = <H>i ? 1 : 2; j = <K>(l, m); n = () => <O>{};"),
   ts(
     "prefer-function-type",
     "interface A { (): void }\nexport interface B<C> { (d: C): void; }\ntype E = { (): void };",
   ),
   ts("no-empty-object-type", "interface A<B> extends C<B> {}\ninterface A<B> { d: B }\ninterface E extends F {}"),
-  ts(
-    "consistent-indexed-object-style",
-    "type A = {\n  /** b */\n  [C in D]: E;\n};\ninterface F { [g: string]: H /* i */ }",
-  ),
+  {
+    ...ts(
+      "consistent-indexed-object-style",
+      "type A = {\n  /** b */\n  [C in D]: E;\n};\ninterface F { [g: string]: H /* i */ }",
+    ),
+    written: {
+      fix: "type A = {\n  /** b */\n  [C in D]: E;\n};\ninterface F { [g: string]: H /* i */ }\n",
+      suggestions: "type A = Record<D, E>;\ntype F = Record<string, H>;\n",
+      dangerously: "type A = Record<D, E>;\ntype F = Record<string, H>;\n",
+    },
+  },
   // oxlint has a fix where ESLint and typescript-eslint have none.
   {
     ...js(
@@ -247,10 +304,13 @@ export const cases: Case[] = [
   ),
   // The exact bytes that tsgolint's fixes produce. Its nodes start at the end of the previous token, so an insertion
   // goes there and a removal stops there.
-  typed(
-    "no-unnecessary-boolean-literal-compare",
-    "declare const b: boolean, n: boolean | null, x: unknown, f: (a?: boolean) => boolean, o: { p?: boolean }; let r;\nif (b === true) {}\nif (b !== true) {}\nif (b === false) {}\nif (b !== false) {}\nif (true === b) {}\nif (false !== b) {}\nif (true !== b) {}\nif (false === (x instanceof Error)) {}\nr = b === true;\nr = b === false;\nr = !(b === true);\nr = !(b !== true);\nr = !(b === false);\nr = !((b === false));\nr = (x instanceof Error) === false;\nr = x instanceof Error === false;\nr = f() === false;\nif (n === true) {}\nif (n !== true) {}\nif (n === false) {}\nif (n !== false) {}\nr = n === true;\nr = n !== true;\nr = n === false;\nr = n !== false;\nr = !(n === true);\nr = !(n !== true);\nr = !(n === false);\nr = (n ?? b) === true;\nr = (n ?? b) === false;\nr = n === true && b;\nr = n === true ? 1 : 2;\nwhile (n === true) {}\nr = b /* c */ === /* d */ true;\nr = true /* c */ === /* d */ b;\nr = b\n  === true;\nr = true ===\n  b;\nr = !!(n === true);\nfor (; n === true; ) {}\ndo {} while (n === true);\nr = [n === true];\nr = f(n === true);\nexport {};",
-  ),
+  {
+    ...typed(
+      "no-unnecessary-boolean-literal-compare",
+      "declare const b: boolean, n: boolean | null, x: unknown, f: (a?: boolean) => boolean, o: { p?: boolean }; let r;\nif (b === true) {}\nif (b !== true) {}\nif (b === false) {}\nif (b !== false) {}\nif (true === b) {}\nif (false !== b) {}\nif (true !== b) {}\nif (false === (x instanceof Error)) {}\nr = b === true;\nr = b === false;\nr = !(b === true);\nr = !(b !== true);\nr = !(b === false);\nr = !((b === false));\nr = (x instanceof Error) === false;\nr = x instanceof Error === false;\nr = f() === false;\nif (n === true) {}\nif (n !== true) {}\nif (n === false) {}\nif (n !== false) {}\nr = n === true;\nr = n !== true;\nr = n === false;\nr = n !== false;\nr = !(n === true);\nr = !(n !== true);\nr = !(n === false);\nr = (n ?? b) === true;\nr = (n ?? b) === false;\nr = n === true && b;\nr = n === true ? 1 : 2;\nwhile (n === true) {}\nr = b /* c */ === /* d */ true;\nr = true /* c */ === /* d */ b;\nr = b\n  === true;\nr = true ===\n  b;\nr = !!(n === true);\nfor (; n === true; ) {}\ndo {} while (n === true);\nr = [n === true];\nr = f(n === true);\nexport {};",
+    ),
+    losesComment: [35, 36],
+  },
   {
     ...typed(
       "no-unnecessary-boolean-literal-compare",
@@ -306,6 +366,14 @@ export const cases: Case[] = [
     file: "a.ts",
     text: "import a from 'm1';\nimport b, { c, d } from 'm2';\nimport e, * as f from 'm3';\nimport { g, h /* i */, j } from 'm4';\nimport k = require('m5');\nimport { l, m } from 'm6';\nc; e; h;\nlet n = 1;\n",
     options: { fix: { imports: "safe-fix", variables: "off" } },
+    written: {
+      fix:
+        "import { c } from 'm2';\nimport e from 'm3';\nimport { h /* i */, j } from 'm4';\nimport k = require('m5');\nc; e; h;\nlet n = 1;\n",
+      suggestions:
+        "import a from 'm1';\nimport b, { c, d } from 'm2';\nimport e, * as f from 'm3';\nimport { g, h } from 'm4';\nimport k = require('m5');\nimport { l, m } from 'm6';\nc; e; h;\nlet n = 1;\n",
+      dangerously:
+        "import { c } from 'm2';\nimport e from 'm3';\nimport { h } from 'm4';\nimport k = require('m5');\nc; e; h;\nlet n = 1;\n",
+    },
   },
   {
     rule: "no-unused-vars",
@@ -411,7 +479,10 @@ export const cases: Case[] = [
     "no-unnecessary-template-expression",
     "namespace N0 {\nconst a = `x ${' '}\r\ny`;\n}\nnamespace N1 {\nconst a = `x ${' '}\ny`;\n}\nnamespace N2 {\nconst a = `x ${' '}\ry`;\n}\nnamespace N3 {\nconst a = `x ${'  '}\ny`;\n}\nnamespace N4 {\nconst a = `x ${' '} y`;\n}",
   ),
-  typed("dot-notation", "declare const foo: { bar: 1 };\nfoo[/* c */ 'bar'];\nfoo['bar' /* c */];"),
+  {
+    ...typed("dot-notation", "declare const foo: { bar: 1 };\nfoo[/* c */ 'bar'];\nfoo['bar' /* c */];"),
+    losesComment: [2, 3],
+  },
   {
     ...typed("dot-notation", "declare const foo: { while: 1 };\nfoo./* c */ while;"),
     options: { allowKeywords: false },
@@ -532,10 +603,13 @@ export const cases: Case[] = [
   // The first letter after `<!--` and `-->`, which start comments in a script.
   js("capitalized-comments", "<!-- lower\na;\n--> lower\na;\n<!--lower\na;\n<!-- \u00e9cole"),
   // The fix replaces every `@ts-ignore` in the comment, after any number of `/`. A `<!--` becomes `//`.
-  ts(
-    "prefer-ts-expect-error",
-    "// @ts-ignore @ts-ignore\na;\n//// @ts-ignore\na;\n/* / * @ts-ignore @ts-ignore */\na;\n<!-- @ts-ignore\na;",
-  ),
+  {
+    ...ts(
+      "prefer-ts-expect-error",
+      "// @ts-ignore @ts-ignore\na;\n//// @ts-ignore\na;\n/* / * @ts-ignore @ts-ignore */\na;\n<!-- @ts-ignore\na;",
+    ),
+    heldBack: true,
+  },
   // After `a !== null && a.b !== null`: an operand that doesn't continue the chain, one that tests `a.b` again, and a
   // comparison of `a.b.c`.
   typed(
@@ -546,11 +620,22 @@ export const cases: Case[] = [
 
 /** Returns a case's directory. Each case has its own config file. */
 /** What `bun lint --fix` makes of a case that oxlint turns into `fixed`. */
-export function withoutHeldBack({ text, heldBack = [] }: Case, fixed: string): string {
+export function withoutHeldBack({ text, heldBack = [], losesComment = [] }: Case, fixed: string): string {
   if (heldBack === true) return text;
-  const lines = text.split("\n");
-  const kept = fixed.split("\n").map((line, index) => (heldBack.includes(index + 1) ? lines[index] : line));
+  const [lines, left] = [text.split("\n"), [...heldBack, ...losesComment]];
+  const kept = fixed.split("\n").map((line, index) => (left.includes(index + 1) ? lines[index] : line));
   return kept.join("\n");
+}
+
+/** What `bun lint` writes with `flags`. `byOxlint` is the case's entry in fixes.expected.json. */
+export function writtenWith(flags: Flags, it: Case, byOxlint: Record<Flags, string>): string {
+  if (it.written) return it.written[flags];
+  if (it.isSuggestion) return { ...byOxlint, fix: it.text, suggestions: byOxlint.fix }[flags];
+  if (flags === "fix") return withoutHeldBack(it, byOxlint.fix);
+  if (flags === "dangerously" || !it.losesComment) return byOxlint[flags];
+  const fixed = byOxlint.fix.split("\n");
+  const suggested = (line: string, index: number) => (it.losesComment!.includes(index + 1) ? fixed[index] : line);
+  return byOxlint.suggestions.split("\n").map(suggested).join("\n");
 }
 
 export const directoryOf = (index: number) => `${index}-${cases[index].rule.replace(/^.*\//, "")}`;

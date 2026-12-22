@@ -42,8 +42,9 @@ use crate::package_manager_real::enqueue::{self, add_dependency_error};
 use crate::package_manager_real::remove_stale_workspace_links::remove_stale_workspace_links;
 use crate::package_manager_real::run_tasks::{Caller, run_tasks};
 use crate::package_manager_real::{
-    UpdateRequest, enqueue_dependency_list, enqueue_dependency_with_main, enqueue_patch_task_pre,
-    save_lockfile, setup_global_dir, update_lockfile_if_needed, write_yarn_lock,
+    FrozenLockfile, UpdateRequest, enqueue_dependency_list, enqueue_dependency_with_main,
+    enqueue_patch_task_pre, save_lockfile, setup_global_dir, update_lockfile_if_needed,
+    write_yarn_lock,
 };
 use crate::package_manager_task as Task;
 
@@ -101,7 +102,28 @@ pub fn install_with_manager(
     // `Lockfile::get_package_id` can tell loaded pins apart from packages
     // appended by manifest fetches in this resolve session.
     manager.lockfile.mark_loaded_packages()?;
+    let loaded_rows = match &load_result {
+        lockfile::LoadResult::Ok(_) => (
+            manager.lockfile.packages.len(),
+            manager.lockfile.buffers.dependencies.len(),
+        ),
+        _ => (0, 0),
+    };
     manager.held_messages = Some(Vec::new());
+    // The other commands compare the lockfile when they are done, because a version that they move
+    // a dependency to can still be dropped.
+    if manager.options.enable.frozen_lockfile()
+        && matches!(load_result, lockfile::LoadResult::Ok { .. })
+        && !matches!(
+            manager.subcommand,
+            Subcommand::Update | Subcommand::Dedupe | Subcommand::Audit
+        )
+    {
+        manager.frozen_lockfile = Some(FrozenLockfile {
+            name: loaded_lockfile_name(&load_result),
+            dependencies_end: manager.lockfile.buffers.dependencies.next_id(),
+        });
+    }
 
     let (config_version, changed_config_version) =
         load_result.choose_config_version(&manager.lockfile);
@@ -218,6 +240,14 @@ pub fn install_with_manager(
                         manager.summary.removed_extension_rows = removed;
                         extension_rows = rows;
                     }
+                }
+                // A `catalog:` without an entry fails to resolve, and that error says what to change
+                // in package.json.
+                if manager.frozen_lockfile.is_some()
+                    && let Some(section) = frozen_changed_section(manager, root_package_json_path)
+                    && has_every_catalog_entry(&lockfile)
+                {
+                    exit_with_frozen_change(manager, Some(section));
                 }
 
                 // A lockfile from an older Bun has no entries for these workspaces. They are added the
@@ -588,6 +618,16 @@ pub fn install_with_manager(
         )?;
     }
 
+    // What was loaded has been checked already.
+    if (
+        manager.lockfile.packages.len(),
+        manager.lockfile.buffers.dependencies.len(),
+    ) != loaded_rows
+        && !manager.lockfile.has_distinct_name_hashes(manager.log)
+    {
+        manager.crash();
+    }
+
     // With `--depth 0`, a transitive dependency that shared the old package with a moved dependency
     // stays where it is.
     let direct_only = manager.options.do_.update_direct_only();
@@ -749,29 +789,7 @@ pub fn install_with_manager(
                 }
             }
 
-            if log_level != Options::LogLevel::Silent {
-                bun_core::pretty_errorln!(
-                    "<r><red>error<r><d>:<r> lockfile had changes, but lockfile is frozen"
-                );
-                let lockfile_name = loaded_lockfile_name(&load_result);
-                if let Some(section) = changed_section {
-                    bun_core::note!(
-                        "{} in package.json changed since {} was saved",
-                        section,
-                        lockfile_name
-                    );
-                } else if let Some(change) = &manager.summary.first_change {
-                    bun_core::note!(
-                        "dependencies in package.json changed since {} was saved: {}",
-                        lockfile_name,
-                        change
-                    );
-                }
-                bun_core::note!(
-                    "try re-running without <d>--frozen-lockfile<r> and commit the updated lockfile"
-                );
-            }
-            Global::crash();
+            exit_with_frozen_error(manager, loaded_lockfile_name(&load_result), changed_section);
         }
     }
 
@@ -1468,6 +1486,62 @@ fn frozen_changed_section(
     } else {
         None
     }
+}
+
+/// Exits from a frozen install before it resolves anything that its lockfile doesn't have.
+#[cold]
+#[inline(never)]
+pub(crate) fn exit_with_frozen_change(
+    manager: &mut PackageManager,
+    changed_section: Option<&'static str>,
+) -> ! {
+    manager.end_progress_bar();
+    if manager.options.log_level != Options::LogLevel::Silent {
+        let _ = manager.log.print(Output::error_writer());
+    }
+    let lockfile_name = (manager.frozen_lockfile).map_or("the lockfile", |frozen| frozen.name);
+    exit_with_frozen_error(manager, lockfile_name, changed_section)
+}
+
+#[cold]
+#[inline(never)]
+fn exit_with_frozen_error(
+    manager: &PackageManager,
+    lockfile_name: &'static str,
+    changed_section: Option<&'static str>,
+) -> ! {
+    if manager.options.log_level != Options::LogLevel::Silent {
+        bun_core::pretty_errorln!(
+            "<r><red>error<r><d>:<r> lockfile had changes, but lockfile is frozen"
+        );
+        if let Some(section) = changed_section {
+            bun_core::note!(
+                "{} in package.json changed since {} was saved",
+                section,
+                lockfile_name
+            );
+        } else if let Some(change) = &manager.summary.first_change {
+            bun_core::note!(
+                "dependencies in package.json changed since {} was saved: {}",
+                lockfile_name,
+                change
+            );
+        }
+        bun_core::note!(
+            "try re-running without <d>--frozen-lockfile<r> and commit the updated lockfile"
+        );
+    }
+    Global::crash();
+}
+
+/// Returns true if the catalogs have an entry for each `catalog:` in `manifests`, which is what the
+/// package.json files of the project were parsed into.
+#[cold]
+#[inline(never)]
+fn has_every_catalog_entry(manifests: &Lockfile) -> bool {
+    (manifests.buffers.dependencies.iter())
+        .chain(manifests.overrides.values())
+        .all(|dependency| manifests.resolve_catalog_dependency(dependency).is_some())
 }
 
 #[cold]

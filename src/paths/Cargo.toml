@@ -19,6 +19,6 @@ bun_highway.workspace = true
 
 [dev-dependencies]
 # Nominal `SIMDUTFResult`/`Status` for the test-only simdutf stubs in
-# `path_tests.rs` — Miri requires the stub's signature to match the extern
+# `native_test_shims.rs` — Miri requires the stub's signature to match the extern
 # declaration's types exactly, not just their ABI layout.
 bun_simdutf_sys.workspace = true

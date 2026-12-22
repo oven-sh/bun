@@ -22,7 +22,8 @@ use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsResult, host_fn};
 use bun_ptr::{AliasableBox, OptionCellExt as _, RefPtr, VecCellExt as _};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
 use bun_uws::{
-    SocketOwner as _, SocketOwnerRef, SocketWithOwner, TlsRole, Transport, us_bun_verify_error_t,
+    CloseCode, SocketOwner as _, SocketOwnerRef, SocketWithOwner, TlsRole, Transport,
+    us_bun_verify_error_t,
 };
 
 use super::TLSSocket;
@@ -622,7 +623,7 @@ impl Transport for UpgradedDuplex {
         self.call_write_or_end(None);
     }
 
-    fn close(&self) {
+    fn close(&self, _: CloseCode) {
         let _keep_alive = self.keep_alive();
         let Some(w) = self.wrapper_ref() else {
             // `start_tls` is still queued: no SSL, and no close callback yet.
@@ -685,7 +686,7 @@ impl Drop for UpgradedDuplex {
 // `close` may re-enter (`on_close`) and queue the free of `this`.
 bun_jsc::impl_abort_handle_owner!(UpgradedDuplex, abort_handle, |this, _cause| {
     // SAFETY: trait contract: `this` is live (armed, so `Drop` has not run).
-    unsafe { &*this }.close()
+    unsafe { &*this }.close(CloseCode::Failure)
 });
 
 impl bun_event_loop::Taskable for UpgradedDuplex {
@@ -779,6 +780,6 @@ pub(crate) fn on_close_js(_: &mut JsScope<'_>, callee: JsLocal<'_>) {
         // SAFETY: see the note above.
         let this = unsafe { &*self_ptr.cast::<UpgradedDuplex>() };
         // flush pending data
-        this.close();
+        this.close(CloseCode::Failure);
     }
 }

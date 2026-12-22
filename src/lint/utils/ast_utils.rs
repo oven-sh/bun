@@ -25,6 +25,7 @@ use crate::ast::{
     MemberKind, Name, Node, PatKind, PatProp, Prop, PropKind, Stmt, StmtKind, StmtTag, UnOp,
     VarKind,
 };
+use crate::fix::Fix;
 use crate::linter::globals::Meaning;
 use crate::semantic::{Reference, Scope, Symbol};
 use crate::span::{Span, Spanned};
@@ -611,6 +612,12 @@ pub fn can_tokens_be_adjacent<'t>(
     matches!(left, String | Template | Block)
         || matches!(right, String | Template | Block | Line | PrivateIdentifier)
         || (left != Numeric && right == Numeric && right_text.starts_with(b"."))
+}
+
+/// True if `first`, at the start of `node`, would continue the token before it: `-` and `-a`, `typeof` and `a`.
+pub fn joins_token_before<'a: 't, 't>(node: Expr<'a>, first: impl Into<TokenOrText<'t>>) -> bool {
+    let before = node.file().token_before(node);
+    before.is_some_and(|it| it.end() == node.span().start && !can_tokens_be_adjacent(it, first))
 }
 
 // ───────────────────────────── kinds of nodes ─────────────────────────────
@@ -2213,12 +2220,111 @@ pub fn semicolon_in_place_of_type(node: Expr) -> &'static str {
 /// True if `next` would continue the statement that ends at `previous` once only whitespace and comments separate them,
 /// like `a()` and `[b].map(c)`. `next` starts a statement on a later line than `previous`.
 pub fn continues_statement<'a>(file: &'a File<'a>, previous: Token<'a>, next: Token<'a>) -> bool {
-    let is_operator = match next.text().first() {
+    would_continue_statement(file, previous, next.text())
+}
+
+/// [`continues_statement`] for text that starts with the next statement.
+fn would_continue_statement<'a>(file: &'a File<'a>, previous: Token<'a>, next: &[u8]) -> bool {
+    let is_operator = match next.first() {
         Some(b'(' | b'[' | b'`') => false,
         Some(b'/' | b'+' | b'-' | b'<') => true,
         _ => return false,
     };
-    !next.is("++") && !next.is("--") && needs_semicolon_after(file, previous, is_operator)
+    !next.starts_with(b"++")
+        && !next.starts_with(b"--")
+        && needs_semicolon_after(file, previous, is_operator)
+}
+
+/// Adds what's missing where `fix` would join the code around it. ESLint leaves that to each rule.
+///
+/// That's a space between two words, like `return` and `a` if `a` replaces the `(a)` in `return(a)`. At the start of a
+/// statement it's a `;`, if what comes first now would continue the line before.
+pub fn keep_apart<'a>(file: &'a File<'a>, mut fix: Fix) -> Fix {
+    let (text, Span { start, end }) = (file.text(), fix.span);
+    if start > end || end as usize > text.len() {
+        return fix;
+    }
+    let was = file.slice(fix.span);
+    let before = file.token_before(Span::empty(start));
+    let after = file.token_after(Span::empty(end));
+
+    if start < end
+        && let Some(previous) = before
+        && let Some(first) = file.first_token(fix.span).filter(|it| it.start() < end)
+        && strings::contains_char(file.slice(Span::new(previous.end(), first.start())), b'\n')
+        && starts_statement(file, first.start())
+        && !continues_statement(file, previous, first)
+    {
+        let at = skip_trivia(&fix.text, 0) as usize;
+        let next = match fix.text.get(at..) {
+            Some(rest) if !rest.is_empty() => rest,
+            _ => after.map_or(&b""[..], |it| it.text()),
+        };
+        if would_continue_statement(file, previous, next) {
+            fix.text.insert(0, b';');
+        }
+    }
+
+    let is_word = |it: Option<&u8>| it.is_some_and(|it| is_word_byte(*it));
+    let joins = |left: Option<&u8>, right: Option<&u8>| {
+        is_word(left) && is_word(right)
+            || matches!(
+                (left, right),
+                (Some(b'+'), Some(b'+')) | (Some(b'-'), Some(b'-'))
+            )
+    };
+    // `a /` and `/b/`. A `/` at the end of the fix ends a regular expression, so what comes after it can't make a comment.
+    let makes_comment =
+        |right: Option<&u8>| left_is_slash(before, start) && matches!(right, Some(b'/' | b'*'));
+    // Only between tokens. In a string or JSX text, `a` in front of the fix isn't a word of its own.
+    let left = before
+        .filter(|it| it.end() == start && is_word_or_punctuator(*it))
+        .and_then(|it| it.text().last());
+    let right = after
+        .filter(|it| it.start() == end && is_word_or_punctuator(*it))
+        .and_then(|it| it.text().first());
+    // `new ` in front of `(a)` is a word of its own, but an `n` after `1` belongs to it.
+    let is_own_word = |it: Option<&u8>| start < end || it == Some(&b' ');
+    let first = fix.text.first().or(right);
+    if (joins(left, first) || makes_comment(first))
+        && !joins(left, was.first().or(right))
+        && is_own_word(fix.text.last())
+    {
+        fix.text.insert(0, b' ');
+    }
+    if joins(fix.text.last(), right)
+        && !joins(was.last().or(left), right)
+        && is_own_word(fix.text.first())
+    {
+        fix.text.push(b' ');
+    }
+    fix
+}
+
+/// True if `before` is a `/` that ends at `at`.
+fn left_is_slash(before: Option<Token>, at: u32) -> bool {
+    before.is_some_and(|it| it.end() == at && it.is_punctuator("/"))
+}
+
+fn is_word_byte(it: u8) -> bool {
+    it.is_ascii_alphanumeric() || matches!(it, b'_' | b'$' | b'\\') || it >= 0x80
+}
+
+fn is_word_or_punctuator(token: Token) -> bool {
+    use TokenKind::{Boolean, Identifier, Keyword, Null, Numeric, PrivateIdentifier, Punctuator};
+    matches!(
+        token.kind(),
+        Boolean | Identifier | Keyword | Null | Numeric | PrivateIdentifier | Punctuator
+    )
+}
+
+/// True if a statement starts at `at`.
+fn starts_statement<'a>(file: &'a File<'a>, at: u32) -> bool {
+    let node = get_node_by_range_index(file, at);
+    std::iter::once(node)
+        .chain(node.ancestors())
+        .take_while(|it| it.span().start == at)
+        .any(|it| matches!(it, Node::Stmt(_)))
 }
 
 /// [`needs_preceding_semicolon`] for the token after `previous`. ESLint has no `is_before_operator`. A `(` on the next

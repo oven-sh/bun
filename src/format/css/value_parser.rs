@@ -33,11 +33,10 @@ struct Token {
     /// `token[6]`, and the end of the token's text.
     pos: u32,
     end: u32,
-    /// `token[2]` to `token[5]`
+    /// `token[2]`. Like Prettier, it doesn't count the line breaks in strings.
     line: u32,
-    column: u32,
-    end_line: u32,
-    end_column: u32,
+    /// The offset of `token[4]` and `token[5]`, which for some tokens is one after `end`.
+    end_position: u32,
 }
 
 #[derive(Debug)]
@@ -74,8 +73,6 @@ fn tokenize(
     tokens.clear();
     unclosed.clear();
     let length = css.len();
-    // The offset of the last line break. It starts at -1, which makes all columns 1-based.
-    let mut offset: i64 = -1;
     let mut line: u32 = 1;
     let mut pos = 0usize;
     let mut paren_count = 0i32;
@@ -84,21 +81,16 @@ fn tokenize(
     while pos < length {
         let code = css[pos];
         if code == b'\n' {
-            offset = pos as i64;
             line += 1;
         }
-        let column = |at: usize, offset: i64| (at as i64 - offset) as u32;
-        let (start_line, start_column) = (line, column(pos, offset));
-        // The end of the token's text, and the value of `next` that its end column is computed from.
+        let start_line = line;
+        // The end of the token's text, and the value of `next` that its `end_position` is computed from.
         let (kind, end, next): (TokenKind, usize, usize);
         match code {
             b'\n' | b' ' | b'\t' | b'\r' | 0x0C => {
                 let mut at = pos + 1;
                 while css.get(at).is_some_and(u8::is_ascii_whitespace) {
-                    if css[at] == b'\n' {
-                        offset = at as i64;
-                        line += 1;
-                    }
+                    line += u32::from(css[at] == b'\n');
                     at += 1;
                 }
                 (kind, end, next) = (TokenKind::Space, at, at);
@@ -162,14 +154,7 @@ fn tokenize(
                         .map_or(length, |at| at - 1)
                 };
                 let content = &css[pos..(last + 1).min(length)];
-                let lines = bun_core::strings::count_char(content, b'\n') as u32;
-                if lines > 0 {
-                    let last_line_len = content.len()
-                        - 1
-                        - bun_core::strings::last_index_of_char(content, b'\n').unwrap_or(0);
-                    line += lines;
-                    offset = last as i64 - last_line_len as i64;
-                }
+                line += bun_core::strings::count_char(content, b'\n') as u32;
                 (kind, end, next) = (TokenKind::Comment, (last + 1).min(length), last);
             }
             b'#' if !css.get(pos + 1).is_some_and(u8::is_ascii_alphanumeric) => {
@@ -200,6 +185,14 @@ fn tokenize(
                 {
                     last = find(last + 2, true).map_or(length - 1, |at| at - 1);
                 }
+                // `.5em/var(--a)`. Prettier takes `em/var` for the unit, and prints `0.5em/var (--a)`.
+                let word = &css[pos..=last];
+                if css.get(last + 1) == Some(&b'(')
+                    && number_prefix_len(word).is_some()
+                    && let Some(slash) = bun_core::strings::index_of_char_usize(word, b'/')
+                {
+                    last = pos + slash - 1;
+                }
                 (kind, end, next) = (TokenKind::Word, last + 1, last);
             }
         }
@@ -212,9 +205,7 @@ fn tokenize(
             } else {
                 start_line
             },
-            column: start_column,
-            end_line: line,
-            end_column: column(next, offset),
+            end_position: next as u32 + 1,
         });
         pos = end;
     }
@@ -268,8 +259,7 @@ impl Loc {
 struct Source {
     index: u32,
     start_line: u32,
-    /// Line and column.
-    end: (u32, u32),
+    end: u32,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -567,8 +557,6 @@ struct ValuesParser<'t> {
     position: usize,
     current: ValueId,
     spaces: bool,
-    /// The last line passed to `line_column_to_index`, and its start offset.
-    line: (u32, usize),
 }
 
 impl ValuesParser<'_> {
@@ -598,23 +586,19 @@ impl ValuesParser<'_> {
 
     fn new_node(&mut self, kind: ValueKind, value: Span, source: Source) -> ValueId {
         // `calculateNodeLoc`
-        let end = match source.end {
-            (1, column) => column,
-            end => self.line_column_to_index(end),
-        };
         let (start, end) = match kind {
             ValueKind::Word => {
                 let value = self.values.text(value);
                 (
                     fix_value_word_loc(value, source.index),
-                    fix_value_word_loc(value, end),
+                    fix_value_word_loc(value, source.end),
                 )
             }
             ValueKind::Paren => (
                 source.index,
                 source.index + u32::from(self.values.text(value) == b")"),
             ),
-            _ => (source.index, end),
+            _ => (source.index, source.end),
         };
         let max_end = self.root_offset + self.len as u32;
         let loc = Loc {
@@ -653,7 +637,7 @@ impl ValuesParser<'_> {
         Source {
             index: token.pos,
             start_line: token.line,
-            end: (token.end_line, token.end_column),
+            end: token.end_position,
         }
     }
 
@@ -749,9 +733,9 @@ impl ValuesParser<'_> {
         let value = self.span(token.pos as usize, token.end as usize);
         let loc = Source {
             // `this.currToken[4]`, which is a line.
-            index: token.end_line,
+            index: token.line,
             start_line: token.line,
-            end: (token.line, token.column),
+            end: token.pos + 1,
         };
         self.new_node(ValueKind::Operator, value, loc);
         self.position += 1;
@@ -840,10 +824,7 @@ impl ValuesParser<'_> {
             let loc = Source {
                 index: current.pos + ind as u32,
                 start_line: current.line,
-                end: (
-                    current.end_line,
-                    (current.column + index as u32).saturating_sub(1),
-                ),
+                end: current.pos + index as u32,
             };
             if value.starts_with(b"@") {
                 let value = self.span(start + 1, end);
@@ -1212,20 +1193,6 @@ impl Grouper<'_> {
 
 // ───────────────────────────── Prettier's `loc.js` ─────────────────────────────
 
-impl ValuesParser<'_> {
-    /// Resumes from the line of the previous call unless that line is later. Otherwise a value with n lines, and so
-    /// about n nodes, would take quadratic time.
-    fn line_column_to_index(&mut self, (line, column): (u32, u32)) -> u32 {
-        let (from, mut index) = Some(self.line).filter(|it| it.0 <= line).unwrap_or((1, 0));
-        for _ in from..line {
-            index = bun_core::strings::index_of_char_pos(self.text(), b'\n', index)
-                .map_or(0, |at| at + 1);
-        }
-        self.line = (line.max(1), index);
-        index as u32 + column
-    }
-}
-
 fn fix_value_word_loc(value: &[u8], index: u32) -> u32 {
     match value {
         b"-" | b"--" => index,
@@ -1361,7 +1328,6 @@ impl Values {
                 position: 0,
                 current: container,
                 spaces: false,
-                line: (1, 0),
             }
             .parse()
         });

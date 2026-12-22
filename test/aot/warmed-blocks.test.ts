@@ -38,6 +38,12 @@ const growsOnTheMainThread = {
 const kept = grow(400_000);
 console.log(helpers(), length(kept));
 `,
+  // A thread gives itself its name once it runs, which on a busy machine can be after the heap has grown.
+  "plain.ts": `import { grow, helpers, length } from "./helpers";
+const kept = grow(400_000);
+while (helpers() === 0) await Bun.sleep(1);
+console.log(helpers(), length(kept));
+`,
 };
 
 const growsInAWorker = {
@@ -82,7 +88,7 @@ if (isASAN)
 describe.skipIf(!isLinux || isASAN).concurrent("no blocks are warmed for a compiled program", () => {
   test("a heap that grows has a helper under plain Bun and none in a compiled program", async () => {
     using folder = tempDir("aot-warmed-blocks", growsOnTheMainThread);
-    const plain = await run([bunExe(), "run", "program.ts"], String(folder));
+    const plain = await run([bunExe(), "run", "plain.ts"], String(folder));
     expect({ stdout: plain.stdout, exitCode: plain.exitCode }).toEqual({ stdout: "1 400000\n", exitCode: 0 });
     const { stdout, exitCode } = await run([await build(String(folder))], String(folder));
     expect({ stdout, exitCode }).toEqual({ stdout: "0 400000\n", exitCode: 0 });

@@ -49,6 +49,7 @@ pub(crate) fn compute_cross_chunk_dependencies<'a>(
             wrapper_refs: ast.wrapper_ref,
             exports_refs: ast.exports_ref,
             sorted_and_filtered_export_aliases: meta.items_sorted_and_filtered_export_aliases(),
+            runtime_export_aliases: meta.items_runtime_export_aliases(),
             resolved_exports: meta.items_resolved_exports(),
             entry_point_kinds: files.items_entry_point_kind(),
             parts_live: &c.graph.parts_live,
@@ -77,6 +78,7 @@ struct CrossChunkDependencies<'a, 'bump> {
     wrapper_refs: &'a [Ref],
     exports_refs: &'a [Ref],
     sorted_and_filtered_export_aliases: &'a [js_meta::SortedAndFilteredExportAliases],
+    runtime_export_aliases: &'a [js_meta::SortedAndFilteredExportAliases],
     resolved_exports: &'a [ResolvedExports],
     entry_point_kinds: &'a [crate::EntryPoint::Kind],
     parts_live: &'a [AutoBitSet],
@@ -289,7 +291,12 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
 
                 // Ensure "exports" is included if the current output format needs it
                 // https://github.com/evanw/esbuild/blob/v0.27.2/internal/linker/linker.go#L1049-L1051
-                if flags.force_include_exports_for_entry_point || default_is_namespace {
+                let runtime_aliases =
+                    &deps.runtime_export_aliases[chunk.entry_point.source_index() as usize];
+                if flags.force_include_exports_for_entry_point
+                    || default_is_namespace
+                    || !runtime_aliases.is_empty()
+                {
                     chunk_meta.imports.put(
                         deps.exports_refs[chunk.entry_point.source_index() as usize],
                         (),

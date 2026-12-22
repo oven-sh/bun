@@ -1259,6 +1259,7 @@ impl Parser<'_, '_> {
                 extensions: loader_names,
                 loaders: loader_values,
             });
+            self.ctx.file_with_loaders = Some(self.source.path.text.into());
         }
 
         Ok(())

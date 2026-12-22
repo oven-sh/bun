@@ -167,7 +167,15 @@ export default b.declarations(
   ),
   extendAll(
     ["Test"],
-    ...nativeBindings("Bindgen", "jest.bind.ts", "askedByCompiledTestFile", "fileGeneration", "nodeTestMarkResult"),
+    ...nativeBindings(
+      "Bindgen",
+      "jest.bind.ts",
+      "askedByCompiledTestFile",
+      "fileGeneration",
+      "nodeTestHookTimeout",
+      "nodeTestMarkResult",
+    ),
+    ...nativeBindings("NewCppFunction", "BunPlugin.cpp", "jsFunctionIsCalledByRunningModule"),
   ),
   extendAll(
     bundlerFeatures,
@@ -421,7 +429,14 @@ export default b.declarations(
   extendAll(
     ["Sockets"],
     "%Listener%",
-    ...nativeBindings("Bindgen", "socket_body.bind.ts", "getBytesRead", "hasPendingRead", "isNamedPipeSocket"),
+    ...nativeBindings(
+      "Bindgen",
+      "socket_body.bind.ts",
+      "getBytesRead",
+      "hasPendingRead",
+      "hasUndeliveredOutput",
+      "isNamedPipeSocket",
+    ),
     ...nativeBindings("Bindgen", "node_http_binding.bind.ts", "httpConnectionOf"),
   ),
 
@@ -530,6 +545,7 @@ export default b.declarations(
       "selectServerName",
     ),
   ),
+  extendAll(["Tls", "X509"], ...nativeBindings("NewCppFunction", "NodeTLS.cpp", "x509CertificateFromDER")),
 
   // reload() changes none of these: the server stays what its first options made it.
   extendAll(

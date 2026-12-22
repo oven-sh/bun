@@ -91,7 +91,8 @@ RUN --mount=type=bind,from=build,source=/usr/bin,target=/usr/bin \
   ln -s /usr/local/bin/bun /usr/local/bin/bunx
   which bunx
   mkdir -p /usr/local/bun-node-fallback-bin
-  ln -s /usr/local/bin/bun /usr/local/bun-node-fallback-bin/nodebun
+  ln -s /usr/local/bin/bun /usr/local/bun-node-fallback-bin/node
+  which node
 EOF
 
 ENTRYPOINT ["/usr/local/bin/bun"]

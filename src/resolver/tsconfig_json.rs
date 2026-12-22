@@ -830,10 +830,6 @@ impl TSConfigJSON {
             }
         }
 
-        if cfg!(debug_assertions) && has_base_url {
-            debug_assert!(!result.base_url.is_empty());
-        }
-
         Some(TSConfigJSON::new(result))
     }
 

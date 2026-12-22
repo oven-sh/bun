@@ -156,9 +156,83 @@ function decodePngRaw(png: Uint8Array): { w: number; h: number; data: Uint8Array
   return { w, h, data: out };
 }
 
+// [column, row, column step, row step] of each pass of an interlaced PNG.
+const adam7 = [
+  [0, 0, 8, 8],
+  [4, 0, 8, 8],
+  [0, 4, 4, 8],
+  [2, 0, 4, 4],
+  [0, 2, 2, 4],
+  [1, 0, 2, 2],
+  [0, 1, 1, 2],
+];
+
+// The same pixels whatever the filter type, which every row has.
+function makeFilteredPng(colorType: number, bytesPerPixel: number, size: number[], interlaced: boolean, type: number) {
+  const [width, height] = size;
+  const lines: number[] = [];
+  for (const [x0, y0, xStep, yStep] of interlaced ? adam7 : [[0, 0, 1, 1]]) {
+    if (x0 >= width) continue;
+    let above: number[] = [];
+    for (let y = y0; y < height; y += yStep) {
+      const row: number[] = [];
+      for (let x = x0; x < width; x += xStep)
+        for (let i = 0; i < bytesPerPixel; i++) row.push((x * 73 + y * 151 + i * 37 + ((x * y) >> 2)) & 255);
+      lines.push(type);
+      for (const [i, byte] of row.entries()) {
+        const a = row[i - bytesPerPixel] ?? 0;
+        const b = above[i] ?? 0;
+        const c = above[i - bytesPerPixel] ?? 0;
+        const [toA, toB, toC] = [b - c, a - c, a + b - 2 * c].map(Math.abs);
+        const paeth = toA <= toB && toA <= toC ? a : toB <= toC ? b : c;
+        lines.push((byte - [0, a, b, (a + b) >> 1, paeth][type]) & 255);
+      }
+      above = row;
+    }
+  }
+  const channels = { 0: 1, 2: 3, 4: 2, 6: 4 }[colorType]!;
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr.set([(bytesPerPixel / channels) * 8, colorType, 0, 0, Number(interlaced)], 8);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", zlib.deflateSync(Buffer.from(lines))),
+    pngChunk("IEND", new Uint8Array(0)),
+  ]);
+}
+
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
 describe("Bun.Image", () => {
+  describe.each([
+    ["gray", 0, 1],
+    ["16-bit gray", 0, 2],
+    ["RGB", 2, 3],
+    ["16-bit RGB", 2, 6],
+    ["gray with alpha", 4, 2],
+    ["16-bit gray with alpha", 4, 4],
+    ["RGBA", 6, 4],
+    ["16-bit RGBA", 6, 8],
+  ])("the filters of a PNG (%s)", (_, colorType, bytesPerPixel) => {
+    test.each([
+      [[19, 1], false],
+      [[19, 3], false],
+      [[19, 1], true],
+      [[19, 9], true],
+    ])("%p, interlaced: %p", async (size, interlaced) => {
+      const pixels = async (type: number) => {
+        const png = makeFilteredPng(colorType, bytesPerPixel, size, interlaced, type);
+        return decodePngRaw(await new Bun.Image(png).png().bytes());
+      };
+      const unfiltered = await pixels(0);
+      expect([unfiltered.w, unfiltered.h]).toEqual(size);
+      expect(new Set(unfiltered.data).size).toBeGreaterThan(16);
+      for (const type of [1, 2, 3, 4]) expect(await pixels(type)).toEqual(unfiltered);
+    });
+  });
+
   test("constructor exists and is exposed on Bun", () => {
     expect(typeof Bun.Image).toBe("function");
     // @ts-expect-error

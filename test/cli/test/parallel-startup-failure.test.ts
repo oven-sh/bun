@@ -5,7 +5,7 @@
 // isolation from those unrelated timing-sensitive cases.
 
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, libcPathForDlopen, tempDir } from "harness";
 
 // The BUN_TEST_WORKER_EXIT_BEFORE_READY hook is compiled only into
 // debug/ASAN builds so a stray env var can't disable --parallel in release.
@@ -104,6 +104,80 @@ test.skipIf(!hasHook)(
     // The files had passed, and are not blamed.
     expect(stderr).toContain(" 2 pass\n 0 fail\n 1 error\n");
     expect(exitCode).not.toBe(0);
+  },
+  60_000,
+);
+
+// Sandboxes for tools may deny send() on every socket.
+// The command to shut down is the one frame of 5 bytes that is not sent on a worker's descriptor, 3.
+test.skipIf(!isLinux).each([
+  {
+    who: "the workers",
+    args: [],
+    denied: `[answer, 0, 0, notPermitted]`,
+    printed: ["test worker could not write to the process that started it", "2 fail"],
+  },
+  {
+    who: "the process that started the workers",
+    // One worker runs both files: each worker that can't be told to shut down is an error.
+    args: ["--parallel-delay=600000"],
+    denied: `[load, 0, 0, 16], [jumpIfEqual, 3, 0, 3], [load, 0, 0, 32], [jumpIfEqual, 0, 1, 5], [answer, 0, 0, notPermitted]`,
+    printed: ["could not write to a test worker", "2 pass", "1 error"],
+  },
+])(
+  "--parallel ends with an error when $who may not write to a socket",
+  async ({ args, denied, printed }) => {
+    using dir = tempDir("parallel-send-denied", {
+      "a.test.js": `import {test,expect} from "bun:test"; test("a",()=>expect(1).toBe(1));`,
+      "b.test.js": `import {test,expect} from "bun:test"; test("b",()=>expect(1).toBe(1));`,
+      "deny-send.ts": `
+import { dlopen, FFIType, ptr } from "bun:ffi";
+const libc = dlopen(${JSON.stringify(isLinux ? libcPathForDlopen() : "")}, {
+  prctl: { args: [FFIType.i32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.i32 },
+  execv: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+});
+const load = 0x20, jumpIfEqual = 0x15, answer = 0x06;
+const allow = 0x7fff0000, notPermitted = 0x00050000 | 1;
+const denied = [${denied}];
+const instructions = [
+  [load, 0, 0, 0], [jumpIfEqual, 0, denied.length, process.arch === "arm64" ? 206 : 44],
+  ...denied, [answer, 0, 0, allow],
+];
+const filter = new Uint8Array(instructions.length * 8);
+const view = new DataView(filter.buffer);
+instructions.forEach(([code, ifTrue, ifFalse, operand], i) => {
+  view.setUint16(i * 8, code, true);
+  view.setUint8(i * 8 + 2, ifTrue);
+  view.setUint8(i * 8 + 3, ifFalse);
+  view.setUint32(i * 8 + 4, operand, true);
+});
+const filterProgram = new BigUint64Array([BigInt(instructions.length), BigInt(ptr(filter))]);
+const strings = process.argv.slice(2).map(argument => Buffer.from(argument + "\\0"));
+const argv = new BigUint64Array([...strings.map(string => BigInt(ptr(string))), 0n]);
+const setNoNewPrivileges = 38, setSeccomp = 22, filterMode = 2;
+if (libc.symbols.prctl(setNoNewPrivileges, 1, 0, 0, 0)) throw new Error("PR_SET_NO_NEW_PRIVS was refused");
+if (libc.symbols.prctl(setSeccomp, filterMode, ptr(filterProgram), 0, 0)) throw new Error("the filter was refused");
+libc.symbols.execv(ptr(strings[0]), ptr(argv));
+throw new Error("execv failed");
+`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "deny-send.ts", bunExe(), "test", "--parallel=2", ...args],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 45_000,
+      killSignal: "SIGKILL",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    for (const line of printed) expect(stderr).toContain(line);
+    expect({ stdout, stderr, exitCode, signalCode: proc.signalCode }).toEqual({
+      stdout: expect.stringContaining("bun test"),
+      stderr: expect.stringContaining("EPERM"),
+      exitCode: 1,
+      signalCode: null,
+    });
   },
   60_000,
 );

@@ -87,17 +87,39 @@ pub(crate) fn describe(
     )
 }
 
-#[derive(Default)]
 pub(crate) struct StatementCache {
     cache: crate::shared::StatementCache<PostgresSQLStatement>,
     /// Out of `cache` for good, and the server still has them.
     discarded: Vec<RefPtr<PostgresSQLStatement>>,
+    /// The old names of renamed statements, which the server can still have.
+    old_names: Vec<Box<[u8]>>,
     next_id: u64,
+    /// Random, and part of every name, which makes the names unique to the connection.
+    session: u64,
 }
 
 impl StatementCache {
     /// A statement with a join and ten columns takes about 40 KB of the backend's memory.
     const MAX_STATEMENTS: usize = 1024;
+
+    pub(crate) fn new() -> Self {
+        let mut session = [0; 8];
+        bun_boringssl_sys::rand_bytes(&mut session);
+        StatementCache {
+            cache: Default::default(),
+            discarded: Vec::new(),
+            old_names: Vec::new(),
+            next_id: 0,
+            session: u64::from_ne_bytes(session),
+        }
+    }
+
+    /// At most 38 bytes: the server cuts a name after 63.
+    fn next_name(&mut self) -> Box<[u8]> {
+        let name = format!("P{}_{:016x}", self.next_id, self.session);
+        self.next_id += 1;
+        name.into_bytes().into()
+    }
 
     /// `None` in `types` is NULL, which fits every type.
     pub(crate) fn get_or_add(
@@ -111,8 +133,7 @@ impl StatementCache {
     }
 
     fn add(&mut self, query: &[u8], declared: Box<[int4]>) -> RefPtr<PostgresSQLStatement> {
-        let statement = Statement::new(Some(self.next_id), declared, JsCell::default());
-        self.next_id += 1;
+        let statement = Statement::new(self.next_name(), declared, JsCell::default());
         self.cache.add(query, statement.clone());
         statement
     }
@@ -124,6 +145,12 @@ impl StatementCache {
     /// `remove` for a statement that the server has: `evict` hands it over to be closed there.
     pub(crate) fn discard(&mut self, statement: &PostgresSQLStatement) {
         self.discarded.extend(self.cache.remove(statement));
+    }
+
+    pub(crate) fn rename(&mut self, statement: &PostgresSQLStatement) {
+        statement.columns.take();
+        let old_name = statement.rename(self.next_name());
+        self.old_names.push(old_name);
     }
 
     /// A statement that the request that found `stale` parses itself.
@@ -147,16 +174,20 @@ impl StatementCache {
         self.add(query, stale.declared.clone())
     }
 
-    /// Never one that a request holds.
-    pub(crate) fn evict(&mut self) -> Option<RefPtr<PostgresSQLStatement>> {
+    /// The name of one to close on the server, never one that a request holds.
+    pub(crate) fn evict(&mut self) -> Option<Box<[u8]>> {
+        if let Some(old_name) = self.old_names.pop() {
+            return Some(old_name);
+        }
         if let Some(i) = self
             .discarded
             .iter()
             .position(|statement| statement.ref_count().get() == 1)
         {
-            return Some(self.discarded.swap_remove(i));
+            return Some(self.discarded.swap_remove(i).name().into());
         }
-        self.cache.evict(Self::MAX_STATEMENTS)
+        let evicted = self.cache.evict(Self::MAX_STATEMENTS)?;
+        Some(evicted.name().into())
     }
 }
 

@@ -182,6 +182,21 @@ describe("ResolveMessage", () => {
     expect(err.message).toBe(`No such built-in module: ${spec}`);
   });
 
+  it("an unknown node: module of an import statement is no package to install", async () => {
+    using dir = tempDir("import-unknown-builtin", { "entry.mjs": `import "node:definitely-not-real";` });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "entry.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "inherit",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain("error: No such built-in module: node:definitely-not-real\n");
+    expect(stderr).not.toContain("bun install");
+    expect(exitCode).toBe(1);
+  });
+
   it("preserves non-ASCII referrer in .referrer and .message", () => {
     const referrer = "/tmp/caf\u00e9-tr\u00e8s-\u{1F389}/file.js";
     let err: any;

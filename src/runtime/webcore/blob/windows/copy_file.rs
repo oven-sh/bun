@@ -188,8 +188,9 @@ impl CopyFile {
         let mut size = sys::stat(to).map_err(with_path)?.st_size;
         if size > self.max_length && self.max_length != MAX_SIZE {
             size = self.max_length;
-            let _ = sys::File::open(to, O::WRONLY, 0)
-                .and_then(|file| sys::ftruncate(file.fd(), size as i64));
+            if let Ok(file) = sys::File::open(to, O::WRONLY, 0) {
+                sys::ftruncate(file.fd(), size as i64).map_err(with_path)?;
+            }
         }
         if let Some(mode) = self.destination_mode {
             sys::chmod(to, mode).map_err(with_path)?;

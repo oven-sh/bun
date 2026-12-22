@@ -2,6 +2,7 @@ use bun_sort::SortByNumber;
 use core::cell::RefCell;
 use core::ffi::{c_int, c_void};
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use bun_collections::VecExt;
 use bun_collections::bit_set::DynamicBitSet;
@@ -24,10 +25,10 @@ pub struct Report<'a> {
     pub(crate) lines_which_have_executed: Bitset,
     pub(crate) line_hits: LinesHits,
     /// Indexed in step with `functions_which_have_executed`.
-    pub(crate) functions: Vec<ByteRange>,
+    pub(crate) functions: Vec<SourceRange>,
     pub(crate) functions_which_have_executed: Bitset,
     /// Indexed in step with `stmts_which_have_executed`.
-    pub(crate) stmts: Vec<ByteRange>,
+    pub(crate) stmts: Vec<SourceRange>,
     pub(crate) stmts_which_have_executed: Bitset,
 }
 
@@ -89,6 +90,24 @@ impl<'a> Report<'a> {
 
     pub fn generate(
         global_this: &JSGlobalObject,
+        file: &'a CoveredFile,
+        ignore_sourcemap: bool,
+    ) -> Option<Report<'a>> {
+        let mut reports = (file.texts.iter())
+            .filter_map(|text| Report::generate_for_text(global_this, text, ignore_sourcemap));
+        let first = reports.next()?;
+        let Some(second) = reports.next() else {
+            return Some(first);
+        };
+        let mut merged = MergedReport::default();
+        for report in [first, second].into_iter().chain(reports) {
+            bun_core::handle_oom(merged.add(&report));
+        }
+        Some(bun_core::handle_oom(merged.finish()))
+    }
+
+    fn generate_for_text(
+        global_this: &JSGlobalObject,
         byte_range_mapping: &'a ByteRangeMapping,
         ignore_sourcemap_: bool,
     ) -> Option<Report<'a>> {
@@ -138,7 +157,7 @@ impl<'a> Report<'a> {
 ///   str  source_url
 ///   u32  line_count, then executable_lines words, lines_which_have_executed
 ///        words, line_count × u32 hits
-///   u32  n_functions, then n × {u32 start, u32 end}, executed words
+///   u32  n_functions, then n × {u64 start, u64 end}, executed words
 ///   u32  n_stmts, same shape
 pub mod wire {
     use super::*;
@@ -147,12 +166,12 @@ pub mod wire {
         out.extend_from_slice(&v.to_ne_bytes());
     }
 
-    fn put_ranges(out: &mut Vec<u8>, ranges: &[ByteRange], executed: &Bitset) {
+    fn put_ranges(out: &mut Vec<u8>, ranges: &[SourceRange], executed: &Bitset) {
         debug_assert_eq!(executed.bit_length(), ranges.len());
         put_u32(out, u32::try_from(ranges.len()).expect("int cast"));
         for r in ranges {
-            put_u32(out, r.start);
-            put_u32(out, r.end);
+            out.extend_from_slice(&r.start.to_ne_bytes());
+            out.extend_from_slice(&r.end.to_ne_bytes());
         }
         out.extend_from_slice(executed.bytes());
     }
@@ -190,6 +209,9 @@ pub mod wire {
         fn u32(&mut self) -> Option<u32> {
             Some(u32::from_ne_bytes(self.bytes(4)?.try_into().unwrap()))
         }
+        fn u64(&mut self) -> Option<u64> {
+            Some(u64::from_ne_bytes(self.bytes(8)?.try_into().unwrap()))
+        }
         fn len(&mut self) -> Option<usize> {
             self.u32().map(|n| n as usize)
         }
@@ -197,13 +219,13 @@ pub mod wire {
             let words = bit_length.div_ceil(usize::BITS as usize) * core::mem::size_of::<usize>();
             Bitset::from_bytes(bit_length, self.bytes(words)?).ok()?
         }
-        fn ranges(&mut self) -> Option<(Vec<ByteRange>, Bitset)> {
+        fn ranges(&mut self) -> Option<(Vec<SourceRange>, Bitset)> {
             let n = self.len()?;
-            let mut ranges = Vec::with_capacity(n.min(self.0.len() / 8));
+            let mut ranges = Vec::with_capacity(n.min(self.0.len() / 16));
             for _ in 0..n {
-                ranges.push(ByteRange {
-                    start: self.u32()?,
-                    end: self.u32()?,
+                ranges.push(SourceRange {
+                    start: self.u64()?,
+                    end: self.u64()?,
                 });
             }
             Some((ranges, self.bitset(n)?))
@@ -243,8 +265,8 @@ pub mod wire {
     }
 }
 
-/// Folds several processes' `Report`s for one source file into one, for
-/// `bun test --parallel` where each worker that loaded the file reports it.
+/// Folds several `Report`s for one source file into one: those of the workers of
+/// `bun test --parallel` that loaded the file, and those of its texts.
 ///
 /// Hits add up; everything else is a union.
 #[derive(Default)]
@@ -253,9 +275,16 @@ pub struct MergedReport {
     executable_lines: Bitset,
     lines_which_have_executed: Bitset,
     line_hits: LinesHits,
-    /// Every report's ranges with their executed bit; deduplicated in `finish`.
-    functions: Vec<(ByteRange, bool)>,
-    stmts: Vec<(ByteRange, bool)>,
+    /// Every report's ranges; deduplicated in `finish`.
+    functions: Vec<ReportedRange>,
+    stmts: Vec<ReportedRange>,
+}
+
+struct ReportedRange {
+    range: SourceRange,
+    /// Which one it is of those that a report has with this `range`. The source map can lead two functions to one place.
+    nth: u32,
+    executed: bool,
 }
 
 impl MergedReport {
@@ -277,36 +306,52 @@ impl MergedReport {
         for (sum, &hits) in self.line_hits.iter_mut().zip(&report.line_hits) {
             *sum = sum.saturating_add(hits);
         }
-        for (i, &r) in report.functions.iter().enumerate() {
-            self.functions
-                .push((r, report.functions_which_have_executed.is_set(i)));
-        }
-        for (i, &r) in report.stmts.iter().enumerate() {
-            self.stmts
-                .push((r, report.stmts_which_have_executed.is_set(i)));
-        }
+        Self::add_ranges(
+            &mut self.functions,
+            &report.functions,
+            &report.functions_which_have_executed,
+        );
+        Self::add_ranges(
+            &mut self.stmts,
+            &report.stmts,
+            &report.stmts_which_have_executed,
+        );
         Ok(())
     }
 
+    fn add_ranges(all: &mut Vec<ReportedRange>, ranges: &[SourceRange], executed: &Bitset) {
+        let first = all.len();
+        all.extend(ranges.iter().enumerate().map(|(i, &range)| ReportedRange {
+            range,
+            nth: 0,
+            executed: executed.is_set(i),
+        }));
+        let added = &mut all[first..];
+        added.sort_by_number(|it| it.range);
+        for i in 1..added.len() {
+            if added[i].range == added[i - 1].range {
+                added[i].nth = added[i - 1].nth + 1;
+            }
+        }
+    }
+
     fn dedupe(
-        mut all: Vec<(ByteRange, bool)>,
-    ) -> Result<(Vec<ByteRange>, Bitset), bun_alloc::AllocError> {
-        all.sort_by_number(|e| e.0);
+        mut all: Vec<ReportedRange>,
+    ) -> Result<(Vec<SourceRange>, Bitset), bun_alloc::AllocError> {
+        all.sort_by_number_then_by(|it| it.range, |a, b| a.nth.cmp(&b.nth));
         all.dedup_by(|next, kept| {
-            next.0 == kept.0 && {
-                kept.1 |= next.1;
+            (next.range, next.nth) == (kept.range, kept.nth) && {
+                kept.executed |= next.executed;
                 true
             }
         });
         let mut executed = Bitset::init_empty(all.len())?;
-        let mut ranges = Vec::with_capacity(all.len());
-        for (i, (r, hit)) in all.into_iter().enumerate() {
-            if hit {
+        for (i, it) in all.iter().enumerate() {
+            if it.executed {
                 executed.set(i);
             }
-            ranges.push(r);
         }
-        Ok((ranges, executed))
+        Ok((all.iter().map(|it| it.range).collect(), executed))
     }
 
     pub fn finish(self) -> Result<Report<'static>, bun_alloc::AllocError> {
@@ -591,6 +636,21 @@ pub struct BasicBlockRange {
     execution_count: usize,
 }
 
+/// A file that coverage counts. The transpiler can make two texts of it: in what a test file loads that imports "vitest", the
+/// globals come from another module than in what other test files load.
+#[derive(Default)]
+pub struct CoveredFile {
+    /// One, or one of each kind.
+    texts: Vec<ByteRangeMapping>,
+}
+
+impl CoveredFile {
+    pub fn source_url(&self) -> &[u8] {
+        self.texts[0].source_url.slice()
+    }
+}
+
+/// One text of a file.
 pub struct ByteRangeMapping {
     /// A bit for each code unit of the text JSC compiled, which is what JSC's offsets and the
     /// source map's generated columns count. Set if the unit can make its line executable:
@@ -603,6 +663,9 @@ pub struct ByteRangeMapping {
     pub(crate) source_ids: Vec<i32>,
     /// Of the text.
     source_hash: u64,
+    /// Of the text. The VM saves that of the last one alone.
+    source_map: Option<Arc<ParsedSourceMap>>,
+    has_globals_of_vitest: bool,
     pub source_url: Utf8Bytes<'static>,
     /// `bun test --aot --coverage`: JSC has compiled no text of the file, or not every time it was loaded.
     compiled: Option<CompiledCounts>,
@@ -821,7 +884,7 @@ impl<'a, T> PlacesOfMappings<'a, T> {
 // `find`), so use the identity context instead of
 // re-hashing them.
 pub type ByteRangeMappingHashMap =
-    bun_collections::HashMap<u64, ByteRangeMapping, bun_collections::IdentityContext<u64>>;
+    bun_collections::HashMap<u64, CoveredFile, bun_collections::IdentityContext<u64>>;
 
 thread_local! {
     static MAP: RefCell<ByteRangeMappingHashMap> = RefCell::default();
@@ -840,15 +903,15 @@ impl ByteRangeMapping {
         ignore_sourcemap: bool,
     ) -> Result<Report<'_>, bun_alloc::AllocError> {
         let source_url = self.source_url.slice();
-        let saved_source_map = || {
-            bun_jsc::VirtualMachine::VirtualMachine::get()
-                .source_mappings
-                .get(source_url)
+        let source_map_of_text = || {
+            self.source_map
+                .clone()
+                .or_else(|| saved_source_map(source_url))
         };
-        let source_map: Option<std::sync::Arc<ParsedSourceMap>> = if ignore_sourcemap {
+        let source_map: Option<Arc<ParsedSourceMap>> = if ignore_sourcemap {
             None
         } else {
-            saved_source_map()
+            source_map_of_text()
         };
 
         let mut blocks: Vec<CountedRange> =
@@ -881,7 +944,7 @@ impl ByteRangeMapping {
         let compiled_counts = (self.compiled.as_ref())
             .map(|compiled| ExecutionCounts::new(&compiled.blocks, &compiled.functions));
         let source_map_of_compiled = match &self.compiled {
-            Some(_) => source_map.clone().or_else(saved_source_map),
+            Some(_) => source_map.clone().or_else(source_map_of_text),
             None => None,
         };
         if let Some(counts) = &compiled_counts
@@ -941,9 +1004,15 @@ impl ByteRangeMapping {
         }
 
         let mut mapped_offsets: Vec<u32> = Vec::new();
+        // All of the mappings, to look the functions up in: each lookup in the source map decodes a part of it.
+        let mut places_of_mappings: Vec<(u32, u64)> = Vec::new();
         if let Some(source_map) = source_map.as_deref() {
             let mut previous_original = None;
             source_map.for_each_mapping(|mapping| {
+                if let Some(offset) = self.offset_in_line_of(mapping.generated) {
+                    let place = place(mapping.original.lines, mapping.original.columns);
+                    places_of_mappings.push((offset, place));
+                }
                 // The printer repeats a mapping at column 0 of a line that starts without one.
                 let original = (
                     mapping.original.lines.zero_based(),
@@ -974,16 +1043,35 @@ impl ByteRangeMapping {
             }
         }
 
+        // The last mapping in the line of `offset` that isn't behind it, as `find_mapping` gives it.
+        let mapped_place_of = |offset: u32| {
+            let (_, column) = self.line_and_column_of(offset);
+            let start_of_line = offset - u32::try_from(column.zero_based()).expect("int cast");
+            let after = places_of_mappings.partition_point(|&(at, _)| at <= offset);
+            let &(at, place) = places_of_mappings[..after].last()?;
+            (at >= start_of_line).then_some(place)
+        };
+
         // A function the source does not have, such as the CommonJS wrapper or what stands in for a
         // decorated `#private` member, is a range of JSC's like any function.
-        if let Some(source_map) = source_map.as_deref() {
+        if source_map.is_some() {
             functions.retain(|function| {
-                let (line, column) = self.line_and_column_of(function.range.start);
                 let first = mapped_offsets.partition_point(|&at| at < function.range.start);
                 (mapped_offsets.get(first)).is_some_and(|&at| at < function.range.end)
-                    && source_map.find_mapping(line, column).is_some()
+                    && mapped_place_of(function.range.start).is_some()
             });
         }
+
+        let place_of = |offset: u32| {
+            mapped_place_of(offset).unwrap_or_else(|| {
+                let (line, column) = self.line_and_column_of(offset);
+                place(line, column)
+            })
+        };
+        let mut placed_functions: Vec<PlacedRange> = Vec::new();
+        // Nothing is printed of them, so they aren't looked up in the source map: there are many more than functions.
+        let mut placed_blocks: Vec<PlacedRange> =
+            (blocks.iter().map(|block| block.placed(u64::from))).collect();
 
         if let Some(compiled) = &self.compiled {
             // A function that JSC has found in the text is one of the file's: the one whose head the start of JSC's range comes from, or the
@@ -1011,13 +1099,19 @@ impl ByteRangeMapping {
                     false
                 });
             }
-            functions.extend(of_file.iter().filter(|it| it.is_known).map(|it| it.range));
-            blocks.extend_from_slice(&compiled.blocks);
+            let place_in_file = |offset: u32| {
+                let (line, column) = line_and_column_of(&compiled.line_starts, offset);
+                place(line, column)
+            };
+            let known = of_file.iter().filter(|it| it.is_known);
+            placed_functions.extend(known.map(|it| it.range.placed(place_in_file)));
+            placed_blocks.extend((compiled.blocks.iter()).map(|block| block.placed(u64::from)));
         }
+        placed_functions.extend(functions.iter().map(|function| function.placed(place_of)));
 
         let (executable_lines, lines_which_have_executed) = lines.bitsets()?;
-        let (functions, functions_which_have_executed) = split_executed(&functions)?;
-        let (stmts, stmts_which_have_executed) = split_executed(&blocks)?;
+        let (functions, functions_which_have_executed) = split_executed(&placed_functions)?;
+        let (stmts, stmts_which_have_executed) = split_executed(&placed_blocks)?;
 
         Ok(Report {
             source_url: Cow::Borrowed(source_url),
@@ -1055,14 +1149,19 @@ impl ByteRangeMapping {
         ((offset as usize) < self.executable_units.bit_length()).then_some(offset)
     }
 
+    /// Also at the end of the text. `None` if the line ends before the position.
+    fn offset_in_line_of(&self, position: bun_sourcemap::LineColumnOffset) -> Option<u32> {
+        let line = usize::try_from(position.lines.zero_based()).ok()?;
+        let column = u32::try_from(position.columns.zero_based()).ok()?;
+        let offset = self.line_starts.get(line)?.checked_add(column)?;
+        let next_line = self.line_starts.get(line + 1);
+        next_line
+            .is_none_or(|&start| offset < start)
+            .then_some(offset)
+    }
+
     fn line_and_column_of(&self, offset: u32) -> (Ordinal, Ordinal) {
-        let line = self.line_starts.partition_point(|&start| start <= offset) - 1;
-        (
-            Ordinal::from_zero_based(i32::try_from(line).expect("int cast")),
-            Ordinal::from_zero_based(
-                i32::try_from(offset - self.line_starts[line]).expect("int cast"),
-            ),
-        )
+        line_and_column_of(&self.line_starts, offset)
     }
 
     pub(crate) fn compute(
@@ -1081,6 +1180,8 @@ impl ByteRangeMapping {
             line_starts,
             source_ids: vec![source_id],
             source_hash,
+            source_map: None,
+            has_globals_of_vitest: false,
             source_url,
             compiled: None,
         }
@@ -1114,11 +1215,9 @@ impl ByteRangeMapping {
             {
                 map.for_each_object_brace(|brace| self.set_executable(brace.original));
             }
-        } else if let Some(source_map) = bun_jsc::VirtualMachine::VirtualMachine::get()
-            .source_mappings
-            .get(self.source_url.slice())
-        {
+        } else if let Some(source_map) = saved_source_map(self.source_url.slice()) {
             source_map.for_each_object_brace(|brace| self.set_executable(brace.generated));
+            self.source_map = Some(source_map);
         }
     }
 
@@ -1127,6 +1226,25 @@ impl ByteRangeMapping {
             self.executable_units.set(offset as usize);
         }
     }
+}
+
+fn saved_source_map(path: &[u8]) -> Option<Arc<ParsedSourceMap>> {
+    let vm = bun_jsc::VirtualMachine::VirtualMachine::get();
+    vm.source_mappings.get(path)
+}
+
+fn line_and_column_of(line_starts: &[u32], offset: u32) -> (Ordinal, Ordinal) {
+    let line = line_starts.partition_point(|&start| start <= offset) - 1;
+    (
+        Ordinal::from_zero_based(i32::try_from(line).expect("int cast")),
+        Ordinal::from_zero_based(i32::try_from(offset - line_starts[line]).expect("int cast")),
+    )
+}
+
+/// `SourceRange::start` and `SourceRange::end`.
+fn place(line: Ordinal, column: Ordinal) -> u64 {
+    let number = |it: Ordinal| u64::try_from(it.zero_based()).unwrap_or(0);
+    number(line) << 32 | number(column)
 }
 
 /// The `InternalSourceMap` from parsing and printing `text`, if both succeed.
@@ -1210,18 +1328,29 @@ impl CountedRange {
             count: u32::try_from(range.execution_count).unwrap_or(u32::MAX),
         })
     }
+
+    fn placed(&self, place_of: impl Fn(u32) -> u64) -> PlacedRange {
+        let range = SourceRange {
+            start: place_of(self.range.start),
+            end: place_of(self.range.end),
+        };
+        (range, self.count)
+    }
 }
 
+/// A range and how often it ran.
+type PlacedRange = (SourceRange, u32);
+
 fn split_executed(
-    ranges: &[CountedRange],
-) -> Result<(Vec<ByteRange>, Bitset), bun_alloc::AllocError> {
+    ranges: &[PlacedRange],
+) -> Result<(Vec<SourceRange>, Bitset), bun_alloc::AllocError> {
     let mut executed = Bitset::init_empty(ranges.len())?;
-    for (i, range) in ranges.iter().enumerate() {
-        if range.count > 0 {
+    for (i, &(_, count)) in ranges.iter().enumerate() {
+        if count > 0 {
             executed.set(i);
         }
     }
-    Ok((ranges.iter().map(|range| range.range).collect(), executed))
+    Ok((ranges.iter().map(|&(range, _)| range).collect(), executed))
 }
 
 /// How often each code unit of a text ran: as often as the smallest of JSC's ranges that holds
@@ -1321,7 +1450,7 @@ extern "C" fn ByteRangeMapping__generate(
     })
 }
 
-/// The entry of the file with that text, which JSC knows under `source_id` too.
+/// The entry of that text of the file, which JSC knows under `source_id` too.
 fn find_or_insert<'a>(
     map: &'a mut ByteRangeMappingHashMap,
     str_: &bun_core::String,
@@ -1334,28 +1463,29 @@ fn find_or_insert<'a>(
     let source_contents = source_contents_str.to_utf8();
     let source_hash = bun_wyhash::hash(source_contents.slice());
 
-    // Another text replaces the entry: the line table and the saved source map describe one text.
-    if let Some(existing) = map.get_mut(&hash)
-        && existing.source_hash == source_hash
+    let texts = &mut map.entry(hash).or_default().texts;
+    if let Some(index) = texts
+        .iter()
+        .position(|text| text.source_hash == source_hash)
     {
-        existing.source_ids.extend(source_id);
-        return existing;
+        texts[index].source_ids.extend(source_id);
+        return &mut texts[index];
     }
 
     let mut new_value = ByteRangeMapping::compute(source_contents_str, source_hash, 0, source_url);
     new_value.source_ids.clear();
     new_value.source_ids.extend(source_id);
+    let vm = bun_jsc::VirtualMachine::VirtualMachine::get();
+    let options = &vm.transpiler.get().options;
+    new_value.has_globals_of_vitest = options.vitest_globals || options.test_file_imports_vitest;
     // `node:inspector` turns the profiler on too. Nothing is marked for it.
-    if bun_jsc::VirtualMachine::VirtualMachine::get()
-        .transpiler
-        .get()
-        .options
-        .code_coverage
-    {
+    if options.code_coverage {
         new_value.set_object_braces_executable(source_contents.slice(), already_bundled);
     }
-    map.insert(hash, new_value);
-    map.get_mut(&hash).unwrap()
+    // Another text of the same kind is that of a file that has changed, whose coverage starts over.
+    texts.retain(|text| text.has_globals_of_vitest != new_value.has_globals_of_vitest);
+    texts.push(new_value);
+    texts.last_mut().unwrap()
 }
 
 /// For a provider that wraps another one. `module._compile()` wraps a text of its own.
@@ -1371,10 +1501,16 @@ extern "C" fn ByteRangeMapping__addSourceID(
     }
     removable_body_behind_value!(CodeCoverage, {
         MAP.with_borrow_mut(|map| {
-            if let Some(this) = find(map, source_url)
-                && this.source_hash == bun_wyhash::hash(source_contents.to_utf8().slice())
+            let Some(file) = find(map, source_url) else {
+                return;
+            };
+            let source_hash = bun_wyhash::hash(source_contents.to_utf8().slice());
+            if let Some(text) = file
+                .texts
+                .iter_mut()
+                .find(|text| text.source_hash == source_hash)
             {
-                this.source_ids.push(source_id);
+                text.source_ids.push(source_id);
             }
         });
     })
@@ -1383,7 +1519,7 @@ extern "C" fn ByteRangeMapping__addSourceID(
 fn find<'a>(
     map: &'a mut ByteRangeMappingHashMap,
     path: &bun_core::String,
-) -> Option<&'a mut ByteRangeMapping> {
+) -> Option<&'a mut CoveredFile> {
     if map.is_empty() {
         return None;
     }
@@ -1430,8 +1566,16 @@ extern "C" fn ByteRangeMapping__findExecutedLines(
 // writers and the test runner share one definition.
 pub use bun_options_types::code_coverage_options::Fraction;
 
-/// A basic block or function as `[start, end)` code unit offsets into the text JSC compiled, so
-/// it identifies the same block across processes that loaded the same file.
+/// Where a function starts and ends in the file as it is written: the line in the upper 32 bits, the column in the lower ones. So it is
+/// the same one in each text of the file, and in each process that loaded the file. Of a basic block, its offsets in the text.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SourceRange {
+    start: u64,
+    end: u64,
+}
+bun_sort::number_key! { SourceRange: (u64, u64), |it| (it.start, it.end); }
+
+/// A basic block or function as `[start, end)` code unit offsets into the text JSC compiled.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ByteRange {
     pub start: u32,

@@ -1,7 +1,7 @@
-use super::{BoundBuild, LoadedBuild};
+use super::{BoundBuild, LoadedBuild, LoadedProject};
 use crate::engine::EngineResult;
+use crate::ir::Id;
 use crate::ir::generated::ModuleRequestKind;
-use crate::ir::{Id, LayoutId, Program};
 use crate::link::ProgramModule;
 use crate::load::host::{FilesReadByModules, UnreachedFile, ValueSources};
 use crate::load::module_paths::compute_display_path;
@@ -16,7 +16,7 @@ use bun_sema::atom::{Atom, Interner};
 use bun_sema::import_sites::{ImportSite, ImportSiteKind, ImportSpecifier};
 use bun_sema::program::{CodeAnswer, ComputedTargets, FileId, Files};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
-use std::borrow::Cow;
+use bun_sema_driver::host::is_bundled;
 
 pub(super) struct ListedModules {
     list: ModuleList,
@@ -35,8 +35,8 @@ struct Collector<'a, 's> {
 pub(super) fn collect_module_list(
     loaded: &LoadedBuild<'_, '_>,
     bound: &BoundBuild,
-    program: &Program,
     modules: &[ProgramModule],
+    web_assembly_files: &[(Vec<u8>, u64)],
     project_root: &[u8],
     runs_tests: bool,
 ) -> ListedModules {
@@ -125,9 +125,7 @@ pub(super) fn collect_module_list(
         .map(|it| it.file);
     let described = listed_files.iter().map(|&file| collector.describe(file));
     let mut inputs: Vec<ModuleInput> = described.collect();
-    let of_types = find_files_of_expected_names(loaded, program, &files_of_program);
-    let of_types = of_types.into_iter();
-    let of_types = of_types.filter(|(file, _)| collector.input_of_file[file.idx()].is_none());
+    let of_types = find_files_with_types(application, &listed).into_iter();
     inputs.extend(of_types.map(|(file, byte_count)| ModuleInput {
         path: collector.path(file),
         byte_count,
@@ -145,6 +143,7 @@ pub(super) fn collect_module_list(
     let files_read = files_read.into_iter();
     let files_read = files_read.filter(|(module, _)| listed.contains(&module[..]));
     let files_read = files_read.flat_map(|(_, files)| files);
+    let files_read = files_read.chain(web_assembly_files.iter().cloned());
     let files_read =
         files_read.map(|(path, size)| (compute_display_path(project_root, &path).into_vec(), size));
     list.add_files(unreached);
@@ -271,80 +270,22 @@ fn is_embedded_when_loaded(loader: Loader) -> bool {
     )
 }
 
-/// A parser makes objects with the members of the type that is written over what it returns, so their names are in the executable.
-fn collect_expected_names(program: &Program) -> FxHashSet<&[u8]> {
-    let expected = program.expected_results.iter();
-    let layouts: FxHashSet<LayoutId> = expected.flat_map(|it| it.layouts.iter().copied()).collect();
-    let fields = (layouts.iter()).flat_map(|layout| &program.layouts[layout.index()].fields);
-    let names = fields.filter_map(|field| program.property_keys.get(field.key?).text);
-    names
-        .filter(|&name| program.strings.builtin_name(name).is_none())
-        .map(|name| program.strings.get(name))
-        .collect()
-}
-
-fn find_names<'n>(names: &FxHashSet<&'n [u8]>, text: &[u8]) -> Vec<&'n [u8]> {
-    let is_of_word =
-        |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | 0x80..);
-    let words = text.split(|&byte| !is_of_word(byte));
-    let mut found: Vec<&[u8]> = words.filter_map(|word| names.get(word).copied()).collect();
-    let quoted = names.iter().copied();
-    let quoted = quoted.filter(|name| !name.iter().copied().all(is_of_word));
-    found.extend(quoted.filter(|name| strings::contains(text, name)));
-    found
-}
-
-/// The files that have names which are in the executable and in no file of the program, with their sizes. Most are read for their types alone.
-fn find_files_of_expected_names(
-    loaded: &LoadedBuild<'_, '_>,
-    program: &Program,
-    files_of_program: &[FileId],
+/// The files on disk that have types of the program and aren't in `listed`, with their sizes.
+fn find_files_with_types(
+    application: &LoadedProject<'_, '_>,
+    listed: &FxHashSet<&[u8]>,
 ) -> Vec<(FileId, u64)> {
-    let application = loaded.project(ProjectId::Application);
     let files = application.loaded.files();
-    let read = |file: FileId| match &files.hir(file).text[..] {
-        [] => {
-            let text = application.host.read(files.module(file).file_name());
-            text.unwrap_or_default()
-        }
-        text => Cow::Borrowed(text),
+    let size_of = |path: &[u8]| match application.host.file_stamp(path) {
+        Some(stamp) => stamp.size,
+        None => (application.host.read(path)).map_or(0, |text| text.len() as u64),
     };
-    let mut names = collect_expected_names(program);
-    let of_bun = loaded.project(ProjectId::Runtime).loaded.files();
-    let of_bun_texts = of_bun.compiled_files().iter();
-    let of_bun_texts = of_bun_texts.map(|&file| Cow::Borrowed(&of_bun.hir(file).text[..]));
-    for text in of_bun_texts.chain(files_of_program.iter().map(|&file| read(file))) {
-        if names.is_empty() {
-            return Vec::new();
-        }
-        for name in find_names(&names, &text) {
-            names.remove(name);
-        }
-    }
-
-    let files_of_program: FxHashSet<FileId> = files_of_program.iter().copied().collect();
-    let mut unexplained = names.clone();
-    let mut found = Vec::new();
-    for file in (0..files.modules.len() as u32).map(FileId) {
-        if files_of_program.contains(&file) {
-            continue;
-        }
-        let module = files.module(file);
-        let text = read(file);
-        let names_of_file = find_names(&names, &text);
-        for name in &names_of_file {
-            unexplained.remove(name);
-        }
-        if !module.is_lib() && !is_host_path(module.file_name()) {
-            found.push((file, text.len() as u64, !names_of_file.is_empty()));
-        }
-    }
-    // A type can put a name together out of pieces, so it may be out of any of them.
-    let is_any = !unexplained.is_empty();
-    let found = found
-        .into_iter()
-        .filter(|&(_, _, has_names)| has_names || is_any);
-    found.map(|(file, size, _)| (file, size)).collect()
+    let all = (0..files.modules.len() as u32).map(FileId);
+    all.filter(|&file| files.module(file).is_in_types_program)
+        .map(|file| (file, files.module(file).file_name()))
+        .filter(|(_, path)| !is_host_path(path) && !is_bundled(path) && !listed.contains(path))
+        .map(|(file, path)| (file, size_of(path)))
+        .collect()
 }
 
 impl ListedModules {
@@ -599,32 +540,6 @@ mod tests {
     fn code_byte_counts(list: &ModuleList) -> Vec<u64> {
         let inputs = list.inputs.iter();
         inputs.map(|input| input.code_byte_count).collect()
-    }
-
-    #[test]
-    fn a_name_is_found_as_a_word_or_in_quotes() {
-        let names: FxHashSet<&[u8]> = [
-            &b"okapi"[..],
-            b"content-type",
-            b"\xC3\xA9t\xC3\xA9",
-            b"tapir",
-        ]
-        .into_iter()
-        .collect();
-        let find = |text: &str| {
-            let mut found = find_names(&names, text.as_bytes());
-            found.shared_sort_unstable();
-            found.dedup();
-            found
-        };
-        let nothing: [&[u8]; 0] = [];
-        assert_eq!(
-            find("interface Okapi { okapis: string; _tapir?: 1; $okapi: 2 }"),
-            nothing
-        );
-        assert_eq!(find("{ okapi: 1 } | { okapi?: 2 }"), [b"okapi"]);
-        assert_eq!(find("type Header = 'content-type';"), [b"content-type"]);
-        assert_eq!(find("\u{e9}t\u{e9}"), ["\u{e9}t\u{e9}".as_bytes()]);
     }
 
     #[test]

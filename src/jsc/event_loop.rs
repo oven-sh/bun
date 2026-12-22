@@ -76,6 +76,8 @@ pub struct EventLoop {
     yield_tasks: Cell<Vec<Task>>,
     /// The last checkpoint may have left `deferred_tasks` unrun. Counts as a yielded task, as `tick()` always runs a checkpoint.
     owes_checkpoint: Cell<bool>,
+    /// In [`auto_tick_asleep`](Self::auto_tick_asleep), whose keep-alive is one of the loop's active handles.
+    is_kept_alive_to_sleep: Cell<bool>,
 
     pub(crate) concurrent_tasks: ConcurrentQueue,
     /// See `TaskTag::is_plugin_request`: as other threads post them, and as this thread has taken them.
@@ -128,6 +130,7 @@ impl EventLoop {
             next_immediate_tasks: Cell::default(),
             yield_tasks: Cell::default(),
             owes_checkpoint: Cell::new(false),
+            is_kept_alive_to_sleep: Cell::new(false),
             concurrent_tasks: ConcurrentQueue::default(),
             concurrent_plugin_requests: ConcurrentQueue::default(),
             plugin_requests: UnsafeCell::new(Queue::init()),
@@ -437,9 +440,9 @@ impl EventLoop {
             Ok(())
         };
 
-        // On the error path, `entered_event_loop_count` is intentionally NOT
-        // decremented.
-        if result.is_ok() {
+        // `entered_event_loop_count` is intentionally NOT decremented when the VM stops. The time limit for closing a
+        // window in `bun test` ends only this turn.
+        if result.is_ok() || self.vm_ref().script_allowed() {
             self.entered_event_loop_count.update(|count| count - 1);
         }
         result
@@ -1096,7 +1099,12 @@ impl EventLoop {
             return self.auto_tick();
         }
         let _kept_alive = KeptAlive::new(self);
+        let _to_sleep = self.is_kept_alive_to_sleep.raise_for_scope();
         self.auto_tick();
+    }
+
+    pub fn is_kept_alive_to_sleep(&self) -> bool {
+        self.is_kept_alive_to_sleep.get()
     }
 
     /// Ticks until `is_done`, and gives up once nothing is left that could run JS again.

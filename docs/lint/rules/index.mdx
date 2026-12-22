@@ -964,7 +964,7 @@ description: "Every rule built into bun lint"
 | [`bun:test/prefer-mock-return-shorthand`](/lint/rules/bun-test/prefer-mock-return-shorthand) | Require `mockReturnValue()` for a mock that only returns a value |  | yes |  |
 | [`bun:test/prefer-snapshot-hint`](/lint/rules/bun-test/prefer-snapshot-hint) | Require a hint on `toMatchSnapshot()` and `toThrowErrorMatchingSnapshot()` |  |  |  |
 | [`bun:test/prefer-spy-on`](/lint/rules/bun-test/prefer-spy-on) | Require `spyOn()` instead of assigning `jest.fn()` to a property |  | suggestion |  |
-| [`bun:test/prefer-strict-boolean-matchers`](/lint/rules/bun-test/prefer-strict-boolean-matchers) | Require `toBe(true)` and `toBe(false)` instead of `toBeTruthy()` and `toBeFalsy()` |  | suggestion |  |
+| [`bun:test/prefer-strict-boolean-matchers`](/lint/rules/bun-test/prefer-strict-boolean-matchers) | Require `toBe(true)` and `toBe(false)` instead of `toBeTruthy()` and `toBeFalsy()` |  | yes |  |
 | [`bun:test/prefer-strict-equal`](/lint/rules/bun-test/prefer-strict-equal) | Require `toStrictEqual()` instead of `toEqual()` |  | suggestion |  |
 | [`bun:test/prefer-to-be`](/lint/rules/bun-test/prefer-to-be) | Require `toBe()` for primitive literals, and `toBeNull()`, `toBeUndefined()`, `toBeNaN()` |  | yes |  |
 | [`bun:test/prefer-to-be-falsy`](/lint/rules/bun-test/prefer-to-be-falsy) | Require `toBeFalsy()` instead of `toBe(false)` |  | suggestion |  |
@@ -1021,13 +1021,13 @@ description: "Every rule built into bun lint"
 | [`jest/no-untyped-mock-factory`](/lint/rules/jest/no-untyped-mock-factory) | Require a type parameter on `jest.mock()` and `jest.doMock()` with a factory |  | yes |  |
 | [`jest/padding-around-after-all-blocks`](/lint/rules/jest/padding-around-after-all-blocks) | Require a blank line before each `afterAll` call |  | yes |  |
 | [`jest/padding-around-test-blocks`](/lint/rules/jest/padding-around-test-blocks) | Require a blank line before each `test` and `it` call |  | yes |  |
-| [`jest/prefer-called-with`](/lint/rules/jest/prefer-called-with) | Require `toHaveBeenCalledWith()` instead of `toHaveBeenCalled()` |  | yes |  |
-| [`jest/prefer-comparison-matcher`](/lint/rules/jest/prefer-comparison-matcher) | Require matchers such as `toBeGreaterThan()` instead of comparing inside `expect()` |  | yes |  |
+| [`jest/prefer-called-with`](/lint/rules/jest/prefer-called-with) | Require `toHaveBeenCalledWith()` instead of `toHaveBeenCalled()` |  | suggestion |  |
+| [`jest/prefer-comparison-matcher`](/lint/rules/jest/prefer-comparison-matcher) | Require matchers such as `toBeGreaterThan()` instead of comparing inside `expect()` |  | suggestion |  |
 | [`jest/prefer-each`](/lint/rules/jest/prefer-each) | Require `test.each` and `describe.each` instead of a loop around tests |  |  |  |
 | [`jest/prefer-ending-with-an-expect`](/lint/rules/jest/prefer-ending-with-an-expect) | Require the last statement of a test to be an assertion |  |  |  |
 | [`jest/prefer-equality-matcher`](/lint/rules/jest/prefer-equality-matcher) | Require `toBe` or `toEqual` instead of comparing with `===` inside `expect` |  | suggestion |  |
 | [`jest/prefer-expect-assertions`](/lint/rules/jest/prefer-expect-assertions) | Require `expect.assertions()` or `expect.hasAssertions()` at the start of every test |  | suggestion |  |
-| [`jest/prefer-expect-resolves`](/lint/rules/jest/prefer-expect-resolves) | Require `await expect(promise).resolves` instead of `expect(await promise)` |  | yes |  |
+| [`jest/prefer-expect-resolves`](/lint/rules/jest/prefer-expect-resolves) | Require `await expect(promise).resolves` instead of `expect(await promise)` |  | suggestion |  |
 | [`jest/prefer-hooks-in-order`](/lint/rules/jest/prefer-hooks-in-order) | Require hooks to be written in the order they run |  |  |  |
 | [`jest/prefer-hooks-on-top`](/lint/rules/jest/prefer-hooks-on-top) | Require hooks to come before the tests in their block |  |  |  |
 | [`jest/prefer-importing-jest-globals`](/lint/rules/jest/prefer-importing-jest-globals) | Require `describe`, `test`, `expect` and `jest` to be imported from `@jest/globals` |  | yes |  |
@@ -1039,7 +1039,7 @@ description: "Every rule built into bun lint"
 | [`jest/prefer-spy-on`](/lint/rules/jest/prefer-spy-on) | Require `jest.spyOn()` instead of assigning `jest.fn()` to a property |  | suggestion |  |
 | [`jest/prefer-strict-equal`](/lint/rules/jest/prefer-strict-equal) | Require `toStrictEqual()` instead of `toEqual()` |  | suggestion |  |
 | [`jest/prefer-to-be`](/lint/rules/jest/prefer-to-be) | Require `toBe()` for primitive literals, and `toBeNull()`, `toBeUndefined()`, `toBeNaN()` |  | yes |  |
-| [`jest/prefer-to-contain`](/lint/rules/jest/prefer-to-contain) | Require `toContain()` instead of comparing the result of `includes()` with a boolean |  | yes |  |
+| [`jest/prefer-to-contain`](/lint/rules/jest/prefer-to-contain) | Require `toContain()` instead of comparing the result of `includes()` with a boolean |  | suggestion |  |
 | [`jest/prefer-to-have-been-called`](/lint/rules/jest/prefer-to-have-been-called) | Require `not.toHaveBeenCalled()` instead of `toHaveBeenCalledTimes(0)` |  | yes |  |
 | [`jest/prefer-to-have-been-called-times`](/lint/rules/jest/prefer-to-have-been-called-times) | Require `toHaveBeenCalledTimes()` instead of checking the length of `mock.calls` |  | yes |  |
 | [`jest/prefer-to-have-length`](/lint/rules/jest/prefer-to-have-length) | Require `toHaveLength()` instead of comparing the `length` property |  | yes |  |
@@ -1092,13 +1092,13 @@ description: "Every rule built into bun lint"
 | [`vitest/prefer-called-exactly-once-with`](/lint/rules/vitest/prefer-called-exactly-once-with) | Require `toHaveBeenCalledExactlyOnceWith()` over separate call count and argument checks |  | yes |  |
 | [`vitest/prefer-called-once`](/lint/rules/vitest/prefer-called-once) | Require `toHaveBeenCalledOnce()` instead of `toHaveBeenCalledTimes(1)` |  | yes |  |
 | [`vitest/prefer-called-times`](/lint/rules/vitest/prefer-called-times) | Require `toHaveBeenCalledTimes(1)` instead of `toHaveBeenCalledOnce()` |  | yes |  |
-| [`vitest/prefer-called-with`](/lint/rules/vitest/prefer-called-with) | Require `toHaveBeenCalledWith()` instead of `toHaveBeenCalled()` |  | yes |  |
-| [`vitest/prefer-comparison-matcher`](/lint/rules/vitest/prefer-comparison-matcher) | Require matchers such as `toBeGreaterThan()` instead of comparing inside `expect()` |  | yes |  |
-| [`vitest/prefer-describe-function-title`](/lint/rules/vitest/prefer-describe-function-title) | Require `describe(fn, ...)` instead of a string with the name of an imported function |  | yes |  |
+| [`vitest/prefer-called-with`](/lint/rules/vitest/prefer-called-with) | Require `toHaveBeenCalledWith()` instead of `toHaveBeenCalled()` |  | suggestion |  |
+| [`vitest/prefer-comparison-matcher`](/lint/rules/vitest/prefer-comparison-matcher) | Require matchers such as `toBeGreaterThan()` instead of comparing inside `expect()` |  | suggestion |  |
+| [`vitest/prefer-describe-function-title`](/lint/rules/vitest/prefer-describe-function-title) | Require `describe(fn, ...)` instead of a string with the name of an imported function |  | suggestion |  |
 | [`vitest/prefer-each`](/lint/rules/vitest/prefer-each) | Require `test.each` and `describe.each` instead of a loop around tests |  |  |  |
 | [`vitest/prefer-equality-matcher`](/lint/rules/vitest/prefer-equality-matcher) | Require `toBe` or `toEqual` instead of comparing with `===` inside `expect` |  | suggestion |  |
 | [`vitest/prefer-expect-assertions`](/lint/rules/vitest/prefer-expect-assertions) | Require `expect.assertions()` or `expect.hasAssertions()` at the start of every test |  | suggestion |  |
-| [`vitest/prefer-expect-resolves`](/lint/rules/vitest/prefer-expect-resolves) | Require `await expect(promise).resolves` instead of `expect(await promise)` |  | yes |  |
+| [`vitest/prefer-expect-resolves`](/lint/rules/vitest/prefer-expect-resolves) | Require `await expect(promise).resolves` instead of `expect(await promise)` |  | suggestion |  |
 | [`vitest/prefer-expect-type-of`](/lint/rules/vitest/prefer-expect-type-of) | Require `toBeTypeOf` instead of `expect(typeof value).toBe(...)` |  | yes |  |
 | [`vitest/prefer-hooks-in-order`](/lint/rules/vitest/prefer-hooks-in-order) | Require hooks to be written in the order they run |  |  |  |
 | [`vitest/prefer-hooks-on-top`](/lint/rules/vitest/prefer-hooks-on-top) | Require hooks to come before the tests in their block |  |  |  |
@@ -1115,7 +1115,7 @@ description: "Every rule built into bun lint"
 | [`vitest/prefer-to-be-falsy`](/lint/rules/vitest/prefer-to-be-falsy) | Require `toBeFalsy()` instead of `toBe(false)` |  | suggestion |  |
 | [`vitest/prefer-to-be-object`](/lint/rules/vitest/prefer-to-be-object) | Require `toBeObject()` when `expectTypeOf()` checks for an object |  | yes |  |
 | [`vitest/prefer-to-be-truthy`](/lint/rules/vitest/prefer-to-be-truthy) | Require `toBeTruthy()` instead of `toBe(true)` |  | suggestion |  |
-| [`vitest/prefer-to-contain`](/lint/rules/vitest/prefer-to-contain) | Require `toContain()` instead of comparing the result of `includes()` with a boolean |  | yes |  |
+| [`vitest/prefer-to-contain`](/lint/rules/vitest/prefer-to-contain) | Require `toContain()` instead of comparing the result of `includes()` with a boolean |  | suggestion |  |
 | [`vitest/prefer-to-have-been-called-times`](/lint/rules/vitest/prefer-to-have-been-called-times) | Require `toHaveBeenCalledTimes()` instead of checking the length of `mock.calls` |  | yes |  |
 | [`vitest/prefer-to-have-length`](/lint/rules/vitest/prefer-to-have-length) | Require `toHaveLength()` instead of comparing the `length` property |  | yes |  |
 | [`vitest/prefer-todo`](/lint/rules/vitest/prefer-todo) | Require `test.todo` for tests that have no body yet |  | yes |  |

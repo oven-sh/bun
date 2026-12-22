@@ -18,7 +18,7 @@ fn is_directive(rest: &[u8]) -> bool {
 
 impl Rule for ConsistentDirectivePrefix {
     const META: Meta =
-        Meta::plugin(Plugin::Bun, "consistent-directive-prefix", Kind::Suggestion).fixable(Fixable::Code);
+        Meta::plugin(Plugin::Bun, "consistent-directive-prefix", Kind::Suggestion).fixable(Fixable::Code).changes_comments();
     const ON: On = On::new().finish();
     no_state!();
 

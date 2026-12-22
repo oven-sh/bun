@@ -31,7 +31,7 @@ bun_output::declare_scope!(bun_test, hidden);
 
 mod coverage {
     pub(super) use bun_sourcemap_jsc::code_coverage::{
-        ByteRangeMapping, Fraction, Report as CodeCoverageReport, lcov, text,
+        ByteRangeMapping, CoveredFile, Fraction, Report as CodeCoverageReport, lcov, text,
     };
 
     pub(super) fn is_ignored(
@@ -48,7 +48,7 @@ mod coverage {
             .any(|pattern| pattern.r#match(relative_path).matches())
     }
 }
-use coverage::{ByteRangeMapping, CodeCoverageReport, Fraction};
+use coverage::{ByteRangeMapping, CodeCoverageReport, CoveredFile, Fraction};
 
 fn end_of_string(text: &[u8], mut at: usize, quote: u8) -> usize {
     while at < text.len()
@@ -2316,19 +2316,19 @@ impl CommandLineReporter {
                 .iter()
                 .map(|it| bun_glob::Prepared::new(&**it)))
             .collect();
-            let mut byte_ranges: Vec<&ByteRangeMapping> = Vec::with_capacity(map.len());
-            for entry in map.values() {
-                if !coverage::is_ignored(&ignore_patterns, relative_dir, entry.source_url.slice()) {
-                    byte_ranges.push(entry);
+            let mut files: Vec<&CoveredFile> = Vec::with_capacity(map.len());
+            for file in map.values() {
+                if !coverage::is_ignored(&ignore_patterns, relative_dir, file.source_url()) {
+                    files.push(file);
                 }
             }
-            index_sort::sort_slice_by(&mut byte_ranges, |a, b| {
-                bun_core::order(a.source_url.slice(), b.source_url.slice())
+            index_sort::sort_slice_by(&mut files, |a, b| {
+                bun_core::order(a.source_url(), b.source_url())
             });
 
-            for entry in byte_ranges {
+            for file in files {
                 if let Some(report) =
-                    CodeCoverageReport::generate(vm.global(), entry, opts.ignore_sourcemap)
+                    CodeCoverageReport::generate(vm.global(), file, opts.ignore_sourcemap)
                 {
                     each(report);
                 }
@@ -3915,7 +3915,8 @@ impl TestCommand {
                 };
                 buntest.is_loading.set(false);
                 // Skips this file's tests, but preload hooks due with this file still run.
-                if failed_to_load {
+                // Without the mock of a factory that was rejected, they would use the real module.
+                if failed_to_load || bun_jsc::cpp::JSMock__hasUnhandledPatchFailure(global) {
                     buntest.scope(bun_test::ScopeId::ROOT).failed.set(true);
                 }
 

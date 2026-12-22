@@ -58,11 +58,11 @@ struct DeduplicatedImportResult {
 }
 
 impl<'a> ConvertESMExportsForHmr<'a> {
-    // Note: takes the concrete `P<'p, '_, TS>`; `AstBuilder` instead
+    // Note: takes the concrete `P<'p, '_>`; `AstBuilder` instead
     // open-codes the equivalent transform (see bundler/AstBuilder.rs).
-    pub(crate) fn convert_stmt<'p, const TS: bool>(
+    pub(crate) fn convert_stmt<'p>(
         &mut self,
-        p: &mut P<'p, '_, TS>,
+        p: &mut P<'p, '_>,
         stmt: Stmt,
     ) -> Result<(), AllocError> {
         let new_stmt: Stmt = match stmt.data {
@@ -361,9 +361,9 @@ impl<'a> ConvertESMExportsForHmr<'a> {
 
     /// Deduplicates imports, returning a previously used Ref and import record
     /// index if present.
-    fn deduplicated_import<'p, const TS: bool>(
+    fn deduplicated_import<'p>(
         &mut self,
-        p: &mut P<'p, '_, TS>,
+        p: &mut P<'p, '_>,
         import_record_index: u32,
         namespace_ref: Ref,
         items: js_ast::StoreSlice<js_ast::ClauseItem>,
@@ -478,11 +478,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         self.stmts.push(Stmt::empty());
     }
 
-    fn visit_binding_to_export<'p, const TS: bool>(
-        &mut self,
-        p: &mut P<'p, '_, TS>,
-        binding: Binding,
-    ) {
+    fn visit_binding_to_export<'p>(&mut self, p: &mut P<'p, '_>, binding: Binding) {
         match binding.data {
             B::B::BMissing(_) => {}
             B::B::BIdentifier(id) => {
@@ -501,9 +497,9 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         }
     }
 
-    fn visit_ref_to_export<'p, const TS: bool>(
+    fn visit_ref_to_export<'p>(
         &mut self,
-        p: &mut P<'p, '_, TS>,
+        p: &mut P<'p, '_>,
         ref_: Ref,
         export_symbol_name: Option<js_ast::StoreStr>,
         loc: bun_ast::Loc,
@@ -534,9 +530,9 @@ impl<'a> ConvertESMExportsForHmr<'a> {
     }
 
     /// `namespace.name`, to store an export from the body.
-    fn namespace_property<'p, const TS: bool>(
+    fn namespace_property<'p>(
         &mut self,
-        p: &mut P<'p, '_, TS>,
+        p: &mut P<'p, '_>,
         name: js_ast::StoreStr,
     ) -> Result<Expr, AllocError> {
         if self.namespace_ref.is_empty() {
@@ -565,10 +561,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
     }
 
     /// A module without a body declares each local export. With a body, it declares the functions and the body stores the rest.
-    fn resolve_local_exports<'p, const TS: bool>(
-        &mut self,
-        p: &mut P<'p, '_, TS>,
-    ) -> Result<(), AllocError> {
+    fn resolve_local_exports<'p>(&mut self, p: &mut P<'p, '_>) -> Result<(), AllocError> {
         let has_body = (p.options.features.react_fast_refresh && p.react_refresh.register_used)
             || !self.stmts.iter().all(Stmt::declares_without_running);
         let mut placeholders: Vec<usize> = Vec::new();
@@ -773,9 +766,9 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         name.slice8().into()
     }
 
-    pub(crate) fn finalize<'p, const TS: bool>(
+    pub(crate) fn finalize<'p>(
         &mut self,
-        p: &mut P<'p, '_, TS>,
+        p: &mut P<'p, '_>,
         // Note: `self.last_part` must not alias into this slice
         // (Stacked Borrows: `&mut [Part]` asserts
         // exclusive access to every element). Caller passes the `[0..len-1]`
@@ -959,13 +952,13 @@ impl<'a> ConvertESMExportsForHmr<'a> {
 }
 
 /// Nothing in the module reads the name. A direct `eval` can.
-fn is_unused<const TS: bool>(p: &P<'_, '_, TS>, ref_: Ref) -> bool {
+fn is_unused(p: &P<'_, '_>, ref_: Ref) -> bool {
     p.symbols[ref_.inner_index() as usize].use_count_estimate == 0
         && !p.module_scope().contains_direct_eval
 }
 
 /// `record_assignment` marks the symbol that the links of a second `var` lead to. A direct `eval` can assign too.
-fn can_be_assigned<const TS: bool>(p: &P<'_, '_, TS>, ref_: Ref) -> bool {
+fn can_be_assigned(p: &P<'_, '_>, ref_: Ref) -> bool {
     let root = js_ast::symbol::follow_symbols(&p.symbols, ref_);
     p.symbols[root.inner_index() as usize].has_been_assigned_to()
         || p.module_scope().contains_direct_eval

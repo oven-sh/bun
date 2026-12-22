@@ -20,6 +20,12 @@ const kinds = {
   },
 };
 
+interface PairOptions {
+  allowHalfOpen: boolean;
+  paused: boolean;
+  beforeEnd?: (client: net.Socket, peer: net.Socket) => void | Promise<void>;
+}
+
 /** For what a socket emits no event for. */
 async function until(isTrue: () => boolean) {
   while (!isTrue()) await new Promise(resolve => setImmediate(resolve));
@@ -29,7 +35,7 @@ describe.each(["tcp", "tls"] as const)("%s", kind => {
   const { listen, connect, connected } = kinds[kind];
 
   /** A client whose peer has sent "x" and its end. The peer reads nothing. */
-  async function pair({ allowHalfOpen, paused }: { allowHalfOpen: boolean; paused: boolean }) {
+  async function pair({ allowHalfOpen, paused, beforeEnd }: PairOptions) {
     const accepted = Promise.withResolvers<net.Socket>();
     const server = listen(accepted.resolve);
     await once(server.listen(0, "127.0.0.1"), "listening");
@@ -46,6 +52,7 @@ describe.each(["tcp", "tls"] as const)("%s", kind => {
     peer.on("error", () => {});
     peer.pause();
     if (paused) client.pause();
+    await beforeEnd?.(client, peer);
     const ended = paused ? undefined : once(client, "end");
     await new Promise<void>(resolve => peer.end("x", resolve));
     // A paused reader has no 'end' yet when its socket has read it. A reset may drop what is still unread.
@@ -105,6 +112,54 @@ describe.each(["tcp", "tls"] as const)("%s", kind => {
       "error write (true)",
       "close true",
     ]);
+  });
+
+  // send() takes all of it on Windows, so no write is in flight there, and none follows.
+  test.each([true, false])(
+    "a write that the peer had not taken at its end fails (allowHalfOpen: %s)",
+    async allowHalfOpen => {
+      const written = Promise.withResolvers<boolean>();
+      using p = await pair({
+        allowHalfOpen,
+        paused: true,
+        beforeEnd: client => void client.write(Buffer.alloc(16 * 1024 * 1024, "b"), error => written.resolve(!error)),
+      });
+      p.peer.destroy();
+      expect(await written.promise).toBe(isWindows && kind === "tcp");
+      await p.closed;
+      expect(p.events).toEqual(["error write (true)", "close true"]);
+    },
+  );
+
+  test("a write that the peer had taken before its end is no error", async () => {
+    const size = 1024 * 1024;
+    using p = await pair({
+      allowHalfOpen: true,
+      paused: false,
+      beforeEnd: async (client, peer) => {
+        let received = 0;
+        const arrived = new Promise<void>(resolve => {
+          peer.on("data", chunk => {
+            if ((received += chunk.length) === size) resolve();
+          });
+          peer.resume();
+        });
+        await Promise.all([
+          arrived,
+          new Promise<void>(resolve => client.write(Buffer.alloc(size, "b"), () => resolve())),
+        ]);
+      },
+    });
+    p.peer.resetAndDestroy();
+    // With nothing left to read or write, a socket on Windows only hears of the reset from its next write.
+    if (isWindows) await once(p.peer, "close");
+    else await until(p.hasLostConnection);
+    // An error would come within the next ticks.
+    for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));
+    expect({ events: p.events, destroyed: p.client.destroyed }).toEqual({
+      events: ["data x", "end"],
+      destroyed: false,
+    });
   });
 
   test("a reader that stopped still gets what the peer had sent", async () => {

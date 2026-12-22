@@ -4,6 +4,7 @@ use crate::compat;
 use crate::css_values::length::LengthPercentage;
 use crate::prefixes::Feature;
 use crate::properties::{Property, PropertyId};
+use crate::targets::Browsers;
 use crate::{DeclarationList, PropertyHandlerContext, VendorPrefix};
 use crate::{Parser, PrintErr, Printer, Result as CssResult, Token};
 use bun_alloc::ArenaVecExt as _;
@@ -602,6 +603,15 @@ pub enum GapValue {
     Normal,
     /// An explicit length.
     LengthPercentage(LengthPercentage),
+}
+
+impl GapValue {
+    fn is_compatible(&self, browsers: &Browsers) -> bool {
+        match self {
+            GapValue::Normal => true,
+            GapValue::LengthPercentage(value) => value.is_compatible(browsers),
+        }
+    }
 }
 
 /// A value for the [gap](https://www.w3.org/TR/css-align-3/#gap-shorthand) shorthand property.
@@ -1297,14 +1307,34 @@ impl AlignHandler {
                 self.justify_items = Some(val.justify.clone());
             }
             Property::RowGap(val) => {
+                if self.row_gap.as_ref().is_some_and(|gap| gap != val)
+                    && let Some(browsers) = &context.targets.browsers
+                    && !val.is_compatible(browsers)
+                {
+                    self.flush(dest, context);
+                }
                 self.row_gap = Some(val.clone());
                 self.has_any = true;
             }
             Property::ColumnGap(val) => {
+                if self.column_gap.as_ref().is_some_and(|gap| gap != val)
+                    && let Some(browsers) = &context.targets.browsers
+                    && !val.is_compatible(browsers)
+                {
+                    self.flush(dest, context);
+                }
                 self.column_gap = Some(val.clone());
                 self.has_any = true;
             }
             Property::Gap(val) => {
+                if (self.row_gap.is_some() || self.column_gap.is_some())
+                    && (self.row_gap.as_ref() != Some(&val.row)
+                        || self.column_gap.as_ref() != Some(&val.column))
+                    && let Some(browsers) = &context.targets.browsers
+                    && !(val.row.is_compatible(browsers) && val.column.is_compatible(browsers))
+                {
+                    self.flush(dest, context);
+                }
                 self.row_gap = Some(val.row.clone());
                 self.column_gap = Some(val.column.clone());
                 self.has_any = true;

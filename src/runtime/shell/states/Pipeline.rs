@@ -1,4 +1,4 @@
-use bun_sys::File;
+use bun_sys::{File, SignalCode};
 
 use crate::shell::ExitCode;
 use crate::shell::ast;
@@ -20,6 +20,8 @@ pub(crate) struct Pipeline<'a> {
     /// `None` until `setup_commands` has inited every child.
     pub(crate) cmds: Option<Box<[CmdOrResult]>>,
     pub(crate) state: PipelineState,
+    /// `ctrl_c::count()` before the first member started.
+    ctrl_c_count: u32,
 }
 
 pub(crate) enum CmdOrResult {
@@ -60,6 +62,7 @@ impl<'a> Pipeline<'a> {
             exited_count: 0,
             cmds: None,
             state: PipelineState::default(),
+            ctrl_c_count: 0,
         }))
     }
 
@@ -100,11 +103,12 @@ impl<'a> Pipeline<'a> {
             if interp.as_pipeline(this).cmds.is_none() {
                 return Self::finish(interp, this, 1);
             }
-            Self::release_unstarted(interp, this);
+            Self::release_unstarted(interp, this, 1);
             return Self::finish_if_all_exited(interp, this);
         }
         if interp.as_pipeline(this).cmds.is_none() {
             debug_assert_eq!(idx, 0);
+            interp.as_pipeline_mut(this).ctrl_c_count = bun_spawn::ctrl_c::count();
             if let Some(y) = Self::setup_commands(interp, this) {
                 return y;
             }
@@ -125,6 +129,12 @@ impl<'a> Pipeline<'a> {
             interp.as_pipeline_mut(this).state = PipelineState::Pending;
             return Yield::suspended();
         };
+        if interp.as_pipeline(this).ctrl_c_count != bun_spawn::ctrl_c::count() {
+            // bash starts every member before it waits for one, so Ctrl+C reaches them all.
+            Self::release_unstarted(interp, this, SignalCode::SIGINT.to_exit_code().into());
+            interp.as_pipeline_mut(this).base.interrupted = true;
+            return Self::finish_if_all_exited(interp, this);
+        }
         interp.as_pipeline_mut(this).state = PipelineState::StartingCmds { idx: idx + 1 };
         interp.start_node(child)
     }
@@ -313,7 +323,7 @@ impl<'a> Pipeline<'a> {
         // Find the child in `cmds` and replace with its result.
         Self::record_result(interp, this, child, exit_code);
         if interp.failed() {
-            Self::release_unstarted(interp, this);
+            Self::release_unstarted(interp, this, 1);
         }
         Self::finish_if_all_exited(interp, this)
     }
@@ -355,8 +365,8 @@ impl<'a> Pipeline<'a> {
         }
     }
 
-    /// The script failed: free the members that never started so their pipe ends close.
-    fn release_unstarted(interp: &mut Interpreter, this: NodeId) {
+    /// Frees the members that never started so their pipe ends close. They count as ended with `exit_code`.
+    fn release_unstarted(interp: &mut Interpreter, this: NodeId, exit_code: ExitCode) {
         let PipelineState::StartingCmds { idx } = interp.as_pipeline(this).state else {
             return;
         };
@@ -377,7 +387,7 @@ impl<'a> Pipeline<'a> {
         for child in unstarted {
             log!("Pipeline {} release unstarted child {}", this, child);
             interp.deinit_node(child);
-            Self::record_result(interp, this, child, 1);
+            Self::record_result(interp, this, child, exit_code);
         }
         interp.as_pipeline_mut(this).state = PipelineState::Pending;
     }

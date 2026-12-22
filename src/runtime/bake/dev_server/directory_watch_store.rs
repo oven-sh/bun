@@ -145,6 +145,7 @@ impl DevServer {
     }
 
     /// Installing the package changes package.json or a lockfile beside it, and the `node_modules` there.
+    /// If the tsconfig.json has `paths` for it, a new file can be what is missing.
     fn track_missing_package(
         &mut self,
         import_source: &[u8],
@@ -153,9 +154,21 @@ impl DevServer {
         resolved_in: Graph,
         renderer: Graph,
     ) {
+        let source_dir = dirname_or_root(import_source);
+        let resolver = match (resolved_in, &mut self.ssr_transpiler) {
+            (Graph::Client, _) => &mut self.client_transpiler.resolver,
+            (Graph::Ssr, Some(ssr)) => &mut ssr.resolver,
+            _ => &mut self.server_transpiler.resolver,
+        };
+        let targets = resolver.tsconfig_targets(source_dir, specifier, kind);
+
         let _g = self.graph_safety_lock.guard();
         let source_file = self.file_with_failed_import(import_source, renderer);
-        for folder in bun_paths::ancestors(dirname_or_root(import_source)) {
+        for target in &targets {
+            let dir = dirname_or_root(target);
+            self.insert_directory_watch(dir, source_file, specifier.into(), resolved_in, kind);
+        }
+        for folder in bun_paths::ancestors(source_dir) {
             let folder = bun_paths::without_trailing_sep(folder);
             let modules = Path::resolve(&[folder, b"node_modules"]);
             let has_modules = sys::exists(&modules);

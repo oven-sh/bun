@@ -1,10 +1,9 @@
 import { socketFaultInjection as fault } from "bun:internal-for-testing";
 import { estimateShallowMemoryUsageOf } from "bun:jsc";
 import { afterEach, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tls as certs, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, tls as certs, getFDCount, isWindows, tempDir } from "harness";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readdirSync } from "node:fs";
 import net from "node:net";
 import tls from "node:tls";
 import { bytesWrittenUntil, patterned, receive } from "./unsent-bytes-helpers";
@@ -452,8 +451,7 @@ describe.skipIf(skip)("node:net under injected syscall faults", () => {
     [4, "ENOMEM"],
     [4, "EAGAIN"],
   ] as const)("poll_start → only stdio[%d] of a child that runs already fails with %s", async (refused, errno) => {
-    const openFds = () => readdirSync("/dev/fd").length;
-    const before = openFds();
+    const before = getFDCount();
     fault.set({ syscall: "poll_start", action: "errno", errno, repeat: 1, after: refused - 3 });
     const child = spawn("sh", ["-c", `echo served >&${7 - refused}`], {
       stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
@@ -464,7 +462,7 @@ describe.skipIf(skip)("node:net under injected syscall faults", () => {
       (child.stdio[7 - refused] as net.Socket).toArray(),
       once(child, "close"),
     ]);
-    expect({ error: err.code, served: served.join(""), code, leaked: Math.max(0, openFds() - before) }).toEqual({
+    expect({ error: err.code, served: served.join(""), code, leaked: Math.max(0, getFDCount() - before) }).toEqual({
       error: errno,
       served: "served\n",
       code: 0,

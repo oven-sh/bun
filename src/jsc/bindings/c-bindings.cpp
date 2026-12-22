@@ -3,6 +3,7 @@
 #include "OwnedFd.h"
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 
 #if !OS(WINDOWS)
 #include <wtf/Threading.h>
@@ -22,7 +23,12 @@
 #include <termios.h>
 #include <sys/ioctl.h>
 #if OS(DARWIN)
+#include <libproc.h>
 #include <mach-o/loader.h>
+#endif
+#if OS(DARWIN) || OS(FREEBSD)
+#include <cxxabi.h>
+#include <typeinfo>
 #endif
 #if defined(BUN_SAFE_STACK)
 #include <climits>
@@ -37,6 +43,7 @@
 #include <fcntl.h>
 #include <windows.h>
 #include <corecrt_io.h>
+#include <malloc.h>
 #include <atomic>
 #include <new>
 #include <wtf/Threading.h>
@@ -61,6 +68,44 @@ extern "C" [[noreturn]] void bun_abort_missing_simd()
     fflush(stderr);
     exit(134);
 }
+
+extern "C" [[noreturn]] void Bun__outOfMemory();
+extern "C" void Zig__GlobalObject__onCrash();
+
+extern "C" void Bun__setTerminateHandler()
+{
+    std::set_terminate([]() {
+#if OS(DARWIN) || OS(FREEBSD)
+        // operator new is the C++ library's, which addons share. It threw, and nothing caught it. A handler for
+        // std::set_new_handler would also end an addon that catches, and a new (std::nothrow) that may return null.
+        if (auto* type = abi::__cxa_current_exception_type()) {
+            if (!strcmp(type->name(), "St9bad_alloc"))
+                Bun__outOfMemory();
+        }
+#endif
+        Zig__GlobalObject__onCrash();
+    });
+}
+
+#if OS(WINDOWS) && !ASAN_ENABLED
+// The C++ runtime is linked statically, so addons don't get these. The runtime's own throw std::bad_alloc, which nothing in
+// the executable catches. operator delete stays the runtime's: it calls free(), or _aligned_free() with an alignment.
+static void* crashIfNull(void* block)
+{
+    if (!block) [[unlikely]]
+        Bun__outOfMemory();
+    return block;
+}
+
+void* operator new(size_t size) { return crashIfNull(malloc(size)); }
+void* operator new[](size_t size) { return crashIfNull(malloc(size)); }
+void* operator new(size_t size, const std::nothrow_t&) noexcept { return malloc(size); }
+void* operator new[](size_t size, const std::nothrow_t&) noexcept { return malloc(size); }
+void* operator new(size_t size, std::align_val_t alignment) { return crashIfNull(_aligned_malloc(size, static_cast<size_t>(alignment))); }
+void* operator new[](size_t size, std::align_val_t alignment) { return crashIfNull(_aligned_malloc(size, static_cast<size_t>(alignment))); }
+void* operator new(size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept { return _aligned_malloc(size, static_cast<size_t>(alignment)); }
+void* operator new[](size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept { return _aligned_malloc(size, static_cast<size_t>(alignment)); }
+#endif
 
 #if !OS(WINDOWS)
 // Error condition is encoded as max int32_t.
@@ -771,8 +816,20 @@ static termios termios_to_restore_later[3];
 // guarantees can be accessed atomically across that boundary.
 extern "C" volatile sig_atomic_t bun_stdio_modified[3] = { 0, 0, 0 };
 
+// Set by bun_sys where Bun makes the pipe or socket of a standard stream non-blocking.
+extern "C" volatile int32_t bun_stdio_made_nonblocking[3];
+
 extern "C" void bun_restore_stdio()
 {
+    for (int32_t fd = 0; fd < 3; fd++) {
+        if (!bun_stdio_made_nonblocking[fd])
+            continue;
+        bun_stdio_made_nonblocking[fd] = 0;
+        int flags = fcntl(fd, F_GETFL);
+        if (flags != -1)
+            fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+    }
+
     // Only suppress the restore when Bun is a pipeline producer (stdout is a
     // pipe, not a TTY) and it didn't touch termios itself. That's the #29592
     // case — a downstream consumer on the same /dev/pts/* device has already
@@ -1005,16 +1062,31 @@ static bool can_open_as_nonblocking_tty(int32_t fd)
     return result;
 }
 
+// The terminal as a file that can be opened again and polled. Not for the master of a pseudo terminal, which has no such file.
+extern "C" bool Bun__pathOfTerminal(int32_t fd, char* path, size_t size)
+{
+    if (!can_open_as_nonblocking_tty(fd) || ttyname_r(fd, path, size))
+        return false;
+#if OS(DARWIN)
+    // kqueue takes the device of the controlling terminal, but not this name for it.
+    if (!strcmp(path, "/dev/tty")) {
+        struct proc_bsdinfo process;
+        char device[64];
+        if (proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &process, sizeof(process)) != static_cast<int>(sizeof(process)))
+            return false;
+        if (!devname_r(static_cast<dev_t>(process.e_tdev), S_IFCHR, device, sizeof(device)))
+            return false;
+        return snprintf(path, size, "/dev/%s", device) < static_cast<int>(size);
+    }
+#endif
+    return true;
+}
+
 extern "C" int32_t open_as_nonblocking_tty(int32_t fd, int32_t mode)
 {
-    if (!can_open_as_nonblocking_tty(fd)) {
-        return -1;
-    }
-
     char pathbuf[PATH_MAX + 1];
-    if (ttyname_r(fd, pathbuf, sizeof(pathbuf)) != 0) {
+    if (!Bun__pathOfTerminal(fd, pathbuf, sizeof(pathbuf)))
         return -1;
-    }
 
     return open(pathbuf, mode | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
 }
@@ -1362,6 +1434,12 @@ extern "C" uint64_t* Bun__getStandaloneModuleGraphMachoLength()
 #else // __linux__ / __FreeBSD__ — both ELF, same .bun section approach
 
 extern "C" BlobHeader __attribute__((section(".bun"), aligned(BLOB_HEADER_ALIGNMENT), used)) BUN_COMPILED = { 0 };
+
+// Only for their names: `bun build --compile` points these sections at BUN_COMPILED, at the code in the payload and at what is behind
+// the code (elf_payload.rs). strip wants each section in one segment, and drops what is in none.
+extern "C" uint64_t __attribute__((section(".bun.pointer"), used, retain)) Bun__placeOfPayloadPointer = 0;
+extern "C" uint64_t __attribute__((section(".bun.code"), used, retain)) Bun__placeOfPayloadCode = 0;
+extern "C" uint64_t __attribute__((section(".bun.end"), used, retain)) Bun__placeOfPayloadEnd = 0;
 
 extern "C" uint64_t* Bun__getStandaloneModuleGraphELFVaddr()
 {

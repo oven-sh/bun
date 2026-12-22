@@ -513,6 +513,8 @@ bun build --compile --compile-autoload-package-json ./app.ts --outfile myapp
 bun build --compile --compile-autoload-tsconfig --compile-autoload-package-json ./app.ts --outfile myapp
 ```
 
+Without `--compile-autoload-package-json`, the executable ignores the `exports`, `main` and `imports` of packages that it loads from disk. `import("some-package")` then loads the package's `index.js`, even if its `package.json` names another file, and fails if there is none.
+
 ### Disabling config loading at runtime
 
 To disable `.env` or `bunfig.toml` loading for deterministic execution:
@@ -955,11 +957,15 @@ console.log(addon.hello());
 
 If you're using `@mapbox/node-pre-gyp` or similar tools, require the `.node` file directly, or it won't bundle correctly.
 
-Some addons load a shared library that ships in another file. With `--aot`, the library is embedded if the package names it, with `require.resolve()` or an import, as newer versions of `sharp` do. If an addon doesn't find its library, embed the folder that holds both:
+Some addons load a shared library that ships in another file. With `--aot`, the library is embedded if it lies in `node_modules`, beside the addon or where the addon's own search path leads. `sharp` is such an addon. The build warns you about a library in your project or outside it. Embed that one with `--asset`:
 
 ```bash terminal icon="terminal"
-bun build --compile --aot ./index.ts --asset node_modules/@img --outfile mycli
+bun build --compile --aot ./index.ts --asset native/libnumber.so.1 --outfile mycli
 ```
+
+Some packages keep their addon in an optional dependency, one for each platform. The build embeds it if it can see the name that the package loads. If it can't, embed the folder of that dependency with `--asset`.
+
+On Linux distributions that use musl, such as Alpine, an addon finds an embedded library only if its search path starts at the addon (`$ORIGIN`) and no symlink lies on the way. Otherwise the build warns you. Ship that library beside the executable, and set `LD_LIBRARY_PATH` to its folder.
 
 ### Embed directories
 

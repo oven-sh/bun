@@ -892,6 +892,11 @@ static WRITTEN_FILES: bun_threading::Guarded<Vec<WrittenFile>> =
 static HAS_WRITTEN_FILES: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
+/// The folders in which the program has written a file while its working directory was in the executable, by their paths under the root of the executable, and where the disk has them.
+static FOLDERS_WRITTEN_IN: std::sync::LazyLock<
+    bun_threading::Guarded<StringArrayHashMap<Box<[u8]>>>,
+> = std::sync::LazyLock::new(|| bun_threading::Guarded::new(StringArrayHashMap::new()));
+
 /// `name` as an absolute path without `.` and `..`.
 pub fn normalize_source_path(name: &[u8]) -> Option<Box<[u8]>> {
     Some(absolute_key(name)?.as_bytes().into())
@@ -909,6 +914,24 @@ pub fn find_written_file(name: &[u8]) -> Option<Box<[u8]>> {
 /// `find_written_file` for a module or a library: what another process has written there is not trusted.
 pub fn find_written_code(name: &[u8]) -> Option<Box<[u8]>> {
     find_file_on_disk(name, false)
+}
+
+/// Where the disk has the file that a path relative to the program's working directory leads to, if that is in the executable: what `find_written_file` finds, and every file below a folder in which the program has written.
+pub fn find_file_from_working_directory(name: &[u8]) -> Option<Box<[u8]>> {
+    find_written_file(name).or_else(|| {
+        if requests_directory(name) || !is_bun_standalone_file_path(name) {
+            return None;
+        }
+        let name: &[u8] = &absolute_key(name)?;
+        let path = {
+            let folders = FOLDERS_WRITTEN_IN.lock();
+            // The program can have renamed a folder to one below.
+            core::iter::successors(bun_paths::dirname(name), |it| bun_paths::dirname(*it))
+                .find_map(|it| Some([&folders.get(it)?[..], &name[it.len()..]].concat()))?
+        };
+        // A folder of the disk would hide what the executable holds in it.
+        is_file_on_disk(&path).then(|| path.into_boxed_slice())
+    })
 }
 
 fn find_file_on_disk(name: &[u8], trusts_other_processes: bool) -> Option<Box<[u8]>> {
@@ -945,6 +968,14 @@ pub(crate) fn for_each_written_file(folder: &[u8], visit: &mut dyn FnMut(&[u8]))
         let on_disk = below.filter(|it| bun_sys::exists(&it.path_on_disk));
         on_disk.for_each(|it| visit(&it.path));
     }
+}
+
+fn record_folder_written_in(path: &[u8], path_on_disk: &[u8]) {
+    let folders = bun_paths::dirname(path).zip(bun_paths::dirname(path_on_disk));
+    let Some((folder, folder_on_disk)) = folders else {
+        return;
+    };
+    (FOLDERS_WRITTEN_IN.lock().entry_ref(folder)).or_insert_with(|| folder_on_disk.into());
 }
 
 fn record_written_file(path: &[u8], key: &[u8], path_on_disk: &[u8]) {
@@ -2075,6 +2106,19 @@ impl StandaloneModuleGraph {
                 || self.contains_written_file(key)
         };
         holds(key) || Self::key_under_own_root(program, key).is_some_and(|it| holds(&it))
+    }
+
+    /// The program has written the file `name` on the disk while its working directory is in the executable, which need not know that file.
+    pub fn note_folder_written_in(&self, name: &[u8]) {
+        let path_on_disk = absolute_key(name);
+        let Some((program, path_on_disk)) = self.compiled_program.as_ref().zip(path_on_disk) else {
+            return;
+        };
+        let path_on_disk = path_on_disk.as_bytes();
+        let path = Self::key_under_own_root(program, path_on_disk);
+        if let Some(path) = path.filter(|it| *it != path_on_disk) {
+            record_folder_written_in(&path, path_on_disk);
+        }
     }
 
     /// The program has written the file at the source path `name` on the disk, or has moved a folder there. The copy in the executable of a file that nobody asked the build to embed is outdated.

@@ -34,7 +34,7 @@ use super::uuid::UUID;
 //   - the `bun test --isolate` watcher/server registries → each owner embeds
 //     a `bun_jsc::AbortHandle` armed in its `ScriptExecutionContext`.
 //   - `valkey_context` was a stateless ZST with empty `deinit`; dropped.
-//   - `s3_default_client` / `default_client_ssl_ctx` / typed HotMap get/insert
+//   - `default_client_ssl_ctx` / typed HotMap get/insert
 //     → bodies live in `bun_runtime` (they call high-tier ctors); RareData
 //     keeps only the storage slots.
 // ──────────────────────────────────────────────────────────────────────────
@@ -119,6 +119,7 @@ impl EntropyCache {
         bun_boringssl::rand_bytes(&mut self.cache);
         self.index = 0;
     }
+    #[inline(always)]
     fn copy_to(&mut self, out: &mut [u8]) {
         if self.index + out.len() > self.cache.len() {
             self.fill();
@@ -204,7 +205,6 @@ pub struct RareData {
     // was always reached via the main-thread VM, so it was a singleton in
     // practice). Hosting it in the consumer crate removes the upward
     // `s3_signing → jsc` hook.
-    pub s3_default_client: Strong,
     /// Per-VM, like Node's quic `BindingData` (node/src/quic/bindingdata.h).
     pub node_quic_callbacks: Strong,
     default_csrf_secret: OnceCell<[u8; 16]>,
@@ -252,7 +252,6 @@ impl RareData {
             h2_header_scratch: Cell::new(None),
             compression_scratch: Cell::new(None),
             websocket_inflate_scratch: Cell::new(None),
-            s3_default_client: Strong::empty(),
             node_quic_callbacks: Strong::empty(),
             default_csrf_secret: OnceCell::new(),
             tls_default_ciphers: JsCell::new(None),
@@ -648,7 +647,6 @@ fn lazy_group<'a>(
 
 impl RareData {
     pub(crate) fn release_js_handles(&self) {
-        self.s3_default_client.clear();
         self.node_quic_callbacks.clear();
         self.last_base_url.clear();
         (self.node_http_header_values.iter()).for_each(|it| it.set(None));
@@ -672,6 +670,7 @@ impl RareData {
         bytes
     }
     /// Random bytes: up to an eighth of the cache comes from it, more from BoringSSL directly.
+    #[inline(always)]
     pub fn fill_with_entropy(&self, out: &mut [u8]) {
         if out.len() > EntropyCache::SIZE / 8 {
             return bun_boringssl::rand_bytes(out);

@@ -1,5 +1,6 @@
 import { $ } from "bun";
-import { bunExe } from "harness";
+import { bunEnv, bunExe } from "harness";
+import { join } from "node:path";
 
 test("child_process ipc", async () => {
   const output = await $`${bunExe()} ${import.meta.dir}/fixtures/ipc_fixture.js`.text();
@@ -12,4 +13,15 @@ test("child_process ipc", async () => {
     cb ERR_IPC_CHANNEL_CLOSED
     "
   `);
+});
+
+test("a timer runs while a child keeps the channel full", async () => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), join(import.meta.dir, "fixtures", "ipc-full-channel.js")],
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  const [received, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(Number(received)).toBeWithin(1, 50);
+  expect(exitCode).toBe(0);
 });

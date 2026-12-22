@@ -828,6 +828,15 @@ setup.acceptValuesOfTestFile = (classes: Function[]) => {
     resetHappyDOM();
   };
 };
+// For TestEnvironment.cpp.
+setup.dropTicks = () => {
+  const { ring } = require("internal/process/next_tick_queue");
+  for (let tick = ring.read!; tick !== ring.write; tick = tick.next) {
+    tick.callback = tick.first = tick.second = tick.third = tick.shown = tick.frame = undefined;
+  }
+  ring.read = ring.write;
+  ring.willDropFreeTicks = false;
+};
 // For internal/test/globals.ts.
 setup.isEnvironmentGlobal = (key: PropertyKey) => originalDescriptors.$has(key as string);
 

@@ -296,22 +296,22 @@ pub fn features_retained_by_name() -> FeatureSet {
 }
 
 fn features_reachable_by(cause: UnseenCodeCause) -> FeatureSet {
-    let program_features = Feature::all_entered_from(EnteredFrom::Program);
+    let whole_runtime = Feature::all_entered_by_unseen_code();
     match cause {
         UnseenCodeCause::ProgramNotCompiled => {
-            let mut features = program_features;
+            let mut features = whole_runtime;
             features.insert(Feature::Jit);
             features
         }
         // Nothing says what the image lists either.
         UnseenCodeCause::ReportMissing => {
-            let mut features = program_features;
+            let mut features = whole_runtime;
             features.union_with(&Feature::all_entered_from(EnteredFrom::CompiledCode));
             features
         }
-        UnseenCodeCause::FlowResultDisabled => program_features,
+        UnseenCodeCause::FlowResultDisabled => whole_runtime,
         UnseenCodeCause::EvaluatesText => features_reachable_by_text(),
-        UnseenCodeCause::ImportsUncompiledCode => program_features,
+        UnseenCodeCause::ImportsUncompiledCode => whole_runtime,
         UnseenCodeCause::LoadsModuleByName => FeatureSet::from_features(&[LOADS_FILES_FROM_DISK]),
         UnseenCodeCause::LoadsCodeByName => {
             let mut features = features_reachable_by_text();
@@ -323,7 +323,7 @@ fn features_reachable_by(cause: UnseenCodeCause) -> FeatureSet {
             features.insert(Feature::NativeAddons);
             features
         }
-        UnseenCodeCause::OptionAdmitsCode => program_features,
+        UnseenCodeCause::OptionAdmitsCode => whole_runtime,
     }
 }
 
@@ -595,6 +595,10 @@ mod tests {
             assert_eq!(
                 decision.reason_of(Feature::Sql),
                 Some(RetainReason::ReachableByUnseenCode(0)),
+                "{cause:?}"
+            );
+            assert!(
+                !decision.unused.contains(Feature::PackageFiles),
                 "{cause:?}"
             );
         }
@@ -1229,7 +1233,7 @@ mod tests {
 
     #[test]
     fn runtime_code_option_retains_program_features() {
-        let program_features = Feature::all_entered_from(EnteredFrom::Program);
+        let program_features = Feature::all_entered_by_unseen_code();
         for requirement in [
             RuntimeRequirement::RuntimeCode,
             RuntimeRequirement::WholeRuntime,

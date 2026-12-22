@@ -86,7 +86,7 @@ spawn(path.join(import.meta.dir, "bin/tool"), ["--version"]);
 
 ### Files that packages read
 
-When a package in `node_modules` reads one of its own files, such as a font or its `package.json`, the build embeds the file if it can see the read. `--explain` lists these files. The same goes for its native addons, the shared libraries beside them, and the programs that it starts. Workspace packages, linked packages, dotfiles, lockfiles and symlinks always need `--asset`.
+When a package in `node_modules` reads one of its own files, such as a font or its `package.json`, the build embeds the file if it can see the read. `--explain` lists these files. The same goes for its native addons, the shared libraries that they need, and the programs that it starts. Workspace packages, linked packages, dotfiles, lockfiles and symlinks always need `--asset`.
 
 To read your own `package.json`, `import` it or pass `--asset package.json`.
 
@@ -200,7 +200,9 @@ Loading a module that the build didn't include throws `MODULE_NOT_FOUND`, or `ER
 bun compile ./app.ts './extra/*.ts' ./node_modules/pg/lib/index.js
 ```
 
-Bun interprets the code that it loads from disk. That code can't import your compiled files, and it gets its own copy of every package it imports. Bun looks for external packages from the working directory.
+Bun interprets the code that it loads from disk. That code can't use the files inside the executable: what it imports is loaded from disk too, as a copy of its own, so it has to be there. An import that leads to a file inside the executable fails. With `--compile-in-place`, that includes every file that you compiled. If the code has to import one of those, pass it as another entry point instead.
+
+Bun looks for external packages from the working directory.
 
 `require.resolve()` and `import.meta.resolve()` return a path, but they don't add the file to the executable.
 
@@ -288,7 +290,7 @@ You can't:
 - Replace these globals: `Object`, `Array`, `String`, `Number`, `Boolean`, `BigInt`, `Symbol`, `RegExp`, `Map`, `Set`, `WeakSet`, `Math`, `JSON`, `Reflect`, `Proxy`, `Atomics`, `ArrayBuffer`, the typed arrays, `globalThis`, `process`
 - Change `process.versions`, `process.release` or `process.isBun`
 
-The build has to see a replacement like `Date.now = fake` in your code. The same assignment inside an `eval` string throws.
+The build has to see a replacement like `Date.now = fake` in your code. The same assignment inside an `eval` string throws. So does one in a package that the executable loads from disk, unless [your own code assigns the same built-in](/compiler/libraries#packages-that-dont-work).
 
 If you replace `Promise` with one whose `all()` gives other results, assign it directly: `globalThis.Promise = Other`. If the build doesn't see the replacement, it takes `Promise.all([import("./a.js")])` to give the exports of `a.js`.
 
@@ -375,7 +377,7 @@ bun compile ./app.ts --main-fields main --main-fields module
 
 ### `"sideEffects": false`
 
-This field tells bundlers that they can drop the package's files when nothing uses their exports. `bun run` ignores the field. `bun compile` follows it, for your own `package.json` too.
+This field tells bundlers that they can drop the package's files when nothing uses their exports. `bun run` and `bun test` ignore the field, with `--aot` too. `bun compile` follows it, for your own `package.json` too.
 
 ```ts
 import "polyfill"; // removed if polyfill has "sideEffects": false
@@ -433,7 +435,7 @@ These differences are rare, and most of them come without a warning.
 | `?raw` and `?url` imports                                       | Use `with { type: "text" }` or `with { type: "file" }`                                     |
 | `console.*` diagnostics channels for the global `console`       | Replace the methods of `console`, or log through `new console.Console()`                   |
 | More than 32 GB of objects in one thread                        | Build with `--aot-huge-heap`                                                               |
-| An expression that `bun run` reads differently (`TS100310`)     | Put the expression in parentheses, or write it differently                                 |
+| An expression that `bun run` reads differently (`TS100310`)     | Write the expression differently                                                           |
 | A program past a compiler limit (`TS100057`, `TS100202`)        | Pass `--no-aot`                                                                            |
 
 ## Build warnings
@@ -452,6 +454,7 @@ A warning doesn't stop the build, but the line it points at may fail at runtime.
 | `TS100098`, `TS100172`             | Code reads a file that isn't embedded, or passes its path along                                      | Embed it with `--asset`                                                                                                                      |
 | `TS100099`                         | `Bun.resolve()`, `Bun.resolveSync()` or `import.meta.resolveSync()` names a file that isn't included | Pass the file as another entry point                                                                                                         |
 | `TS100165`                         | Code reads a symlink inside an `--asset` folder                                                      | Pass the symlink to `--asset` as well                                                                                                        |
+| `TS100170`                         | An addon needs a library that isn't embedded                                                         | Embed it with `--asset`                                                                                                                      |
 | `TS100173`                         | Code needs the file on disk                                                                          | [Ship it next to the executable](#files-for-other-programs). For `fork()`, see [Start a copy of your program](#start-a-copy-of-your-program) |
 | `TS100174`                         | A package searches for a `package.json` that isn't embedded                                          | Embed it with `--asset`                                                                                                                      |
 | `TS100175`                         | A package may use a folder that is only partly embedded                                              | Embed the folder with `--asset`                                                                                                              |

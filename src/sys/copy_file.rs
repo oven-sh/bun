@@ -127,8 +127,7 @@ pub fn copy_file_with_state(
                 // Don't worry about EINTR here.
                 E::EINTR => {}
 
-                // On Linux EOPNOTSUPP == ENOTSUP.
-                E::EACCES | E::EBADF | E::EINVAL | E::ENOTSUP | E::ENOSYS | E::EPERM => {
+                errno if is_ficlone_unsupported(errno) => {
                     bun_core::scoped_log!(debug, "ioctl_ficlonerange is NOT supported");
                     CAN_USE_IOCTL_FICLONE_.store(-1, Ordering::Relaxed);
                     copy_file_state.insert(LinuxCopyFileState::HAS_IOCTL_FICLONE_FAILED);
@@ -228,6 +227,33 @@ pub fn copy_file(in_: InputType<'_>, out: InputType<'_>) -> CopyFileReturnType {
     copy_file_with_state(in_, out, &mut state)
 }
 
+/// The size of a block for `is_worth_cloning`, at most. NFS says up to 1 MB, and copies on the server.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub const MOST_IN_ONE_BLOCK: u64 = 64 * 1024;
+
+/// Whether a copy of the file should share its blocks, by `FICLONE` or `copy_file_range()`.
+///
+/// XFS keeps the caller waiting until the source is on the disk first, about 1 ms. So a file of at most one block that may
+/// not be there yet is copied. Once it is, a clone takes half the time of a copy.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[inline]
+pub fn is_worth_cloning(source: &crate::Stat) -> bool {
+    let size = source.st_size as u64;
+    size == 0
+        || size > (source.st_blksize as u64).min(MOST_IN_ONE_BLOCK)
+        || !has_changed_lately(source.st_ctime as i64, bun_core::time::timestamp())
+}
+
+/// Both in seconds. `changed_at` is `st_ctime`: nothing can set that, where an unpacked file can be new and have a
+/// modification time of years ago.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn has_changed_lately(changed_at: i64, now: i64) -> bool {
+    // The kernel writes what is 30 seconds old, and looks for it every 5.
+    const ON_DISK_AFTER: i64 = 60;
+    // Where the clock was set back, it can be later than now. Nothing is known about such a file.
+    (0..ON_DISK_AFTER).contains(&(now - changed_at))
+}
+
 static CAN_USE_COPY_FILE_RANGE: AtomicI32 = AtomicI32::new(0);
 
 #[inline]
@@ -271,6 +297,14 @@ pub fn can_use_copy_file_range_syscall() -> bool {
 }
 
 pub(crate) static CAN_USE_IOCTL_FICLONE_: AtomicI32 = AtomicI32::new(0);
+
+/// Whether the file system or the kernel has no `FICLONE`. Any other error is about the two files: they are on different mounts
+/// (`EXDEV`), the same file (`EINVAL`), or one is immutable (`EPERM`) or used for swapping (`ETXTBSY`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn is_ficlone_unsupported(errno: E) -> bool {
+    // On Linux EOPNOTSUPP == ENOTSUP.
+    matches!(errno, E::ENOTTY | E::ENOTSUP | E::ENOSYS)
+}
 
 #[inline]
 pub fn disable_ioctl_ficlone() {
@@ -424,4 +458,38 @@ pub(crate) fn copy_file_read_write_loop(in_: fd_t, out: fd_t, len: usize) -> cra
 fn kernel_at_least(major: u32, minor: u32) -> bool {
     let v = bun_core::linux_kernel_version();
     (v.major, v.minor, v.patch) >= (major, minor, 0)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_small_file_is_cloned_once_it_is_on_the_disk() {
+        let now = bun_core::time::timestamp();
+        let source = |size: i64, block: i64, changed_at: i64| {
+            let mut stat: crate::Stat = bun_core::ffi::zeroed();
+            stat.st_size = size;
+            stat.st_blksize = block as _;
+            stat.st_ctime = changed_at as _;
+            stat
+        };
+        for changed_at in [now, now - 30] {
+            assert!(!is_worth_cloning(&source(1, 4096, changed_at)));
+            assert!(!is_worth_cloning(&source(4096, 4096, changed_at)));
+            // More than one block, or a size that may be unknown.
+            assert!(is_worth_cloning(&source(4097, 4096, changed_at)));
+            assert!(is_worth_cloning(&source(0, 4096, changed_at)));
+            assert!(!is_worth_cloning(&source(64 * 1024, 1 << 20, changed_at)));
+            assert!(is_worth_cloning(&source(
+                64 * 1024 + 1,
+                1 << 20,
+                changed_at
+            )));
+        }
+        for changed_at in [now - 120, now - 86400, 0, now + 3600] {
+            assert!(is_worth_cloning(&source(1, 4096, changed_at)));
+            assert!(is_worth_cloning(&source(4096, 4096, changed_at)));
+        }
+    }
 }

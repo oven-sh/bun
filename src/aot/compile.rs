@@ -155,6 +155,12 @@ impl fmt::Debug for BuildFailed {
     }
 }
 
+struct AdjacentWebAssembly {
+    named_by: FileId,
+    path: Vec<u8>,
+    bytes: Vec<u8>,
+}
+
 pub(crate) struct Build<'a> {
     options: &'a Options<'a>,
     provider: &'a dyn SourceProvider,
@@ -176,8 +182,8 @@ pub(crate) struct Build<'a> {
     /// Found while the host of the load is there. Said once it is known which code is left out.
     resolves_that_miss: Vec<Diagnostic>,
     missing_node_workers: Vec<Diagnostic>,
-    /// WebAssembly files that no import brings, each with the file that names it.
-    adjacent_web_assembly: Vec<(FileId, Vec<u8>)>,
+    /// WebAssembly files that no import brings.
+    adjacent_web_assembly: Vec<AdjacentWebAssembly>,
     /// The files that are compiled only because a Worker may start from one of them. Sorted.
     files_of_guesses: Vec<FileId>,
     /// Those of them that failed to load, and what failed. Sorted.

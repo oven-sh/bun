@@ -227,7 +227,9 @@ fn code_options(input: &OptionsInput<'_, '_, '_>) -> CodeOptions {
     code.prefers_module_field = !input.aot.runs_in_place;
     code.builds_executable = !input.aot.runs_in_place;
     code.preserves_symlinks = options.preserve_symlinks;
-    code.ignores_declared_side_effects = options.ignore_dce_annotations;
+    // `bun test` evaluates each file that is imported, whatever its package declares.
+    code.ignores_declared_side_effects = options.ignore_dce_annotations || input.aot.runs_tests;
+    code.loads_whole_barrels = input.aot.runs_tests;
     // As `bun run` and `bun test` transpile the same files.
     code.transpiles_by_working_directory = input.aot.runs_in_place;
     code.allows_es_module_mark = input.aot.checks_only || input.aot.runs_tests;

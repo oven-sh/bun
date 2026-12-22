@@ -206,6 +206,72 @@ describe.concurrent("hoisting", () => {
     ).toEqual([["first default", "first", 0, "second default", "second", 1]]);
   });
 
+  test.each([
+    ["a hoisted mock", `vi.mock("./other", () => ({ other: "mocked" }));`],
+    ["Vitest and a second import", ""],
+  ])("`import def, * as ns` in functions with another ns: %s", async (_, mock) => {
+    expect(
+      await events({
+        "hoist.test.ts": `
+          import { test, vi } from "vitest";
+          import def, * as ns from "./mod";
+          import { value } from "./mod";
+          import { other } from "./other";
+          ${mock}
+          const inner = { default: "inner", value: "inner" };
+          const read: unknown[] = [];
+          (ns => read.push(def, value))(inner);
+          (({ ns }) => read.push(def))({ ns: inner });
+          ((ns, first = def) => read.push(first))(inner);
+          { const ns = inner; read.push(def, ns.value); }
+          { read.push(def); let ns = inner; }
+          (function () { read.push(def); var ns = inner; })();
+          try { throw inner; } catch (ns) { read.push(def); }
+          for (const ns of [inner]) read.push(def);
+          { function ns() {} read.push(def); }
+          (function ns() { read.push(def); })();
+          { class ns { static default = "inner"; } read.push(def); }
+          (ns => (() => read.push({ def }.def, \`\${def}\`, typeof def))())(inner);
+          (ns$1 => (ns$2 => (import_mod$1 => read.push(def, value))(inner))(inner))(inner);
+          read.push(typeof ns$3, typeof import_mod$2, typeof import_mod$3);
+          read.push(ns.default, ns.value, typeof other);
+          events.push(...read);
+          ${print}
+        `,
+      }),
+    ).toEqual([
+      [
+        ...(mock ? ["load mod"] : ["load mod", "load other"]),
+        ...["real default", "real"],
+        ...["real default", "real default"],
+        ...["real default", "inner"],
+        ...Array(7).fill("real default"),
+        ...["real default", "real default", "string"],
+        ...["real default", "real"],
+        ...["undefined", "undefined", "undefined"],
+        ...["real default", "real", "string"],
+      ],
+    ]);
+  });
+
+  test("`import def, * as ns` is a live binding", async () => {
+    expect(
+      await events({
+        "counter.ts": `export let count = 0; export { count as default }; export function increment() { count++; }`,
+        "hoist.test.ts": `
+          import { test, vi } from "vitest";
+          import def, * as ns from "./counter";
+          import { count, increment } from "./counter";
+          vi.mock("./other", () => ({}));
+          (globalThis.events ??= []).push(def, ns.default, ns.count, count);
+          increment();
+          events.push(def, ns.default, ns.count, count);
+          ${print}
+        `,
+      }),
+    ).toEqual([[0, 0, 0, 0, 1, 1, 1, 1]]);
+  });
+
   test("a call of an import has no this", async () => {
     expect(
       await events({

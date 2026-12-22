@@ -10,6 +10,7 @@ use crate::bun_json::Expr;
 use crate::dependency::{TagExt as _, VersionTag};
 use crate::lockfile_real::package::{Diff, Package, PackageColumns, PackageKind, ResolverContext};
 use crate::lockfile_real::{DependencySlice, Lockfile, QueuedRows, ResolutionSlice, StringBuilder};
+use crate::package_manager_real::install_with_manager::exit_with_frozen_change;
 use crate::package_manager_real::options::LogLevel;
 use crate::package_manager_real::{ArrivedPackage, PackageManager, RemoteTurn, enqueue, run_tasks};
 use crate::package_manager_task as Task;
@@ -148,10 +149,13 @@ fn read_contained_package_json(package_dir: &[u8], folder: &[u8]) -> bun_sys::Ma
 impl PackageManager {
     /// Appends `package` and queues its dependencies, or reuses one of its name and resolution.
     fn append_extracted_package(&mut self, mut package: Package, data: &ExtractData) -> Package {
-        if let Some(existing_id) =
-            self.lockfile
-                .get_package_id(package.name_hash, None, &package.resolution)
-        {
+        let existing = (self.lockfile)
+            .get_package_id(package.name_hash, None, &package.resolution)
+            .filter(|&id| {
+                let buf = self.lockfile.buffers.string_bytes.as_slice();
+                (self.lockfile.packages.items_name()[id]).eql(package.name, buf, buf)
+            });
+        if let Some(existing_id) = existing {
             let mut existing = *self.lockfile.packages.get(existing_id.index());
             let from_lockfile = existing_id < self.lockfile.loaded_package_count;
             let moved = match existing.resolution.tag {
@@ -584,6 +588,9 @@ impl PackageManager {
         else {
             return true;
         };
+        if self.frozen_lockfile.is_some() && package.meta.id >= self.lockfile.loaded_package_count {
+            exit_with_frozen_change(self, None);
+        }
         let install_peer = self.look_ahead.in_peer_pass;
         if let Err(err) =
             run_tasks::resolve_waiters_of_appended_package(self, task_id, &package, install_peer)

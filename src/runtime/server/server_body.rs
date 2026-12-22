@@ -199,9 +199,34 @@ pub(crate) mod BunInfo {
 pub(super) use super::AnyRoute;
 
 impl AnyRoute {
+    /// The directory that the paths in a manifest start at. They are relative to the `outdir` of the build, which is the directory of
+    /// the running program if the files aren't in the current one.
+    fn directory_of_manifest(global: &JSGlobalObject, paths: &[Vec<u8>]) -> Vec<u8> {
+        let cwd = FileSystem::get().top_level_dir();
+        let has_files = |directory: &[u8]| {
+            (paths.iter()).all(|path| sys::exists_z(&Path::resolve(&[directory, &path[..]])))
+        };
+        let has_absolute_path = (paths.iter()).any(|path| {
+            paths::is_absolute(&path[..])
+                || StandaloneModuleGraph::is_bun_standalone_file_path(path)
+        });
+        if !has_absolute_path
+            && let Some(main) = global.bun_vm().main()
+            && paths::is_absolute(main)
+            && !has_files(cwd)
+        {
+            let directory = paths::dirname_or_root(main);
+            if has_files(directory) {
+                return directory.to_vec();
+            }
+        }
+        cwd.to_vec()
+    }
+
     fn bundled_html_manifest_item_from_js(
         argument: JSValue,
         index_path: &[u8],
+        directory: &[u8],
         init_ctx: &mut ServerInitContext,
     ) -> JsResult<Option<AnyRoute>> {
         if !argument.is_object() {
@@ -228,14 +253,18 @@ impl AnyRoute {
         let cwd: &[u8] = if StandaloneModuleGraph::is_bun_standalone_file_path(path_slice) {
             StandaloneModuleGraph::BASE_PUBLIC_PATH_WITH_DEFAULT_SUFFIX.as_bytes()
         } else {
-            FileSystem::get().top_level_dir()
+            directory
         };
 
-        let abs_path = Path::resolve(&[FileSystem::get().top_level_dir(), path_slice]);
+        let abs_path = Path::resolve(&[directory, path_slice]);
         let mut route_path = Path::from(b"/");
         let relative_path = Path::relative(cwd, &abs_path);
         route_path.push_inside(&strings::replace_char(&relative_path, b'\\', b'/'));
         let is_index_route = path.path().slice() == index_path;
+        if directory != FileSystem::get().top_level_dir() {
+            let absolute = Node::PathLike::owned(abs_path.as_bytes().to_vec());
+            path = Node::PathOrFileDescriptor::Path(absolute);
+        }
 
         let Some(headers_js) = argument.get(init_ctx.global, b"headers")? else {
             return Ok(None);
@@ -276,12 +305,26 @@ impl AnyRoute {
         let Some(files) = argument.get_array(init_ctx.global, b"files")? else {
             return Ok(None);
         };
+        let mut paths = Vec::new();
+        let mut iter = files.array_iterator(init_ctx.global)?;
+        while let Some(file_entry) = iter.next()? {
+            if file_entry.is_object()
+                && let Some(path) = file_entry.get_optional_slice(init_ctx.global, b"path")?
+            {
+                paths.push(path.slice().to_vec());
+            }
+        }
+        let directory = Self::directory_of_manifest(init_ctx.global, &paths);
+
         let mut iter = files.array_iterator(init_ctx.global)?;
         let mut html_route: Option<AnyRoute> = None;
         while let Some(file_entry) = iter.next()? {
-            if let Some(item) =
-                Self::bundled_html_manifest_item_from_js(file_entry, index.slice(), init_ctx)?
-            {
+            if let Some(item) = Self::bundled_html_manifest_item_from_js(
+                file_entry,
+                index.slice(),
+                &directory,
+                init_ctx,
+            )? {
                 html_route = Some(item);
             }
         }
@@ -680,6 +723,7 @@ impl ServePlugins {
                     }
                     jsc::js_promise::Status::Rejected => {
                         let value = promise.result(global.vm());
+                        promise.set_handled(global.vm());
                         self.handle_on_reject(global, value);
                         return Ok(());
                     }
@@ -1578,7 +1622,7 @@ impl<const SSL: bool> NewServer<SSL> {
         // `self.config` heap box before `write_ws_handler_slots` roots the 7
         // ws shadows, and each `wrap_handler_slot` call allocates via
         // `with_async_context_if_needed`. Same window as `serve()`; same fix.
-        let _handler_pins = super::protect_handler_shadows(&new_config);
+        let _handler_pins = core::mem::take(&mut new_config.handler_pins);
         self.apply_reload(&mut new_config, global)?;
 
         Ok(this_value)

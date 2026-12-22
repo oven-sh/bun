@@ -990,6 +990,30 @@ describe.concurrent("bun test --isolate", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each([...isolateFlags, "--parallel=1"])("with %s, Bun.s3 answers in every file", async flag => {
+    using server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("stored") });
+    const file = `
+      import { test, expect } from "bun:test";
+
+      test("Bun.s3 answers", async () => {
+        expect(Bun.s3).toBe(Bun.s3);
+        expect(await Bun.s3.file("key").text()).toBe("stored");
+      });
+    `;
+    using dir = tempDir("isolate-s3", { "a.test.ts": file, "b.test.ts": file });
+
+    const { stderr, exitCode } = await runTests(String(dir), [flag], ["./a.test.ts", "./b.test.ts"], {
+      ...bunEnv,
+      S3_ENDPOINT: `http://127.0.0.1:${server.port}`,
+      S3_BUCKET: "bucket",
+      S3_ACCESS_KEY_ID: "id",
+      S3_SECRET_ACCESS_KEY: "secret",
+    });
+    expect(normalizeBunSnapshot(stderr, dir)).toContain("2 pass");
+    expect(normalizeBunSnapshot(stderr, dir)).toContain("0 fail");
+    expect(exitCode).toBe(0);
+  });
+
   // Windows has no way to preload a library.
   test.skipIf(isWindows || !cc).each(isolateFlags)(
     "with %s, a DNS lookup that joins the previous file's in-flight lookup resolves",
@@ -2759,6 +2783,38 @@ describe.concurrent("--isolate: collects globals pinned by leaked handles", () =
     return files;
   }
 
+  test("a spy on an export of a built-in module, and a mock of a file that passes one on", async () => {
+    using dir = tempDir("isolate-leak-builtin-exports", {
+      ...makeLeakFixture(`
+        import { mock, spyOn } from "bun:test";
+        import * as fs from "node:fs";
+        import { hostname } from "./passes-on.js";
+        spyOn(fs, "readFileSync");
+        mock.module("./passes-on.js", () => ({ hostname: () => "mock" }));
+      `),
+      "passes-on.js": `export { hostname } from "node:os";`,
+    });
+    expect(await maxLiveGlobals(String(dir))).toBeLessThanOrEqual(4);
+  });
+
+  test("modules of a preload that jest.resetModules() unloaded", async () => {
+    using dir = tempDir("isolate-leak-preload", {
+      ...makeLeakFixture(`
+        import { jest } from "bun:test";
+        import "./shared.mjs";
+        require("./shared.cjs");
+        jest.resetModules();
+        await import("./shared.mjs");
+        require("./shared.cjs");
+      `),
+      "bunfig.toml": `[test]\npreload = ["./preload.js"]\n`,
+      "preload.js": `import "./shared.mjs"; import "./shared.cjs";`,
+      "shared.mjs": `export default 0;`,
+      "shared.cjs": `module.exports = 0;`,
+    });
+    expect(await maxLiveGlobals(String(dir))).toBeLessThanOrEqual(4);
+  });
+
   async function maxLiveGlobals(dir: string): Promise<number> {
     await using proc = Bun.spawn({
       cmd: [bunExe(), "test", "--isolate"],
@@ -2896,6 +2952,39 @@ describe.concurrent("--isolate: collects globals pinned by leaked handles", () =
     });
     expect(await maxLiveGlobals(String(dir))).toBeLessThanOrEqual(4);
   });
+});
+
+// The graphs of the last 8 files are kept for the code that later files share with them.
+// With --aot each file has a global object of its own instead of a graph.
+test.concurrent("--isolate=modules: collects the module graphs of files that spy on a built-in module", async () => {
+  const count = 24;
+  const source = `
+    import { spyOn, test } from "bun:test";
+    import { heapStats } from "bun:jsc";
+    import * as fs from "node:fs";
+    spyOn(fs, "readFileSync");
+    test("counts", () => {
+      Bun.gc(true);
+      Bun.gc(true);
+      const { GlobalObject, ModuleGraph = 0 } = heapStats().objectTypeCounts;
+      console.log("KEPT=" + (GlobalObject + ModuleGraph));
+    });
+  `;
+  const files = Array.from({ length: count }, (_, i) => [`file_${i}.test.js`, source]);
+  using dir = tempDir("isolate-leak-graphs", Object.fromEntries(files));
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--isolate=modules"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toContain(`${count} pass`);
+  const counts = [...stdout.matchAll(/KEPT=(\d+)/g)].map(match => Number(match[1]));
+  expect(counts).toHaveLength(count);
+  expect(Math.max(...counts)).toBeLessThanOrEqual(16);
+  expect(exitCode).toBe(0);
 });
 
 // fs.watchFile's StatWatcher is thread-safe-refcounted: the scheduler queue

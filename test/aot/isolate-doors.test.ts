@@ -5,7 +5,7 @@ import { run } from "./harness/run";
 import { testOneByOne as test } from "./supported";
 
 // `--isolate` gives every test file a realm of its own, and each realm runs the compiled program anew. An object can still get from one
-// file to the next: `Bun.s3` is one object for the process, and with `--isolate=modules` the global object stays, so whatever hangs on
+// file to the next: `objectOfThisVM()` is one object for the process, and with `--isolate=modules` the global object stays, so whatever hangs on
 // `process.versions` or on a built-in module stays too. Such an object has the shape that the later file's own objects have, and is none of
 // them: its class, its private names and its methods are the earlier file's. Each side uses the other's object here, and every line is as in `bun test`.
 
@@ -29,9 +29,10 @@ export const describeBox = (x: any) => {
   "doors.ts": `
 import { createRequire } from "node:module";
 import * as fs from "node:fs";
+import { objectOfThisVM } from "bun:internal-for-testing";
 const require = createRequire(import.meta.url);
 export const doors: Record<string, any> = {
-  "Bun.s3": Bun.s3,
+  "an object of the VM": objectOfThisVM(),
   "process.versions": process.versions,
   "process.execArgv": process.execArgv,
   "process.stdout": process.stdout,

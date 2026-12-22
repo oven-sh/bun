@@ -58,3 +58,25 @@ test.concurrent.each([
   const told = (stdout + stderr).matchAll(/^main\.ts(\(\d+,\d+\)): error (TS\d+)/gm);
   expect([...told].map(([, at, code]) => `${at} ${code}`).sort()).toEqual(errors);
 });
+
+// A chain of accesses is instantiated from the last to the first, one level for each, if the mapped type mentions it. The type arguments of an alias are
+// instantiated before the rest.
+const chain = (length: number) => `V${'["a"]'.repeat(length)}`;
+test.concurrent.each([
+  ["of 96", "[T[P], U]", chain(96), ["TS2322"]],
+  ["of 99", "[T[P], U]", chain(99), ["TS2322", "TS2589"]],
+  ["of 120, half of it an argument of an alias", "[T[P], U]", "Half<Half<V>>", ["TS2322"]],
+  ["of 120, which isn't mentioned", "[T[P]]", chain(120), ["TS2322"]],
+] as [string, string, string, string[]][])("accesses in a mapped type: %s", async (_, value, type, errors) => {
+  using dir = tempDir("check-chain-of-accesses", {
+    "tsconfig.json": tsconfig,
+    "main.ts": `type Tree = { a: Tree };
+type Half<V extends Tree> = ${chain(60)};
+type Mapped<T, U> = { [P in keyof T]: ${value} };
+export function f<V extends Tree, W, K extends keyof W>(x: Mapped<W, ${type}>[K]) { const y: string = x; return y; }
+`,
+  });
+  const { stdout, stderr } = await run([bunExe(), "check", "--no-pretty"], String(dir), { ...bunEnv, NO_COLOR: "1" });
+  const told = (stdout + stderr).matchAll(/^main\.ts\(4,\d+\): error (TS\d+)/gm);
+  expect([...told].map(([, code]) => code).sort()).toEqual(errors);
+});

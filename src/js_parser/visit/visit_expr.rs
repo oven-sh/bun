@@ -30,7 +30,7 @@ use js_ast::OpCode as Op;
 // The 25+ per-variant `e_*` helpers are private; only `visit_expr` /
 // `visit_expr_as` are surfaced.
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     // PERF(port:noalias): `e: &mut Expr` is lowered to a `noalias` LLVM param, so reads
     // through `e` can be cached in registers across child recursion. The by-value
     // `Expr -> Expr` shape moved 24B in + 24B out per frame; the in-place form moves 8B
@@ -73,12 +73,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return;
         }
 
-        if used_as.is_assigned() {
-            if !self.is_valid_assignment_target(e) {
-                self.log()
-                    .add_error(Some(self.source), e.loc, b"Invalid assignment target");
-            }
-            self.note_store_on_exports_in_esm(*e);
+        if used_as.is_assigned() && !self.is_valid_assignment_target(e) {
+            self.log()
+                .add_error(Some(self.source), e.loc, b"Invalid assignment target");
         }
 
         // Explicit match over the tags that have a visitor defined below.
@@ -261,9 +258,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let mut e_ = Self::resolve_identifier(p, expr.loc, name, used_as);
         let mut out = ExprOut::default();
-        if p.exports_ref.eql(e_.ref_) {
-            p.note_use_of_exports_object(used_as);
-        }
 
         // Substitute user-specified defines for unbound symbols
         if p.symbols[e_.ref_.inner_index() as usize].kind == js_ast::symbol::Kind::Unbound
@@ -486,7 +480,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let host = self.host.as_deref_mut().filter(|_| !no_macros);
         let (loc, message): (_, &[u8]) = match host {
             None => (loc_if_disabled, b"Macros are disabled"),
-            Some(_) if path.is_dependency() => (
+            // Once it may call one, the file may call more.
+            Some(_) if self.macro_call_count == 0 && is_in_dependency(path) => (
                 caller.loc,
                 b"For security reasons, macros cannot be run from node_modules.",
             ),
@@ -614,7 +609,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             *kind = E::CallKind::AsPrinted;
         }
         // tsc calls a member of a namespace on the namespace
-        if TYPESCRIPT && was_name {
+        if self.options.ts && was_name {
             let is_member = match callee.data {
                 Data::EImportIdentifier(id) => {
                     let symbol = &self.symbols[id.ref_.inner_index() as usize];
@@ -1020,11 +1015,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match e_.op {
             Op::UnTypeof => {
                 let id_before = matches!(e_.value.data, Data::EIdentifier(..));
-                let exports_escape = p.exports_escape;
                 p.visit_expr(&mut e_.value);
-                if matches!(e_.value.data, Data::EIdentifier(id) if id.ref_.eql(p.exports_ref)) {
-                    p.exports_escape = exports_escape;
-                }
                 p.fold_commonjs_check_in_esm(&mut e_.value);
                 let id_after = matches!(e_.value.data, Data::EIdentifier(..));
                 p.ignore_namespace_local_test_use(&e_.value);
@@ -1552,6 +1543,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn visit_specifier(&mut self, specifier: &mut Expr) {
         let restructure = core::mem::take(&mut self.options.features.minify_restructure);
         let was_in_specifier = core::mem::replace(&mut self.is_in_specifier, true);
+        let outer_has_constant = core::mem::take(&mut self.specifier_has_constant);
         let used_specifier_defines = core::mem::replace(
             &mut self.uses_specifier_defines,
             self.define.has_specifier_defines,
@@ -1559,6 +1551,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.visit_branch(specifier, self.uses_specifier_defines);
         self.uses_specifier_defines = used_specifier_defines;
         self.is_in_specifier = was_in_specifier;
+        self.specifier_has_constant |= was_in_specifier && outer_has_constant;
         self.options.features.minify_restructure = restructure;
     }
 
@@ -1598,8 +1591,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let target_was_identifier_before_visit = matches!(e_.target.data, Data::EIdentifier(..));
         // "var module = module || {}" is for a file that also runs where `module.require` does not exist.
         // It can check for that, so a path that is not found is left to run time.
-        let was_aliased_require =
-            p.options.bundle && p.is_module_initialized && !target_was_identifier_before_visit;
+        let is_require_of_declared_module = p.is_require_of_declared_module(e_.target);
+        let may_be_own_module_require = is_require_of_declared_module
+            && p.options.output_format != crate::parser::options::Format::InternalBakeDev;
         let call = &mut *e_;
         let mut target_out = p.visit_callee(&mut call.target, &mut call.kind, UsedAs::CallTarget);
         end_substituted_optional_chain(&mut call.optional_chain, &call.target, &mut target_out);
@@ -1915,7 +1909,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         Data::EString(..) if used_as.is_initializer() => Consumer::Declaration,
                         _ => Consumer::Other,
                     },
-                    was_aliased_require,
+                    was_aliased_require: is_require_of_declared_module,
+                    may_be_own_module_require,
                     loc: expr.loc,
                     ..Default::default()
                 };
@@ -1961,6 +1956,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             if p.options.features.allow_runtime {
                 p.record_usage_of_runtime_require();
+            }
+
+            if may_be_own_module_require {
+                let call = p.call_own_module_require_or(e_.target, e_.args.slice());
+                e_.target = call.target;
+                e_.args = call.args;
             }
 
             return;
@@ -2442,4 +2443,32 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             e_.class_name = None;
         }
     }
+}
+
+/// Whether a file is a dependency's by its path, or by where that leads to on the disk.
+#[cold]
+fn is_in_dependency(path: &bun_paths::fs::Path<'_>) -> bool {
+    if path.is_dependency() {
+        return true;
+    }
+    // What has another namespace or a relative name is not from the disk.
+    if !path.is_file() || !bun_paths::is_absolute(path.text) {
+        return false;
+    }
+    let mut buffer = bun_paths::path_buffer_pool::get();
+    let written = bun_core::ZBox::from_bytes(path.text);
+    // It can have been opened without the ".." in it.
+    let normalized = bun_paths::Path::resolve(&[path.text]);
+    for path in [&*written, &*normalized] {
+        if let Ok(real) = bun_sys::realpath(path, &mut buffer) {
+            return bun_paths::fs::Path::init(real).is_dependency();
+        }
+    }
+    // What a plugin or `files` has need not be on the disk, so its name decides. A name in one of these folders means
+    // something for as long as a descriptor is open.
+    cfg!(unix)
+        && [&b"/proc"[..], b"/dev"]
+            .iter()
+            .any(|folder| bun_paths::strip_prefix(&normalized, folder).is_some())
+        && !bun_sys::exists_z(&written)
 }

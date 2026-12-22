@@ -8,6 +8,7 @@ use crate::css_values::length::{LengthPercentage, LengthValue as Length};
 use crate::css_values::number::CSSNumberFns;
 use crate::css_values::percentage::NumberOrPercentage;
 use crate::prefixes;
+use crate::targets::Browsers;
 use crate::{
     DeclarationList, Parser, PrintErr, Printer, PropertyHandlerContext, Result, Token, VendorPrefix,
 };
@@ -649,6 +650,17 @@ pub enum Translate {
 }
 
 impl Translate {
+    fn is_compatible(&self, browsers: &Browsers) -> bool {
+        match self {
+            Translate::None => true,
+            Translate::Xyz { x, y, z } => {
+                x.is_compatible(browsers) && y.is_compatible(browsers) && z.is_compatible(browsers)
+            }
+        }
+    }
+}
+
+impl Translate {
     pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self> {
         if input
             .try_parse(|i| i.expect_ident_matching(b"none"))
@@ -939,7 +951,18 @@ impl TransformHandler {
                     self.transform = Some((transform_val.deep_clone(bump), vp));
                 }
             }
-            Property::Translate(val) => individual_property!(translate, val),
+            Property::Translate(val) => {
+                if self
+                    .translate
+                    .as_ref()
+                    .is_some_and(|translate| translate != val)
+                    && let Some(browsers) = &context.targets.browsers
+                    && !val.is_compatible(browsers)
+                {
+                    self.flush(dest, context);
+                }
+                individual_property!(translate, val)
+            }
             Property::Rotate(val) => individual_property!(rotate, val),
             Property::Scale(val) => individual_property!(scale, val),
             Property::Unparsed(unparsed) => {

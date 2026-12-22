@@ -721,6 +721,7 @@ pub(crate) enum Consumer {
 pub struct TransposeState {
     pub(crate) consumer: Consumer,
     pub(crate) was_aliased_require: bool,
+    pub(crate) may_be_own_module_require: bool,
     pub(crate) loc: bun_ast::Loc,
     pub(crate) import_options: Expr,
     pub(crate) import_phase: bun_ast::ImportPhase,
@@ -731,6 +732,7 @@ impl Default for TransposeState {
         Self {
             consumer: Consumer::Other,
             was_aliased_require: false,
+            may_be_own_module_require: false,
             loc: bun_ast::Loc::EMPTY,
             import_options: Expr::EMPTY,
             import_phase: bun_ast::ImportPhase::Evaluation,
@@ -1580,7 +1582,6 @@ impl Default for Jest {
 
 // Named parser aliases live in `ast/Parser.rs` (where the JsxT ZSTs are
 // in scope). Re-export here.
-pub use crate::parse::parse_entry::{JavaScriptParser, TSXParser};
 
 /// The "await" and "yield" expressions are never allowed in argument lists but
 /// may or may not be allowed otherwise depending on the details of the enclosing
@@ -1652,11 +1653,9 @@ pub fn new_lazy_export_ast_impl<'bump>(
     let temp_log = bun_ast::Log::init();
     let lexer = js_lexer::Lexer::init_without_reading(&temp_log, source, bump);
     let range = lexer.range();
-    let result = JavaScriptParser::init(bump, source, define, lexer, opts).lazy_export_ast(
-        expr,
-        helper_call,
-        symbols,
-    );
+    let opts = ParserOptions { ts: false, ..opts };
+    let result =
+        P::init(bump, source, define, lexer, opts).lazy_export_ast(expr, helper_call, symbols);
     let mut ast = match result {
         Ok(ast) => ast,
         Err(err) => {

@@ -1514,7 +1514,15 @@ async function runPair(parent: string, child: string, env: Record<string, string
         server.listen(0, "127.0.0.1", () => resolve(server));
       });
     const turn = () => new Promise(resolve => setImmediate(resolve));
-    const openFds = () => fs.readdirSync("/proc/self/fd").length;
+    // Not what another thread has open for a moment: libc asks /sys or /proc/stat how many processors there are.
+    const lasts = fd => {
+      try {
+        return !/^\\/(sys|proc)\\//.test(fs.readlinkSync("/proc/self/fd/" + fd));
+      } catch {
+        return false;
+      }
+    };
+    const openFds = () => fs.readdirSync("/proc/self/fd").filter(lasts).length;
   `;
   using dir = tempDir("ipc-pair", {
     "parent.js": prelude + helpers + parent,

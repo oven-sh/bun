@@ -1,12 +1,16 @@
 //! `< ${response}` when the body is a stream: it is piped into the command's stdin as it arrives.
 
+use bstr::BStr;
 use bun_jsc::js_promise::Status;
-use bun_jsc::{JSGlobalObject, JSValue, JsResult, Strong, SysErrorJsc as _};
+use bun_jsc::{JSGlobalObject, JSValue, JsError, JsResult, Strong, SysErrorJsc as _};
 use bun_ptr::RefPtr;
 use bun_sys::File;
 
 use crate::shell::interpreter::ShellInterpreter;
+use crate::webcore::blob::store::Data;
+use crate::webcore::file_reader::Lazy;
 use crate::webcore::file_sink::FileSink;
+use crate::webcore::node_types::PathOrFileDescriptor;
 use crate::webcore::{ReadableStream, body};
 
 pub(crate) struct StdinPipe {
@@ -15,9 +19,53 @@ pub(crate) struct StdinPipe {
     done: Strong,
 }
 
+/// What an input object gives a command.
+pub(crate) enum Opened {
+    /// The second is the command's end.
+    Piped(StdinPipe, File),
+    /// Its bytes are at hand.
+    AtHand,
+    /// The message that `< path` gives for its file.
+    Unreadable(String),
+}
+
 impl StdinPipe {
-    /// Also returns the command's end. `None` if `body` has its bytes at hand. A file counts unless `streams_files`.
+    /// A file counts as at hand unless `streams_files`.
     pub(crate) fn open(
+        interp: &ShellInterpreter,
+        global: &JSGlobalObject,
+        body: &mut body::Value,
+        streams_files: bool,
+    ) -> JsResult<Opened> {
+        let store = match body {
+            body::Value::Blob(blob) if streams_files => blob.store().cloned(),
+            _ => None,
+        };
+        let thrown = match Self::open_stream(interp, global, body, streams_files) {
+            Ok(Some((pipe, stdin))) => return Ok(Opened::Piped(pipe, stdin)),
+            Ok(None) => return Ok(Opened::AtHand),
+            Err(thrown) => thrown,
+        };
+        let Some(Data::File(file)) = store.as_ref().map(|store| &store.data) else {
+            return Err(thrown);
+        };
+        let (PathOrFileDescriptor::Path(path), Err(err)) =
+            (&file.pathlike, Lazy::open_file_blob(file))
+        else {
+            return Err(thrown);
+        };
+        if !matches!(thrown, JsError::Thrown) || !global.clear_exception_except_termination() {
+            return Err(thrown);
+        }
+        let message = err.to_shell_system_error().message;
+        Ok(Opened::Unreadable(format!(
+            "bun: {}: {}",
+            BStr::new(message.byte_slice()),
+            BStr::new(path.slice())
+        )))
+    }
+
+    fn open_stream(
         interp: &ShellInterpreter,
         global: &JSGlobalObject,
         body: &mut body::Value,
@@ -31,6 +79,9 @@ impl StdinPipe {
             && let body::Value::Blob(blob) = body
             && (blob.needs_to_read_file() || blob.is_s3())
         {
+            if blob.needs_to_read_file() {
+                crate::webcore::blob::read_to_its_end(blob);
+            }
             stream = ReadableStream::from_js(body.to_readable_stream(&cx)?, global)?;
         }
         let Some(mut stream) = stream else {

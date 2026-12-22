@@ -155,7 +155,7 @@ impl ReadFile {
 
     /// The descriptor of stdin, for one, blocks in read().
     fn must_wait(&self, fd: Fd) -> bool {
-        self.could_block && bun_core::is_readable(fd) == bun_core::Pollable::NotReady
+        self.could_block && !bun_io::fd_wait::is_readable(fd)
     }
 
     #[inline]
@@ -303,6 +303,7 @@ impl FdOp for ReadFile {
             }
             match self.read_some(fd, max, &mut stack_buffer) {
                 Ok(0) => break,
+                Err(err) if bun_io::fd_wait::is_end_of_terminal(fd, &err) => break,
                 // It may never end.
                 Ok(_) if self.could_block => return Ok(Step::Again),
                 Ok(_) => {}

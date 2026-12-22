@@ -47,10 +47,10 @@ use bun_sema::program::{
 pub use bun_sema::resolve::ScriptKind;
 use bun_sema::resolve::{
     AOT_CONDITION, CaseSensitivity, Host, ModuleDetection, Options, ParseOptions, ProjectFile,
-    ProjectFiles, ancestors, contains_path, displayed_path, get_relative_path_from_directory,
-    inside, is_declaration_file_name, is_javascript, is_javascript_file, is_relative, is_same_path,
-    join, output_declaration_file_name, parent_directory, run_with_current_helpers, to_path,
-    to_path_in, typescript_path,
+    ProjectFiles, WorkUntil, ancestors, contains_path, displayed_path,
+    get_relative_path_from_directory, inside, is_declaration_file_name, is_javascript,
+    is_javascript_file, is_relative, is_same_path, join, output_declaration_file_name,
+    parent_directory, run_with_current_helpers, to_path, to_path_in, typescript_path,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
@@ -344,6 +344,60 @@ pub(crate) fn for_each_with_share(
     region.panic.resume();
 }
 
+/// `Host::work_with_spare_threads` for a program that has a share. The calling thread runs that program.
+pub(crate) fn work_with_share(
+    caches: &ThreadCaches,
+    shares: &Arc<Shares>,
+    needed: &(dyn Fn() -> usize + Sync),
+    work: &(dyn Fn(WorkUntil) -> bool + Sync),
+) {
+    if runs_regions_inline() || is_pool_thread() {
+        work(WorkUntil::Done);
+        return;
+    }
+    let own = shares.helpers_of_this_thread();
+    // A run is all that a spare thread does between joining and leaving.
+    let run = |_: usize| {
+        work(WorkUntil::NothingToDo);
+    };
+    let region = Region::new(caches, usize::MAX, 1, &run);
+    let joinable = Arc::new(JoinableRegion {
+        region: std::ptr::from_ref(&region).cast::<Region<'static>>(),
+        state: AtomicU32::new(0),
+        helpers: Helpers::Spare {
+            shares: Arc::clone(shares),
+            borrowed: AtomicUsize::new(0),
+        },
+    });
+    let work_here = |until: WorkUntil| {
+        let mut is_any_left = false;
+        bun_core::current_work::ensure_build_signal_stack();
+        let has_returned = region.panic.catch(|| is_any_left = work(until));
+        has_returned && is_any_left
+    };
+    region_pool().each_while(
+        (),
+        |(), (), _| {
+            let _lent = caches.lend();
+            work_here(WorkUntil::Done);
+        },
+        &vec![(); own],
+        || {
+            let _lent = caches.lend();
+            loop {
+                if shares.has_spare_threads() {
+                    joinable.borrow_up_to(needed().saturating_sub(own + 1));
+                }
+                if !work_here(WorkUntil::NextStep) {
+                    break;
+                }
+            }
+        },
+    );
+    joinable.close_and_wait_for_helpers();
+    region.panic.resume();
+}
+
 /// How a request's threads are divided among its programs while several of them run at the same time. Each program runs
 /// on its own thread, which loads and checks it, and has a fixed number of other threads to help.
 pub(crate) struct Shares {
@@ -413,9 +467,13 @@ impl Shares {
         self.spare.fetch_sub(threads as isize, Ordering::Relaxed);
     }
 
+    fn has_spare_threads(&self) -> bool {
+        self.spare.load(Ordering::Relaxed) > 0
+    }
+
     /// Returns how many it got, at most `wanted`. The borrower lends each one again when it's done with it.
     fn borrow(&self, wanted: usize) -> usize {
-        if wanted == 0 || self.spare.load(Ordering::Relaxed) <= 0 {
+        if wanted == 0 || !self.has_spare_threads() {
             return 0;
         }
         let mut borrowed = 0;
@@ -450,6 +508,66 @@ impl Drop for RunsHere<'_> {
         let thread = std::thread::current().id();
         self.0.state.lock().helpers.retain(|it| it.0 != thread);
     }
+}
+
+/// The threads of the pool need the output to be set up.
+#[cfg(test)]
+fn set_up_output() {
+    static OUTPUT: std::sync::Once = std::sync::Once::new();
+    OUTPUT.call_once(bun_core::output::stdio::init);
+}
+
+#[cfg(test)]
+fn wait_until(is_true: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !is_true() {
+        assert!(began.elapsed().as_secs() < 60, "it's still false");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn threads_that_become_spare_join_work_that_has_begun() {
+    set_up_output();
+    let (caches, shares) = (ThreadCaches::default(), Arc::new(Shares::new(2, 2)));
+    shares.take(0, 1);
+    let steps = AtomicUsize::new(0);
+    let has_joined = AtomicBool::new(false);
+    work_with_share(&caches, &shares, &|| 2, &|until| {
+        match until {
+            WorkUntil::NothingToDo => has_joined.store(true, Ordering::SeqCst),
+            _ if steps.fetch_add(1, Ordering::SeqCst) == 0 => {
+                assert!(!shares.has_spare_threads());
+                // The other program gets its share and ends.
+                shares.take(1, 1);
+                shares.give_back(1);
+            }
+            _ => wait_until(|| has_joined.load(Ordering::SeqCst)),
+        }
+        !has_joined.load(Ordering::SeqCst)
+    });
+    assert!(has_joined.load(Ordering::SeqCst));
+    wait_until(|| shares.spare.load(Ordering::SeqCst) == 1);
+}
+
+/// The calling thread's stack would overflow if it nested deeper each time.
+#[test]
+fn spare_threads_join_and_leave_thousands_of_times() {
+    const TIMES: usize = 20_000;
+    set_up_output();
+    let (caches, shares) = (ThreadCaches::default(), Arc::new(Shares::new(4, 1)));
+    shares.take(0, 1);
+    let times = AtomicUsize::new(0);
+    work_with_share(&caches, &shares, &|| 4, &|until| {
+        if until == WorkUntil::NothingToDo {
+            times.fetch_add(1, Ordering::SeqCst);
+        } else {
+            std::thread::yield_now();
+        }
+        times.load(Ordering::SeqCst) < TIMES
+    });
+    assert!(times.load(Ordering::SeqCst) >= TIMES);
+    wait_until(|| shares.spare.load(Ordering::SeqCst) == 3);
 }
 
 static DEDICATED_POOL: OnceLock<bun_threading::ThreadPool> = OnceLock::new();
@@ -1031,6 +1149,11 @@ enum Helpers {
         asked: AtomicUsize,
         most: usize,
     },
+    /// Each one works on one run, leaves, and is lent to `shares` again.
+    Spare {
+        shares: Arc<Shares>,
+        borrowed: AtomicUsize,
+    },
 }
 
 // SAFETY: `region` is only read, by `help`, and a `Region` is shared between threads by design.
@@ -1046,6 +1169,7 @@ impl JoinableRegion {
     fn ask(self: &Arc<JoinableRegion>, region: &Region<'_>, own: usize) {
         match &self.helpers {
             Helpers::Idle { left } => self.ask_idle_threads(region, left, own),
+            Helpers::Spare { .. } => {}
             Helpers::Fitted { .. } if own != 0 => {}
             Helpers::Fitted { fitted, began, .. } => {
                 let for_time = began.elapsed().as_millis() as usize;
@@ -1101,6 +1225,16 @@ impl JoinableRegion {
         self.schedule_helpers(wanted.min(left));
     }
 
+    /// Borrows spare threads until `threads` are borrowed. Only the thread that started the region calls this.
+    fn borrow_up_to(self: &Arc<JoinableRegion>, threads: usize) {
+        let Helpers::Spare { shares, borrowed } = &self.helpers else {
+            return;
+        };
+        let more = shares.borrow(threads.saturating_sub(borrowed.load(Ordering::Relaxed)));
+        borrowed.fetch_add(more, Ordering::Relaxed);
+        self.schedule_helpers(more);
+    }
+
     fn schedule_helpers(self: &Arc<JoinableRegion>, helpers: usize) {
         use bun_threading::thread_pool::{Batch, Task};
         #[repr(C)]
@@ -1112,6 +1246,10 @@ impl JoinableRegion {
         impl bun_threading::OwnedTask for Helper {
             fn run(self: Box<Self>) {
                 self.region.help();
+                if let Helpers::Spare { shares, borrowed } = &self.region.helpers {
+                    borrowed.fetch_sub(1, Ordering::Relaxed);
+                    shares.lend(1);
+                }
             }
         }
         if helpers == 0 {
@@ -1139,9 +1277,14 @@ impl JoinableRegion {
         }
         // SAFETY: `state` counts this thread.
         let region = unsafe { &*self.region };
-        region.work_off_asking(&|own| self.ask(region, own));
-        self.state
-            .fetch_or(JoinableRegion::IS_CLOSED, Ordering::Relaxed);
+        if let Helpers::Spare { .. } = self.helpers {
+            let _lent = region.caches.lend();
+            region.works_on_next_run();
+        } else {
+            region.work_off_asking(&|own| self.ask(region, own));
+            self.state
+                .fetch_or(JoinableRegion::IS_CLOSED, Ordering::Relaxed);
+        }
         let before = self
             .state
             .fetch_sub(JoinableRegion::ONE_HELPER, Ordering::Release);

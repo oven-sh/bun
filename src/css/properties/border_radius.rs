@@ -210,6 +210,16 @@ macro_rules! property_helper {
     }};
 }
 
+macro_rules! flush_logical_fallback {
+    ($self:expr, $d:expr, $ctx:expr, $prop:ident, $val:expr) => {{
+        if $self.$prop.is_some()
+            && let Some(browsers) = &$ctx.targets.browsers
+            && !size2d_lp_is_compatible($val, browsers)
+        {
+            $self.flush($d, $ctx);
+        }
+    }};
+}
 macro_rules! logical_property_helper {
     ($self:expr, $d:expr, $ctx:expr, $prop:ident, $val:expr) => {{
         if $self.category != PropertyCategory::Logical {
@@ -297,6 +307,7 @@ impl<'bump> BorderRadiusHandler<'bump> {
                 property_helper!(self, dest, context, bump, bottom_left, val, *vp)
             }
             Property::BorderStartStartRadius(r) => {
+                flush_logical_fallback!(self, dest, context, start_start, r);
                 logical_property_helper!(
                     self,
                     dest,
@@ -306,6 +317,7 @@ impl<'bump> BorderRadiusHandler<'bump> {
                 )
             }
             Property::BorderStartEndRadius(r) => {
+                flush_logical_fallback!(self, dest, context, start_end, r);
                 logical_property_helper!(
                     self,
                     dest,
@@ -315,6 +327,7 @@ impl<'bump> BorderRadiusHandler<'bump> {
                 )
             }
             Property::BorderEndEndRadius(r) => {
+                flush_logical_fallback!(self, dest, context, end_end, r);
                 logical_property_helper!(
                     self,
                     dest,
@@ -324,6 +337,7 @@ impl<'bump> BorderRadiusHandler<'bump> {
                 )
             }
             Property::BorderEndStartRadius(r) => {
+                flush_logical_fallback!(self, dest, context, end_start, r);
                 logical_property_helper!(
                     self,
                     dest,

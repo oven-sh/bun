@@ -1,5 +1,6 @@
 use core::ffi::c_void;
 
+use crate::bindgen::JsHeap;
 use crate::generated_bindgen::virtual_machine_exports::RustDomains;
 use crate::virtual_machine::ErrorOrigin;
 use crate::webcore::structured_clone::Message;
@@ -217,6 +218,14 @@ pub(crate) fn set_synthetic_allocation_limit_for_testing(limit: f64) -> usize {
     crate::virtual_machine::STRING_ALLOCATION_LIMIT
         .store(limit, core::sync::atomic::Ordering::Relaxed);
     prev
+}
+
+pub(crate) fn tracked_import_count(heap: &JsHeap<'_>) -> usize {
+    // SAFETY: only the VM is taken from it.
+    unsafe { heap.global() }
+        .bun_vm()
+        .transpiler_store
+        .tracked_import_count()
 }
 
 /// The domain of a fresh allocation of each kind, or -1 in a build without domains.

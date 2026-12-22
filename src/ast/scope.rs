@@ -417,7 +417,8 @@ impl<'a> Scope<'a> {
     /// `members.entry()` borrow across the merge decision without re-borrowing
     /// the whole `Scope` (which would alias the live entry under Stacked
     /// Borrows). The method body only ever read `self.kind`.
-    pub fn can_merge_symbol_kinds<const IS_TYPESCRIPT_ENABLED: bool>(
+    pub fn can_merge_symbol_kinds(
+        merges_declarations: bool,
         scope_kind: Kind,
         existing: symbol::Kind,
         new: symbol::Kind,
@@ -428,7 +429,7 @@ impl<'a> Scope<'a> {
             return SymbolMergeResult::ReplaceWithNew;
         }
 
-        if IS_TYPESCRIPT_ENABLED {
+        if merges_declarations {
             // In TypeScript, imports are allowed to silently collide with symbols within
             // the module. Presumably this is because the imports may be type-only:
             //

@@ -3,6 +3,7 @@ import type { ClusterWorker } from "internal/cluster/Worker";
 const EventEmitter = require("node:events");
 const Worker = require("internal/cluster/Worker");
 const path = require("node:path");
+const AsyncContextFrame = require("internal/async_context_frame");
 const { kClusterOwner: owner_symbol, kInternalSendOptions } = require("internal/shared");
 
 const onInternalMessage: (
@@ -227,8 +228,11 @@ cluster._trackServer = function (server, bind) {
     return handle;
   }
   // The primary holds the address of a handle until it has read the handle's 'close'.
-  if (lastClose > lastAck && process.connected) send({ act: "sync" }, () => bind(track));
-  else bind(track);
+  if (lastClose > lastAck && process.connected) {
+    // The server and its requests get the stores that listen() was called in.
+    const frame = AsyncContextFrame.current();
+    send({ act: "sync" }, () => AsyncContextFrame.run(frame, bind, undefined, track));
+  } else bind(track);
 };
 
 function removeIndexesKey(indexesKey: string, index: number) {

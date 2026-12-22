@@ -590,7 +590,7 @@ on=7 [Readable 3, ReadableBare 3, Duplex 3, Transform 3, TransformBare 3, PassTh
 on=7 [Readable 2, ReadableBare 2, Writable 2, WritableBare 2, Duplex 2, Transform 2, TransformBare 2, PassThrough 2]: throws TypeError: dest.on is not a function. (In 'dest.on("unpipe", onunpipe)', 'dest.on' is 7)
 on=7 [Readable 1, Duplex 1, Transform 1, TransformBare 1, PassThrough 1]: returns | later: rejects TypeError: stream.on is not a function. (In 'stream.on("readable", next)', 'stream.on' is 7)
 on=7 [Readable 2, ReadableBare 2, Writable 2, WritableBare 2, Duplex 2, Transform 2, TransformBare 2, PassThrough 2]: throws TypeError: stream.on is not a function. (In 'stream.on("end", onend)', 'stream.on' is 7)
-on=7 [Readable 1, ReadableBare 1, Writable 1, WritableBare 1, Duplex 1, Transform 1, TransformBare 1, PassThrough 1]: throws TypeError: stream.on is not a function. (In 'stream.on("close", () => {
+on=7 [Readable 1, ReadableBare 1, Writable 1, WritableBare 1, Duplex 1, Transform 1, TransformBare 1, PassThrough 1]: throws TypeError: stream.on is not a function. (In 'stream.on("close", onclose)', 'stream.on' is 7)
 on=7 [Readable 1, ReadableBare 1, Writable 2, WritableBare 2, Duplex 1, Transform 1, TransformBare 1, PassThrough 1]: throws TypeError: stream.on is not a function. (In 'stream.on("data", (chunk) => {
 on=7 [Readable 1, ReadableBare 1]: throws TypeError ERR_INVALID_ARG_VALUE: The argument 'streams[0]' must be readable. Received Readable { _events: { close: undefined, error: [Function], data: undefined, end: undefi
 on=7 [ReadableBare 9]: returns | error event: Error ERR_METHOD_NOT_IMPLEMENTED: The _read() method is not implemented
@@ -626,7 +626,7 @@ on=undefined [Readable 3, ReadableBare 3, Duplex 3, Transform 3, TransformBare 3
 on=undefined [Readable 2, ReadableBare 2, Writable 2, WritableBare 2, Duplex 2, Transform 2, TransformBare 2, PassThrough 2]: throws TypeError: dest.on is not a function. (In 'dest.on("unpipe", onunpipe)', 'dest.on' is undefined)
 on=undefined [Readable 1, Duplex 1, Transform 1, TransformBare 1, PassThrough 1]: returns | later: rejects TypeError: stream.on is not a function. (In 'stream.on("readable", next)', 'stream.on' is undefined)
 on=undefined [Readable 2, ReadableBare 2, Writable 2, WritableBare 2, Duplex 2, Transform 2, TransformBare 2, PassThrough 2]: throws TypeError: stream.on is not a function. (In 'stream.on("end", onend)', 'stream.on' is undefined)
-on=undefined [Readable 1, ReadableBare 1, Writable 1, WritableBare 1, Duplex 1, Transform 1, TransformBare 1, PassThrough 1]: throws TypeError: stream.on is not a function. (In 'stream.on("close", () => {
+on=undefined [Readable 1, ReadableBare 1, Writable 1, WritableBare 1, Duplex 1, Transform 1, TransformBare 1, PassThrough 1]: throws TypeError: stream.on is not a function. (In 'stream.on("close", onclose)', 'stream.on' is undefined)
 on=undefined [Readable 1, ReadableBare 1, Writable 2, WritableBare 2, Duplex 1, Transform 1, TransformBare 1, PassThrough 1]: throws TypeError: stream.on is not a function. (In 'stream.on("data", (chunk) => {
 on=undefined [Readable 1, ReadableBare 1]: throws TypeError ERR_INVALID_ARG_VALUE: The argument 'streams[0]' must be readable. Received Readable { _events: { close: undefined, error: [Function], data: undefined, end: undefi
 on=undefined [ReadableBare 9]: returns | error event: Error ERR_METHOD_NOT_IMPLEMENTED: The _read() method is not implemented

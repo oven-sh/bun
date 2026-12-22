@@ -3192,6 +3192,54 @@ describe("-g and a relative local path", () => {
     });
     expect(exitCode).toBe(0);
   });
+
+  // Bun 1.4.3 and older could write `"": "."` there, with a row for it in bun.lock.
+  describe("a global package.json with an unnamed dependency", () => {
+    const globalFile = (home: string, name: string) => join(home, ".bun", "install", "global", name);
+    async function homeWithUnnamed() {
+      const dir = tempDir("bun-add-global-unnamed", files);
+      const home = String(dir);
+      const { exitCode } = await runGlobal(home, join(home, "pkg"), "add", "-g", ".");
+      expect(exitCode).toBe(0);
+
+      const mypkg = posix(join(home, "pkg"));
+      await writeFile(globalFile(home, "package.json"), JSON.stringify({ dependencies: { "": ".", mypkg } }, null, 2));
+      const lock = await file(globalFile(home, "bun.lock")).text();
+      const old = lock
+        .replace('"dependencies": {\n', '"dependencies": {\n        "": ".",\n')
+        .replace('"packages": {\n', '"packages": {\n    "": ["@root:", {}],\n\n');
+      expect(old).toContain('"": ["@root:"');
+      expect(old).toContain('"": "."');
+      await writeFile(globalFile(home, "bun.lock"), old);
+      return { home, mypkg, [Symbol.dispose]: () => dir[Symbol.dispose]() };
+    }
+
+    it.each([
+      ["add", ["alias@./pkg"], ["alias", "mypkg"]],
+      ["install", ["alias@./pkg"], ["alias", "mypkg"]],
+      ["update", [], ["mypkg"]],
+      ["remove", ["mypkg"], undefined],
+    ])("bun %s -g drops it", async (command, names, left) => {
+      using project = await homeWithUnnamed();
+      const { home, mypkg } = project;
+
+      const { stderr, exitCode } = await runGlobal(home, home, command, "-g", ...names);
+      expect(stderr).not.toContain("error:");
+      expect(stderr).not.toContain("unnamed dependency");
+      expect(await file(globalFile(home, "package.json")).json()).toEqual(
+        left ? { dependencies: Object.fromEntries(left.map(name => [name, mypkg])) } : {},
+      );
+      if (left) expect(await file(globalFile(home, "bun.lock")).text()).not.toContain("@root:");
+      expect(exitCode).toBe(0);
+    });
+
+    it.each(["outdated", "pm ls"])("bun %s -g skips it", async command => {
+      using project = await homeWithUnnamed();
+      const { stderr, exitCode } = await runGlobal(project.home, project.home, ...command.split(" "), "-g");
+      expect(stderr).not.toContain("error:");
+      expect(exitCode).toBe(0);
+    });
+  });
 });
 
 it("should not add duplicate package.json entries when installing the same local folder twice (#30933)", async () => {

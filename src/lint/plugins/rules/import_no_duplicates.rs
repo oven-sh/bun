@@ -13,6 +13,7 @@ use bun_lint_oxlint::text::find_next_token_within;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::borrow::Cow;
+use std::cell::LazyCell;
 
 /// Forbid repeated import of the same module in multiple places.
 pub struct NoDuplicates {
@@ -200,15 +201,15 @@ impl NoDuplicates {
             };
             let path = &**resolved.get(&it.spec())?;
             // The plugin compares only the files.
-            let name = match file.language().has_no_foreign_config() {
-                true => name_in_shared_types(it.spec().bytes(), path),
-                false => b"",
+            let module = match file.language().has_no_foreign_config() {
+                true => module_in_file(it, path),
+                false => Default::default(),
             };
-            Some(((block, self.import_map(it), path, name), it))
+            Some(((block, self.import_map(it), path, module), it))
         };
-        type GroupKey<'k> = (u32, u8, &'k [u8], &'k [u8]);
+        type GroupKey<'a, 'k> = (u32, u8, &'k [u8], ModuleInFile<'a>);
         let mut keyed: Vec<(GroupKey, Import<'a>)> = imports().filter_map(key).collect();
-        utils::sort::sort_unstable_by_key(&mut keyed, |it| (it.0, it.1.span().start));
+        utils::sort::sort_by(&mut keyed, |a, b| a.0.cmp(&b.0));
         for group in keyed.chunk_by(|a, b| a.0 == b.0) {
             if let [((_, _, module, _), _), _, ..] = group {
                 let imports: Imports<'a> = group.iter().map(|it| it.1).collect();
@@ -292,27 +293,31 @@ impl NoDuplicates {
             return;
         };
         let tool = if module.is_none() { Tool::Oxlint } else { Tool::Eslint };
-        let fix = |fixer| {
+        let merge = LazyCell::new(|| {
             let Some(module) = module else {
-                return merge_imports_fix(fixer, self.prefer_inline, tool, imports);
+                return Merge::of(self.prefer_inline, tool, imports);
             };
-            let name_of = |it: &Import<'a>| name_in_shared_types(it.spec().bytes(), module);
-            let mut by_name: FxHashMap<&[u8], Imports<'a>> = FxHashMap::default();
-            for it in imports {
-                by_name.entry(name_of(it)).or_default().push(*it);
+            let mut by_module: FxHashMap<ModuleInFile<'a>, Imports<'a>> = FxHashMap::default();
+            for &it in imports {
+                by_module.entry(module_in_file(it, module)).or_default().push(it);
             }
-            // The next pass merges the others.
-            imports
+            let mut merges = imports
                 .iter()
-                .filter_map(|it| by_name.get(name_of(it)))
+                .filter_map(|it| by_module.get(&module_in_file(*it, module)))
                 .filter(|it| it.len() > 1)
-                .find_map(|it| merge_imports_fix(fixer, self.prefer_inline, tool, it))
-        };
+                .filter_map(|it| Merge::of(self.prefer_inline, tool, it))
+                .peekable();
+            let first = merges.peek().cloned();
+            // The next pass merges the others.
+            merges.find(Merge::is_safe).or(first)
+        });
+        let is_safe = || merge.as_ref().is_some_and(Merge::is_safe);
+        let fix = |fixer| merge.as_ref().map(|it| it.fix(fixer));
         // The plugin reports every import. oxlint reports the first, with a label on each of the others.
         if let Some(module) = module {
             cx.report(first, IMPORTED_MULTIPLE_TIMES)
                 .data("module", module.to_vec())
-                .fix(fix);
+                .fix_where_safe(is_safe, fix);
             for other in imports.iter().skip(1).filter_map(|it| it.spec_span()) {
                 cx.report(other, IMPORTED_MULTIPLE_TIMES)
                     .data("module", module.to_vec());
@@ -341,13 +346,27 @@ impl NoDuplicates {
         let report = report.help("Merge these imports into a single import statement");
         (imports.iter().skip(1).filter_map(|it| it.spec_span()))
             .fold(report, |report, other| report.label(other, ""))
-            .fix(fix);
+            .fix_where_safe(is_safe, fix);
     }
 }
 
 /// True for `a`, `a/b` and `#a`, which a package.json or a tsconfig.json can map to any file.
 fn is_bare(specifier: &[u8]) -> bool {
     !specifier.starts_with(b".") && !paths::is_absolute(specifier)
+}
+
+/// Tells apart the modules that one file can be: its name if they share their types, the query and the attributes.
+type ModuleInFile<'a> = (&'a [u8], &'a [u8], Attributes<'a>);
+
+/// `./m`, `./m?raw` and `./m` with `{ type: "macro" }` are three modules. `resolved`: the file that `import` resolves to.
+fn module_in_file<'a>(import: Import<'a>, resolved: &[u8]) -> ModuleInFile<'a> {
+    let specifier = import.spec().bytes();
+    let query = strings::index_of_char_usize(specifier, b'?').and_then(|at| specifier.get(at..));
+    (
+        name_in_shared_types(specifier, resolved),
+        query.unwrap_or_default(),
+        attributes_of(import),
+    )
 }
 
 /// Returns what tells `specifier` apart from others that resolve to the file `resolved`. A package can have one
@@ -446,143 +465,282 @@ fn has_problematic_comments(
         .any(|it| braces.is_none_or(|(open, close)| it.end() <= open || it.start() >= close))
 }
 
+/// True for `import "a"` and `import {} from "a"`.
+fn only_loads_module(import: Import) -> bool {
+    !import.is_type_only()
+        && import.default().is_none()
+        && import.namespace().is_none()
+        && import.named().is_empty()
+}
+
+/// True if `import` surely loads its module. In TypeScript an import is dropped if none of its names is used as a value.
+fn has_used_value(import: Import) -> bool {
+    if import.is_type_only() {
+        return false;
+    }
+    let named = import.named().iter().filter(|it| !it.is_type_only());
+    let mut values = import.default().into_iter().chain(named.map(|it| it.local()));
+    let statement = import.stmt();
+    if statement.file().is_javascript() {
+        return values.next().is_some();
+    }
+    let scope = Node::Stmt(statement).scope();
+    let is_value_use = |it: Reference| {
+        it.is_value() && !it.is_type() && it.expr().is_some_and(|it| !it.is_in_type_query())
+    };
+    values
+        .filter_map(|it| scope.get_name(it.name()))
+        .any(|it| it.references().any(is_value_use))
+}
+
+#[derive(Copy, Clone)]
 struct MergeSpecifier<'a> {
     decl: Import<'a>,
     /// The text between the braces.
     identifiers: &'a [u8],
 }
 
-/// upstream's `getFix`
-#[cold]
-#[inline(never)]
-fn merge_imports_fix<'a>(
-    fixer: Fixer<'a>,
+/// The imports that the fix merges into `first`.
+#[derive(Clone)]
+struct Merge<'a> {
     prefer_inline: bool,
     tool: Tool,
-    decls: &[Import<'a>],
-) -> Option<Vec<Fix>> {
-    let file = fixer.file();
-    let (&first, rest) = decls.split_first()?;
-    let mut newlines = [NextNewlines::default(), NextNewlines::default()];
-    // oxlint only merges imports with the same written specifier and without attributes.
-    let is_unmergeable = |it: &Import<'a>| {
-        it.spec() != first.spec()
-            || it.attributes().is_some()
-            || it.phase() != ImportPhase::Evaluation
-    };
-    if tool == Tool::Oxlint && decls.iter().any(is_unmergeable)
-        || first.namespace().is_some()
-        || has_problematic_comments(first, &mut newlines, tool)
-    {
-        return None;
-    }
-    let mut default_import_names = decls.iter().filter_map(|it| it.default()).map(Ident::name);
-    let default_name = default_import_names.next();
-    if default_import_names.any(|it| Some(it) != default_name) {
-        return None;
-    }
-    let (mut specifiers, mut unnecessary): (Vec<MergeSpecifier<'a>>, Imports<'a>) =
-        (Vec::new(), Imports::new());
-    for &decl in rest {
-        if decl.namespace().is_some() || has_problematic_comments(decl, &mut newlines, tool) {
-            continue;
-        }
-        match brace_position(decl, "{", tool).zip(brace_position(decl, "}", tool)) {
-            Some((open, close)) => specifiers.push(MergeSpecifier {
-                decl,
-                identifiers: file.slice(Span::new(open + 1, close)),
-            }),
-            None if decl.named().is_empty() => unnecessary.push(decl),
-            None => {}
-        }
-    }
-    let should_add_default = default_name.filter(|_| first.default().is_none());
-    let should_add_specifiers = !specifiers.is_empty();
-    if should_add_default.is_none() && !should_add_specifiers && unnecessary.is_empty() {
-        return None;
-    }
-    let first_span = first.span();
-    let open_brace = brace_position(first, "{", tool);
-    let close_brace =
-        |open: u32| find_brace(file, Span::new(open + 1, first_span.end), "}", tool);
-    let braces = open_brace.and_then(|open| Some((open, close_brace(open)?)));
-    let has_open_brace = open_brace.is_some();
-    let import_keyword_end = Span::empty(first_span.start + "import".len() as u32);
-    let first_is_empty = first.named().is_empty();
-    let first_brace_content = braces.map_or(&b""[..], |(open, close)| {
-        file.slice(Span::new(open + 1, close))
-    });
-    // oxlint checks the text, so a comment after the `,` hides it.
-    let first_has_trailing_comma = match (tool, braces) {
-        (Tool::Oxlint, _) => {
-            !first_is_empty && strings::trim_js_whitespace_end(first_brace_content).ends_with(b",")
-        }
-        (Tool::Eslint, Some((_, close))) => file
-            .token_before(Span::empty(close))
-            .is_some_and(|it| it.is_punctuator(",")),
-        (Tool::Eslint, None) => false,
-    };
-    let mut existing: FxHashSet<&[u8]> = FxHashSet::default();
-    if !first_is_empty {
-        existing.extend(strings::split(first_brace_content, b",").map(strings::trim_js_whitespace));
-    }
-    // oxlint also does this when merging types with values.
-    let should_inline_type_imports = prefer_inline
-        || tool == Tool::Oxlint
-            && (!first.is_type_only() || specifiers.iter().any(|it| !it.decl.is_type_only()));
-    let needs_comma = !first_has_trailing_comma && !first_is_empty;
-    let specifiers_text = build_specifiers_text(
-        &specifiers,
-        &mut existing,
-        needs_comma,
-        should_inline_type_imports,
-        tool,
-    );
+    first: Import<'a>,
+    /// Those with braces.
+    specifiers: Vec<MergeSpecifier<'a>>,
+    /// Those without names, or with only a default import.
+    unnecessary: Imports<'a>,
+    /// The default import that `first` gets.
+    default_name: Option<Name<'a>>,
+}
 
-    let mut fixes = Vec::with_capacity(decls.len() + 1);
-    if should_add_specifiers && should_inline_type_imports && first.is_type_only() {
-        if let Some(type_start) = find_next_token_within(file, first_span, b"type") {
-            let type_end = type_start + 4;
-            // The plugin also removes the character after it, whatever it is.
-            let after = match file.text().get(type_end as usize..) {
-                Some(tail) if tool == Tool::Eslint => strings::js_whitespace_len(tail).max(1) as u32,
-                tail => u32::from(tail.is_some_and(|it| it.starts_with(b" "))),
-            };
-            fixes.push(fixer.remove(Span::new(type_start, type_end + after)));
+impl<'a> Merge<'a> {
+    /// The first half of upstream's `getFix`.
+    #[cold]
+    #[inline(never)]
+    fn of(prefer_inline: bool, tool: Tool, decls: &[Import<'a>]) -> Option<Merge<'a>> {
+        let (&first, rest) = decls.split_first()?;
+        let file = first.stmt().file();
+        let mut newlines = [NextNewlines::default(), NextNewlines::default()];
+        // oxlint only merges imports with the same written specifier and without attributes.
+        let is_unmergeable = |it: &Import<'a>| {
+            it.spec() != first.spec()
+                || it.attributes().is_some()
+                || it.phase() != ImportPhase::Evaluation
+        };
+        if tool == Tool::Oxlint && decls.iter().any(is_unmergeable)
+            || first.namespace().is_some()
+            || has_problematic_comments(first, &mut newlines, tool)
+        {
+            return None;
         }
-        // The plugin works on tokens, so `a as b` is left as is and an imported `from` matches twice.
-        match tool {
-            Tool::Oxlint => fixes.extend(
-                first
-                    .named()
-                    .iter()
-                    .map(|it| fixer.insert_before(it, "type ")),
-            ),
+        let mut default_import_names = decls.iter().filter_map(|it| it.default()).map(Ident::name);
+        let default_name = default_import_names.next();
+        if default_import_names.any(|it| Some(it) != default_name) {
+            return None;
+        }
+        let (mut specifiers, mut unnecessary): (Vec<MergeSpecifier<'a>>, Imports<'a>) =
+            (Vec::new(), Imports::new());
+        for &decl in rest {
+            if decl.namespace().is_some() || has_problematic_comments(decl, &mut newlines, tool) {
+                continue;
+            }
+            match brace_position(decl, "{", tool).zip(brace_position(decl, "}", tool)) {
+                Some((open, close)) => specifiers.push(MergeSpecifier {
+                    decl,
+                    identifiers: file.slice(Span::new(open + 1, close)),
+                }),
+                None if decl.named().is_empty() => unnecessary.push(decl),
+                None => {}
+            }
+        }
+        let default_name = default_name.filter(|_| first.default().is_none());
+        if default_name.is_none() && specifiers.is_empty() && unnecessary.is_empty() {
+            return None;
+        }
+        Some(Merge {
+            prefer_inline,
+            tool,
+            first,
+            specifiers,
+            unnecessary,
+            default_name,
+        })
+    }
+
+    fn imports(&self) -> impl Iterator<Item = Import<'a>> {
+        let others = self.specifiers.iter().map(|it| it.decl);
+        std::iter::once(self.first).chain(others).chain(self.unnecessary.iter().copied())
+    }
+
+    fn has_only_types(&self) -> bool {
+        self.imports().all(Import::is_type_only)
+    }
+
+    /// True if the names of an `import type` get a `type` of their own.
+    fn inlines_types(&self) -> bool {
+        match self.tool {
+            Tool::Oxlint => self.prefer_inline || !self.has_only_types(),
+            // The plugin writes `import type { A, type B }` for an `import type { A }` that comes first.
             Tool::Eslint => {
-                let known = file
-                    .tokens_in(first_span)
-                    .filter(|it| existing.contains(it.value()));
-                fixes.extend(known.map(|it| fixer.insert_before(it, "type ")));
+                (self.prefer_inline || self.first.is_type_only()) && !self.has_only_types()
             }
         }
     }
-    let in_braces = || [b" {", &specifiers_text[..], b"}"].concat();
-    match (should_add_default.map(Name::bytes), has_open_brace, braces) {
-        (Some(default_name), false, _) if should_add_specifiers => {
-            fixes.push(fixer.insert_before(
-                import_keyword_end,
-                [b" ", default_name, b",", &in_braces()[..], b" from"].concat(),
-            ));
+
+    /// True if the merged import loads the module if one of them did, and each name is still a type or a value.
+    fn is_safe(&self) -> bool {
+        let has_default = |it: Import| it.default().is_some();
+        // An import with a comment stays, and then keeps its default import.
+        if self.default_name.is_some() && !self.imports().any(has_default) {
+            return false;
         }
-        (Some(default_name), false, _) => {
-            fixes.push(
-                fixer.insert_before(import_keyword_end, [b" ", default_name, b" from"].concat()),
-            );
+        if self.has_only_types() {
+            // There's no `import type a, { b } from "a"`, also not with empty braces.
+            let has_braces = |it: Import| it.has_named_imports();
+            let is_valid = !self.imports().any(has_default) || !self.imports().any(has_braces);
+            // `import { type A } from "a"` loads the module with `verbatimModuleSyntax`.
+            return is_valid && !self.inlines_types();
         }
-        (Some(default_name), true, Some((open, close))) => {
-            fixes
-                .push(fixer.insert_before(import_keyword_end, [b" ", default_name, b","].concat()));
-            if should_add_specifiers {
+        let is_type = |it: &Import<'a>| it.is_type_only();
+        let keeps_types = self
+            .imports()
+            .filter(is_type)
+            .all(|it| !has_default(it) && (self.inlines_types() || it.named().is_empty()));
+        keeps_types
+            && (!self.imports().any(only_loads_module)
+                || self.imports().all(only_loads_module)
+                || self.imports().any(has_used_value))
+            && self.keeps_load_order()
+    }
+
+    /// The merged import is where `first` is. True if the module surely was loaded there before, or if no other module is
+    /// loaded between `first` and the import that loads it.
+    fn keeps_load_order(&self) -> bool {
+        let surely_loads = |it: &Import<'a>| only_loads_module(*it) || has_used_value(*it);
+        if surely_loads(&self.first) {
+            return true;
+        }
+        let has_value = |it: &Import<'a>| {
+            !it.is_type_only()
+                && (it.default().is_some() || it.named().iter().any(|it| !it.is_type_only()))
+        };
+        let start = |it: Import| it.span().start;
+        let first_load = self.imports().filter(surely_loads).map(start).min();
+        // It isn't known which of them loads the module.
+        let last_load = || self.imports().filter(has_value).map(start).max();
+        let Some(end) = first_load.or_else(last_load) else {
+            return true;
+        };
+        let file = self.first.stmt().file();
+        let between = start(self.first) + 1..end;
+        let is_merged = |it: Stmt<'a>| self.imports().any(|import| import.stmt() == it);
+        let loads_module = |it: &Stmt<'a>| match it.kind() {
+            StmtKind::Import(import) => !import.is_type_only() && !is_merged(*it),
+            StmtKind::ImportEquals(_) => true,
+            _ => it.module_specifier_span().is_some(),
+        };
+        [
+            StmtTag::Import,
+            StmtTag::ImportEquals,
+            StmtTag::ExportNamed,
+            StmtTag::ExportStar,
+        ]
+        .into_iter()
+        .flat_map(|tag| file.stmts_of_kind(tag))
+        .filter(|it| between.contains(&it.span().start))
+        .all(|it| !loads_module(&it))
+    }
+
+    /// The second half of upstream's `getFix`.
+    #[cold]
+    #[inline(never)]
+    fn fix(&self, fixer: Fixer<'a>) -> Vec<Fix> {
+        let (file, first, tool) = (fixer.file(), self.first, self.tool);
+        let should_add_specifiers = !self.specifiers.is_empty();
+        let first_span = first.span();
+        let open_brace = brace_position(first, "{", tool);
+        let close_brace =
+            |open: u32| find_brace(file, Span::new(open + 1, first_span.end), "}", tool);
+        let braces = open_brace.and_then(|open| Some((open, close_brace(open)?)));
+        let has_open_brace = open_brace.is_some();
+        let import_keyword_end = Span::empty(first_span.start + "import".len() as u32);
+        let first_is_empty = first.named().is_empty();
+        let first_brace_content = braces.map_or(&b""[..], |(open, close)| {
+            file.slice(Span::new(open + 1, close))
+        });
+        // oxlint checks the text, so a comment after the `,` hides it.
+        let first_has_trailing_comma = match (tool, braces) {
+            (Tool::Oxlint, _) => {
+                !first_is_empty && strings::trim_js_whitespace_end(first_brace_content).ends_with(b",")
+            }
+            (Tool::Eslint, Some((_, close))) => file
+                .token_before(Span::empty(close))
+                .is_some_and(|it| it.is_punctuator(",")),
+            (Tool::Eslint, None) => false,
+        };
+        let mut existing: FxHashSet<&[u8]> = FxHashSet::default();
+        if !first_is_empty {
+            existing.extend(strings::split(first_brace_content, b",").map(strings::trim_js_whitespace));
+        }
+        let should_inline_type_imports = self.inlines_types();
+        let needs_comma = !first_has_trailing_comma && !first_is_empty;
+        let specifiers_text = build_specifiers_text(
+            &self.specifiers,
+            &mut existing,
+            needs_comma,
+            should_inline_type_imports,
+            tool,
+        );
+
+        let mut fixes = Vec::with_capacity(self.specifiers.len() + self.unnecessary.len() + 2);
+        if should_inline_type_imports && first.is_type_only() {
+            if let Some(type_start) = find_next_token_within(file, first_span, b"type") {
+                let type_end = type_start + 4;
+                // The plugin also removes the character after it, whatever it is.
+                let after = match file.text().get(type_end as usize..) {
+                    Some(tail) if tool == Tool::Eslint => strings::js_whitespace_len(tail).max(1) as u32,
+                    tail => u32::from(tail.is_some_and(|it| it.starts_with(b" "))),
+                };
+                fixes.push(fixer.remove(Span::new(type_start, type_end + after)));
+            }
+            let named = first.named();
+            fixes.extend(named.iter().map(|it| fixer.insert_before(it, "type ")));
+        }
+        let in_braces = || [b" {", &specifiers_text[..], b"}"].concat();
+        match (self.default_name.map(Name::bytes), has_open_brace, braces) {
+            (Some(default_name), false, _) if should_add_specifiers => {
+                fixes.push(fixer.insert_before(
+                    import_keyword_end,
+                    [b" ", default_name, b",", &in_braces()[..], b" from"].concat(),
+                ));
+            }
+            (Some(default_name), false, _) => {
+                fixes.push(
+                    fixer.insert_before(import_keyword_end, [b" ", default_name, b" from"].concat()),
+                );
+            }
+            (Some(default_name), true, Some((open, close))) => {
+                fixes
+                    .push(fixer.insert_before(import_keyword_end, [b" ", default_name, b","].concat()));
+                if should_add_specifiers {
+                    fixes.push(merge_into_braces(
+                        fixer,
+                        Span::new(open + 1, close),
+                        &specifiers_text,
+                        tool,
+                    ));
+                }
+            }
+            (None, false, _) if should_add_specifiers => match first.default() {
+                None => fixes.push(
+                    fixer.insert_before(import_keyword_end, [&in_braces()[..], b" from"].concat()),
+                ),
+                Some(first_default) => {
+                    fixes.push(fixer.insert_after(first_default, [b",", &in_braces()[..]].concat()))
+                }
+            },
+            (None, true, Some((open, close))) => {
                 fixes.push(merge_into_braces(
                     fixer,
                     Span::new(open + 1, close),
@@ -590,31 +748,15 @@ fn merge_imports_fix<'a>(
                     tool,
                 ));
             }
+            _ => {}
         }
-        (None, false, _) if should_add_specifiers => match first.default() {
-            None => fixes.push(
-                fixer.insert_before(import_keyword_end, [&in_braces()[..], b" from"].concat()),
-            ),
-            Some(first_default) => {
-                fixes.push(fixer.insert_after(first_default, [b",", &in_braces()[..]].concat()))
-            }
-        },
-        (None, true, Some((open, close))) => {
-            fixes.push(merge_into_braces(
-                fixer,
-                Span::new(open + 1, close),
-                &specifiers_text,
-                tool,
-            ));
+        for decl in self.imports().skip(1) {
+            let span = decl.span();
+            let has_newline = file.text().get(span.end as usize) == Some(&b'\n');
+            fixes.push(fixer.remove(Span::new(span.start, span.end + u32::from(has_newline))));
         }
-        _ => {}
+        fixes
     }
-    for decl in specifiers.iter().map(|it| it.decl).chain(unnecessary) {
-        let span = decl.span();
-        let has_newline = file.text().get(span.end as usize) == Some(&b'\n');
-        fixes.push(fixer.remove(Span::new(span.start, span.end + u32::from(has_newline))));
-    }
-    Some(fixes)
 }
 
 fn build_specifiers_text<'a>(

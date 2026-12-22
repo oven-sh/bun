@@ -4,6 +4,7 @@ import { expect } from "bun:test";
 import { readFileSync, realpathSync, symlinkSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import { join } from "path";
+import { withoutBunTypes } from "../harness/bun-types";
 import { built, slot, spawned } from "../harness/commands";
 import { test } from "../supported";
 
@@ -13,7 +14,8 @@ const executable = (folder: string, name: string) => join(folder, isWindows ? na
 const buildLimit = 300_000;
 
 type Inputs = Record<string, { bytes: number }>;
-const inputsOf = (folder: string): Inputs => JSON.parse(readFileSync(join(folder, "meta.json"), "utf8")).inputs;
+const inputsOf = (folder: string): Inputs =>
+  withoutBunTypes(JSON.parse(readFileSync(join(folder, "meta.json"), "utf8")).inputs);
 const sizesOf = (inputs: Inputs) =>
   Object.fromEntries(Object.entries(inputs).map(([path, { bytes }]) => [path, bytes]));
 

@@ -33,7 +33,7 @@ const repo = resolve(import.meta.dirname, "..");
 const isWindows = process.platform === "win32";
 
 // To add a crate it must have at least one `#[test]` and link by itself.
-const windowsCrates = ["bun_iocp", "bun_malloc"];
+const windowsCrates = ["bun_iocp", "bun_malloc", "bun_sys"];
 const crates = [
   "bun_aot",
   "bun_base64",
@@ -183,6 +183,9 @@ const env = {
   CARGO_PROFILE_DEV_OPT_LEVEL: "1",
   // The linkers of Windows resolve symbols before they drop unused functions, so rustc has to drop those first.
   ...(isWindows && { CARGO_PROFILE_DEV_LTO: "fat" }),
+  // Windows gives a new handle the number of one that was just closed, so a test that closes one and looks at it again
+  // has to run alone.
+  ...(isWindows && { RUST_TEST_THREADS: "1" }),
   // With optimization the frame pointer goes unless it is forced, as scripts/build/rust.ts does:
   // `bun_core::return_address()` reads it. The two largest crates are compiled one behind the other, each with most of
   // the processors idle until it generates code: see `-Zthreads` there.

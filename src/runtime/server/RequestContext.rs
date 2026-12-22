@@ -2140,8 +2140,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             .request_body_readable_stream_ref
             .replace(readable_stream::Strong::default());
         if let Some(readable) = strong.get() {
+            readable.clear_producer();
             if let Some(bytes) = readable.source().bytes() {
-                bytes.producer.set(WebCore::streams::SourceHandle::None);
                 // False unless `to_error_instance` above reached this same stream through the body.
                 if !bytes.has_received_last_chunk.get() {
                     let global_this = self.server().global_this();
@@ -3655,11 +3655,11 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     .request_body_readable_stream_ref
                     .replace(readable_stream::Strong::default());
                 this.request_body_take_unref();
+                readable.clear_producer();
 
                 let Some(bytes) = source.bytes() else {
                     return;
                 };
-                bytes.producer.set(WebCore::streams::SourceHandle::None);
                 bytes.on_data(WebCore::streams::Result::TemporaryAndDone(chunk));
             }
 
@@ -3754,11 +3754,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
     /// Detach the body ByteStream's producer back-pointer (the stream can outlive this ctx in JS).
     fn detach_request_body_producer(&self) {
-        let Some(readable) = self.request_body_readable_stream_ref.get().get() else {
-            return;
-        };
-        if let Some(bytes) = readable.source().bytes() {
-            bytes.producer.set(WebCore::streams::SourceHandle::None);
+        if let Some(readable) = self.request_body_readable_stream_ref.get().get() {
+            readable.clear_producer();
         }
     }
 

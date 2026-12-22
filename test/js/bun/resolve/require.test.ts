@@ -1,4 +1,4 @@
-import { bunRun, tempDir, tempDirWithFiles } from "harness";
+import { bunRun, isWindows, tempDir, tempDirWithFiles } from "harness";
 import fs from "node:fs";
 import path from "node:path";
 const fixture = (...segs: string[]): string => path.join(import.meta.dirname, "fixtures", "require", ...segs);
@@ -43,6 +43,82 @@ describe("require(specifier)", () => {
     it.todo("require('*.html') synchronously produces a string");
     it.todo("require('*.wasm') produces a WebAssembly.Module");
     it.todo("require('*.db') wraps a sqlite file in a Database object and exports it");
+  });
+
+  describe("when specifier is a data: URL", () => {
+    const load = (mediaType: string, options?: object) =>
+      (require as any)(`data:${mediaType},module.exports = "loaded"`, options);
+
+    it.each([
+      "text/javascript",
+      "application/javascript",
+      "application/x-javascript",
+      "application/javascript;charset=utf-8",
+      " Text/JavaScript ; charset=utf-8",
+      "text/javascript1.5",
+      "text/ecmascript",
+      "text/jscript",
+      "text/livescript",
+      "application/node",
+      "application/typescript",
+      "text/x-typescript",
+      "text/jsx",
+      "text/tsx",
+    ])("it loads a script of the media type %j", mediaType => {
+      expect(load(mediaType)).toBe("loaded");
+    });
+
+    it.each([
+      "",
+      ";charset=utf-8",
+      "text/plain",
+      "text/html",
+      "application/json",
+      "image/png",
+      "javascript",
+      "font/jsx",
+    ])("it finds no module of the media type %j", mediaType => {
+      expect(() => load(mediaType)).toThrow(
+        expect.objectContaining({
+          code: "MODULE_NOT_FOUND",
+          message: expect.stringContaining(`Cannot find module 'data:${mediaType},`),
+        }),
+      );
+    });
+
+    it("takes the loader that the type option names", () => {
+      expect(load("text/plain", { type: "js" })).toBe("loaded");
+      expect((require as any)("data:text/plain,words", { type: "text" }).default).toBe("words");
+    });
+  });
+
+  it.skipIf(isWindows)("takes a specifier that starts with a backslash", async () => {
+    const load = `
+      const find = specifier => {
+        try {
+          return require(specifier);
+        } catch (error) {
+          return error.code;
+        }
+      };
+      console.log(find("\\\\file.js"), find("\\\\folder\\\\file.js"), find("\\\\package"));
+    `;
+    const files = {
+      "file.js": `module.exports = "file";`,
+      "folder/file.js": `module.exports = "file in folder";`,
+      "node_modules/\\package/index.js": `module.exports = "package";`,
+      "index.js": load,
+    };
+    using withPaths = tempDir("require-backslash-paths", {
+      ...files,
+      "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "*": ["./*"] } } }),
+    });
+    using withoutPaths = tempDir("require-backslash", files);
+    const [paths, noPaths] = await Promise.all(
+      [withPaths, withoutPaths].map(dir => bunRun(path.join(String(dir), "index.js"))),
+    );
+    expect(paths.stdout).toBe("file file in folder package");
+    expect(noPaths.stdout).toBe("MODULE_NOT_FOUND MODULE_NOT_FOUND package");
   });
 
   describe("when the module throws after its require.cache entry was deleted", () => {

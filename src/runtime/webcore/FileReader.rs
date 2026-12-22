@@ -42,6 +42,9 @@ pub struct FileReader {
     pub(crate) max_size_of_pipe: Option<usize>,
     /// `blob::is_slice_of_its_own` of the blob that this reads.
     pub(crate) is_file_slice: bool,
+    /// `blob::was_empty` of the blob that this reads, until the first read. If `max_size` gives no end, the stream ends at the size that the file
+    /// has then.
+    pub(crate) was_empty: Cell<bool>,
     /// Bytes in front of `start_offset` that a native sink still has to skip: a pipe cannot seek.
     pub(crate) bytes_to_skip: Cell<usize>,
     pub(crate) flow: Cell<Flow>,
@@ -72,6 +75,7 @@ impl Default for FileReader {
             max_size: Cell::new(None),
             max_size_of_pipe: None,
             is_file_slice: false,
+            was_empty: Cell::new(false),
             bytes_to_skip: Cell::new(0),
             flow: Cell::new(Flow::NotStarted),
             io_ref: Cell::new(None),
@@ -150,7 +154,7 @@ impl Lazy {
             PathOrFileDescriptor::Path(path) => {
                 match sys::File::open(
                     path.slice_z(&mut bun_paths::Path::new()),
-                    sys::O::RDONLY | sys::O::NONBLOCK | sys::O::CLOEXEC,
+                    sys::O::RDONLY | sys::O::NONBLOCK | sys::O::NOCTTY | sys::O::CLOEXEC,
                     0,
                 ) {
                     Ok(opened) => {
@@ -196,41 +200,23 @@ impl Lazy {
                 return Err(sys::Error::from_code(sys::Errno::EISDIR, sys::Tag::fstat));
             }
 
-            if sys::S::ISREG(mode) {
-                is_nonblocking = false;
-            }
-
-            if is_nonblocking
-                && !is_atty
-                && !sys::S::ISFIFO(mode)
-                && !sys::S::ISSOCK(mode)
-                && !bun_io::fd_wait::can_be_polled(fd)
-            {
-                is_nonblocking = false;
-            }
-
-            // pollable: `S.ISFIFO(mode) or S.ISSOCK(mode)`
-            this.pollable =
-                (sys::S::ISFIFO(mode) || sys::S::ISSOCK(mode)) || is_nonblocking || is_atty;
-            this.file_type = if sys::S::ISFIFO(mode) {
-                FileType::Pipe
-            } else if sys::S::ISSOCK(mode) {
+            // read() can wait for a character device, such as a terminal, also without O_NONBLOCK.
+            this.pollable = sys::S::ISFIFO(mode)
+                || sys::S::ISSOCK(mode)
+                || is_atty
+                || ((sys::S::ISCHR(mode) || (is_nonblocking && !sys::S::ISREG(mode)))
+                    && bun_io::fd_wait::can_be_polled(fd));
+            is_nonblocking &= this.pollable;
+            this.nonblocking = is_nonblocking || sys::S::ISSOCK(mode);
+            this.file_type = if sys::S::ISSOCK(mode) {
                 FileType::Socket
+            } else if is_nonblocking {
+                FileType::NonblockingPipe
+            } else if this.pollable {
+                FileType::Pipe
             } else {
                 FileType::File
             };
-
-            // pretend it's a non-blocking pipe if it's a TTY
-            if is_nonblocking && this.file_type != FileType::Socket {
-                this.file_type = FileType::NonblockingPipe;
-            }
-
-            this.nonblocking =
-                is_nonblocking || (this.pollable && !is_atty && this.file_type != FileType::Pipe);
-
-            if this.nonblocking && this.file_type == FileType::Pipe {
-                this.file_type = FileType::NonblockingPipe;
-            }
         }
 
         Ok(this)
@@ -269,6 +255,7 @@ impl FileReader {
 
     /// `this` pins the JS wrapper too: a consumer (JS, or a native sink such as HTMLRewriter) can drop the stream's last GC root.
     pub(crate) fn read(this: &NativeRef<Self>, event: Option<IoEvent>) {
+        this.set_end_at_first_read();
         let result = this
             .reader
             .read_chunks(this.event_loop_ctx(), event, |chunk, state| {
@@ -295,6 +282,12 @@ impl FileReader {
         match result {
             ReadResult::Pending => {}
             ReadResult::Done => self.on_reader_done(),
+            #[cfg(unix)]
+            ReadResult::Err(err)
+                if bun_io::fd_wait::is_end_of_terminal(self.reader.get_fd(), &err) =>
+            {
+                self.on_read_result(self.reader.close());
+            }
             ReadResult::Err(err) => self.on_reader_error(err),
         }
     }
@@ -474,11 +467,28 @@ impl FileReader {
         }
     }
 
+    /// Whether nothing more is read from the file.
+    pub(crate) fn is_through(&self) -> bool {
+        self.done.get()
+    }
+
     /// Of the file that is read, or will be opened. `None` once it has been closed.
     pub(crate) fn stat_file(&self) -> Option<sys::Stat> {
         match self.lazy.get() {
             Lazy::Blob(store) => blob::stat_file(store.data.as_file()).ok(),
             Lazy::None => self.reader.stat(),
+        }
+    }
+
+    /// In front of each read: see `was_empty`.
+    fn set_end_at_first_read(&self) {
+        if !self.was_empty.replace(false) || self.max_size.get().is_some() {
+            return;
+        }
+        // The files in /proc always say 0, which is no end.
+        let size = (self.reader.stat()).and_then(|stat| blob::size_of_regular_file(&stat));
+        if let Some(size) = size.filter(|&size| size > 0) {
+            self.reader.set_limit(Some(size as usize));
         }
     }
 
@@ -544,6 +554,7 @@ impl FileReader {
         }
         if !self.reader.has_pending_read() {
             let this = self.ref_guard();
+            self.set_end_at_first_read();
             self.on_read_result(self.reader.unpause());
             Self::read(&this, None);
         }
@@ -844,6 +855,7 @@ impl FileReader {
         self.flow.set(flow);
 
         if flag {
+            self.set_end_at_first_read();
             self.on_read_result(self.reader.unpause());
             if !self.reader.is_done() && !self.reader.has_pending_read() {
                 // Kick off a new read if needed
@@ -915,6 +927,7 @@ impl readable_stream::SourceContext for FileReader {
         }
 
         if !self.reader.has_pending_read() && self.flow.get() != Flow::Paused {
+            self.set_end_at_first_read();
             // A consumer is pulling again: undo the highwater pause from `on_read_chunk`.
             self.on_read_result(self.reader.unpause());
             let (amount_read, state, result) = self.reader.read_into(self.event_loop_ctx(), buffer);

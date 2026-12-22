@@ -21,6 +21,7 @@ import {
   assertManifestsPopulated,
   bunEnv as baseEnv,
   bunExe,
+  gitInsteadOf,
   githubTarball,
   isLinux,
   isWindows,
@@ -32,7 +33,6 @@ import {
 import { constants as osConstants, type as osType, tmpdir } from "os";
 import { delimiter, join, parse, sep } from "path";
 import { TestRegistry } from "registry";
-import { pathToFileURL } from "url";
 
 var verdaccio = new TestRegistry();
 
@@ -2880,6 +2880,7 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("bun add --trust (%s)
 });
 
 describe.concurrent.each(["hoisted", "isolated"] as const)("a git dependency of another package (%s)", linker => {
+  const addonUrl = "https://git.example.com/addon.git";
   /** A repository with the package `addon`, whose postinstall script adds a line to $SCRIPT_RUNS. */
   function addonRepo(fields: object = {}) {
     const repo = tempDir("lifecycle-git-addon", {
@@ -2904,9 +2905,10 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("a git dependency of 
   test("bun add --trust host also runs and records its dependencies", async () => {
     using repo = addonRepo({ dependencies: { leaf: "1.0.0" } });
     using ctx = await setupScriptPackages(linker, {
-      host: { dependencies: { addon: `git+${pathToFileURL(String(repo)).href}` } },
+      host: { dependencies: { addon: `git+${addonUrl}` } },
       leaf: { scripts: { postinstall: `echo leaf >> "$SCRIPT_RUNS"` } },
     });
+    Object.assign(ctx.env, gitInsteadOf({ [addonUrl]: String(repo) }));
     ctx.env.SCRIPT_RUNS = join(ctx.packageDir, "runs.txt");
     await writeFile(ctx.packageJson, JSON.stringify({ name: "foo" }));
 
@@ -2925,8 +2927,9 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("a git dependency of 
   ])("is not run by bun %s %s %s", async (...args) => {
     using repo = addonRepo();
     using ctx = await setupScriptPackages(linker, {
-      host: { dependencies: { addon: `git+${pathToFileURL(String(repo)).href}` } },
+      host: { dependencies: { addon: `git+${addonUrl}` } },
     });
+    Object.assign(ctx.env, gitInsteadOf({ [addonUrl]: String(repo) }));
     ctx.env.SCRIPT_RUNS = join(ctx.packageDir, "runs.txt");
     const added = args[0] === "add";
     await writeFile(ctx.packageJson, JSON.stringify({ name: "foo", dependencies: added ? {} : { host: "1.0.0" } }));

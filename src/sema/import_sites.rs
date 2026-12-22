@@ -63,7 +63,9 @@ pub use statements::{SitesByName, find_sites_by_name, find_statement_sites};
 pub(crate) use touched_exports::{
     is_module_that_reaches_modules, reaches_modules_unnamed, touches_export,
 };
-pub use wrapper_variables::{reads_what_wrapper_hands_in, redeclares_what_wrapper_hands_in};
+pub use wrapper_variables::{
+    may_call_replaced_require, reads_what_wrapper_hands_in, redeclares_what_wrapper_hands_in,
+};
 pub use written_arms::{
     find_names_folded_by_transpiler, find_names_read_by_transpiler, find_written_arms,
 };

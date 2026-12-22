@@ -7,6 +7,52 @@ import { release } from "node:os";
 import type { Readable } from "node:stream";
 import path from "path";
 import { isatty } from "tty";
+// `bun` runs a script. What follows it in the command shares its stdout, whose reader is slow.
+async function bytesOfCommand(command: string) {
+  const cmd = ["sh", "-c", `bun() { "$BUN" -e "$@"; }\n{ ${command}; } | { sleep 0.3; wc -c; }`];
+  // CI sets this flag with a sanitizer. It ends a detached child together with its parent.
+  const env = { ...bunEnv, BUN: bunExe(), BUN_FEATURE_FLAG_NO_ORPHANS: undefined };
+  await using proc = spawn({ cmd, env, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr] = await Promise.all([proc.stdout.text(), proc.stderr.text()]);
+  return { bytes: Number(stdout), stderr: stderr.trim() };
+}
+
+describe.skipIf(isWindows).concurrent("a pipe that others write to as well is blocking again after the exit", () => {
+  test.each([
+    ["process.stdout.isTTY", 0],
+    ["process.stdout.write('12345')", 5],
+    ["process.stdout.write('12345', () => process.exit())", 5],
+    ["const writer = Bun.stdout.writer(); writer.write('12345'); writer.end()", 5],
+  ])("%s", async (script, length) => {
+    const command = `bun "${script}"; head -c 1000000 /dev/zero`;
+    expect(await bytesOfCommand(command)).toEqual({ bytes: length + 1_000_000, stderr: "" });
+  });
+
+  test("a child that goes on writing loses nothing", async () => {
+    const child = `
+      let left = 20;
+      const write = () => left-- > 0 && process.stdout.write(Buffer.alloc(50_000, "x"), write);
+      setTimeout(write, 50);
+    `;
+    const script = `
+      process.stdout.write("12345");
+      const options = { stdio: "inherit", detached: true };
+      require("child_process").spawn(process.execPath, ["-e", process.env.CHILD], options).unref();
+    `;
+    const command = `export CHILD='${child}'; bun '${script}'`;
+    expect(await bytesOfCommand(command)).toEqual({ bytes: 1_000_005, stderr: "" });
+  });
+
+  test.skipIf(!isLinux)("one that wasn't blocking before stays so", async () => {
+    const show = `grep -c "^flags:.*4...$" /proc/self/fdinfo/3 3>&1 >&2`;
+    const touch = `bun "process.stdout.isTTY"`;
+    // Nothing is put back after SIGKILL.
+    const leave = `bun "process.stdout.isTTY; process.kill(process.pid, 'SIGKILL')" 2> /dev/null`;
+    const { stderr } = await bytesOfCommand(`${show}; ${touch}; ${show}; ${leave}; ${show}; ${touch}; ${show}`);
+    expect(stderr.replace(/^.*Killed.*\n/gm, "").split("\n")).toEqual(["0", "0", "1", "1"]);
+  });
+});
+
 describe.concurrent("process-stdio", () => {
   test("process.stdin", () => {
     expect(process.stdin).toBeDefined();
@@ -893,31 +939,51 @@ describe.concurrent.skipIf(!isWindows).each([0, 1])("unreadable stdin (overlappe
   });
 });
 
-test.concurrent.skipIf(!isWindows).each([
-  ["process.stdin", `process.stdin.on("end", () => console.log("end")).resume()`],
-  ["Bun.stdin.stream()", `for await (const _ of Bun.stdin.stream()); console.log("end")`],
-  ["Bun.stdin.text()", `console.log((await Bun.stdin.text()) + "end")`],
-])("overlapped NUL as stdin reports EOF to %s", async (_, script) => {
-  await using proc = spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `const k32 = require("bun:ffi").dlopen("kernel32.dll", {
-         CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "i64" },
-       }).symbols;
-       const GENERIC_READ = 0x80000000;
-       const FILE_SHARE_READ = 1;
-       const FILE_SHARE_WRITE = 2;
-       const OPEN_EXISTING = 3;
-       const FILE_FLAG_OVERLAPPED = 0x40000000;
-       const windowsHandle = k32.CreateFileW(Buffer.from("NUL\\0", "utf16le"), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, null);
-       const { fd } = fs.createReadStream(null, { windowsHandle, autoClose: false });
-       process.exitCode = await Bun.spawn([process.execPath, "-e", process.argv[1]], { stdio: [fd, "inherit", "inherit"] }).exited;`,
-      script,
+describe.concurrent.skipIf(!isWindows)("overlapped handle as stdin", () => {
+  async function runWithStdin(file: string, script: string) {
+    await using proc = spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const k32 = require("bun:ffi").dlopen("kernel32.dll", {
+           CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "i64" },
+         }).symbols;
+         const GENERIC_READ = 0x80000000;
+         const FILE_SHARE_READ = 1;
+         const FILE_SHARE_WRITE = 2;
+         const OPEN_EXISTING = 3;
+         const FILE_FLAG_OVERLAPPED = 0x40000000;
+         const [script, file] = process.argv.slice(1);
+         const windowsHandle = k32.CreateFileW(Buffer.from(file + "\\0", "utf16le"), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, null);
+         const { fd } = fs.createReadStream(null, { windowsHandle, autoClose: false });
+         process.exitCode = await Bun.spawn([process.execPath, "-e", script], { stdio: [fd, "inherit", "inherit"] }).exited;`,
+        script,
+        file,
+      ],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  describe.each([
+    [
+      "process.stdin",
+      `let text = ""; for await (const chunk of process.stdin) text += chunk; console.log(text + "end")`,
     ],
-    env: bunEnv,
-    stderr: "pipe",
+    ["Bun.stdin.stream()", `console.log((await new Response(Bun.stdin.stream()).text()) + "end")`],
+    ["Bun.stdin.text()", `console.log((await Bun.stdin.text()) + "end")`],
+  ])("%s", (_, script) => {
+    test("reports the end of NUL", async () => {
+      expect(await runWithStdin("NUL", script)).toEqual({ stdout: "end\n", stderr: "", exitCode: 0 });
+    });
+
+    test("reads a file from its start", async () => {
+      const text = Buffer.alloc(200_000, "0123456789\n").toString();
+      using dir = tempDir("overlapped-stdin", { "input.txt": text });
+      const result = await runWithStdin(path.join(String(dir), "input.txt"), script);
+      expect(result).toEqual({ stdout: text + "end\n", stderr: "", exitCode: 0 });
+    });
   });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "end\n", stderr: "", exitCode: 0 });
 });

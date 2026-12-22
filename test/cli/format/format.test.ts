@@ -1341,6 +1341,88 @@ describe.concurrent("bun fmt", () => {
         ],
       ],
     ],
+    [
+      "Prettier 3.9.9 writes a trailing comma after both of two nested arrow functions with line comments",
+      {},
+      [
+        [
+          "js",
+          "foo((a) => // b\n(c) => // d\n(e) => { f; });\n",
+          "foo((a) =>\n  // b\n  (c) =>\n    // d\n    (e) => {\n      f;\n    },\n);\n",
+          "foo((a) =>\n  // b\n  (c) =>\n    // d\n    (e) => {\n      f;\n    },,\n);\n",
+        ],
+        [
+          "js",
+          "foo((a) => // b\n(c) => // d\n[e, f]);\n",
+          "foo((a) =>\n  // b\n  (c) =>\n    // d\n    [e, f],\n);\n",
+          "foo((a) =>\n  // b\n  (c) =>\n    // d\n    [e, f],,\n);\n",
+        ],
+        [
+          "js",
+          "foo(() => // a\n(...b) => (c) => // d\ne => f => () => [g, g]);\n",
+          "foo(() =>\n  // a\n  (...b) => (c) =>\n    // d\n    (e) => (f) => () => [g, g],\n);\n",
+          "foo(() =>\n  // a\n  (...b) => (c) =>\n    // d\n    (e) => (f) => () => [g, g],\n  ,\n);\n",
+        ],
+        [
+          "js",
+          "foo(a, ({ b }) => // c\n() => // d\n() => ({ e }));\n",
+          "foo(a, ({ b }) =>\n  // c\n  () =>\n    // d\n    () => ({ e }),\n);\n",
+          "foo(a, ({ b }) =>\n  // c\n  () =>\n    // d\n    () => ({ e }),,\n);\n",
+        ],
+      ],
+    ],
+    [
+      "Prettier 3.9.9 cuts off a multi-line comment after a multi-line string",
+      {},
+      [
+        [
+          "css",
+          'a { --b: "c \\\nd" /* e\nf */; g: h }\ni { j: k }\n',
+          'a {\n  --b: "c \\\nd" /* e\nf */;\n  g: h;\n}\ni {\n  j: k;\n}\n',
+          'a {\n  --b: "c \\\nd" /;\n  g: h;\n}\ni {\n  j: k;\n}\n',
+        ],
+        [
+          "scss",
+          "@include a('b \\\nc', /* d\ne */ $f);\ng { h: i }\n",
+          '@include a("b \\\nc", /* d\ne */ $f);\ng {\n  h: i;\n}\n',
+          '@include a("b \\\nc",  $f);\ng {\n  h: i;\n}\n',
+        ],
+        [
+          "less",
+          'a { b: "c \\\nd" /* e\nf */, "g"; h: i }\n',
+          'a {\n  b:\n    "c \\\nd" /* e\nf */,\n    "g";\n  h: i;\n}\n',
+          'a {\n  b:\n    "c \\\nd" /,\n    "g";\n  h: i;\n}\n',
+        ],
+        [
+          "css",
+          'a { b: url("c \\\nd") /* e\nf */ "g"; }\n',
+          'a {\n  b: url("c \\\nd") /* e\nf */ "g";\n}\n',
+          'a {\n  b: url("c \\\nd")  "g";\n}\n',
+        ],
+      ],
+    ],
+    [
+      "Prettier 3.9.9 joins a `...` to the line above it if the last YAML document ends with a scalar that keeps its line breaks",
+      {},
+      [
+        ["yaml", "a: 1\n...\nb: |+\n  c\n\n", "a: 1\n...\nb: |+\n  c\n\n", "a: 1...\nb: |+\n  c\n\n"],
+        ["yaml", "# a\n...\nb: >+\n  c\n\n", "# a\n...\nb: >+\n  c\n\n", "# a...\nb: >+\n  c\n\n"],
+        ["yaml", "a:\n... # b\nc: |+\n  d\n", "a:\n... # b\nc: |+\n  d\n", "a:... # b\nc: |+\n  d\n"],
+      ],
+    ],
+    [
+      "Prettier 3.9.9 makes a YAML comment a part of the scalar above it if that keeps its line breaks",
+      {},
+      [
+        ["yaml", "a: |+\n  b\n\n# c\n---\nd: 1\n", "a: |+\n  b\n\n# c\n---\nd: 1\n", "a: |+\n  b\n  # c\n---\nd: 1\n"],
+        [
+          "yaml",
+          "- >+\n  a\n# b\n...\nc: |+\n  d\n",
+          "- >+\n  a\n# b\n...\nc: |+\n  d\n",
+          "- >+\n  a# b...\nc: |+\n  d\n",
+        ],
+      ],
+    ],
   ])("%s", (_, config, rows) => {
     test("`bun fmt` doesn't", async () => {
       const names = rows.map(([extension], index) => `${index}.${extension}`);
@@ -1349,6 +1431,113 @@ describe.concurrent("bun fmt", () => {
       expect(result.files).toEqual(Object.fromEntries(rows.map(([, , printed], index) => [names[index], printed])));
       expect(result.exitCode).toBe(0);
     });
+  });
+
+  test("comments after a multi-line string in a Less file with a quote in a `//` comment", async () => {
+    const rows = [
+      ['// "\na { b: "c \\\nd"; /* e */ }\n', '// "\na {\n  b: "c \\\nd"; /* e */\n}\n'],
+      ["// it's\na { b: 'c \\\nd'; } // e\n@f: g; // h\n", '// it\'s\na {\n  b: "c \\\nd";\n} // e\n@f: g; // h\n'],
+      [
+        'a {\n  // "b" "\n  c: "d \\\ne" /* f */;\n}\n/* g */\nh { i: j }\n',
+        'a {\n  // "b" "\n  c: "d \\\ne" /* f */;\n}\n/* g */\nh {\n  i: j;\n}\n',
+      ],
+      ['// "\na { b: "c"; /* d */ }\n', '// "\na {\n  b: "c"; /* d */\n}\n'],
+    ];
+    const names = rows.map((_, index) => `${index}.less`);
+    const texts = Object.fromEntries(rows.map(([text], index) => [names[index], text]));
+    const result = await format(texts, [], { reads: names });
+    expect(result.files).toEqual(Object.fromEntries(rows.map(([, printed], index) => [names[index], printed])));
+    expect(result.exitCode).toBe(0);
+  });
+
+  // JSX only drops spaces, tabs and line breaks.
+  test("JSX text that only has other whitespace stays", async () => {
+    const rows = [
+      ["a = (\n  <b>\n    \u00a0\n  </b>\n);\n", "a = <b>\u00a0</b>;\n"],
+      ["a = <b>\n\u00a0\u00a0</b>;\n", "a = <b>\u00a0\u00a0</b>;\n"],
+      ["a = <b>\u2028</b>;\n", "a = <b>\u2028</b>;\n"],
+      ["a = <b>\n\u3000\n</b>;\n", "a = <b>\u3000</b>;\n"],
+      ["a = <b>\n  \n</b>;\n", "a = <b></b>;\n"],
+    ];
+    const names = rows.map((_, index) => `${index}.jsx`);
+    const texts = Object.fromEntries(rows.map(([text], index) => [names[index], text]));
+    const result = await format(texts, [], { reads: names });
+    expect(result.files).toEqual(Object.fromEntries(rows.map(([, printed], index) => [names[index], printed])));
+    expect(result.exitCode).toBe(0);
+  });
+
+  // The plugins themselves join these statements: `a()[c].d()`
+  test.each([
+    [
+      '{"plugins": ["prettier-plugin-organize-imports"], "semi": false}',
+      'a()\nimport { b } from "b"\n;[c].d()\n',
+      "a()\n;[c].d()\n",
+    ],
+    [
+      '{"plugins": ["@trivago/prettier-plugin-sort-imports"], "importOrder": [], "semi": false}',
+      'a()\nimport { b } from "b"\n;[c].d()\n',
+      'import { b } from "b"\n\na()\n;[c].d()\n',
+    ],
+    [
+      '{"plugins": ["@ianvs/prettier-plugin-sort-imports"], "semi": false}',
+      'a()\nimport { b } from "b"\n;[c].d()\n',
+      'import { b } from "b"\n\na()\n;[c].d()\n',
+    ],
+    ['{"plugins": ["prettier-plugin-organize-imports"]}', 'a()\nimport { b } from "b"\n;[c].d()\n', "a();\n[c].d();\n"],
+    [
+      '{"plugins": ["@trivago/prettier-plugin-sort-imports"], "importOrder": [], "semi": false}',
+      'let a = b\nimport { c } from "c"\n\n// d\n;(function () {})()\n',
+      'import { c } from "c"\n\n// d\nlet a = b\n;(function () {})()\n',
+    ],
+    [
+      '{"plugins": ["prettier-plugin-organize-imports"]}',
+      'a = b\nimport c from "c"\nimport { d } from "d";\n`e`.f()\n',
+      "a = b;\n`e`.f();\n",
+    ],
+    [
+      '{"plugins": ["@trivago/prettier-plugin-sort-imports"], "importOrder": []}',
+      'a()\nimport { z } from "z"\nimport { b } from "b"\n(z, b)\n',
+      'import { b } from "b";\nimport { z } from "z";\n\na();\n\n(z, b);\n',
+    ],
+    [
+      '{"plugins": ["prettier-plugin-organize-imports"]}',
+      'a();\nimport { b } from "b";\n[c].d();\n',
+      "a();\n[c].d();\n",
+    ],
+  ])(
+    "adds a `;` where a Prettier plugin takes an import from between two statements: %s %j",
+    async (config, text, printed) => {
+      const result = await format({ ".prettierrc": config, "a.ts": text }, ["a.ts"], { reads: ["a.ts"] });
+      expect(result.files).toEqual({ "a.ts": printed });
+      expect(result.exitCode).toBe(0);
+    },
+  );
+
+  // With a multi-line comment on the line of a declaration, the plugin leaves the file as it is.
+  test.each([
+    [
+      'import { a } from "a";\nexport { b } from "b"; /* c\nd */\nimport { e } from "e";\n/* f */ a();\n',
+      'import { a } from "a";\nexport { b } from "b"; /* c\nd */\nimport { e } from "e";\n/* f */ a();\n',
+    ],
+    [
+      'export * from "a";\nimport { b } from "b"; /* c\nd */\nexport * from "a";\n/* f */ b();\n',
+      'export * from "a";\nimport { b } from "b"; /* c\nd */\nexport * from "a";\n/* f */ b();\n',
+    ],
+    [
+      'export { c } from "c";\nimport { b } from "b"; /* d\ne */\nexport { a } from "a";\nb(); /* f */\n',
+      'export { c } from "c";\nimport { b } from "b"; /* d\ne */\nexport { a } from "a";\nb(); /* f */\n',
+    ],
+    [
+      'import { a } from "a";\nexport { b } from "b"; /** c\n * d\n */\nimport { e } from "e";\na(); // */\n',
+      'import { a } from "a";\nexport { b } from "b"; /** c\n * d\n */\nimport { e } from "e";\na(); // */\n',
+    ],
+    ['export { b, a } from "c" /* d */\n;(e)()\n', 'export { a, b } from "c"; /* d */\ne();\n'],
+    ['export { a } from "b" // c\n\n;[d].e()\n', 'export { a } from "b"; // c\n[d].e();\n'],
+  ])("prettier-plugin-organize-imports keeps the comments after a declaration: %j", async (text, printed) => {
+    const config = `{ "plugins": ["prettier-plugin-organize-imports"] }`;
+    const result = await format({ ".prettierrc": config, "a.ts": text }, ["a.ts"], { reads: ["a.ts"] });
+    expect(result.files).toEqual({ "a.ts": printed });
+    expect(result.exitCode).toBe(0);
   });
 
   // An object type that doesn't fit breaks, and one that's broken in the source stays broken. Prettier 3.9.9 and oxfmt
@@ -2459,6 +2648,101 @@ describe.concurrent("bun fmt", () => {
       });
     });
 
+    describe("an MDX block with an empty line inside", () => {
+      // Each row is the text, Bun's output and Prettier 3.9.9's output. Prettier ends `import`, `export` and JSX at the first
+      // empty line, also between brackets, and formats the rest as Markdown. It only knows a comment on one line. Bun leaves
+      // such a block as it is.
+      test.each([
+        [
+          "export const a = {\n  b: 1,\n\n  c:   2,\n};\n\nd   e\n",
+          "export const a = {\n  b: 1,\n\n  c:   2,\n};\n\nd e\n",
+          "export const a = {\n  b: 1,\n\nc: 2,\n};\n\nd e\n",
+        ],
+        [
+          "export function a() {\n  const b = 1;\n\n  return   b;\n}\n",
+          "export function a() {\n  const b = 1;\n\n  return   b;\n}\n",
+          "export function a() {\n  const b = 1;\n\nreturn b;\n}\n",
+        ],
+        [
+          'import {\n  a,\n\n  b,\n} from "c";\n',
+          'import {\n  a,\n\n  b,\n} from "c";\n',
+          'import {\n  a,\n\nb,\n} from "c";\n',
+        ],
+        [
+          "export const a = `\nb\n\n  c\n`;\n",
+          "export const a = `\nb\n\n  c\n`;\n",
+          "export const a = `\nb\n\nc\n`;\n",
+        ],
+        [
+          "<A\n  b={[\n    1,\n\n    2,\n  ]}\n/>\n\nd   e\n",
+          "<A\n  b={[\n    1,\n\n    2,\n  ]}\n/>\n\nd e\n",
+          "<A\n  b={[\n    1,\n\n    2,\n\n]}\n/>\n\nd e\n",
+        ],
+        [
+          "{/*\n  a   *b*\n\n  c\n*/}\n\nd   e\n",
+          "{/*\n  a   *b*\n\n  c\n*/}\n\nd e\n",
+          "{/\\*\na _b_\n\nc\n\\*/}\n\nd e\n",
+        ],
+        ["a   {/* b\nc */} d\n", "a {/* b\nc */} d\n", "a {/_ b\nc _/} d\n"],
+        // The spaces are part of the string.
+        [
+          "export const a = `\n  \n\n  b  \n`;\n",
+          "export const a = `\n  \n\n  b  \n`;\n",
+          "export const a = `\n\nb  \n`;\n",
+        ],
+        // A line right below a comment.
+        ["{/* a\nb */}\nc   d\n", "{/* a\nb */}\nc d\n", "{/_ a\nb _/}\nc d\n"],
+        // Prettier is right about these.
+        ["export const a = /[{]/;\n\nd   e\n", "export const a = /[{]/;\n\nd e\n", null],
+        ["export const a = 1; // don't (\n\nd   e\n", "export const a = 1; // don't (\n\nd e\n", null],
+        ["{\n  /* a   *b* */\n}\n", "{/* a   *b* */}\n", null],
+        ["<A>\n\n**b**   c\n\n</A>\n", "<A>\n\n**b** c\n\n</A>\n", null],
+        ['<A b="{">\n\nd   e\n\n</A>\n', '<A b="{">\n\nd e\n\n</A>\n', null],
+        // These brackets and this comment aren't closed, so the empty line ends the block.
+        [
+          "export const a = {\n\nd   e\n\nexport const b = 1;\n",
+          "export const a = {\n\nd e\n\nexport const b = 1;\n",
+          null,
+        ],
+        ["<A b={[\n\nd   e\n", "<A b={[\n\nd e\n", null],
+        ["{/*\n\nd   e\n", "{/\\*\n\nd e\n", null],
+        // And they make no difference to the block after them.
+        [
+          "<A b={(]} />\n\n<A b={[\n  1,\n\n  2,\n]} />\n",
+          "<A b={(]} />\n\n<A b={[\n  1,\n\n  2,\n]} />\n",
+          "<A b={(]} />\n\n<A b={[\n  1,\n\n2,\n]} />\n",
+        ],
+        [
+          '<A b={\n\nimport c from "c"\n\n<A b={[\n  1,\n\n  2,\n]} />\n',
+          '<A b={\n\nimport c from "c";\n\n<A b={[\n  1,\n\n  2,\n]} />\n',
+          '<A b={\n\nimport c from "c";\n\n<A b={[\n  1,\n\n2,\n]} />\n',
+        ],
+        [
+          "<A b={/* c} />\n\n<A b={[\n  1,\n\n  2,\n]} />\n",
+          "<A b={/* c} />\n\n<A b={[\n  1,\n\n  2,\n]} />\n",
+          "<A b={/* c} />\n\n<A b={[\n  1,\n\n2,\n]} />\n",
+        ],
+        [
+          "<A b={\n\nc   d\n\n<A b={[\n  1,\n\n  2,\n]} />\n",
+          "<A b={\n\nc d\n\n<A b={[\n  1,\n\n  2,\n]} />\n",
+          "<A b={\n\nc d\n\n<A b={[\n  1,\n\n2,\n]} />\n",
+        ],
+      ])("%j", async (before, after, byPrettier) => {
+        expect(after).not.toBe(byPrettier);
+        const result = await format({ "a.mdx": before, "b.mdx": after }, [], { reads: ["a.mdx", "b.mdx"] });
+        expect(result.files).toEqual({ "a.mdx": after, "b.mdx": after });
+        expect(result.exitCode).toBe(0);
+      });
+
+      test("a file with many blocks that aren't closed is read in linear time", async () => {
+        const texts = ["<A b={[\n\n", "{/*\n\n", "export const a = {\n\n"].map(it =>
+          Buffer.alloc(it.length * 20_000, it),
+        );
+        const files = Object.fromEntries(texts.map((text, at) => [`${at}.mdx`, text.toString()]));
+        expect((await format(files, ["--check"])).exitCode).toBe(1);
+      });
+    });
+
     describe("a line that is text only because it's indented by four or more", () => {
       // Each row is the text, Bun's output and Prettier 3.9.9's output. Prettier removes the indentation, so the line
       // starts a code block, a rule, HTML or a table. Bun joins it to the line above, as both do with `- x`. After a
@@ -2840,6 +3124,57 @@ describe.concurrent("bun fmt", () => {
       expect(result.files).toEqual({ "a.css": written, "b.scss": written, "c.less": written });
       expect(result.exitCode).toBe(0);
       expect(await different({ "a.css": written }, [])).toEqual([]);
+    });
+  });
+
+  describe("a number before a function in a CSS value", () => {
+    // Each row is the value, Bun's output and Prettier 3.9.9's output. Prettier takes `em/var` for the number's unit, so `var`
+    // is no function any more.
+    test.each([
+      [".5em/var(--a) b", "0.5em/var(--a) b", "0.5em/var (--a) b"],
+      ["-.5em/calc(1px + 2px)", "-0.5em/calc(1px + 2px)", "-0.5em/calc (1px + 2px)"],
+      [".5/f(1)", "0.5/f(1)", "0.5/f (1)"],
+      // Prettier is right about these.
+      ["5em/var(--a) b", "5em/var(--a) b", null],
+      [".5em/1.5 b", "0.5em/1.5 b", null],
+    ])("%j", async (before, after, byPrettier) => {
+      expect(after).not.toBe(byPrettier);
+      const files = Object.fromEntries(["a.css", "b.scss", "c.less"].map(name => [name, `a{font:${before}}\n`]));
+      const result = await format(files, [], { reads: Object.keys(files) });
+      const written = `a {\n  font: ${after};\n}\n`;
+      expect(result.files).toEqual({ "a.css": written, "b.scss": written, "c.less": written });
+      expect(result.exitCode).toBe(0);
+      expect(await different({ "a.css": written }, [])).toEqual([]);
+    });
+  });
+
+  describe("what touches a substitution in a CSS template", () => {
+    const long = Buffer.alloc(66, "a").toString();
+    // Each row is the declaration, Bun's output and Prettier 3.9.9's output. `${a}${b}` can be one word or one number once
+    // it's evaluated, `${f}(1)` a call and `+${a}` a number.
+    test.each([
+      [
+        "grid-template-columns: ${a}${b} 1fr",
+        "grid-template-columns: ${a}${b} 1fr",
+        "grid-template-columns: ${a} ${b} 1fr",
+      ],
+      ["grid: ${a}${b} / ${f}(1)", "grid: ${a}${b} / ${f}(1)", "grid: ${a} ${b} / ${f} (1)"],
+      [`mask: ${long} \${f}(1) c`, `mask: ${long}\n    \${f}(1) c`, `mask: ${long} \${f}\n    (1) c`],
+      ["margin: +${a} 1px +${b}px", "margin: +${a} 1px +${b}px", "margin: + ${a} 1px + ${b}px"],
+      ["width: f(+${a})", "width: f(+${a})", "width: f(+ ${a})"],
+      // Prettier is right about these.
+      ["grid-template-columns: ${a} ${b}", "grid-template-columns: ${a} ${b}", null],
+      ["margin: -${a} ${b}${c}", "margin: -${a} ${b}${c}", null],
+      ["margin: 1px+${a}", "margin: 1px + ${a}", null],
+      ["margin: 1px + ${a}", "margin: 1px + ${a}", null],
+      ["width: calc(1px + ${a})", "width: calc(1px + ${a})", null],
+    ])("%j", async (before, after, byPrettier) => {
+      expect(after).not.toBe(byPrettier);
+      const written = `x = styled.div\`\n  ${after};\n\`;\n`;
+      const files = { "a.js": `x = styled.div\`${before};\`;\n`, "b.js": written };
+      const result = await format(files, [], { reads: Object.keys(files) });
+      expect(result.files).toEqual({ "a.js": written, "b.js": written });
+      expect(result.exitCode).toBe(0);
     });
   });
 
@@ -4872,7 +5207,9 @@ exports.format = async (text, { parser }) => {
         expect(left.sort()).toEqual([...names, "ends.astro"]);
         expect(readFileSync(join(String(dir), "many/ends.astro"), "utf8")).toBe("<p   >ends</p>\n");
         for (const name of names) {
-          expect(["<p   >a</p>\n", "<p >a</p>\n"]).toContain(readFileSync(join(String(dir), "many", name), "utf8"));
+          const text = readFileSync(join(String(dir), "many", name), "utf8");
+          // On Windows a file is written in place. If it gets shorter, it has more line ends for a moment.
+          expect(["<p   >a</p>\n", "<p >a</p>\n"]).toContain(isWindows ? text.replace(/\n+$/, "\n") : text);
         }
       },
       timeout,
@@ -7511,6 +7848,16 @@ try {
       {},
       300_000,
       (list: (item: (i: number) => string) => string) => [`www.a${list(() => ".")}b\n`, `www.a${list(() => ".")}b\n`],
+    ],
+    [
+      "comments that aren't closed after an `import` in MDX",
+      "a.mdx",
+      {},
+      100_000,
+      (list: (item: (i: number) => string) => string) => {
+        const text = list(() => `import /* ${Buffer.alloc(100, "a")}\n\n`);
+        return [text, text.slice(0, -1)];
+      },
     ],
   ] as const)("many %s don't take quadratic time", async (_, name, options, count, texts) => {
     const length = isDebug || isASAN ? count / 10 : count;

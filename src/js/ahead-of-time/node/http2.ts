@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 69143e8202e60e2659cf6005f2aa9eb646864affed9c5911455ae728050aa374.
+// Written against that file with the SHA-256 babf08468d2513e7fb642357132e8a4bf574e29697eb20d622ad9c4512759013.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -36,8 +36,10 @@ const {
   hasObserver,
   enqueueNodeEntry,
   PerformanceNodeEntry,
+  ErrnoException,
   builtinChannel,
 } = require("internal/shared");
+const UV_ECANCELED: number = $bindgen("node_util_binding.bind.ts", "ecanceledErrorCode");
 const { STATUS_CODES, utcDate } = require("internal/http");
 const timers = require("internal/timers");
 const kTimeout: typeof timers.kTimeout = timers.kTimeout;
@@ -47,6 +49,7 @@ const net = require("node:net");
 const fs = require("node:fs");
 const { $data } = require("node:fs/promises");
 const FileHandle = $data.FileHandle;
+const { streamsKeptForReader } = require("internal/streams/utils");
 const netSymbols = require("internal/net/symbols");
 const kCarriesHttp2: typeof netSymbols.kCarriesHttp2 = netSymbols.kCarriesHttp2;
 const bunSocketServerOptions: typeof netSymbols.bunSocketServerOptions = CAN_REPLACE_BUILT_IN_FUNCTIONS
@@ -2156,6 +2159,12 @@ enum StreamState {
   EndedBeforeHeaders = 1 << 11,
   // One 'close' listener is not the program's: it lets go of the request's AbortSignal.
   HasSignal = 1 << 12,
+  // END_STREAM closed the stream, and 'end' follows within a few ticks. Node's stream is not closed until then.
+  EndsAtClose = 1 << 13,
+  // Native queued the last write and calls it back once all of it has left or was dropped.
+  WriteQueued = 1 << 14,
+  // A part of the body was dropped after end().
+  CutAfterEnd = 1 << 15,
 }
 // native.writeStream() return-value flag (mirrors WRITE_FLUSHED_WITHOUT_CALLBACK in
 // h2_frame_parser.rs): the chunk was handed to the socket without queueing and the engine did
@@ -2337,6 +2346,10 @@ function emitAbortedOnce(stream: Http2Stream) {
   stream[kAborted] = true;
   stream.emit("aborted");
 }
+// Whether a part of the body is still queued.
+function isSendingBody(stream: Http2Stream) {
+  return (stream[bunHTTP2StreamStatus] & StreamState.WriteQueued) !== 0 && stream._writableState.writing;
+}
 // Returns false if the stream was closed already.
 function closeStreamOnce(stream: Http2Stream, endWritable = false) {
   const status = stream[bunHTTP2StreamStatus];
@@ -2346,9 +2359,15 @@ function closeStreamOnce(stream: Http2Stream, endWritable = false) {
   if (stream[kTimeout]) clearTimeout(stream[kTimeout]);
   stream[kTimeout] = null;
   stream.removeAllListeners("timeout");
-  if (endWritable && !stream._writableState.ending) {
-    emitAbortedOnce(stream);
-    endWritableForUser(stream);
+  if (endWritable) {
+    if (!stream._writableState.ending) {
+      emitAbortedOnce(stream);
+      endWritableForUser(stream);
+    } else if (isSendingBody(stream)) {
+      stream[bunHTTP2StreamStatus] |= StreamState.CutAfterEnd;
+      // One that was read to its end is destroyed next, so it just closes.
+      if (stream.readable) streamsKeptForReader.add(stream);
+    }
   }
   publishStreamCloseChannel(stream);
   return true;
@@ -2361,6 +2380,18 @@ function abortIfWritableOpen(stream: Http2Stream) {
   if (stream._writableState.ending) return false;
   if ((stream[bunHTTP2StreamStatus] & StreamState.Closed) === 0) emitAbortedOnce(stream);
   return true;
+}
+// The callback of end(), which gets an error if a part of the body was dropped.
+function endCallback(stream: Http2Stream, callback: (error?: Error | null) => void): (error?: Error | null) => void {
+  return error => {
+    const isCut = (stream[bunHTTP2StreamStatus] & StreamState.CutAfterEnd) !== 0;
+    callback(error ?? (isCut ? $ERR_STREAM_DESTROYED("end") : error));
+  };
+}
+// Like node, after 'close'.
+function failQueuedWrite(stream: Http2Stream) {
+  const state = stream._writableState;
+  if (state.writing) state.onwrite(new ErrnoException(UV_ECANCELED, "write"));
 }
 function endWritableForUser(stream: Http2Stream) {
   if (stream.destroyed) return;
@@ -2723,6 +2754,8 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
     );
   }
   close(code?: number, callback?: () => void) {
+    // Closed by the program before 'end' is over, so a destroy(error) that follows keeps the code.
+    this[bunHTTP2StreamStatus] &= ~StreamState.EndsAtClose;
     if ((this[bunHTTP2StreamStatus] & StreamState.Closed) === 0) {
       const session = this[bunHTTP2Session];
       assertSession(session);
@@ -2793,11 +2826,15 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
     const native = session[bunHTTP2Native];
     // The table forgets a closed stream once it's released. A session without a parser has closed all of its streams.
     const closedOnWire = typeof id === "number" && (!native || native.releaseStream(id));
+    // From here on, native doesn't call the callback of a write that it still has data of.
+    if ((this[bunHTTP2StreamStatus] & StreamState.WriteQueued) !== 0 && this._writableState.writing) {
+      setImmediate(failQueuedWrite, this);
+    }
 
     let rstCode = this.rstCode;
     if (!rstCode) {
       // Like Node, a stream that already closed cleanly keeps its code.
-      if (err != null && !closedOnWire) {
+      if (err != null && (!closedOnWire || (this[bunHTTP2StreamStatus] & StreamState.EndsAtClose) !== 0)) {
         if (err.code === "ABORT_ERR") {
           // Enables using AbortController to cancel requests with RST code 8.
           rstCode = NGHTTP2_CANCEL;
@@ -3011,6 +3048,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
         encoding = undefined;
       }
     }
+    if (typeof callback === "function") callback = endCallback(this, callback);
 
     if ((status & StreamState.EndedCalled) !== 0) {
       // The writable is already ending, so this only queues the callback and never reaches _final.
@@ -3092,7 +3130,12 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
         const status = native.writeStream(this.#id, chunk, undefined, endStream, callback, true);
         // The stream is closed, and native has called the callback.
         if (status === false) return;
-        if (status & kWriteFlushedWithoutCallback) session[kDeferWriteCallback](callback);
+        if (status & kWriteFlushedWithoutCallback) {
+          this[bunHTTP2StreamStatus] &= ~StreamState.WriteQueued;
+          session[kDeferWriteCallback](callback);
+        } else {
+          this[bunHTTP2StreamStatus] |= StreamState.WriteQueued;
+        }
         if (endStream) {
           this[bunHTTP2StreamStatus] |= StreamState.EndStreamSent;
           // HALF_CLOSED_LOCAL settled synchronously; the dispatch was suppressed.
@@ -3144,7 +3187,12 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
         const status = native.writeStream(this.#id, wireChunk, wireEncoding, endStream, callback, true);
         // The stream is closed, and native has called the callback.
         if (status === false) return;
-        if (status & kWriteFlushedWithoutCallback) session[kDeferWriteCallback](callback);
+        if (status & kWriteFlushedWithoutCallback) {
+          this[bunHTTP2StreamStatus] &= ~StreamState.WriteQueued;
+          session[kDeferWriteCallback](callback);
+        } else {
+          this[bunHTTP2StreamStatus] |= StreamState.WriteQueued;
+        }
         if (endStream) {
           this[bunHTTP2StreamStatus] |= StreamState.EndStreamSent;
           // HALF_CLOSED_LOCAL settled synchronously; the dispatch was suppressed.
@@ -4025,7 +4073,7 @@ function closeStreamResetWithNoError(session: Http2Session, stream: Http2Stream)
   // An 'aborted' listener or a close-channel subscriber can destroy the stream.
   if (stream.destroyed) return;
   endReadableAtClose(stream);
-  destroyClosedStream(session, stream);
+  destroyClosedStream(session, stream, true);
 }
 
 function emitStreamErrorNT(
@@ -5205,7 +5253,7 @@ function destroySelfIfErrored(this: Http2Stream) {
   if (this.errored != null) process.nextTick(destroyIfNotDestroyedNT, this);
 }
 // The native side fully closed the stream and freed it: streamEnd(7), or RST_STREAM(NO_ERROR) from the peer.
-function destroyClosedStream(session: Http2Session, stream: Http2Stream) {
+function destroyClosedStream(session: Http2Session, stream: Http2Stream, isReset = false) {
   if (stream.readable && !stream.rstCode && !session.destroyed) {
     // Like node's onStreamClose, wait for 'end' so a reader that attaches late still gets the buffered data.
     stream.once("end", destroySelfOnEndAndFinish);
@@ -5220,6 +5268,8 @@ function destroyClosedStream(session: Http2Session, stream: Http2Stream) {
         if (stream.listenerCount("close") > own) keepUntilClose.$call(stream, "close");
         else stream.on("newListener", keepUntilClose);
       }
+    } else if (!isReset) {
+      stream[bunHTTP2StreamStatus] |= StreamState.EndsAtClose;
     }
   } else if (!stream.writableFinished && !stream.destroyed && stream.errored == null) {
     // END_STREAM closed the stream from inside end(), or from respond() just before its end(). Destroying now would swallow 'finish'. An errored stream never emits it.
@@ -5314,7 +5364,7 @@ class ClientHttp2Session extends Http2Session {
   #parser: $Node.H2FrameParser | null;
   #defaultScheme: string;
   #authority: string;
-  #alpnProtocol: string | undefined = undefined;
+  #alpnProtocol: string | false | null | undefined = undefined;
   #localSettings: Settings | null = null;
   #encrypted: boolean = false;
   #maxOutstandingSettings: number = 10;
@@ -5678,18 +5728,8 @@ class ClientHttp2Session extends Http2Session {
     const socket = this[bunHTTP2Socket];
     if (!socket) return;
     this.#connected = true;
-    // check if h2 is supported only for TLSSocket
-    if (socket instanceof TLSSocket) {
-      // client must check alpnProtocol
-      if (socket.alpnProtocol !== "h2") {
-        socket.end();
-        const error = $ERR_HTTP2_ERROR("h2 is not supported");
-        this.emit("error", error);
-      }
-      this.#alpnProtocol = "h2";
-    } else {
-      this.#alpnProtocol = "h2c";
-    }
+    // Like Node, also if the server has selected none: it can speak HTTP/2 all the same.
+    this.#alpnProtocol = socket instanceof TLSSocket ? socket.alpnProtocol : "h2c";
     const nativeSocket = socket._handle;
     if (nativeSocket) {
       this.#parser!.setNativeSocket(nativeSocket);
@@ -5994,8 +6034,9 @@ class ClientHttp2Session extends Http2Session {
           ? {
               host,
               port: String(port),
-              ALPNProtocols: ["h2"],
               ...options,
+              // Like Node, whatever list the caller gives.
+              ALPNProtocols: ["h2"],
             }
           : {
               host,

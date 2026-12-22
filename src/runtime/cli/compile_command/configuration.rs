@@ -220,7 +220,8 @@ pub(super) fn configure<'a>(
     if let Some(aot) = ctx.bundler_options.aot.as_mut() {
         let user_defines = ctx.args.define.as_ref();
         aot.user_defined_names = user_defines.map_or(Vec::new(), |define| define.keys.clone());
-        aot.file_with_defines.clone_from(&ctx.file_with_defines);
+        let bunfig_files = [&ctx.file_with_defines, &ctx.file_with_loaders];
+        aot.bunfig_files = bunfig_files.into_iter().flatten().cloned().collect();
     }
     // A test may redefine `process.platform` to take the path of another platform.
     let aot = ctx.bundler_options.aot.as_ref();

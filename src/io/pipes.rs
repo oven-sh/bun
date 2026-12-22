@@ -6,6 +6,8 @@ use bun_ptr::CellExt as _;
 #[cfg(not(windows))]
 use bun_sys::{self as sys, Fd, MaybeOwnedFile};
 
+#[cfg(target_os = "macos")]
+use crate::fifo_watch::FifoWatch;
 #[cfg(not(windows))]
 use crate::posix_event_loop::OneShotFlag;
 #[cfg(not(windows))]
@@ -17,6 +19,9 @@ pub(crate) struct PipeHandle {
     /// `INVALID` when closed.
     file: Cell<MaybeOwnedFile>,
     poll: Cell<PollOrOwner>,
+    /// What the poll waits for in place of a named pipe.
+    #[cfg(target_os = "macos")]
+    fifo_watch: Cell<Option<FifoWatch>>,
 }
 
 /// The owner is stored in the poll while there is one.
@@ -40,6 +45,8 @@ impl PipeHandle {
         Self {
             file: Cell::new(MaybeOwnedFile::INVALID),
             poll: Cell::new(PollOrOwner::Owner(Owner::NULL)),
+            #[cfg(target_os = "macos")]
+            fifo_watch: Cell::new(None),
         }
     }
 
@@ -110,13 +117,28 @@ impl PipeHandle {
     /// Releases the poll.
     pub(crate) fn take_file(&self) -> MaybeOwnedFile {
         drop(self.take_poll());
+        #[cfg(target_os = "macos")]
+        drop(self.fifo_watch.take());
         self.file.take()
     }
 
     pub(crate) fn add_poll(&self, ev: EventLoopHandle) {
+        self.add_poll_of(ev, self.get_fd());
+    }
+
+    fn add_poll_of(&self, ev: EventLoopHandle, fd: Fd) {
         // SAFETY: `set_owner`'s contract. Nothing is dispatched to `Owner::NULL`.
-        let poll = unsafe { OwnedFilePoll::new(ev, self.get_fd(), self.owner()) };
+        let poll = unsafe { OwnedFilePoll::new(ev, fd, self.owner()) };
         self.poll.set(PollOrOwner::Poll(poll));
+    }
+
+    /// As `add_poll`, for a named pipe.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn add_fifo_poll(&self, ev: EventLoopHandle) -> sys::Result<()> {
+        let watch = FifoWatch::new(self.get_fd())?;
+        self.add_poll_of(ev, watch.fd());
+        self.fifo_watch.set(Some(watch));
+        Ok(())
     }
 
     /// Leaves `other` closed. Both keep their owner.
@@ -127,10 +149,18 @@ impl PipeHandle {
             unsafe { poll.set_owner(self.owner()) };
             self.poll.set(PollOrOwner::Poll(poll));
         }
+        #[cfg(target_os = "macos")]
+        self.fifo_watch.set(other.fifo_watch.take());
     }
 
     /// Asks for one event. Does nothing without a poll.
     pub(crate) fn register(&self, kind: PollKind) -> sys::Result<()> {
+        #[cfg(target_os = "macos")]
+        self.fifo_watch.with_taken(|watch| {
+            if let Some(watch) = watch {
+                watch.arm();
+            }
+        });
         self.with_poll(|poll| poll.register_with(kind, OneShotFlag::Dispatch))
             .unwrap_or(Ok(()))
     }

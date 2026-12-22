@@ -155,6 +155,10 @@ impl InjectionAdditions<'_> {
         self.trim.is_some()
     }
 
+    pub(crate) fn makes_template(&self) -> bool {
+        self.trim.is_some_and(bun_trim::TrimPlan::makes_template)
+    }
+
     pub(crate) fn needs_executable_format(&self) -> bool {
         self.has_code || self.trim.is_some()
     }

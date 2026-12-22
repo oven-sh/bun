@@ -6,8 +6,15 @@
 #include "JSDOMExceptionHandling.h"
 #include "JSDOMGlobalObject.h"
 #include "JSDOMWrapperCache.h"
+#include "JSReadableByteStreamController.h"
 #include "JSReadableStream.h"
 #include "JSReadableStreamDefaultController.h"
+#include "JSReadableStreamDefaultReader.h"
+#include "JSStreamPipeToOperation.h"
+#include "JSStreamTeeState.h"
+#include "JSTransformStream.h"
+#include "JSWritableStream.h"
+#include "JSWritableStreamDefaultWriter.h"
 #include "WebCoreJSBuiltins.h"
 #include "GeneratedReadableStream.h"
 #include "ZigGlobalObject.h"
@@ -48,12 +55,9 @@ using Bun::Bindgen::Generated::JSBlobInternalReadableStreamSource;
 using Bun::Bindgen::Generated::JSBytesInternalReadableStreamSource;
 using Bun::Bindgen::Generated::JSFileInternalReadableStreamSource;
 
-// A JSReadableStream's tag and native source. Pure: no scope, no traps, no script.
-static int32_t tagOfStream(JSReadableStream* stream, void** ptr)
+// The tag and native source of a stream in any state. Pure: no scope, no traps, no script.
+static int32_t tagOfSource(JSReadableStream* stream, void** ptr)
 {
-    // An errored stream reads as a JS stream: its readers get the stored error, which the native source does not have.
-    if (stream->m_state == ReadableStreamState::Errored)
-        return 0;
     // The RAW handle slot, not nativePtrForJS(): a transferred stream still tags.
     JSValue handle = stream->m_nativePtr.get();
     if (handle.isEmpty() || !handle.isCell())
@@ -72,6 +76,20 @@ static int32_t tagOfStream(JSReadableStream* stream, void** ptr)
         return 4;
     }
     return 0;
+}
+
+// The same for who reads the stream.
+static int32_t tagOfStream(JSReadableStream* stream, void** ptr)
+{
+    // An errored stream reads as a JS stream: its readers get the stored error, which the native source does not have.
+    return stream->m_state == ReadableStreamState::Errored ? 0 : tagOfSource(stream, ptr);
+}
+
+// For who feeds the stream.
+extern "C" int32_t ReadableStreamTag__source(JSC::EncodedJSValue value, void** ptr)
+{
+    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(value));
+    return stream ? tagOfSource(stream, ptr) : -1;
 }
 
 // Re-tag a value known to be a stream (one a Strong/Weak handle holds). -1, `*ptr` untouched, if it is not one after all.
@@ -221,6 +239,45 @@ extern "C" JSC::EncodedJSValue ReadableStream__storedError(JSC::EncodedJSValue p
     if (!stream || stream->m_state != ReadableStreamState::Errored)
         return JSValue::encode({});
     return JSValue::encode(stream->m_storedError.get());
+}
+
+static JSReadableStream* streamBefore(const SourceAlgorithmSlots& algorithms)
+{
+    JSCell* context = algorithms.algorithmContext.get();
+    if (!context)
+        return nullptr;
+    switch (algorithms.kind) {
+    case SourceKind::TeeBranch:
+    case SourceKind::ByteTeeBranch:
+        return uncheckedDowncast<JSStreamTeeState>(context)->stream();
+    case SourceKind::TextDecode:
+        return uncheckedDowncast<JSReadableStreamDefaultReader>(context)->m_stream.get();
+    case SourceKind::Transform: {
+        auto* writable = uncheckedDowncast<JSTransformStream>(context)->m_writable.get();
+        auto* writer = writable ? writable->m_writer.get() : nullptr;
+        auto* pipe = writer ? writer->m_pipeOperation.get() : nullptr;
+        return pipe ? pipe->source() : nullptr;
+    }
+    case SourceKind::JavaScript:
+    case SourceKind::Nothing:
+    case SourceKind::FromIterable:
+    case SourceKind::CrossRealm:
+    case SourceKind::Native:
+        return nullptr;
+    }
+    RELEASE_ASSERT_NOT_REACHED();
+}
+
+// The stream that tee(), clone(), textStream() or pipeThrough() makes this one from. Empty for any other.
+extern "C" JSC::EncodedJSValue ReadableStream__streamBefore(JSC::EncodedJSValue possibleReadableStream)
+{
+    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
+    JSReadableStream* before = nullptr;
+    if (stream && stream->m_controllerKind == ControllerKind::Default)
+        before = streamBefore(uncheckedDowncast<JSReadableStreamDefaultController>(stream->m_controller.get())->m_algorithms);
+    else if (stream && stream->m_controllerKind == ControllerKind::Byte)
+        before = streamBefore(uncheckedDowncast<JSReadableByteStreamController>(stream->m_controller.get())->m_algorithms);
+    return JSValue::encode(before ? JSValue(before) : JSValue());
 }
 
 // A Body consumer took this stream's contents; its spec reader is never released.

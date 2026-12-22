@@ -172,7 +172,7 @@ export function getStdinStream(
     }
   }
 
-  const ReadStream = isTTY ? require("node:tty").ReadStream : require("node:fs").ReadStream;
+  const ReadStream = isTTY ? require("internal/tty/read_stream").getReadStreamOfStdin() : require("node:fs").ReadStream;
   const stream = new ReadStream(null, { fd, autoClose: false });
 
   const originalOn = stream.on;
@@ -316,8 +316,8 @@ export function getStdinStream(
   stream.on("pause", () => {
     const wasHeldByAnotherReader = !reader && native.locked;
     process.nextTick(() => {
-      // Only disown if the stream is still paused (not resumed in the meantime)
-      if (!stream.readableFlowing) {
+      // Only disown if the stream is still paused (not resumed in the meantime). A 'readable' listener goes on reading.
+      if (!stream.readableFlowing && stream.listenerCount("readable") === 0) {
         stream._readableState.reading = false;
         disown(wasHeldByAnotherReader);
       }

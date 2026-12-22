@@ -792,11 +792,44 @@ pub trait Appender {
 
 pub use crate::strings_impl::{ascii_lowercase_buf, copy_lowercase};
 
+/// Whether a byte is one of `A` to `Z`.
+#[inline]
+pub fn has_ascii_uppercase(bytes: &[u8]) -> bool {
+    // The sums carry into the highest bit of a byte, the first from `A` on and the second behind `Z`.
+    let any_of_eight = |eight: u64| {
+        const ONES: u64 = u64::from_ne_bytes([1; 8]);
+        let low_bits = eight & (0x7f * ONES);
+        let from_a = low_bits + (0x80 - b'A' as u64) * ONES;
+        let behind_z = low_bits + (0x7f - b'Z' as u64) * ONES;
+        (from_a ^ behind_z) & !eight & (0x80 * ONES) != 0
+    };
+    let (eights, _) = bytes.as_chunks::<8>();
+    match (
+        bytes.last_chunk::<8>(),
+        bytes.first_chunk::<4>(),
+        bytes.last_chunk::<4>(),
+    ) {
+        (Some(last), ..) => {
+            eights
+                .iter()
+                .any(|it| any_of_eight(u64::from_ne_bytes(*it)))
+                || any_of_eight(u64::from_ne_bytes(*last))
+        }
+        (None, Some(first), Some(last)) => any_of_eight(
+            u64::from(u32::from_ne_bytes(*first)) | u64::from(u32::from_ne_bytes(*last)) << 32,
+        ),
+        _ => bytes.iter().any(u8::is_ascii_uppercase),
+    }
+}
+
 /// Single-pass `copy_lowercase` that avoids the copy when `in_` has no ASCII
 /// uppercase byte: returns `in_` unchanged and leaves `out` UNTOUCHED.
 /// Otherwise writes the lowercased bytes into `out[..in_.len()]` and returns
 /// that prefix. Both borrows share `'a` so the return may alias either.
 pub fn copy_lowercase_if_needed<'a>(in_: &'a [u8], out: &'a mut [u8]) -> &'a [u8] {
+    if !has_ascii_uppercase(in_) {
+        return in_;
+    }
     let mut in_slice = in_;
     let mut out_off: usize = 0;
     let mut any = false;

@@ -571,6 +571,22 @@ const shared: Record<string, string> = {
 
     module.exports = { hot, hotAsync, mixedValues, show };
   `,
+  "reads-a-tsconfig.cjs": `
+    const { join } = require("node:path");
+    const compilerOptions = { jsx: "react", jsxFactory: "made" };
+    for (const tsconfig of [{ compilerOptions }, JSON.stringify({ compilerOptions })]) {
+      console.log(new Bun.Transpiler({ loader: "tsx", tsconfig }).transformSync("export const a = <b />;"));
+    }
+    const tsconfig = join(__dirname, "modules/jsx.json");
+    Bun.build({ entrypoints: [join(__dirname, "modules/element.tsx")], tsconfig }).then(async built => {
+      console.log(built.success, await built.outputs[0].text());
+    });
+  `,
+  "modules/jsx.json": `{ "compilerOptions": { "jsx": "react", "jsxFactory": "made" } }`,
+  "modules/element.tsx": `
+    const made = (name: string) => name;
+    console.log(<b />);
+  `,
   "modules/counter.cjs": `
     exports.count = 1;
     exports.bump = function () {
@@ -648,6 +664,14 @@ describe.skipIf(!canTrim)("an executable built with --trim and without --aot", (
     const removed = new Set(readRemovedFeatures(await built()));
     expect(families.length).toBeGreaterThan(30);
     expect(model.features.filter(each => families.includes(each.name) && !removed.has(each.index))).toEqual([]);
+  }, 600_000);
+
+  test("Bun.Transpiler and Bun.build() read the tsconfig they are given", async () => {
+    const executable = await built();
+    const plain = await spawned([bunExe(), "reads-a-tsconfig.cjs"], String(dir), bunEnv);
+    const trimmed = await spawned([executable, "reads-a-tsconfig.cjs"], String(dir), bunEnv);
+    expect(plain.stdout.match(/made\("b"/g)).toHaveLength(3);
+    expect({ stdout: trimmed.stdout, exitCode: trimmed.exitCode }).toEqual({ stdout: plain.stdout, exitCode: 0 });
   }, 600_000);
 
   test("every family has a program here", () => {

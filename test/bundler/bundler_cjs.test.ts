@@ -1,4 +1,5 @@
 import { describe, expect } from "bun:test";
+import { readdirSync } from "node:fs";
 import { itBundled } from "./expectBundled";
 
 // Tests for CommonJS <> ESM interop, specifically the __toESM helper behavior.
@@ -1740,6 +1741,176 @@ describe("bundler", () => {
     "/node_modules/ext2/index.js": `exports.fromExt2 = 2;`,
     "/names.mjs": logExportNames("./out.cjs"),
   };
+  // https://github.com/oven-sh/bun/issues/13008
+  for (const minified of [false, true]) {
+    itBundled(`cjs/AssignmentMakesImplicitGlobal${minified ? "-minified" : ""}`, {
+      files: {
+        "/entry.mjs": /* js */ `
+          import generate from "./generate.cjs";
+          import "./reader.cjs";
+          const strict = (() => { try { neverDeclared = 1; return "assigned"; } catch (e) { return e.name; } })();
+          console.log(generate().ok, Generator.name, strict, generate.strictError);
+        `,
+        "/generate.cjs": /* js */ `
+          module.exports = function () { return new Generator(); };
+          Generator = function () { this.ok = true; };
+          for (key in { a: 1, b: 2 }) {}
+          for (item of [3, 4]) {}
+          [first, { second = 6, third: [...third] }] = [5, { third: [7, 8] }];
+          (function () { chained = nested = "in a function"; })();
+          (function () {
+            "use strict";
+            try { alsoNeverDeclared = 1; } catch (e) { module.exports.strictError = e.name; }
+          })();
+        `,
+        "/reader.cjs": `console.log(key, item, first, second, third, chained, nested, globalThis.nested);`,
+      },
+      minifySyntax: minified,
+      minifyIdentifiers: minified,
+      minifyWhitespace: minified,
+      format: "esm",
+      run: {
+        stdout: `b 4 5 6 [ 7, 8 ] in a function in a function in a function\ntrue Generator ReferenceError ReferenceError`,
+      },
+    });
+  }
+  itBundled("cjs/AssignmentReachesExistingGlobal", {
+    files: {
+      "/entry.mjs": /* js */ `
+        const log = [];
+        Object.defineProperty(globalThis, "setting", { get: () => "old", set: value => log.push(value) });
+        require("./lib.cjs");
+        console.log(log.join(), Object.keys(globalThis).includes("local"));
+      `,
+      "/lib.cjs": `setting = "new"; var local; local = 1; exports = module.exports = { local };`,
+    },
+    format: "esm",
+    run: { stdout: "new false" },
+  });
+  itBundled("cjs/AssignmentToDefinedPathMakesNoGlobal", {
+    files: {
+      "/entry.mjs": /* js */ `
+        globalThis.config = {};
+        require("./lib.cjs");
+        console.log(config.level, "config.level" in globalThis);
+      `,
+      "/lib.cjs": `module.exports = 1; LEVEL = 2;`,
+    },
+    define: { LEVEL: "config.level" },
+    format: "esm",
+    run: { stdout: "2 false" },
+  });
+  // In Node.js, a value that throws leaves no global behind, and no value sees the global that it is for.
+  for (const minified of [false, true]) {
+    itBundled(`cjs/ImplicitGlobalIsMadeAfterItsValue${minified ? "-minified" : ""}`, {
+      files: {
+        "/entry.mjs": `import "./lib.cjs";`,
+        "/lib.cjs": /* js */ `
+          const nameOfError = callback => { try { callback(); return "none"; } catch (error) { return error.name; } };
+          const fail = () => { throw new TypeError("fail"); };
+          module.exports = 1;
+          console.log(
+            nameOfError(() => { a = fail(); }), "a" in globalThis,
+            nameOfError(() => { [a] = fail(); }), "a" in globalThis,
+            nameOfError(() => { for (a of fail()) {} }), "a" in globalThis,
+          );
+          b = "b" in globalThis;
+          ({ c } = { c: "c" in globalThis });
+          console.log(b, c);
+          console.log(
+            nameOfError(() => { d = d + 1; }),
+            nameOfError(() => { d = d || 1; }),
+            nameOfError(() => { d += 1; }),
+            nameOfError(() => { d ||= 1; }),
+            nameOfError(() => { d &&= 1; }),
+            nameOfError(() => { d ??= 1; }),
+            nameOfError(() => { d++; }),
+            "d" in globalThis,
+          );
+          sum = 0;
+          for (i = 0; i < 4; i++) { sum = sum + i; sum += 1; }
+          function* values() { e = yield 1; return e; }
+          const iterator = values();
+          iterator.next();
+          console.log(sum, i, iterator.next("sent").value, e);
+          (async () => { f = await "awaited"; console.log(f); })();
+          function Counter() { total = this.start + arguments[0]; return total; }
+          console.log(Counter.call({ start: 1 }, 2), (inner = [total].concat(4)).length);
+          shape = class {};
+          named = () => {};
+          console.log(shape.name, named.name);
+          const where = () => new Error("here").stack.split("\\n").length;
+          const direct = where();
+          lines = where();
+          console.log(lines === direct);
+        `,
+      },
+      minifySyntax: minified,
+      minifyIdentifiers: minified,
+      minifyWhitespace: minified,
+      format: "esm",
+      run: {
+        stdout: [
+          "TypeError false TypeError false TypeError false",
+          "false false",
+          "ReferenceError ReferenceError ReferenceError ReferenceError ReferenceError ReferenceError ReferenceError false",
+          "10 4 sent sent",
+          "3 2",
+          "shape named",
+          "true",
+          "awaited",
+        ].join("\n"),
+      },
+    });
+  }
+  // The variable that holds a value meanwhile is shared by all assignments to the same name.
+  itBundled("cjs/ImplicitGlobalValuesAreNotMixedUp", {
+    files: {
+      "/entry.mjs": `import "./lib.cjs";`,
+      "/lib.cjs": /* js */ `
+        module.exports = 1;
+        const seen = [];
+        const gates = [Promise.withResolvers(), Promise.withResolvers()];
+        async function assign(i) {
+          seen.push((shared = await gates[i].promise));
+          seen.push(shared);
+        }
+        const both = [assign(0), assign(1)];
+        console.log("shared" in globalThis);
+        gates[1].resolve("second");
+        gates[0].resolve("first");
+
+        function* left() { yielded = yield "left here"; }
+        function* finished() { yielded = yield "goes on"; }
+        const iterator = left();
+        iterator.next();
+        console.log("yielded" in globalThis);
+        const other = finished();
+        other.next();
+        other.next("other");
+        console.log(yielded);
+        iterator.return("unused");
+        console.log(yielded);
+
+        const nested = n => { deep = n === 0 ? "bottom" : nested(n - 1) + n; return deep; };
+        console.log(nested(3), deep);
+        Promise.all(both).then(() => console.log(seen.join()));
+      `,
+    },
+    format: "esm",
+    run: { stdout: "false\nfalse\nother\nother\nbottom123 bottom123\nsecond,second,first,first" },
+  });
+  itBundled("cjs/AssignmentMakesImplicitGlobalInCommonJSOutput", {
+    files: {
+      "/entry.cjs": `implicit = 1; console.log(implicit);`,
+    },
+    format: "cjs",
+    outfile: "/out.cjs",
+    onAfterBundle(api) {
+      api.expectFile("/out.cjs").not.toContain("globalThis");
+    },
+    run: { stdout: "1" },
+  });
   itBundled("cjs/NodeReadsExportNamesThroughExternalExportStar", {
     files: {
       "/entry.mjs": `export * from "ext"; export * from "ext2"; export const own = 1;`,
@@ -1809,6 +1980,109 @@ describe("bundler", () => {
 
   // The names that `export *` of a bundled CommonJS file adds are only known at
   // run time. The statement names the rest.
+  // https://github.com/oven-sh/bun/issues/14891
+  // The function is the one of @protobufjs/inquire 1.1.0.
+  const inquire = {
+    "/entry.js": /* js */ `
+      const inquire = require("./inquire.cjs");
+      console.log(inquire("buffer")?.Buffer === Buffer, inquire("./missing.js"));
+    `,
+    "/inquire.cjs": /* js */ `
+      module.exports = function inquire(moduleName) {
+        try {
+          var mod = eval("quire".replace(/^/,"re"))(moduleName);
+          if (mod && (mod.length || Object.keys(mod).length)) return mod;
+        } catch (e) {}
+        return null;
+      };
+    `,
+  };
+  for (const target of ["bun", "node"] as const) {
+    for (const minified of [false, true]) {
+      itBundled(`cjs/DirectEvalSeesRequire-${target}${minified ? "-minified" : ""}`, {
+        files: inquire,
+        target,
+        format: "esm",
+        outfile: "/out.mjs",
+        minifySyntax: minified,
+        minifyIdentifiers: minified,
+        minifyWhitespace: minified,
+        run: { runtime: target, stdout: "true null" },
+      });
+    }
+  }
+  itBundled("cjs/DirectEvalSeesRequireCompile", {
+    files: inquire,
+    target: "bun",
+    compile: true,
+    run: { stdout: "true null" },
+  });
+  itBundled("cjs/DirectEvalSeesRequireSplitting", {
+    files: {
+      "/entry.js": /* js */ `
+        const { default: inquire } = await import("./inquire.cjs");
+        console.log(inquire("buffer").Buffer === Buffer);
+      `,
+      "/inquire.cjs": inquire["/inquire.cjs"],
+    },
+    target: "bun",
+    splitting: true,
+    outdir: "/out",
+    run: { file: "/out/entry.js", stdout: "true" },
+  });
+  itBundled("cjs/DirectEvalSeesRequireOfItsFile", {
+    files: {
+      "/entry.js": /* js */ `
+        console.log(require("./own.cjs"), require("./both.cjs"));
+      `,
+      "/own.cjs": /* js */ `
+        var require = () => "own";
+        module.exports = eval("require")("anything");
+      `,
+      "/both.cjs": /* js */ `
+        var name = "buffer";
+        module.exports = eval("require")(name) === require(name);
+      `,
+    },
+    target: "bun",
+    run: { stdout: "own true" },
+  });
+  itBundled("cjs/DirectEvalInBrowserBundleHasNoRequire", {
+    files: {
+      "/entry.js": `console.log(require("./probe.cjs"));`,
+      "/probe.cjs": `module.exports = eval("typeof require");`,
+    },
+    target: "browser",
+    format: "esm",
+    outfile: "/out.mjs",
+    run: { runtime: "node", stdout: "undefined" },
+  });
+  // Only the server's copy of the file gets one, and a page can't load the "node:module" that Node.js needs for it.
+  for (const target of ["bun", "node"] as const) {
+    itBundled(`cjs/DirectEvalInServerAndPage-${target}`, {
+      files: {
+        "/server.js": /* js */ `
+          import page from "./index.html";
+          import probe from "./probe.cjs";
+          console.log(probe, typeof page.index);
+        `,
+        "/index.html": `<!DOCTYPE html><html><head><script type="module" src="./client.js"></script></head></html>`,
+        "/client.js": `import probe from "./probe.cjs"; console.log(probe);`,
+        "/probe.cjs": `module.exports = eval("typeof require");`,
+      },
+      entryPoints: ["/server.js"],
+      outdir: "/out",
+      target,
+      format: "esm",
+      onAfterBundle(api) {
+        const scripts = readdirSync(api.outdir).filter(name => name.endsWith(".js"));
+        const declaring = scripts.filter(name => api.readFile("/out/" + name).includes("var require = __require;"));
+        expect(scripts).toHaveLength(2);
+        expect(declaring).toEqual(target === "bun" ? ["server.js"] : []);
+        for (const name of scripts) api.expectFile("/out/" + name).not.toContain("node:module");
+      },
+    });
+  }
   itBundled("cjs/NodeReadsOwnExportNamesNextToBundledCommonJSExportStar", {
     files: {
       "/entry.mjs": `export * from "./dep.cjs"; export const own = 1;`,

@@ -236,6 +236,11 @@ const DEFAULT_IGNORE_PATTERNS: &[(&[u8], bool)] = &[
     // The temporary file that `open_tarball` creates. It can belong to a pack that is running at
     // the same time, or be left over from one that was killed.
     (b".bun-pack.*.tmp", false),
+    // The temporary files that package.json, source files and lockfiles are written to first. If the
+    // command is killed, one can stay.
+    (b".bun-write-*.tmp", false),
+    (b".lock-*.tmp", false),
+    (b".lockb-*.tmp", false),
 ];
 
 /// The start of the temporary tarball's filename. The rest comes from `FileSystem::tmpname`, which

@@ -9,7 +9,7 @@ use bun_semver as semver;
 use bun_install::dependency::{self, DependencyExt as _, TagExt as _};
 use bun_install::lockfile::CatalogMap;
 use bun_install::lockfile::package::PackageColumns as _;
-use bun_install::{Dependency, Lockfile, resolution};
+use bun_install::{Dependency, Lockfile, PackageID, resolution};
 use bun_install_types::{DependencyGroup, PackageNameHash};
 
 use super::add_remove_with_filter::workspace_package_json_path;
@@ -121,6 +121,21 @@ fn keeps_declared_range(version_literal: &[u8]) -> bool {
         [b'-' | b'+', tail @ ..] => strings::index_of_any(tail, b" \t|<>").is_some(),
         _ => true,
     }
+}
+
+/// Whether an override installs a different package than the one that the entry names.
+fn installs_another_package(
+    lockfile: &Lockfile,
+    package_id: PackageID,
+    key: &[u8],
+    version_literal: &[u8],
+) -> bool {
+    let declared = match split_npm_alias(version_literal) {
+        Some((alias, _)) => &alias[b"npm:".len()..],
+        None => key,
+    };
+    let string_buf = lockfile.buffers.string_bytes.as_slice();
+    lockfile.packages.items_name()[package_id].slice(string_buf) != declared
 }
 
 /// `resolved` in the pin style of the declared literal (None = the literal is kept as written); --latest rewrites dist-tags too.
@@ -433,16 +448,19 @@ pub(crate) fn edit_update_entries(
                 continue;
             }
             entry.written_back = true;
-            let Some((workspace_dep, resolution)) = (workspace_deps.iter())
+            let Some((workspace_dep, package_id)) = (workspace_deps.iter())
                 .zip(workspace_resolution_ids)
-                .filter_map(|(row, package_id)| Some((row, &resolutions[package_id.get()?])))
-                .find(|(workspace_dep, resolution)| {
-                    resolution.tag == resolution::Tag::Npm
+                .filter_map(|(row, package_id)| Some((row, package_id.get()?)))
+                .find(|&(workspace_dep, package_id)| {
+                    resolutions[package_id].tag == resolution::Tag::Npm
                         && strings::eql_long(workspace_dep.name.slice(string_buf), key_str)
                 })
             else {
                 continue;
             };
+            if installs_another_package(lockfile, package_id, key_str, value_literal) {
+                continue;
+            }
 
             // an exact pin is not moved by a plain `bun update`
             if !update_to_latest
@@ -458,13 +476,14 @@ pub(crate) fn edit_update_entries(
             // A peer range states which versions the package works with, so `--exact` never pins
             // it, and `--latest` leaves it alone when it already allows the resolved version.
             let is_peer = group == DependencyGroup::Peer;
-            let resolved = resolution.npm().version;
+            let resolved = resolutions[package_id].npm().version;
             // A package in both devDependencies and peerDependencies has two lockfile entries, so
             // check the peer one.
             let allowed = is_peer
                 && workspace_deps.iter().any(|row| {
                     row.behavior.is_peer()
                         && row.name_hash == workspace_dep.name_hash
+                        && row.name.eql(workspace_dep.name, string_buf, string_buf)
                         && row.version.try_npm().is_some_and(|npm_version| {
                             npm_version
                                 .version
@@ -821,7 +840,14 @@ fn resolve_catalog_literals(
         };
 
         let resolution = &package_resolutions[package_id];
-        if resolution.tag != resolution::Tag::Npm {
+        if resolution.tag != resolution::Tag::Npm
+            || installs_another_package(
+                lockfile,
+                package_id,
+                dep.name.slice(string_buf),
+                &infos[index].original_version_literal,
+            )
+        {
             continue;
         }
 
@@ -1414,6 +1440,19 @@ pub(crate) fn edit(
 
                 continue;
             };
+            if manager.subcommand == Subcommand::Update
+                && resolution.tag == resolution::Tag::Npm
+                && (request.package_id()).is_some_and(|package_id| {
+                    installs_another_package(
+                        &manager.lockfile,
+                        package_id,
+                        request.name,
+                        e_string.data.slice(),
+                    )
+                })
+            {
+                continue;
+            }
             let new_literal: &[u8] = match resolution.kind() {
                 resolution::Kind::Npm(npm) => 'npm: {
                     let installed = request.literal(lockfile);

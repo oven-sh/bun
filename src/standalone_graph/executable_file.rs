@@ -451,6 +451,7 @@ pub(crate) fn write_elf(
     original: Option<Original<'_>>,
     payload: &mut PayloadParts<'_>,
     symbols: Option<ImageSymbols<'_>>,
+    can_be_cut_again: bool,
 ) -> Result<ElfWritten, ElfWriteError> {
     use ElfWriteError::{Elf, Template};
     let file = bun_sys::File::borrow(&file);
@@ -459,6 +460,10 @@ pub(crate) fn write_elf(
         let _ = reserve_payload_segments(&mut template);
     }
     let mut elf = ElfFile::over(template).map_err(Template)?;
+    // Each hole of a cut needs a program header, and moving them takes some of their room.
+    if !can_be_cut_again {
+        elf.move_headers_for_strip().map_err(Elf)?;
+    }
     elf.normalize_interpreter();
     let made_for = payload.address_of_image_outside_graph();
     if let Some(image) = payload.image_range() {
@@ -754,6 +759,7 @@ mod tests {
             None,
             &mut PayloadParts::new(&mut payload, None, None),
             None,
+            false,
         );
         let invalid = bun_elf::ElfError::InvalidElfFile;
         assert!(matches!(written, Err(ElfWriteError::Template(error)) if error == invalid));

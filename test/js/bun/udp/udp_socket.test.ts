@@ -17,6 +17,27 @@ import path from "node:path";
 import { dataCases, dataTypes } from "./testdata";
 
 describe("udpSocket()", () => {
+  // A socket that has the port on IPv4 would get what is sent there over IPv4.
+  test.skipIf(isWindows || !isIPv6())("a dual-stack socket gets a port that is free on IPv4 too", async () => {
+    const open = (hostname: string) => udpSocket({ hostname });
+    const sockets: Awaited<ReturnType<typeof open>>[] = [];
+    try {
+      const taken = new Set<number>();
+      for (let i = 0; i < 500; i++) {
+        sockets.push(await open(i % 2 ? "0.0.0.0" : "127.0.0.1"));
+        taken.add(sockets.at(-1)!.port);
+      }
+      const alsoTaken: number[] = [];
+      for (let i = 0; i < 500; i++) {
+        sockets.push(await open("::"));
+        if (taken.has(sockets.at(-1)!.port)) alsoTaken.push(sockets.at(-1)!.port);
+      }
+      expect(alsoTaken).toEqual([]);
+    } finally {
+      for (const socket of sockets) socket.close();
+    }
+  });
+
   test.each(["setTTL", "setMulticastTTL"])(
     "%s does not crash when socket is closed during argument coercion",
     async method => {
@@ -965,7 +986,16 @@ test.skipIf(!isLinux || !Bun.which("cc"))("udpSocket() closes a socket that refu
       bunExe(),
       "-e",
       /* js */ `
-        const open = () => require("fs").readdirSync("/proc/self/fd").length;
+        const { readdirSync, readlinkSync } = require("fs");
+        // Not what another thread has open for a moment: libc asks /sys or /proc/stat how many processors there are.
+        const lasts = fd => {
+          try {
+            return !/^\\/(sys|proc)\\//.test(readlinkSync("/proc/self/fd/" + fd));
+          } catch {
+            return false;
+          }
+        };
+        const open = () => readdirSync("/proc/self/fd").filter(lasts).length;
         const before = open();
         const codes = new Set();
         for (let i = 0; i < 10; i++) {

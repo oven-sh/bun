@@ -13,6 +13,34 @@ const env = {
 };
 
 describe("bundler", () => {
+  itBundled("splitting/DynamicImportOfTheFileItself", {
+    files: {
+      "/entry.js": `
+        import { value, again } from "./module";
+        export const name = "entry";
+        console.log("entry", value);
+        again
+          .then(module => console.log("module again", module.value))
+          .then(() => import("./entry"))
+          .then(entry => console.log("entry again", entry.name));
+      `,
+      "/module.js": `
+        console.log("module");
+        export const value = 1;
+        export const again = import("./module");
+      `,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "bun",
+    format: "esm",
+    run: {
+      file: "/out/entry.js",
+      env,
+      stdout: "module\nentry 1\nmodule again 1\nentry again entry",
+    },
+  });
   itBundled("splitting/DynamicImportCSSFile", {
     files: {
       "/client.tsx": `import('./test')`,
@@ -2240,6 +2268,24 @@ describe("bundler", () => {
     ],
   });
 
+  // app.js imports setup.js, so setup.js runs first, also if app.js is in a chunk with a file that waits for a top-level await.
+  itBundled("splitting/FileRunsAfterItsImportBesideTopLevelAwait", {
+    files: {
+      "/page-one.js": `import "./app.js";`,
+      "/page-two.js": `import "./connect.js"; await import("./app.js"); console.log("page-two");`,
+      "/app.js": `import "./use-connection.js"; import "./setup.js"; console.log("app, setup is", globalThis.setup);`,
+      "/use-connection.js": `import "./connect.js"; console.log("use-connection");`,
+      "/connect.js": `await null; console.log("connect");`,
+      "/setup.js": `globalThis.setup = "done";`,
+    },
+    entryPoints: ["/page-one.js", "/page-two.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "bun",
+    format: "esm",
+    run: { file: "/out/page-two.js", stdout: "connect\nuse-connection\napp, setup is done\npage-two" },
+  });
+
   // No cycle: both entry points run p before q. q is one import away from
   // entry.js and p is two.
   itBundled("splitting/SharedChunkKeepsSideEffectOrder", {
@@ -3140,6 +3186,122 @@ describe("bundler", () => {
     run: [
       { file: "/out/entry1.js", stdout: "common evaluated\nimpure evaluated\nentry1 2\nlazy 42" },
       { file: "/out/entry2.js", stdout: "common evaluated\nentry2 40\nimpure evaluated\nlazy 42" },
+    ],
+  });
+
+  // names.js is small and has no side effects, but both chunks around it do:
+  // in app.js's chunk, settings.js would import app.js to get `label`.
+  itBundled("splitting/MinChunkSizeKeepsOrderOfSideEffects", {
+    files: {
+      "/one.js": /* js */ `
+        import './settings.js'
+        import './app.js'
+        // ${Buffer.alloc(8192, "x")}
+      `,
+      "/two.js": /* js */ `
+        import './settings.js'
+        import './app.js'
+        console.log('two')
+        // ${Buffer.alloc(8192, "x")}
+      `,
+      "/three.js": /* js */ `
+        import { label } from './names.js'
+        import './app.js'
+        console.log(label('three'))
+        // ${Buffer.alloc(8192, "x")}
+      `,
+      "/four.js": /* js */ `
+        import './app.js'
+        console.log('four')
+        // ${Buffer.alloc(8192, "x")}
+      `,
+      "/settings.js": /* js */ `
+        import { label } from './names.js'
+        console.log(label('settings'))
+        globalThis.settings = { debug: true }
+        // ${Buffer.alloc(8192, "x")}
+      `,
+      "/app.js": /* js */ `
+        console.log('app', globalThis.settings?.debug)
+        // ${Buffer.alloc(8192, "x")}
+      `,
+      "/names.js": /* js */ `
+        export const label = name => '[' + name + ']'
+      `,
+    },
+    entryPoints: ["/one.js", "/two.js", "/three.js", "/four.js"],
+    splitting: true,
+    minChunkSize: 1024,
+    outdir: "/out",
+    format: "esm",
+    run: [
+      { file: "/out/one.js", stdout: "[settings]\napp true" },
+      { file: "/out/two.js", stdout: "[settings]\napp true\ntwo" },
+      { file: "/out/three.js", stdout: "app undefined\n[three]" },
+      { file: "/out/four.js", stdout: "app undefined\nfour" },
+    ],
+  });
+
+  // names.js and other.js are small, and the entries of both together are the ones that load app.js. Files with the same entries
+  // share a chunk, so if these two did, settings.js and theme.js would import app.js.
+  itBundled("splitting/MinChunkSizeDoesNotJoinThirdChunk", {
+    files: {
+      "/one.js": /* js */ `
+        import './settings.js'
+        import './app.js'
+        // ${Buffer.alloc(8192, "x")}
+      `,
+      "/two.js": /* js */ `
+        import './settings.js'
+        import './theme.js'
+        import './app.js'
+        // ${Buffer.alloc(8192, "x")}
+      `,
+      "/three.js": /* js */ `
+        import './theme.js'
+        import './app.js'
+        // ${Buffer.alloc(8192, "x")}
+      `,
+      "/four.js": /* js */ `
+        import { label } from './names.js'
+        import { mark } from './other.js'
+        import './app.js'
+        console.log(label(mark('four')))
+        // ${Buffer.alloc(8192, "x")}
+      `,
+      "/settings.js": /* js */ `
+        import { label } from './names.js'
+        console.log(label('settings'))
+        globalThis.settings = { debug: true }
+        // ${Buffer.alloc(8192, "x")}
+      `,
+      "/theme.js": /* js */ `
+        import { mark } from './other.js'
+        console.log(mark('theme'))
+        globalThis.theme = 'dark'
+        // ${Buffer.alloc(8192, "x")}
+      `,
+      "/app.js": /* js */ `
+        console.log('app', globalThis.settings?.debug, globalThis.theme)
+        // ${Buffer.alloc(8192, "x")}
+      `,
+      "/names.js": /* js */ `
+        export const label = name => '[' + name + ']'
+      `,
+      "/other.js": /* js */ `
+        export const mark = text => text + '!'
+      `,
+    },
+    entryPoints: ["/one.js", "/two.js", "/three.js", "/four.js"],
+    splitting: true,
+    minChunkSize: 1024,
+    outdir: "/out",
+    format: "esm",
+    run: [
+      { file: "/out/one.js", stdout: "[settings]\napp true undefined" },
+      { file: "/out/two.js", stdout: "[settings]\ntheme!\napp true dark" },
+      { file: "/out/three.js", stdout: "theme!\napp undefined dark" },
+      { file: "/out/four.js", stdout: "app undefined undefined\n[four!]" },
     ],
   });
 

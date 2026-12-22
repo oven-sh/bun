@@ -22,6 +22,29 @@ test.concurrent("pipe does the right thing", async () => {
   expect(await result.exited).toBe(0);
 });
 
+test.concurrent("a 'data' listener can hand over to a 'readable' listener", async () => {
+  const script = `
+    process.stdin.once("data", chunk => {
+      process.stdin.pause();
+      process.stdin.on("readable", () => {
+        for (let chunk; (chunk = process.stdin.read()) !== null; ) console.log("readable", String(chunk));
+      });
+      console.log("data", String(chunk));
+    });
+    process.stdin.on("end", () => console.log("end"));
+  `;
+  const child = spawn(bunExe(), ["-e", script], { env: bunEnv, stdio: ["pipe", "pipe", "inherit"] });
+  let output = "";
+  const closed = once(child, "close");
+  child.stdout.on("data", chunk => {
+    if (output === "") child.stdin.end("world");
+    output += chunk;
+  });
+  child.stdin.write("hello");
+  expect(await closed).toEqual([0, null]);
+  expect(output).toBe("data hello\nreadable world\nend\n");
+});
+
 test.concurrent("file does the right thing", async () => {
   const result = Bun.spawn({
     cmd: [bunExe(), "-e", "console.log(typeof process.stdin.ref)"],
@@ -1786,8 +1809,9 @@ test.skipIf(!isWindows).each([
   expect(receivedCount).toBe(10);
 });
 
+const file = "first line\nsecond line\nthird line";
+
 describe("a stdin that stands in the middle of a file is read from there", () => {
-  const file = "first line\nsecond line\nthird line";
   const printLines = (lines: string) =>
     `const lines = []; for await (const line of ${lines}) lines.push(line); process.stdout.write(lines.join("\\n"))`;
   const scripts = {
@@ -1798,7 +1822,7 @@ describe("a stdin that stands in the middle of a file is read from there", () =>
     "Bun.stdin.text()": `process.stdout.write(await Bun.stdin.text())`,
     "console": printLines("console"),
   };
-  test.concurrent.each(Object.entries(scripts))("%s", async (name, script) => {
+  test.concurrent.each(Object.entries(scripts))("%s", async (_, script) => {
     using dir = tempDir("stdin-position", { "input.txt": file });
     const read = async (position: number) => {
       const fd = openSync(join(String(dir), "input.txt"), "r");
@@ -1811,9 +1835,32 @@ describe("a stdin that stands in the middle of a file is read from there", () =>
       }
     };
     const positions = [0, "first line\n".length, file.length];
-    // On Windows, text() reads a file from its start, wherever the descriptor stands.
-    const readsAll = isWindows && name === "Bun.stdin.text()";
-    const expected = positions.map(position => (readsAll ? file : file.slice(position)));
-    expect(await Promise.all(positions.map(read))).toEqual(expected);
+    expect(await Promise.all(positions.map(read))).toEqual(positions.map(position => file.slice(position)));
+  });
+});
+
+describe("after Bun.stdin.text(), stdin stands behind what it read", () => {
+  const nextReaders = {
+    "Bun.stdin.text()": `Bun.stdin.text()`,
+    "process.stdin": `process.stdin.toArray().then(chunks => chunks.join(""))`,
+    "a subprocess": `Bun.spawn([process.execPath, "-e", "process.stdin.pipe(process.stdout)"], { stdin: "inherit" }).stdout.text()`,
+  };
+  test.concurrent.each(Object.entries(nextReaders))("%s reads the rest", async (_, next) => {
+    using dir = tempDir("stdin-behind", { "input.txt": file });
+    const read = async (part: string) => {
+      const script = `console.log(JSON.stringify([await Bun.stdin${part}.text(), await ${next}]))`;
+      const fd = openSync(join(String(dir), "input.txt"), "r");
+      try {
+        await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdin: fd, stderr: "inherit" });
+        return await proc.stdout.json();
+      } finally {
+        closeSync(fd);
+      }
+    };
+    expect(await Promise.all(["", ".slice(0, 11)", ".slice(11, 23)"].map(read))).toEqual([
+      [file, ""],
+      ["first line\n", "second line\nthird line"],
+      ["second line\n", "third line"],
+    ]);
   });
 });

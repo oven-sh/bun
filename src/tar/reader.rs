@@ -1683,9 +1683,8 @@ impl Reader {
             b'M' => {}
             _ => self.entry.set_filetype(S::IFREG),
         }
-        // npm believes the size. Old writers repeat that of the file in the header of a hard link.
-        let sized = self.size_fields & size_field::PAX_SIZE != 0;
-        if self.is_npm() && self.typeflag != b'5' && (self.typeflag != b'1' || sized) {
+        // npm skips as much as the header says, also behind a link, which has no contents.
+        if self.is_npm() && self.typeflag != b'5' {
             self.bytes_remaining = body;
         }
         self.padding = padding_for(self.bytes_remaining);

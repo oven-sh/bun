@@ -536,11 +536,7 @@ impl PipeCell {
     }
 
     pub(crate) fn stream(&self) -> Option<crate::webcore::ReadableStream> {
-        let stream = js::pipe_stream(self.0.get()?);
-        if stream.is_empty() {
-            return None;
-        }
-        crate::webcore::ReadableStream::from_js_direct(stream)
+        ReadableSinkController::stream(self.0.get()?)
     }
 
     pub(crate) fn take_stream(&self) -> Option<crate::webcore::ReadableStream> {
@@ -654,21 +650,6 @@ pub enum SourceHandle {
 }
 
 impl SourceHandle {
-    /// Of the file that is still read for this source, if there is one.
-    pub(crate) fn stat_file(self) -> Option<sys::Stat> {
-        let mut source = self;
-        loop {
-            source = match source {
-                SourceHandle::FileReader(reader) => return reader.stat_file(),
-                SourceHandle::ByteStream(bytes) => bytes.producer.get(),
-                SourceHandle::HTMLRewriter(pipe) => {
-                    removable_body_behind_value!(HtmlRewriter, { pipe.input_source() })
-                }
-                _ => return None,
-            };
-        }
-    }
-
     /// Disconnect the upstream source: JSController → detach; ByteStream → clear its SinkHandle.
     pub(crate) fn detach(self, global: &JSGlobalObject) {
         match self {
@@ -760,37 +741,6 @@ impl SourceHandle {
                 removable_body_behind_value!(HtmlRewriter, { p.has_all_input() })
             }
             _ => false,
-        }
-    }
-
-    /// Whether this is a file that is read, maybe by other rewrites.
-    pub(crate) fn is_file(self) -> bool {
-        let mut source = self;
-        loop {
-            source = match source {
-                SourceHandle::FileReader(_) => return true,
-                SourceHandle::ByteStream(bytes) => bytes.producer.get(),
-                SourceHandle::HTMLRewriter(pipe) => {
-                    return removable_body_behind_value!(HtmlRewriter, { pipe.input_is_file() });
-                }
-                _ => return false,
-            };
-        }
-    }
-
-    /// This rewrite, or one whose output it reads, has read all of a file: only a handler is waited for. The file was no larger than one
-    /// read, or it would be read on only after the handler.
-    pub(crate) fn waits_for_handler_only(self) -> bool {
-        let mut source = self;
-        loop {
-            source = match source {
-                _ if source.has_all_input() => return source.is_file(),
-                SourceHandle::ByteStream(bytes) => bytes.producer.get(),
-                SourceHandle::HTMLRewriter(pipe) => {
-                    removable_body_behind_value!(HtmlRewriter, { pipe.input_source() })
-                }
-                _ => return false,
-            };
         }
     }
 

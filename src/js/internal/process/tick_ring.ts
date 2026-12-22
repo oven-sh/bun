@@ -4,6 +4,7 @@ const asyncHooksTick = require("internal/async_hooks_tick");
 
 const tickInitHooks = asyncHooksTick.tickInitHooks;
 const kFreeTicksKept = 4096;
+const kTicksInBlock = 256;
 const kHasTickObject = -1;
 
 /** Any function: a program hands its own to process.nextTick. A type with a signature holds only the functions that code the compiler sees converts to it. */
@@ -54,23 +55,48 @@ interface Ring {
   pushWithInitHooks: typeof pushWithInitHooks | undefined;
 }
 
+/** Nodes that were made together. */
+interface TickBlock {
+  ticks: Tick[];
+  next: TickBlock | undefined;
+}
+
+// The blocks are for the collector alone: along `next` it finds one node after the other, so a single thread would mark a whole burst.
+let firstBlock: TickBlock | undefined;
+let lastBlock: TickBlock | undefined;
+
+// Both ways to grow stay in one function, which is too large to be inlined. A small growRing() that calls another function for the blocks
+// is inlined into takeTick() and nextTick(), and they are then too large for their own callers.
 function growRing(after: Tick): Tick {
-  const tick = new Tick();
-  tick.next = after.next;
-  after.next = tick;
-  const spare = (ring.spare + 1) | 0;
-  ring.spare = spare;
-  if (spare > 0 && !ring.willDropFreeTicks) {
-    ("unlikely");
-    ring.willDropFreeTicks = true;
-    ring.spare = (spare + 1) | 0;
-    tick.callback = dropFreeTicks;
-    const write = new Tick();
-    write.next = tick.next;
-    tick.next = write;
-    return write;
+  if (ring.spare < 0) {
+    const tick = new Tick();
+    tick.next = after.next;
+    after.next = tick;
+    ring.spare = (ring.spare + 1) | 0;
+    return tick;
   }
-  return tick;
+  // The stack may end in here: the ring changes once all nodes are made.
+  const ticks = $newArrayWithSize<Tick>(kTicksInBlock);
+  const first = new Tick();
+  $putByValDirect(ticks, 0, first);
+  let last = first;
+  for (let i = 1; i < kTicksInBlock; i++) {
+    const tick = new Tick();
+    $putByValDirect(ticks, i, tick);
+    last.next = tick;
+    last = tick;
+  }
+  const block: TickBlock = { ticks, next: undefined };
+  if (lastBlock === undefined) firstBlock = block;
+  else lastBlock.next = block;
+  lastBlock = block;
+  last.next = after.next;
+  after.next = first;
+  ring.spare = (ring.spare + kTicksInBlock) | 0;
+  if (ring.willDropFreeTicks) return first;
+  ring.willDropFreeTicks = true;
+  first.callback = dropFreeTicks;
+  return first.next;
 }
 
 // Runs as a tick of the ring's own. It drops the free nodes over kFreeTicksKept. Where kFreeTicksKept ticks or more wait it comes again behind the first kFreeTicksKept of them:
@@ -106,9 +132,12 @@ function dropFreeTicks(): void {
     ring.beforeRead = write;
   }
   if (!manyWait) {
+    firstBlock = lastBlock = undefined;
     ring.willDropFreeTicks = false;
     return;
   }
+  for (let ticks = 0; ticks < kFreeTicksKept && firstBlock !== lastBlock; ticks += kTicksInBlock)
+    firstBlock = firstBlock!.next;
   let free = write.next;
   if (free === read) {
     free = new Tick();
@@ -209,27 +238,6 @@ function start(process: NodeJS.Process, marker: any, processTicksAndRejections: 
   $putInternalField(marker, 2, processTicksAndRejections);
 }
 
-// pushWithInitHooks() as a part of process.nextTick: without ahead-of-time compilation nextTick calls the hooks itself, so a hook finds nextTick below it.
-function pushInsideNextTick(cb: TickCallback, args: unknown[] | undefined, frame: Frame): void {
-  ("has no frames");
-  const tock = newTickObject(cb, args, frame);
-  const asyncId = asyncHooksTick.newAsyncId();
-  const count = tickInitHooks.length;
-  const hooks = $newArrayWithSize<(typeof tickInitHooks)[number]>(count);
-  for (let i = 0; i < count; i++) $putByValDirect(hooks, i, tickInitHooks[i]);
-  for (let i = 0; i < count; i++) {
-    try {
-      hooks[i](asyncId, "TickObject", 0, tock);
-    } catch (err: any) {
-      try {
-        console.error(typeof err?.stack === "string" ? err.stack : err);
-      } catch {}
-      tickingProcess.exit(1);
-    }
-  }
-  pushTickObject(tock);
-}
-
 export type { Frame, Ring, Tick, TickCallback };
 
 export default {
@@ -237,7 +245,8 @@ export default {
   tickInitHooks,
   pushWithList,
   pushWithInitHooks,
-  pushInsideNextTick,
+  // For compiled programs, where it is a function of its own.
+  pushInsideNextTick: pushWithInitHooks,
   pushTickObject,
   takeTickObject,
   queueTickInFront,

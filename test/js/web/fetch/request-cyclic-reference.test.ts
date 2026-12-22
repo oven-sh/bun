@@ -57,3 +57,26 @@ test("stream should not leak when creating a stream contained in another request
   Bun.gc(true);
   expect(streamCount() - baseline).toBeLessThanOrEqual(100);
 });
+
+test("a request whose signal has a listener that refers to the request is collected", async () => {
+  const count = () => {
+    const { Request = 0, AbortSignal = 0 } = heapStats().objectTypeCounts;
+    return { Request, AbortSignal };
+  };
+  function leak(aborts: boolean) {
+    const controller = new AbortController();
+    const request = new Request("http://localhost:1337", { signal: controller.signal });
+    request.signal.addEventListener("abort", () => request.url);
+    if (aborts) controller.abort(Object.assign(new Error("aborted"), { request }));
+  }
+  const before = count();
+  for (let i = 0; i < iterations; i++) {
+    leak(i % 2 === 0);
+  }
+
+  await Bun.sleep(0);
+  Bun.gc(true);
+  const after = count();
+  expect(after.Request - before.Request).toBeLessThanOrEqual(100);
+  expect(after.AbortSignal - before.AbortSignal).toBeLessThanOrEqual(100);
+});

@@ -68,6 +68,9 @@ impl readable_stream::SourceContext for ByteBlobLoader {
         self.remain.set(self.remain.get().saturating_sub(copied));
         self.offset.set(self.offset.get().saturating_add(copied));
         if self.remain.get() == 0 {
+            // The stream can outlive its last byte by far.
+            self.clear_data();
+            self.done.set(true);
             return streams::Result::IntoArrayAndDone(streams::IntoArray {
                 value: array,
                 len: copied,

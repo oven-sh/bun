@@ -111,6 +111,8 @@ export const sslCtxLiveCount = $bindgen("SecureContext.bind.ts", "liveCount");
 
 export const napiThreadsafeFunctionLiveCount = $bindgen("napi_body.bind.ts", "threadsafeFunctionLiveCount");
 
+export const trackedImportCount = $bindgen("virtual_machine_exports.bind.ts", "trackedImportCount");
+
 export const bundlerWorkerLiveCount = $bindgen("JSBundler.bind.ts", "workerLiveCount");
 
 export const semverIntersects = $bindgen("SemverObjectInternals.bind.ts", "intersects") as (
@@ -1022,6 +1024,13 @@ export const emitMemoryPressure: (level: "warning" | "critical") => void = $newC
 export const isMemoryPressureWatcherInstalled: () => boolean = $newCppFunction(
   "InternalForTesting.cpp",
   "jsFunction_isMemoryPressureWatcherInstalled",
+  0,
+);
+
+// The same object in every realm of this VM. With `bun test --isolate` each test file has a realm of its own, and what a file hangs on this object is there for the files after it.
+export const objectOfThisVM: () => Record<string, any> = $newCppFunction(
+  "InternalForTesting.cpp",
+  "jsFunction_objectOfThisVM",
   0,
 );
 

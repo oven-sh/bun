@@ -86,7 +86,7 @@ pub trait Transport {
     /// Writes below the TLS layer, if there is one.
     fn raw_write(&self, data: &[u8]) -> i32;
     fn shutdown(&self);
-    fn close(&self);
+    fn close(&self, code: CloseCode);
     fn pause_stream(&self) -> bool;
     fn resume_stream(&self) -> bool;
     fn shutdown_read(&self) {}
@@ -105,6 +105,10 @@ pub trait Transport {
     }
     /// See [`NewSocketHandler::prepare_for_finalize`].
     fn abandon_js_side(&self) {}
+    /// How many of the bytes that `write` took still wait in user space. Once they are written, the owner gets one `on_writable`.
+    fn unwritten_len(&self) -> u32 {
+        0
+    }
     /// Whether a write runs user JS before it returns.
     fn write_runs_js(&self) -> bool {
         false
@@ -278,7 +282,7 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         self.is_closed() || self.is_shutdown() || self.get_error() != 0
     }
 
-    /// Returns true if bytes that `write` already counted as written still wait in user space for the kernel: TLS records, or all that uWS buffers for a node:http connection.
+    /// Returns true if bytes that `write` already counted as written still wait in user space for the kernel: TLS records, all that uWS buffers for a node:http connection, or what a named pipe has not taken yet.
     pub fn ssl_spill_pending(&self) -> bool {
         if let InternalSocket::UwsHttp(s) = self.socket {
             return uws_http::Bun__NodeHTTPServerSocket__hasUnsentBytes(s, IS_SSL);
@@ -286,11 +290,11 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         self.ssl_spill_len() > 0
     }
 
-    /// How many bytes of sealed TLS records wait in user space for the kernel.
+    /// How many bytes of sealed TLS records, or of a named pipe's output, wait in user space for the kernel.
     pub fn ssl_spill_len(&self) -> u32 {
         on_socket!(self.socket;
             connected s => s.ssl_spill_pending(),
-            transport _t => 0,
+            transport t => t.unwritten_len(),
             else => 0,
         )
     }
@@ -316,6 +320,12 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
     /// Over TCP: whether unread input would make a close a reset, which loses what the kernel has yet to send.
     pub fn close_would_drop_output(&self) -> bool {
         matches!(self.socket, InternalSocket::Connected(s) if s.close_would_drop_output())
+    }
+
+    /// Whether the peer has not acknowledged all that `send()` has taken. Only for Windows, where `send()` takes any number of bytes at once.
+    #[cfg(windows)]
+    pub fn has_undelivered_output(&self) -> bool {
+        matches!(self.socket, InternalSocket::Connected(s) if s.has_undelivered_output())
     }
 
     /// What the read side holds right now, without waiting for the loop to
@@ -368,7 +378,7 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
                 if IS_SSL && code != CloseCode::Normal {
                     t.shutdown_read();
                 }
-                t.close()
+                t.close(code)
             },
         )
     }

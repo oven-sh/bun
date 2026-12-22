@@ -41,6 +41,7 @@ fn reserved_names(c: &LinkerContext, chunks: &[Chunk]) -> StringHashMap<u32> {
         renamer::compute_initial_reserved_names(c.options.output_format, c.options.keep_names);
     let scopes = c.graph.ast.items_module_scope();
     let export_aliases = c.graph.meta.items_sorted_and_filtered_export_aliases();
+    let runtime_aliases = c.graph.meta.items_runtime_export_aliases();
     for chunk in chunks {
         if let Content::Javascript(js) = &chunk.content {
             for &source_index in js.files_in_chunk_order.iter() {
@@ -54,7 +55,8 @@ fn reserved_names(c: &LinkerContext, chunks: &[Chunk]) -> StringHashMap<u32> {
         // An entry point's own `export {}` names share its export namespace
         // with the cross-chunk exports it may carry.
         if chunk.entry_point.is_entry_point() {
-            for alias in export_aliases[chunk.entry_point.source_index() as usize].iter() {
+            let entry_point = chunk.entry_point.source_index() as usize;
+            for alias in (export_aliases[entry_point].iter()).chain(&runtime_aliases[entry_point]) {
                 reserved.put(alias, 1);
             }
         }
@@ -123,6 +125,7 @@ pub(crate) fn assign_minified(
     // scopes' unbound / pinned names; a bundle-wide name avoids all of them.
     let mut reserved = StringHashMap::<u32>::default();
     let export_aliases = c.graph.meta.items_sorted_and_filtered_export_aliases();
+    let runtime_aliases = c.graph.meta.items_runtime_export_aliases();
     for (chunk, output) in chunks.iter().zip(&*outputs) {
         if let ChunkRenamer::Minify(r) = &output.renamer {
             for (name, _) in r.reserved_names().iter() {
@@ -130,7 +133,8 @@ pub(crate) fn assign_minified(
             }
         }
         if chunk.entry_point.is_entry_point() {
-            for alias in export_aliases[chunk.entry_point.source_index() as usize].iter() {
+            let entry_point = chunk.entry_point.source_index() as usize;
+            for alias in (export_aliases[entry_point].iter()).chain(&runtime_aliases[entry_point]) {
                 reserved.put(alias, 1);
             }
         }

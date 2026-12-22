@@ -70,7 +70,7 @@ const { port } = server.address() as AddressInfo;
 for (form of forms) {
   lines = [];
   isWarm = false;
-  const client = net.connect(port);
+  const client = net.connect(port, "127.0.0.1");
   for (let i = 0; i < 2; i++) {
     client.write(
       form.request === "POST"

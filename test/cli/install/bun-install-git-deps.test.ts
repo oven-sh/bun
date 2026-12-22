@@ -24,12 +24,14 @@ import { lstat, readdir, readlink } from "fs/promises";
 import {
   bunEnv,
   bunExe,
+  gitInsteadOf,
   hostedGitRepository,
   isCI,
   isLinux,
   isWindows,
   normalizeBunSnapshot,
   pathWithGit,
+  processorUse,
   tempDir,
   testsAtOnce,
 } from "harness";
@@ -1507,6 +1509,93 @@ test.concurrent("installs a git+file:// dependency", async () => {
   expect(exitCode).toBe(0);
 });
 
+// `needs` and `wants` are in the registry, and depend on the branch `leaf` of a repository on disk.
+async function leafRepository(root: string) {
+  const bare = join(root, "shared-repo.git");
+  const leaf = `git+${pathToFileURL(bare)}#leaf`;
+  await makeSharedRepo(root, [
+    { name: "leaf", branch: "leaf" },
+    { name: "lib", branch: "lib", dependencies: { leaf } },
+  ]);
+  const registry = await serveRegistry({
+    needs: { dependencies: { leaf } },
+    wants: { optionalDependencies: { leaf } },
+  });
+  return {
+    leaf,
+    lib: `git+${pathToFileURL(bare)}#lib`,
+    locked: `leaf@git+${pathToFileURL(bare)}#${branchCommits(bare).leaf}`,
+    env: { BUN_CONFIG_REGISTRY: registry.url.href },
+    [Symbol.asyncDispose]: () => registry.stop(true),
+  };
+}
+
+test.concurrent("a git+file: dependency of a registry package is an error", async () => {
+  using dir = tempDir("git-dep-file-of-package", {});
+  const root = String(dir);
+  await using fixture = await leafRepository(root);
+  const project = writeProject(root, { needs: "1.0.0" });
+
+  const { stderr, exitCode } = await runInstall(project, join(root, "cache"), fixture.env);
+  expect(diagnostics(stderr)).toContain(
+    `error: refusing to resolve "leaf@${fixture.leaf}" declared by needs@1.0.0: git+file: repositories are only allowed in this project's package.json files`,
+  );
+  expect(existsSync(join(project, "bun.lock"))).toBe(false);
+  expect(exitCode).toBe(1);
+});
+
+test.concurrent("an optional git+file: dependency of a registry package is skipped", async () => {
+  using dir = tempDir("git-dep-file-of-package-optional", {});
+  const root = String(dir);
+  await using fixture = await leafRepository(root);
+  const project = writeProject(root, { wants: "1.0.0" });
+
+  const { stderr, exitCode } = await runInstall(project, join(root, "cache"), fixture.env);
+  expect(diagnostics(stderr)).toEqual([]);
+  expect(await installedVersions(project, ["wants"])).toEqual({ wants: "wants-from-registry" });
+  expect(Object.keys(await lockedPackages(project))).toEqual(["wants"]);
+  expect(exitCode).toBe(0);
+});
+
+type LeafRepository = Awaited<ReturnType<typeof leafRepository>>;
+test.concurrent.each<{ what: string; manifest: (fixture: LeafRepository) => object }>([
+  { what: "the root has it too", manifest: ({ leaf }) => ({ dependencies: { needs: "1.0.0", leaf } }) },
+  {
+    what: "an override has it",
+    manifest: ({ leaf }) => ({ dependencies: { needs: "1.0.0" }, overrides: { leaf } }),
+  },
+  {
+    what: "a catalog has it",
+    manifest: ({ leaf }) => ({ dependencies: { needs: "1.0.0" }, workspaces: { packages: [], catalog: { leaf } } }),
+  },
+  {
+    what: "a package extension has it",
+    manifest: ({ leaf }) => ({
+      dependencies: { needs: "1.0.0" },
+      packageExtensions: { other: { dependencies: { leaf } } },
+    }),
+  },
+  { what: "a file: folder of the root declares it", manifest: () => ({ dependencies: { folder: "file:./folder" } }) },
+  { what: "a workspace declares it", manifest: () => ({ workspaces: ["folder"] }) },
+  { what: "a git+file: dependency of the root declares it", manifest: ({ lib }) => ({ dependencies: { lib } }) },
+])("a git+file: dependency is installed if $what", async ({ manifest }) => {
+  using dir = tempDir("git-dep-file-allowed", {});
+  const root = String(dir);
+  await using fixture = await leafRepository(root);
+  const project = writeProject(root, {});
+  writeFileSync(join(project, "package.json"), JSON.stringify({ name: "project", ...manifest(fixture) }));
+  mkdirSync(join(project, "folder"));
+  writeFileSync(
+    join(project, "folder", "package.json"),
+    JSON.stringify({ name: "folder", version: "1.0.0", dependencies: { leaf: fixture.leaf } }),
+  );
+
+  const { stderr, exitCode } = await runInstall(project, join(root, "cache"), fixture.env);
+  expect(diagnostics(stderr)).toEqual([]);
+  expect((await lockedResolutions(project)).leaf).toBe(fixture.locked);
+  expect(exitCode).toBe(0);
+});
+
 test.concurrent(
   "a failed prepare script of a git dependency explains that its devDependencies aren't installed",
   async () => {
@@ -1542,7 +1631,9 @@ for (const linker of ["hoisted", "isolated"]) {
   test.concurrent(`the dependencies of a file: folder inside a git dependency are installed (${linker})`, async () => {
     using dir = tempDir("git-dep-contained-folder", {});
     const root = String(dir);
-    const repoUrl = `git+${pathToFileURL(join(root, "shared-repo.git"))}`;
+    const cloneUrl = "https://git.example.com/shared-repo.git";
+    const repoUrl = `git+${cloneUrl}`;
+    const env = gitInsteadOf({ [cloneUrl]: join(root, "shared-repo.git") });
     await makeSharedRepo(root, [
       { name: "leaf", branch: "leaf" },
       libWithFolders(
@@ -1566,7 +1657,7 @@ for (const linker of ["hoisted", "isolated"]) {
     const lockfile = () => readFileSync(join(project, "bun.lock"), "utf8");
     const load = (cache: string) => runBun(project, cache, {}, "-e", "console.log(require('lib'))");
 
-    const first = await runInstall(project, join(root, "cache"), {}, `--linker=${linker}`);
+    const first = await runInstall(project, join(root, "cache"), env, `--linker=${linker}`);
     expect(first.stderr).not.toContain("error:");
     expect((await load(join(root, "cache"))).stdout).toBe("sub+leaf+next\n");
     const locked = await lockedPackages(project);
@@ -1579,13 +1670,13 @@ for (const linker of ["hoisted", "isolated"]) {
     // bun.lock alone produces the same tree on a machine with an empty cache.
     const saved = lockfile();
     rmSync(join(project, "node_modules"), { recursive: true, force: true });
-    const frozen = await runInstall(project, join(root, "cache-2"), {}, `--linker=${linker}`, "--frozen-lockfile");
+    const frozen = await runInstall(project, join(root, "cache-2"), env, `--linker=${linker}`, "--frozen-lockfile");
     expect(frozen.stderr).not.toContain("error:");
     expect((await load(join(root, "cache-2"))).stdout).toBe("sub+leaf+next\n");
     expect(frozen.exitCode).toBe(0);
 
     rmSync(join(project, "bun.lock"));
-    const again = await runInstall(project, join(root, "cache-3"), {}, `--linker=${linker}`, "--lockfile-only");
+    const again = await runInstall(project, join(root, "cache-3"), env, `--linker=${linker}`, "--lockfile-only");
     expect(lockfile()).toBe(saved);
     expect(again.exitCode).toBe(0);
   });
@@ -4328,7 +4419,7 @@ test.concurrent(
     using dir = tempDir("git-dep-link-chain", {});
     const root = String(dir);
     const count = 1000;
-    // Parts that lead nowhere make a link dear to follow, so following one again shows in the CPU time.
+    // Parts that lead nowhere make a link dear to follow, so following one again shows in what the process costs.
     const detour = Buffer.alloc(100, "./").toString();
     const linksTo = (target: (link: number) => string) =>
       Object.fromEntries(Array.from({ length: count }, (_, link) => [`link-${link + 1}`, detour + target(link)]));
@@ -4336,7 +4427,7 @@ test.concurrent(
       { name: "dep", branch: "star", files: { "link-0": "end" }, links: linksTo(() => "link-0") },
       { name: "dep", branch: "chain", files: { "link-0": "end" }, links: linksTo(link => `link-${link}`) },
     ]);
-    const cpuTime: Record<string, number> = {};
+    const uses: Record<string, number> = {};
     for (const branch of ["star", "chain"]) {
       const project = writeProject(join(root, branch), { dep: `git+${pathToFileURL(bare)}#${branch}` });
       await using proc = Bun.spawn({
@@ -4346,13 +4437,14 @@ test.concurrent(
         stdout: "ignore",
         stderr: "pipe",
       });
+      const use = processorUse(proc);
       const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
       expect(diagnostics(stderr)).toEqual([]);
       expect(readFileSync(join(project, "node_modules", "dep", `link-${count}`), "utf8")).toBe("end");
       expect(exitCode).toBe(0);
-      cpuTime[branch] = Number(proc.resourceUsage()!.cpuTime.total);
+      uses[branch] = use();
     }
-    expect(cpuTime.chain).toBeLessThan(3 * cpuTime.star);
+    expect(uses.chain / uses.star).toBeLessThan(3);
   },
   timeout,
 );

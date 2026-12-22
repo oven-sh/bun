@@ -18,10 +18,10 @@ pub use bun_sema::json::Json;
 use bun_sema::program::BuildFiles;
 use bun_sema::resolve::{
     CachedConfig, CaseSensitivity, FileStamp, Host, ModuleDetection, ParseOptions, Paths,
-    ScriptKind, ancestors, basename, case_insensitive_hash, inside, is_declaration_file_name,
-    is_javascript, is_plainly_normalized, is_same_path, join, output_declaration_file_name,
-    parent_directory, remove_file_extension, root_length, to_file_name_lower_case, to_path,
-    typescript_path,
+    ScriptKind, WorkUntil, ancestors, basename, case_insensitive_hash, inside,
+    is_declaration_file_name, is_javascript, is_plainly_normalized, is_same_path, join,
+    output_declaration_file_name, parent_directory, remove_file_extension, root_length,
+    to_file_name_lower_case, to_path, typescript_path,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
@@ -2025,6 +2025,21 @@ impl Host for Disk {
     }
     fn with_helpers(&self, helpers: usize, count: usize, work: &(dyn Fn(usize) + Sync)) {
         crate::for_each_with_helpers(&self.caches, helpers, count, chunk_len_for(count), work);
+    }
+    fn work_with_spare_threads(
+        &self,
+        needed: &(dyn Fn() -> usize + Sync),
+        work: &(dyn Fn(WorkUntil) -> bool + Sync),
+    ) -> bool {
+        if self.created_on_pool_thread {
+            return false;
+        }
+        let shares = self.shares.lock().clone();
+        let Some(shares) = shares else {
+            return false;
+        };
+        crate::work_with_share(&self.caches, &shares, needed, work);
+        true
     }
     fn parallel(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
         if self.created_on_pool_thread {

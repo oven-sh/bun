@@ -15,7 +15,7 @@ use bun_bundler::options::ModuleType;
 use bun_bundler::transpiler::{AlreadyBundled, ParseOptions, Transpiler};
 use bun_collections::HiveArrayFallback;
 use bun_core::{MutableString, String, strings};
-use bun_event_loop::{TaskTag, Taskable, task_tag};
+use bun_event_loop::{ContextId, TaskTag, Taskable, task_tag};
 use bun_io::JsKeepAlive;
 use bun_js_printer::{self as js_printer, BufferPrinter, BufferWriter};
 use bun_paths;
@@ -30,7 +30,7 @@ use bun_threading::{Guarded, Link, UnboundedQueue};
 use bun_watcher::Watcher;
 
 use crate::event_loop::{ConcurrentTaskItem as ConcurrentTask, EventLoop};
-use crate::import_order::{GraphID, Held, ImportOrder, JobNumber};
+use crate::import_order::{Held, Import, ImportOrders};
 use crate::resolved_source::{ModuleSystem, PrintedAst};
 use crate::resolved_source_tag::ResolvedSourceTag;
 use crate::runtime_transpiler_cache::{ModuleType as CacheModuleType, RuntimeTranspilerCache};
@@ -181,15 +181,9 @@ pub struct RuntimeTranspilerStore {
     pub jobs_scheduled: Cell<u64>,
     pub jobs_completed: Cell<u64>,
     /// JS thread only.
-    import_order: RefCell<ImportOrder>,
-    /// The fetches that have begun. A plugin may begin another one.
-    fetches: RefCell<Vec<Fetch>>,
-}
-
-struct Fetch {
-    graph: GraphID,
-    /// The module with the `import` statement that the job of the fetch is for.
-    importer: Option<String>,
+    import_orders: RefCell<ImportOrders>,
+    /// For each fetch that has begun, the module with the `import` statement that its job is for. A plugin may begin another one.
+    importers: RefCell<Vec<Option<String>>>,
 }
 
 pub type Queue = UnboundedQueue<Unique<TranspilerJob>>;
@@ -203,18 +197,15 @@ impl Default for RuntimeTranspilerStore {
             queue: Queue::new(),
             jobs_scheduled: Cell::new(0),
             jobs_completed: Cell::new(0),
-            import_order: RefCell::default(),
-            fetches: RefCell::default(),
+            import_orders: RefCell::default(),
+            importers: RefCell::default(),
         }
     }
 }
 
 impl RuntimeTranspilerStore {
-    fn take_importer(&self) -> (GraphID, Option<String>) {
-        match self.fetches.borrow_mut().last_mut() {
-            Some(fetch) => (fetch.graph, fetch.importer.take()),
-            None => Default::default(),
-        }
+    fn take_importer(&self) -> Option<String> {
+        self.importers.borrow_mut().last_mut()?.take()
     }
 }
 
@@ -257,27 +248,28 @@ impl RuntimeTranspilerStore {
     }
 
     fn take_any_held(&self) -> Option<Held> {
-        self.import_order.borrow_mut().take_any()
+        self.import_orders.borrow_mut().take_any()
     }
 
-    fn take_next_held(&self) -> Option<Held> {
-        self.import_order.borrow_mut().take_next()
+    fn take_next_held(&self) -> Option<(ContextId, Held)> {
+        self.import_orders.borrow_mut().take_next()
     }
 
     fn admit(&self, job: Unique<TranspilerJob>) -> Option<Unique<TranspilerJob>> {
-        self.import_order.borrow_mut().admit(job)
+        self.import_orders.borrow_mut().admit(job)
     }
 
-    /// `first` and the files that come next run one right behind the other, as they do where the loader has the text of each at once.
+    /// `first` and the files that come next in `graph` run one right behind the other, as they do where the loader has the text of each at once.
     fn hand_files_to_loader(
         &self,
+        graph: ContextId,
         first: HeldCommonJSFile,
         global: &JSGlobalObject,
     ) -> JsResult<()> {
         let mut file = first;
         loop {
             file.hand_to_loader(global)?;
-            let next = self.import_order.borrow_mut().take_next_file();
+            let next = self.import_orders.borrow_mut().take_next_file(graph);
             let Some(next) = next else {
                 return Ok(());
             };
@@ -285,8 +277,13 @@ impl RuntimeTranspilerStore {
         }
     }
 
+    /// The imports that are kept track of to have CommonJS files run in order.
+    pub(crate) fn tracked_import_count(&self) -> usize {
+        self.import_orders.borrow().count()
+    }
+
     fn finish_fetched(&self) {
-        self.import_order.borrow_mut().finish_fetched();
+        self.import_orders.borrow_mut().finish_fetched();
     }
 
     /// Has `run_from_js_thread` called once the microtasks have run.
@@ -295,11 +292,11 @@ impl RuntimeTranspilerStore {
     }
 
     fn has_held(&self) -> bool {
-        self.import_order.borrow().has_held()
+        self.import_orders.borrow().has_held()
     }
 
     fn may_go_on(&self) -> bool {
-        self.import_order.borrow().may_go_on()
+        self.import_orders.borrow().may_go_on()
     }
 
     /// Fulfil every completed job's module promise. This drain is a dispatcher:
@@ -316,9 +313,15 @@ impl RuntimeTranspilerStore {
         let mut jobs = self.queue.pop_batch();
         let jsc_vm = vm.jsc_vm();
         self.finish_fetched();
-        while let Some(next) = self.take_next_held().or_else(|| jobs.next().map(Held::Job)) {
+        loop {
+            let Some((graph, next)) = self.take_next_held().or_else(|| {
+                let job = jobs.next()?;
+                Some((job.import.graph(), Held::Job(job)))
+            }) else {
+                break;
+            };
             let fulfilled = match next {
-                Held::File(file) => self.hand_files_to_loader(file, global),
+                Held::File(file) => self.hand_files_to_loader(graph, file, global),
                 Held::Job(job) => {
                     let Some(job) = self.admit(job) else {
                         continue;
@@ -339,7 +342,7 @@ impl RuntimeTranspilerStore {
                 self.finish_fetched();
             }
         }
-        self.import_order.borrow_mut().forget_finished();
+        self.import_orders.borrow_mut().forget_finished();
         // immediately after this is called, the microtasks will be drained again.
     }
 
@@ -363,8 +366,14 @@ impl RuntimeTranspilerStore {
 
         let is_counted_load = vm.use_isolation_source_provider_cache()
             && (vm.module_loader.source_files).will_load_on_thread(&input_specifier.to_utf8());
-        let (graph, importer) = self.take_importer();
-        let import = (self.import_order.borrow_mut()).add(graph, input_specifier.clone(), importer);
+        let importer = self.take_importer();
+        let graph = if module_loader.is_empty() {
+            ContextId::NONE
+        } else {
+            ContextId::from_raw(Bun__contextOfModuleLoader(global_object, module_loader))
+        };
+        let import =
+            (self.import_orders.borrow_mut()).add(graph, input_specifier.clone(), importer);
         let path_text = Box::<[u8]>::from(path.text);
         let promise = JSInternalPromise::create(global_object);
 
@@ -467,7 +476,7 @@ pub struct TranspilerJob {
     pub(crate) ticket: Option<crate::Ticket>,
     pub global_this: BackRef<JSGlobalObject>,
     _keep_alive: JsKeepAlive,
-    pub(crate) import: JobNumber,
+    pub(crate) import: Import,
     /// See `SourceFiles::will_load_on_thread`.
     is_counted_load: bool,
     pub(crate) generation_number: u32,
@@ -540,59 +549,64 @@ unsafe extern "C" {
         specifier: &String,
         referrer: &String,
     );
+    /// The context of the `Bun.ModuleGraph` that `module_loader` is the loader of.
+    safe fn Bun__contextOfModuleLoader(
+        global_object: &JSGlobalObject,
+        module_loader: JSValue,
+    ) -> u32;
 }
 
 /// ZigGlobalObject.cpp. The loader is about to fetch a module, for an `import` statement in `importer` if there is one.
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__willFetch(
-    vm: &VirtualMachine,
-    graph: GraphID,
-    importer: Option<&String>,
-) {
-    let importer = importer.cloned();
-    (vm.transpiler_store.fetches.borrow_mut()).push(Fetch { graph, importer });
+pub(crate) extern "C" fn Bun__willFetch(vm: &VirtualMachine, importer: Option<&String>) {
+    (vm.transpiler_store.importers.borrow_mut()).push(importer.cloned());
 }
 
 /// ZigGlobalObject.cpp. The fetch that began last is over, or goes on without the loader.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Bun__didFetch(vm: &VirtualMachine) {
-    vm.transpiler_store.fetches.borrow_mut().pop();
+    vm.transpiler_store.importers.borrow_mut().pop();
 }
 
-/// ZigGlobalObject.cpp. An `import` statement in `importer` asks for the module `key`, which may be on its way already.
+/// ZigGlobalObject.cpp. An `import` statement in `importer` asks for the module `key`, which may be on its way already. `graph` is as in
+/// `ImportOrders`, here and below.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Bun__willImport(
     vm: &VirtualMachine,
-    graph: GraphID,
+    graph: ContextId,
     key: &String,
     importer: &String,
 ) {
-    (vm.transpiler_store.import_order.borrow_mut()).add_importer(graph, key, importer);
+    (vm.transpiler_store.import_orders.borrow_mut()).add_importer(graph, key, importer);
 }
 
 /// ZigGlobalObject.cpp. The loader has fetched the ES module `key`, without a job.
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__didFetchImport(vm: &VirtualMachine, key: &String) {
+pub(crate) extern "C" fn Bun__didFetchImport(vm: &VirtualMachine, graph: ContextId, key: &String) {
     let store = &vm.transpiler_store;
-    let (graph, Some(importer)) = store.take_importer() else {
+    let Some(importer) = store.take_importer() else {
         return;
     };
-    if (store.import_order.borrow_mut()).add_fetched(graph, key.clone(), importer) {
+    if (store.import_orders.borrow_mut()).add_fetched(graph, key.clone(), importer) {
         RuntimeTranspilerStore::post_run(vm);
     }
 }
 
 /// ModuleLoader.cpp. The loader has fetched the CommonJS file `key`, without a job. Whether it has to wait: `Bun__holdCommonJSFile` is next.
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__waitsForOtherImports(vm: &VirtualMachine, key: &String) -> bool {
+pub(crate) extern "C" fn Bun__waitsForOtherImports(
+    vm: &VirtualMachine,
+    graph: ContextId,
+    key: &String,
+) -> bool {
     let store = &vm.transpiler_store;
     if vm.runs_macros() {
         return false;
     }
-    let (graph, Some(importer)) = store.take_importer() else {
+    let Some(importer) = store.take_importer() else {
         return false;
     };
-    (store.import_order.borrow_mut()).add_file(graph, key.clone(), importer)
+    (store.import_orders.borrow_mut()).add_file(graph, key.clone(), importer)
 }
 
 #[unsafe(no_mangle)]
@@ -601,7 +615,7 @@ pub(crate) extern "C" fn Bun__holdCommonJSFile(vm: &VirtualMachine, file: NonNul
         file,
         _keep_alive: JsKeepAlive::active(),
     };
-    (vm.transpiler_store.import_order.borrow_mut()).hold_file(file);
+    (vm.transpiler_store.import_orders.borrow_mut()).hold_file(file);
     RuntimeTranspilerStore::post_run(vm);
 }
 
@@ -789,6 +803,8 @@ impl TranspilerJob {
         transpiler.set_arena(&arena);
         transpiler.resolver.log = &log;
         transpiler.resolver.package_manager_log = None;
+        // The JS thread replaces the list that this refers to. A job resolves no `require()`.
+        transpiler.resolver.commonjs_global_folders = None;
         // SAFETY: `resolver.opts` is a value field of this copy, which is never dropped, so an alias of the job's list, which outlives the copy, can overwrite its list.
         unsafe {
             ptr::write(
@@ -885,12 +901,12 @@ impl TranspilerJob {
         let parse_result = transpiler.parse_maybe_return_file_only::<false>(parse_options, None);
 
         if let Some(watcher) = &transpiler.resolver.watcher
-            && input_file.is_some()
+            && let Some(file) = input_file
             && !is_node_override
             && bun_paths::is_absolute(path.text)
             && !strings::contains(path.text, b"node_modules")
         {
-            let _ = watcher.add_file(input_file, path.text, hash);
+            let _ = watcher.add_file(file, path.text, hash);
         }
 
         // The block moves the whole `Option`, so its borrow of `data_url_body` ends with the print.
@@ -972,6 +988,12 @@ impl TranspilerJob {
                     rewrite_jest_for_tests: transpiler.options.rewrite_jest_for_tests,
                 },
             ) {
+                // As in `Linker::link`, because both fill the transpiler's cache.
+                if replacement.tag == bun_ast::ImportRecordTag::Builtin
+                    && import_record.kind.is_common_js()
+                {
+                    continue;
+                }
                 // The `module.import` tracing channel publishes it as it is written.
                 if replacement.is_node_builtin()
                     && import_record.kind == bun_ast::ImportKind::Dynamic

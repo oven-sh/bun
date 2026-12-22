@@ -77,6 +77,46 @@ describe.concurrent("URLs", () => {
     });
     expect((await outputs[1].json()).sources).toEqual(["../../a.js"]);
   });
+
+  // A temporary directory on macOS is behind a link: /var is /private/var.
+  describe.skipIf(isWindows)("sources are relative to the real directory of the map", () => {
+    const files = {
+      "real/deep/project/src/lib.js": `export const n = 1;`,
+      "real/deep/project/src/index.js": `import { n } from "./lib.js"; console.log(n);`,
+      "elsewhere/file": "",
+    };
+    const sourcesOf = async (map: string) => (await Bun.file(map).json()).sources;
+
+    test.each([
+      ["link/out", ["../src/lib.js", "../src/index.js"]],
+      ["link/not/yet/there", ["../../../src/lib.js", "../../../src/index.js"]],
+      ["real/deep/project/out", ["../src/lib.js", "../src/index.js"]],
+    ])("--outdir=<directory>/%s", async (outdir, sources) => {
+      using dir = tempDir("sourcemap", files);
+      symlinkSync("real/deep/project", join(String(dir), "link"));
+      const project = join(String(dir), "link");
+      await build(project, "src/index.js", "--sourcemap", `--outdir=${join(String(dir), outdir)}`);
+      expect(await sourcesOf(join(String(dir), outdir, "index.js.map"))).toEqual(sources);
+      await build(
+        project,
+        "src/lib.js",
+        "--no-bundle",
+        "--sourcemap",
+        `--outdir=${join(String(dir), outdir, "single")}`,
+      );
+      expect(await sourcesOf(join(String(dir), outdir, "single", "lib.js.map"))).toEqual([`../${sources[0]}`]);
+    });
+
+    test("a link from the project to another place is kept", async () => {
+      using dir = tempDir("sourcemap", files);
+      const project = join(String(dir), "real", "deep", "project");
+      symlinkSync("../../../elsewhere", join(project, "dist"));
+      for (const outdir of ["dist", join(project, "dist")]) {
+        await build(project, "src/index.js", "--sourcemap", `--outdir=${outdir}`);
+        expect(await sourcesOf(join(project, "dist", "index.js.map"))).toEqual(["../src/lib.js", "../src/index.js"]);
+      }
+    });
+  });
 });
 
 describe.concurrent.each([[[]], [["--minify"]]])("mappings %j", flags => {

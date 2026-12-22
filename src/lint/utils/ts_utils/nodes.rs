@@ -9,6 +9,7 @@ use crate::semantic::Declaration;
 use crate::span::{Position, Span, Spanned};
 use crate::utils::ast_utils::as_function;
 use crate::utils::estree_compat::is_sequence_root;
+use crate::utils::oxlint::is_global_by_name;
 use crate::utils::string_utils::graphemes;
 use smallvec::SmallVec;
 
@@ -175,6 +176,11 @@ pub fn is_only_tested(e: Expr<'_>) -> bool {
                     op: UnOp::Not | UnOp::Void,
                     ..
                 } => return true,
+                ExprKind::Call(call) | ExprKind::New(call) => {
+                    return call.args().first() == Some(node)
+                        && call.callee().is_ident("Boolean")
+                        && is_global_by_name(call.callee());
+                }
                 ExprKind::Cond { test, .. } if test == node => return true,
                 ExprKind::Cond { .. } => parent,
                 ExprKind::Binary {

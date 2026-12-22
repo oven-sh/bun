@@ -1180,10 +1180,16 @@ function publishSpawnStart(child: ChildProcess, options) {
 //------------------------------------------------------------------------------
 type StdioStream = $Node.Readable | $Node.Writable | $Node.Socket;
 
+function defineOwn<T>(child: ChildProcess, name: string, value: T): T {
+  Object.defineProperty(child, name, { value, enumerable: true, configurable: true, writable: true });
+  return value;
+}
+
 class ChildProcess extends EventEmitter {
   #handle: $Bindgen.Subprocess | null | undefined;
   #closesNeeded = 1;
   #closesGot = 0;
+  #hidesGetters = false;
 
   declare send?: (message, handle?, options?, callback?) => boolean;
   declare disconnect?: () => void;
@@ -1198,6 +1204,7 @@ class ChildProcess extends EventEmitter {
 
   constructor() {
     super();
+    if (new.target !== ChildProcess) this.#hidesGetters = true;
     if (childProcessChannel.hasSubscribers) {
       childProcessChannel.publish({ process: this });
     }
@@ -1427,24 +1434,55 @@ class ChildProcess extends EventEmitter {
     return result;
   }
 
+  // In Node.js these are properties of the child, which a program can store into, also before spawn(). Here the first read after spawn() makes them that.
   get stdin() {
-    return (this.#stdin ??= this.#getBunSpawnIo(0, false));
+    if (this.#handle === undefined) return undefined;
+    return defineOwn(this, "stdin", (this.#stdin ??= this.#getBunSpawnIo(0, false)));
+  }
+
+  set stdin(value) {
+    ChildProcess.#store(this, "stdin", value);
   }
 
   get stdout() {
-    return (this.#stdout ??= this.#getBunSpawnIo(1, false));
+    if (this.#handle === undefined) return undefined;
+    return defineOwn(this, "stdout", (this.#stdout ??= this.#getBunSpawnIo(1, false)));
+  }
+
+  set stdout(value) {
+    ChildProcess.#store(this, "stdout", value);
   }
 
   get stderr() {
-    return (this.#stderr ??= this.#getBunSpawnIo(2, false));
+    if (this.#handle === undefined) return undefined;
+    return defineOwn(this, "stderr", (this.#stderr ??= this.#getBunSpawnIo(2, false)));
+  }
+
+  set stderr(value) {
+    ChildProcess.#store(this, "stderr", value);
   }
 
   get stdio() {
-    return (this.#stdioObject ??= this.#createStdioObject());
+    if (this.#handle === undefined) return undefined;
+    return defineOwn(this, "stdio", (this.#stdioObject ??= this.#createStdioObject()));
+  }
+
+  set stdio(value) {
+    ChildProcess.#store(this, "stdio", value);
   }
 
   get connected(): boolean {
     return this.#handle?.connected ?? false;
+  }
+
+  set connected(value) {
+    ChildProcess.#store(this, "connected", value);
+  }
+
+  static #store(child: ChildProcess, name: string, value: unknown) {
+    if (child === ChildProcess.prototype) return;
+    if (#hidesGetters in child) child.#hidesGetters = true;
+    defineOwn(child, name, value);
   }
 
   get [kHandle]() {
@@ -1551,6 +1589,7 @@ class ChildProcess extends EventEmitter {
         windowsVerbatimArguments: !!options.windowsVerbatimArguments,
       }) as unknown as $Bindgen.Subprocess;
       this.pid = this.#handle!.pid;
+      if (this.#hidesGetters) this.#removeStored(has_ipc);
 
       if ($isJSArray(stdio)) stopReadingSharedStdio(stdio);
 
@@ -1605,6 +1644,8 @@ class ChildProcess extends EventEmitter {
           this.#stdioOptions[0] = "undefined";
           this.#stdioOptions[1] = "undefined";
           this.#stdioOptions[2] = "undefined";
+        } else if (this.#hidesGetters) {
+          this.#removeStored(has_ipc);
         }
         if (publishes) spawnErrorChannel.publish({ process: this, error: ex });
         process.nextTick(() => {
@@ -1621,6 +1662,12 @@ class ChildProcess extends EventEmitter {
         throw ex;
       }
     }
+  }
+
+  /** spawn() assigns these properties in Node.js, over what the program has stored before. `connected` only if there is a channel. */
+  #removeStored(hasIpc: boolean) {
+    for (const name of ["stdin", "stdout", "stderr", "stdio"]) Reflect.deleteProperty(this, name);
+    if (hasIpc) Reflect.deleteProperty(this, "connected");
   }
 
   #emitIpcMessage(message, _, handle) {
@@ -1730,77 +1777,11 @@ class ChildProcess extends EventEmitter {
   unref() {
     if (this.#handle) this.#handle.unref();
   }
+}
 
-  // Static initializer to make stdio properties enumerable on the prototype
-  // This fixes libraries like tinyspawn that use Object.assign(promise, childProcess)
-  static {
-    Object.defineProperties(this.prototype, {
-      stdin: {
-        get: function (this: ChildProcess) {
-          if (this.#handle === undefined) return undefined;
-          const value = (this.#stdin ??= this.#getBunSpawnIo(0, false));
-          // Define as own enumerable property on first access
-          Object.defineProperty(this, "stdin", {
-            value: value,
-            enumerable: true,
-            configurable: true,
-            writable: true,
-          });
-          return value;
-        },
-        enumerable: true,
-        configurable: true,
-      },
-      stdout: {
-        get: function (this: ChildProcess) {
-          if (this.#handle === undefined) return undefined;
-          const value = (this.#stdout ??= this.#getBunSpawnIo(1, false));
-          // Define as own enumerable property on first access
-          Object.defineProperty(this, "stdout", {
-            value: value,
-            enumerable: true,
-            configurable: true,
-            writable: true,
-          });
-          return value;
-        },
-        enumerable: true,
-        configurable: true,
-      },
-      stderr: {
-        get: function (this: ChildProcess) {
-          if (this.#handle === undefined) return undefined;
-          const value = (this.#stderr ??= this.#getBunSpawnIo(2, false));
-          // Define as own enumerable property on first access
-          Object.defineProperty(this, "stderr", {
-            value: value,
-            enumerable: true,
-            configurable: true,
-            writable: true,
-          });
-          return value;
-        },
-        enumerable: true,
-        configurable: true,
-      },
-      stdio: {
-        get: function (this: ChildProcess) {
-          if (this.#handle === undefined) return undefined;
-          const value = (this.#stdioObject ??= this.#createStdioObject());
-          // Define as own enumerable property on first access
-          Object.defineProperty(this, "stdio", {
-            value: value,
-            enumerable: true,
-            configurable: true,
-            writable: true,
-          });
-          return value;
-        },
-        enumerable: true,
-        configurable: true,
-      },
-    });
-  }
+// Libraries like tinyspawn use Object.assign(promise, childProcess).
+for (const name of ["stdin", "stdout", "stderr", "stdio"]) {
+  Object.defineProperty(ChildProcess.prototype, name, { enumerable: true });
 }
 
 //------------------------------------------------------------------------------

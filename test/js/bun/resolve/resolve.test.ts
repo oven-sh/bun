@@ -3155,8 +3155,7 @@ test.concurrent.each([
   expect({ requests, exitCode }).toEqual({ requests: [], exitCode: 1 });
 });
 
-// A build with assertions refuses an empty `baseUrl`.
-test.concurrent.skipIf(isDebug || isASAN)("an empty baseUrl is the directory of tsconfig.json", async () => {
+test.concurrent("an empty baseUrl is the directory of tsconfig.json", async () => {
   using dir = tempDir("resolve-tsconfig-empty-base-url", {
     "src.js": `export default "sibling";`,
     "src/tsconfig.json": JSON.stringify({ compilerOptions: { baseUrl: "", paths: { "@": [""] } } }),
@@ -3879,4 +3878,122 @@ describe.concurrent("after a failed lookup", () => {
       expect(await runIn(dirs.get(it)!, unprivileged)).toSpawn(it.expected.join("\n"));
     });
   });
+});
+
+const ignoresCase = existsSync(join(import.meta.dir, "RESOLVE.TEST.TS"));
+
+describe.concurrent.skipIf(ignoresCase)("names that differ only in case", () => {
+  const value = (text: string) => `export default ${JSON.stringify(text)};\n`;
+  const names = ["a.js", "A.js", "b/index.js", "B/index.js", "c.js", "C.js", "d.ts", "d.TS"];
+  const imports = {
+    "./a.js": "a.js",
+    "./A.js": "A.js",
+    "./b": "b/index.js",
+    "./B": "B/index.js",
+    "./c": "c.js",
+    "./C": "C.js",
+  };
+
+  async function run(dir: string, ...args: string[]) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      env: bunEnv,
+      cwd: dir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  describe.each(["first", "last"])("with the lowercase name made %s", order => {
+    const files = {
+      ...Object.fromEntries((order === "first" ? names : names.toReversed()).map(name => [name, value(name)])),
+      "entry.js": `
+        ${Object.keys(imports)
+          .map((specifier, i) => `import v${i} from ${JSON.stringify(specifier)};`)
+          .join("\n")}
+        console.log([v0, v1, v2, v3, v4, v5].join(" "));
+      `,
+    };
+    const result = { stdout: Object.values(imports).join(" ") + "\n", stderr: "", exitCode: 0 };
+
+    test("bun run", async () => {
+      using dir = tempDir("names-case-run", files);
+      expect(await run(String(dir), "entry.js")).toEqual(result);
+    });
+
+    test("bun build", async () => {
+      using dir = tempDir("names-case-build", files);
+      expect(await run(String(dir), "build", "entry.js", "--outdir=out")).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(await run(String(dir), "out/entry.js")).toEqual(result);
+    });
+
+    test("Bun.resolveSync", () => {
+      using dir = tempDir("names-case-resolve", files);
+      expect(names.map(name => Bun.resolveSync("./" + name, String(dir)))).toEqual(
+        names.map(name => join(String(dir), name)),
+      );
+    });
+  });
+
+  test("a file made after its folder was read", async () => {
+    using dir = tempDir("names-case-later", {
+      "a.js": value("a.js"),
+      "B.js": value("B.js"),
+      "entry.js": `
+        import { writeFileSync } from "fs";
+        const values = [(await import("./a.js")).default, (await import("./B.js")).default];
+        for (const name of ["A.js", "b.js"]) {
+          writeFileSync(import.meta.dir + "/" + name, "export default " + JSON.stringify(name));
+          values.push((await import("./" + name)).default);
+        }
+        values.push(Bun.resolveSync("./a.js", import.meta.dir).slice(import.meta.dir.length + 1));
+        console.log(values.join(" "));
+      `,
+    });
+    expect(await run(String(dir), "entry.js")).toEqual({
+      stdout: "a.js B.js A.js b.js a.js\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a name that no file has finds the file with another spelling", () => {
+    using dir = tempDir("names-case-other", { "other.js": value("other.js"), "entry.js": "" });
+    expect(Bun.resolveSync("./Other.js", String(dir))).toBe(join(String(dir), "other.js"));
+  });
+});
+
+// The target is in another directory, so the one that the link is in doesn't change.
+test.concurrent.each(["local.js", "local"])("%s is found once the target of the symlink exists", async name => {
+  using dir = tempDir("resolve-later-symlink-target", {
+    "app/main.cjs": `
+      const { mkdirSync, writeFileSync } = require("node:fs");
+      const { join } = require("node:path");
+      // A compiled program finds a file that comes later only by its absolute path.
+      const find = () => {
+        try {
+          require.resolve(join(__dirname, "${name}"));
+          return "found";
+        } catch (error) {
+          return error.code;
+        }
+      };
+      const before = find();
+      mkdirSync(join(__dirname, "../made"));
+      writeFileSync(join(__dirname, "../made/later.js"), "");
+      console.log(before, find());
+    `,
+  });
+  const app = join(String(dir), "app");
+  symlinkSync(join("..", "made", "later.js"), join(app, "local.js"), "file");
+  // Bun reads a directory again if its inode has changed within the last 3 seconds, and no call sets that time.
+  await Bun.sleep(3_500);
+
+  await using proc = Bun.spawn({ cmd: [bunExe(), "main.cjs"], env: bunEnv, cwd: app, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(stdout).toBe("MODULE_NOT_FOUND found\n");
+  expect(exitCode).toBe(0);
 });

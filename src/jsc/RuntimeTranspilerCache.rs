@@ -111,7 +111,10 @@ bun_core::declare_scope!(cache, visible);
 /// Version 70: A block-level function stays in its block next to an enum or an unreachable `let` of its name.
 /// Version 71: Of an unreachable `let` that stays for that, only the name is printed.
 /// Version 72: `module.require()` is printed as it is written in a file that gives its own `module` a value.
-const EXPECTED_VERSION: u32 = 72;
+/// Version 73: Changes to the parser and the printer since version 72.
+/// Version 74: In a test file that hoists mocks, `a` of `import a, * as ns` is not read from a variable `ns`.
+/// Version 75: `require()` of a built-in module is printed as it is written, also in a file that `import` loads.
+const EXPECTED_VERSION: u32 = 75;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

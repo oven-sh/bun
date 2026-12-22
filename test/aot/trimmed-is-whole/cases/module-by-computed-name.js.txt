@@ -91,6 +91,7 @@ import Module from "node:module";
 const r = Module.createRequire(import.meta.url);
 for (const name of names) show(r(name));
 //// Module-load
+//@ alone
 //@ exit 1
 import Module from "node:module";
 for (const name of names) show(Module._load(name));

@@ -76,6 +76,30 @@ fn oxlint_treats_as_jsx_factory(file: &File, specifier: Specifier) -> bool {
         && specifier.local().is_some_and(|it| it.name().is("React"))
 }
 
+/// True if JSX in this file may compile to a call of the function that `specifier` imports: the one that a `@jsx` or
+/// `@jsxFrag` comment names, and `h` or `Fragment`, which tsconfig.json usually names if it isn't `React`. Without the
+/// import there would be nothing to call.
+fn may_be_jsx_factory<'a>(file: &'a File<'a>, specifier: Specifier<'a>) -> bool {
+    let Some(name) = specifier.local().map(Ident::name) else {
+        return false;
+    };
+    let is_named_by_comment = || {
+        file.comments().any(|comment| {
+            [&b"@jsx"[..], b"@jsxFrag"].iter().any(|tag| {
+                let mut words = comment
+                    .comment_value()
+                    .split(u8::is_ascii_whitespace)
+                    .skip_while(|it| it != tag)
+                    .skip(1);
+                words
+                    .find(|it| !it.is_empty())
+                    .is_some_and(|it| strings::split(it, b".").next() == Some(name.bytes()))
+            })
+        })
+    };
+    file.has_exprs([ExprTag::Jsx]) && (name.is_any(&["h", "Fragment"]) || is_named_by_comment())
+}
+
 /// What's known about all the imports from one module.
 #[derive(Default)]
 struct SourceImports<'a> {
@@ -574,6 +598,12 @@ impl ConsistentTypeImports {
         };
         for report in &reports {
             let statement = report.import.stmt();
+            let is_safe = || {
+                !report
+                    .type_specifiers
+                    .iter()
+                    .any(|it| may_be_jsx_factory(cx.file(), *it))
+            };
             if report.has_value_or_unused_specifiers {
                 let locals = report
                     .type_specifiers
@@ -607,11 +637,11 @@ impl ConsistentTypeImports {
                         problem.help("Mark all type-only imports with the type specifier")
                     }
                 };
-                problem.fix(|fixer| fix(fixer, report));
+                problem.fix_where_safe(is_safe, |fixer| fix(fixer, report));
             } else if !has_attributes(report.import) {
                 cx.report(statement, TYPE_OVER_VALUE)
                     .at_the_end()
-                    .fix(|fixer| fix(fixer, report));
+                    .fix_where_safe(is_safe, |fixer| fix(fixer, report));
             }
         }
     }

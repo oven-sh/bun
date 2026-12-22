@@ -115,18 +115,24 @@ export var __commonJSRetry = (cb, mod) => () => {
   }
 };
 
-// For "import()" of such a module: as in Node.js, it doesn't run again after it threw there.
+// For an import of such a module: as in Node.js, the first one settles it. If it threw then, it doesn't run again, and if a module
+// of its own cycle has imported it while it still ran, a later import gets what it had exported.
 export var __importOnce = load => {
-  var errors = (__importErrors ??= new WeakMap());
-  if (errors.has(load)) throw errors.get(load);
-  try {
-    return load();
-  } catch (e) {
-    throw (errors.set(load, e), e);
+  var modules = (__importedCommonJS ??= new WeakMap()),
+    module = modules.get(load);
+  if (!module) {
+    try {
+      module = { exports: load() };
+    } catch (e) {
+      module = { error: [e] };
+    }
+    modules.set(load, module);
   }
+  if (module.error) throw module.error[0];
+  return module.exports;
 };
 /*__PURE__*/
-var __importErrors;
+var __importedCommonJS;
 
 export var __name = (target, name) => {
   Object.defineProperty(target, "name", {
@@ -188,6 +194,8 @@ export var __exportDefault = (target, value) => {
   });
 };
 
+// A build leaves out what is in a region like this one until a file asks for it. No other helper may use it.
+// #region lowered syntax
 function __hasAnyProps(obj) {
   for (let key in obj) return true;
   return false;
@@ -345,6 +353,7 @@ export var __decorateElement = (array, flags, name, decorators, target, extra) =
     p ? (k ^ 4 ? extra : desc) : target
   );
 };
+// #endregion
 
 // A module whose evaluation threw throws the same error on every later import.
 export var __esm = (fn, res, err) => () => {
@@ -392,6 +401,7 @@ export var __toBinary = base64 => {
   return bytes;
 };
 
+// #region lowered syntax
 // ASCII-only output escapes the non-ASCII text of a template literal, which is right for `strings` and wrong for
 // `strings.raw`. `strings` is the engine's template object of the escaped text: one for each place in the source.
 var __rawTemplates;
@@ -407,6 +417,7 @@ export var __rawTemplate = raw => strings => {
 // React Compiler memo-cache slot sentinels.
 export var __MEMO_CACHE_SENTINEL = /* @__PURE__ */ Symbol.for("react.memo_cache_sentinel");
 export var __EARLY_RETURN_SENTINEL = /* @__PURE__ */ Symbol.for("react.early_return_sentinel");
+// #endregion
 
 // The namespace of a CommonJS module whose `exports.x = ...` were lifted to
 // bindings stands in for `module.exports`: a write through it assigns the

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { bunEnv, bunExe, isDebug, processorUse, tempDir } from "harness";
 import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/commands";
@@ -198,8 +198,8 @@ describe("bundler", () => {
       run: { stdout: "1 199 198\n200" },
     });
   }
-  // The output is the same either way, so only the time shows it. The yardstick has each line in a function of its own.
-  // Serial, so that both builds of a case get the same share of the cores.
+  // The output is the same either way, so only the time shows it. Serial, so that both builds of a case get the same share
+  // of the cores.
   type Lines = (line: string) => string;
   const loop = "for (var a = 0; a < 1; a++) f(a);";
   test.serial.each<{ name: string; files: (lines: Lines) => Record<string, string>; flags?: string[]; type?: string }>([
@@ -256,21 +256,19 @@ describe("bundler", () => {
       flags: ["other.js", "--splitting", "--format=esm", "--entry-naming=[name].mjs", "--chunk-naming=[hash].mjs"],
     },
   ])("edgecase/VarDeclaredManyTimes/Time/$name", async ({ files, flags, type = "number" }) => {
-    const count = isDebug ? 2_500 : isASAN ? 5_000 : 10_000;
-    const between = (open: string, close: string) => {
-      const all = files(line => Buffer.alloc(count * (open + line + close).length, open + line + close).toString());
+    const count = isDebug ? 2_000 : 5_000;
+    const repeated = (times: number) => {
+      const all = files(line => Buffer.alloc(times * (line.length + 1), line + "\n").toString());
       const [entry] = Object.keys(all);
       return { ...all, [entry]: all[entry] + `console.log(calls, typeof a);` };
     };
-    using dir = tempDir("var-declared-many-times", {
-      topLevel: between("", "\n"),
-      inFunctions: between("(function () {", "})();\n"),
-    });
+    using dir = tempDir("var-declared-many-times", { "n": repeated(count), "4n": repeated(4 * count) });
     const run = async (cwd: string, ...cmd: string[]) => {
       await using proc = Bun.spawn({ cmd, cwd: join(String(dir), cwd), env: bunEnv, stderr: "pipe" });
+      const use = processorUse(proc);
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
-      return { stdout, cpuTime: Number(proc.resourceUsage()!.cpuTime.total) };
+      return { stdout, use: use() };
     };
     const build = [
       bunExe(),
@@ -280,11 +278,11 @@ describe("bundler", () => {
       "--banner=globalThis.calls ??= 0; globalThis.f = () => ++calls;",
       ...(flags ?? ["--format=cjs", "--entry-naming=[name].cjs"]),
     ];
-    const [topLevel, inFunctions] = await Promise.all([run("topLevel", ...build), run("inFunctions", ...build)]);
-    const { stdout } = await run("topLevel", bunExe(), flags ? "out/entry.mjs" : "out/entry.cjs");
+    const [small, large] = await Promise.all([run("n", ...build), run("4n", ...build)]);
+    const { stdout } = await run("n", bunExe(), flags ? "out/entry.mjs" : "out/entry.cjs");
     expect(stdout).toBe(`${count} ${type}\n`);
-    const clockTicks = 50_000;
-    expect(topLevel.cpuTime).toBeLessThan(inFunctions.cpuTime * 2 + clockTicks);
+    // 2 to 4 where it grows with the number of declarations, and 13 to 25 where it grows with the square.
+    expect(large.use / small.use).toBeLessThan(8);
   });
   for (const format of ["esm", "cjs", "iife"] as const) {
     itBundled(`edgecase/FunctionInSwitch/${format}`, {
@@ -4909,7 +4907,7 @@ describe("bundler", () => {
     },
     target: "browser",
     onAfterBundle(api) {
-      api.expectFile("/out.js").not.toContain("Cannot require module");
+      api.expectFile("/out.js").not.toContain("MODULE_NOT_FOUND");
     },
     run: { stdout: "ok" },
   });
@@ -4931,7 +4929,7 @@ describe("bundler", () => {
     },
     target: "browser",
     onAfterBundle(api) {
-      api.expectFile("/out.js").not.toContain("Cannot require module");
+      api.expectFile("/out.js").not.toContain("MODULE_NOT_FOUND");
     },
     run: { stdout: "try:false" },
   });

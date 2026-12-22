@@ -1263,6 +1263,8 @@ console.log(logo);
 
 Setting `publicPath` prefixes all file paths with the specified value.
 
+The prefix goes in front of the file's path in `outdir`, as it is. End it with a slash: with `/app`, `assets/logo.svg` becomes `/appassets/logo.svg`. Use a URL or a path that begins with `/`. A relative prefix such as `./` works only in files at the top of `outdir`: in `assets/index.css`, `url("./assets/logo.svg")` leads to `assets/assets/logo.svg`.
+
 <Tabs>
   <Tab title="JavaScript">
     ```ts title="build.ts" icon="/icons/typescript.svg"

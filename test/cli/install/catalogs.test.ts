@@ -2490,6 +2490,86 @@ describe("bun add --catalog advice for a failed catalog: dependency", () => {
       },
     );
 
+    test.concurrent.each([
+      ["the entry", "catalog:", { catalog: { leaf: "1.0.0" } }, advice],
+      [
+        "the entry of a named catalog",
+        "catalog:tools",
+        { catalogs: { tools: { leaf: "1.0.0" } } },
+        'error: no-deps@catalog:tools not in catalog "tools"\n  bun add --catalog=tools no-deps',
+      ],
+      [
+        "the named catalog",
+        "catalog:tools",
+        { catalogs: { other: { leaf: "1.0.0" } } },
+        'error: no-deps@catalog:tools: there is no catalog named "tools" in the root package.json',
+      ],
+    ] as const)(
+      "dropping %s after an install is reported for the root and for a member",
+      async (_, spec, after, err) => {
+        const entries = { leaf: "1.0.0", "no-deps": "1.0.0" };
+        const before = spec === "catalog:" ? { catalog: entries } : { catalogs: { tools: entries } };
+        const dependencies = { "no-deps": spec };
+        const inMember = { "packages/api/package.json": { name: "api", dependencies } };
+        for (const [rootDependencies, member] of [
+          [{ dependencies }, {}],
+          [{}, inMember],
+        ] as const) {
+          const root = (catalogs: object) => ({
+            name: "mono",
+            workspaces: { packages: ["packages/*"], ...catalogs },
+            ...rootDependencies,
+          });
+          using dir = project({ "package.json": root(before), ...member });
+          await runBunInstall(installEnv(String(dir)), String(dir));
+          const lockfile = await file(join(String(dir), "bun.lock")).text();
+          await write(join(String(dir), "package.json"), JSON.stringify(root(after)));
+
+          for (const args of [["install"], ["install", "--frozen-lockfile"]]) {
+            expect(await run(String(dir), args)).toEqual({ err, exitCode: 1 });
+            expect(await file(join(String(dir), "bun.lock")).text()).toBe(lockfile);
+          }
+        }
+      },
+    );
+
+    test.concurrent("dropping the entry of a catalog: override after an install is reported", async () => {
+      const root = (catalog: object) => ({
+        name: "mono",
+        workspaces: { packages: [], catalog },
+        dependencies: { "needs-leaf-2": "1.0.0" },
+        overrides: { leaf: "catalog:" },
+      });
+      using dir = project({ "package.json": root({ leaf: "1.0.0", "no-deps": "1.0.0" }) });
+      await runBunInstall(installEnv(String(dir)), String(dir));
+      await write(join(String(dir), "package.json"), JSON.stringify(root({ "no-deps": "1.0.0" })));
+
+      for (const args of [["install"], ["install", "--frozen-lockfile"]]) {
+        const { err, exitCode } = await run(String(dir), args);
+        expect(err.split("\n").filter(line => /^(warn|error):/.test(line))).toEqual([
+          "warn: leaf@catalog: not in catalog",
+          "error: leaf@2.0.0 failed to resolve",
+        ]);
+        expect(exitCode).toBe(1);
+      }
+    });
+
+    test.concurrent("--frozen-lockfile fails for a changed catalog that has every entry", async () => {
+      const root = (version: string) => ({
+        name: "mono",
+        workspaces: { packages: [], catalog: { "no-deps": version } },
+        dependencies: { "no-deps": "catalog:" },
+      });
+      using dir = project({ "package.json": root("1.0.0") });
+      await runBunInstall(installEnv(String(dir)), String(dir));
+      await write(join(String(dir), "package.json"), JSON.stringify(root("2.0.0")));
+
+      const { err, exitCode } = await run(String(dir), ["install", "--frozen-lockfile"]);
+      expect(err).toContain("error: lockfile had changes, but lockfile is frozen");
+      expect(err).toContain("note: the catalog in package.json changed since bun.lock was saved");
+      expect(exitCode).toBe(1);
+    });
+
     test.concurrent.each(commands)("bun %s in a workspace member keeps the advice", async command => {
       using dir = project({
         "package.json": { name: "mono", workspaces: ["packages/*"] },

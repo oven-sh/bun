@@ -5,7 +5,7 @@ use bun_sema::atom::Interner;
 use bun_sema::hir;
 use bun_sema::json::Json;
 use bun_sema::program::surface::{hash_of, hash_of_bytes};
-use bun_sema::resolve::{CaseSensitivity, Host, ParseOptions, ScriptKind};
+use bun_sema::resolve::{CaseSensitivity, Host, ParseOptions, ScriptKind, WorkUntil};
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::{ShardedMap, SharedSort};
 use bun_threading::Guarded;
@@ -270,6 +270,7 @@ impl Host for IncrementalHost<'_> {
         fn ends_the_process(has_a_run: bool) -> bool;
         fn helpers_now() -> Option<usize>;
         fn with_helpers(helpers: usize, count: usize, work: &(dyn Fn(usize) + Sync));
+        fn work_with_spare_threads(needed: &(dyn Fn() -> usize + Sync), work: &(dyn Fn(WorkUntil) -> bool + Sync)) -> bool;
         fn loaded();
         fn threads() -> usize;
         fn io_pool() -> Option<&bun_threading::ThreadPool>;

@@ -256,7 +256,13 @@ const FLAGS_OF_WRITES: i32 =
 
 /// The program has written `path` on the disk. Under the root of the executable the file is the same.
 fn note_written_file(path: &[u8]) {
-    if let Some(graph) = graph_after_disk(path).filter(|graph| graph.may_answer_for(path)) {
+    let Some(graph) = graph_after_disk(path) else {
+        return;
+    };
+    if bun_core::working_directory_in_executable().is_some() {
+        graph.note_folder_written_in(path);
+    }
+    if graph.may_answer_for(path) {
         graph.note_written_file(path);
     }
 }
@@ -347,8 +353,8 @@ pub(crate) fn is_on_disk_at(cwd: FD, name: &[u8]) -> bool {
 pub(crate) fn refuse_embedded_write(path: &[u8]) -> Option<sys::Error> {
     let truncates = sys::O::WRONLY | sys::O::CREAT | sys::O::TRUNC;
     refuse_open_for_write(path, truncates).or_else(|| {
-        let is_refused = !has_folder_on_disk(path)
-            && (is_embedded_source_file(path) || is_embedded_folder(path));
+        let is_refused = (is_embedded_source_file(path) || is_embedded_folder(path))
+            && !has_folder_on_disk(path);
         is_refused.then(|| sys::Error::from_code(E::EROFS, sys::Tag::open).with_path(path))
     })
 }
@@ -2564,7 +2570,8 @@ mod _async_tasks {
     }
 } // mod _async_tasks
 pub(crate) use _async_tasks::{
-    AsyncCpTask, AsyncReaddirRecursiveTask, CpOwner, FsArgument, FsReturn, ShellAsyncCpTask, async_,
+    AsyncCpTask, AsyncReaddirRecursiveTask, CpOwner, FsArgument, FsCompletion, FsReturn,
+    ShellAsyncCpTask, async_,
 };
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -3219,6 +3226,14 @@ pub(crate) mod args {
         pub(crate) max_retries: u32,
         pub(crate) recursive: bool,
         pub(crate) retry_delay: c_uint,
+    }
+    impl RmDir<'_> {
+        pub(crate) fn retries(&self) -> sys::DeleteRetries {
+            sys::DeleteRetries {
+                max: self.max_retries,
+                delay: self.retry_delay,
+            }
+        }
     }
     impl RmDir<'static> {
         pub(crate) fn from_js(
@@ -4674,7 +4689,6 @@ impl NodeFS {
                 broke = true;
                 break 'toplevel;
             }
-            *wrote += amt as u64;
             remain = remain.saturating_sub(amt as u64);
 
             let mut slice = read.filled();
@@ -4693,6 +4707,7 @@ impl NodeFS {
                     broke = true;
                     break 'toplevel;
                 }
+                *wrote += written as u64;
                 slice = &slice[written..];
             }
         }
@@ -4714,7 +4729,6 @@ impl NodeFS {
                 if amt == 0 {
                     break;
                 }
-                *wrote += amt as u64;
 
                 let mut slice = read.filled();
                 while !slice.is_empty() {
@@ -4728,6 +4742,7 @@ impl NodeFS {
                             });
                         }
                     };
+                    *wrote += written as u64;
                     slice = &slice[written..];
                     if written == 0 {
                         break 'outer;
@@ -4753,6 +4768,7 @@ impl NodeFS {
         stat_size: usize,
         wrote: &mut u64,
     ) -> Maybe<ret::CopyFile> {
+        let mut remain = stat_size;
         loop {
             let amt = match sys::sendfile(src_fd, dest_fd, i32::MAX as usize - 1) {
                 Err(_) => {
@@ -4763,7 +4779,9 @@ impl NodeFS {
                 Ok(amount) => amount,
             };
             *wrote += amt as u64;
-            if amt == 0 {
+            remain = remain.saturating_sub(amt);
+            // A size of 0 may be unknown, as in /proc.
+            if amt == 0 || (remain == 0 && stat_size > 0) {
                 break;
             }
         }
@@ -4847,7 +4865,7 @@ impl NodeFS {
         let dest = sys::open(dest, sys::O::CREAT | sys::O::WRONLY | exclusive, mode)?;
         let dest = sys::File::from_fd(dest);
         sys::ftruncate(dest.fd(), 0)?;
-        let _ = sys::fchmod(dest.fd(), mode);
+        set_mode_of_copy(dest.fd(), mode);
         Ok(())
     }
 
@@ -4925,7 +4943,7 @@ impl NodeFS {
                         Ok(result) => sys::File::from_fd(result),
                         Err(err) => return Err(err.with_path(args.dest.slice())),
                     };
-                    let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+                    let mut out = CopyDest::new(dest_file, &stat_);
 
                     return Self::copy_file_using_read_write_loop(
                         src,
@@ -5029,7 +5047,7 @@ impl NodeFS {
                 match sys::get_errno(rc) {
                     E::SUCCESS => {
                         if rc == 0 {
-                            let _ = sys::fchmod(dest_fd, stat_.st_mode as Mode);
+                            set_mode_of_copy(dest_fd, stat_.st_mode as Mode);
                             return Ok(());
                         }
                     }
@@ -5058,7 +5076,7 @@ impl NodeFS {
                 let _ = sys::unlink(dest);
                 return Err(err);
             }
-            let _ = sys::fchmod(dest_fd, stat_.st_mode as Mode);
+            set_mode_of_copy(dest_fd, stat_.st_mode as Mode);
             return Ok(());
         }
 
@@ -5090,21 +5108,29 @@ impl NodeFS {
                 flags |= sys::O::EXCL;
             }
 
+            let replaces_file = args.mode.is_force_clone() && sys::exists(dest.as_bytes());
             let dest_file = sys::File::from_fd(sys::open(dest, flags, stat_.st_mode as Mode)?);
             let dest_fd = dest_file.fd();
 
             let mut size: usize = stat_.st_size.max(0) as usize;
+            let may_clone = args.mode.asks_for_clone() || sys::copy_file::is_worth_cloning(&stat_);
 
             // https://manpages.debian.org/testing/manpages-dev/ioctl_ficlone.2.en.html
             if args.mode.is_force_clone() {
-                if let Some(err) = Maybe::<ret::CopyFile>::errno_sys_p(
-                    sys::linux::ioctl_ficlone(dest_fd, src_fd),
-                    sys::Tag::ioctl_ficlone,
-                    dest,
-                ) {
+                let replaced = sys::fstat(dest_fd)?;
+                if (replaced.st_dev, replaced.st_ino) == (stat_.st_dev, stat_.st_ino) {
+                    return Ok(());
+                }
+                let (result, is_cut) =
+                    clone_over(dest_fd, src_fd, replaced.st_size, stat_.st_size)?;
+                if let Some(err) =
+                    Maybe::<ret::CopyFile>::errno_sys_p(result, sys::Tag::ioctl_ficlone, dest)
+                {
                     drop(dest_file);
-                    // This is racey, but it's the best we can do
-                    let _ = sys::unlink(dest);
+                    if !replaces_file || is_cut {
+                        // This is racey, but it's the best we can do
+                        let _ = sys::unlink(dest);
+                    }
                     return err;
                 }
                 let _ = sys::fchmod(dest_fd, stat_.st_mode as u32);
@@ -5112,22 +5138,24 @@ impl NodeFS {
             }
 
             // If we know it's a regular file and ioctl_ficlone is available, attempt to use it.
-            if sys::S::ISREG(stat_.st_mode as u32) && sys::copy_file::can_use_ioctl_ficlone() {
+            if sys::S::ISREG(stat_.st_mode as u32)
+                && may_clone
+                && sys::copy_file::can_use_ioctl_ficlone()
+            {
+                cut_to_source(dest_fd, stat_.st_size)?;
                 let rc = sys::linux::ioctl_ficlone(dest_fd, src_fd);
                 if rc == 0 {
                     let _ = sys::fchmod(dest_fd, stat_.st_mode as u32);
                     return Ok(());
                 }
-                // If this fails for any reason, we say it's disabled
-                // We don't want to add the system call overhead of running this function on a lot of files that don't support it
-                sys::copy_file::disable_ioctl_ficlone();
+                turn_cloning_off_if_unsupported(rc);
             }
 
-            let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+            let mut out = CopyDest::new(dest_file, &stat_);
 
             let mut offsets = sys::linux::CopyOffsets::default();
 
-            if !sys::copy_file::can_use_copy_file_range_syscall() {
+            if !may_clone || !sys::copy_file::can_use_copy_file_range_syscall() {
                 return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(
                     src,
                     dest,
@@ -6526,8 +6554,7 @@ impl NodeFS {
         let initial_cap = (temporary_read_buffer_before_stat_call.len() as u64)
             .max(size)
             .saturating_add(16)
-            .min(max_size)
-            .min(1024 * 1024 * 1024 * 8) as usize;
+            .min(max_size) as usize;
         if buf.try_reserve_exact(initial_cap).is_err() {
             return Err(with_path_like(
                 sys::Error::from_code(E::ENOMEM, sys::Tag::read),
@@ -6631,7 +6658,7 @@ impl NodeFS {
                 let path = p.slice_z(pathbuf);
                 // O_TRUNC is dropped on purpose: keeping the existing blocks
                 // allocated makes rewriting a large file cheaper, and the resize
-                // below sets the final size. O_APPEND writes at EOF, so it keeps it.
+                // below cuts a longer one. O_APPEND writes at EOF, so it keeps it.
                 let mut flags = args.flag.as_int();
                 if (flags & sys::O::APPEND) == 0 {
                     flags &= !sys::O::TRUNC;
@@ -6654,6 +6681,24 @@ impl NodeFS {
 
         let mut buf = args.data.slice();
         let mut written: usize = 0;
+
+        // https://github.com/oven-sh/bun/issues/2931
+        // https://github.com/oven-sh/bun/issues/10222
+        // Resize only when the flags asked to truncate (the open above dropped
+        // O_TRUNC): `r+` & co. overwrite in place, and Node never resizes a
+        // descriptor it was handed.
+        let truncates = (args.flag.as_int() & sys::O::TRUNC) != 0
+            && matches!(args.file, PathOrFileDescriptor::Path(_));
+        #[cfg(not(windows))]
+        if truncates {
+            sys::cut_to_length(file.fd(), buf.len() as u64);
+        }
+        #[cfg(windows)]
+        if truncates && let Err(mut err) = sys::cut_before_write(file.fd(), buf.len() as u64) {
+            // In Node, the open truncates the file.
+            err.syscall = sys::Tag::open;
+            return Err(with_path_like(err, &args.file));
+        }
 
         // Attempt to pre-allocate large files
         // Worthwhile after 6 MB at least on ext4 linux
@@ -6711,17 +6756,8 @@ impl NodeFS {
             }
         }
 
-        // https://github.com/oven-sh/bun/issues/2931
-        // https://github.com/oven-sh/bun/issues/10222
-        // Resize only when the flags asked to truncate (the open above dropped
-        // O_TRUNC): `r+` & co. overwrite in place, and Node never resizes a
-        // descriptor it was handed.
-        if (args.flag.as_int() & sys::O::TRUNC) != 0
-            && matches!(args.file, PathOrFileDescriptor::Path(_))
-        {
-            // If this errors, we silently ignore it.
-            // Not all files are seekable (and thus, not all files can be truncated).
-            let _ = sys::ftruncate(file.fd(), (written as u64 & ((1u64 << 63) - 1)) as i64);
+        if truncates && !buf.is_empty() {
+            sys::cut_to_length(file.fd(), written as u64);
         }
 
         if let Some(err) = write_err {
@@ -6888,10 +6924,15 @@ impl NodeFS {
                 };
 
                 // Linux appends " (deleted)" to the path of a file that has been unlinked. A name can end like that too.
+                // Another file may have the name by now, if this one was replaced by rename().
                 #[cfg(any(target_os = "linux", target_os = "android"))]
-                if buf.ends_with(b" (deleted)") && sys::fstat(fd)?.st_nlink == 0 {
-                    return Err(sys::Error::from_code(E::ENOENT, sys::Tag::realpath));
-                }
+                let is_replaced = buf.ends_with(b" (deleted)") && sys::fstat(fd)?.st_nlink == 0;
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let buf: &[u8] = if is_replaced {
+                    sys::realpath(path, &mut outbuf)?
+                } else {
+                    buf
+                };
                 buf
             };
 
@@ -6960,7 +7001,12 @@ impl NodeFS {
         if args.recursive {
             note_found_on_disk();
             let path = args.path.slice_z(&mut self.sync_error_buf);
-            if let Err(err) = zig_delete_tree(&sys::Dir::cwd(), path, sys::FileKind::Directory) {
+            if let Err(err) = zig_delete_tree(
+                &sys::Dir::cwd(),
+                path,
+                sys::FileKind::Directory,
+                args.retries(),
+            ) {
                 let mut errno: E = map_anyerror_to_errno(&err);
                 if cfg!(windows) && errno == E::ENOTDIR {
                     errno = E::ENOENT;
@@ -6996,7 +7042,9 @@ impl NodeFS {
         if args.recursive {
             note_found_on_disk();
             let path = args.path.slice_z(&mut self.sync_error_buf);
-            if let Err(err) = zig_delete_tree(&sys::Dir::cwd(), path, sys::FileKind::File) {
+            if let Err(err) =
+                zig_delete_tree(&sys::Dir::cwd(), path, sys::FileKind::File, args.retries())
+            {
                 if matches!(err, crate::Error::FileNotFound) {
                     if args.force {
                         return Ok(());
@@ -7610,7 +7658,7 @@ impl NodeFS {
 
                 let dest_file = self.cp_open_dest_with_mkdir(dest, flags, stat_.st_mode as Mode)?;
                 let dest_fd = dest_file.fd();
-                let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+                let mut out = CopyDest::new(dest_file, &stat_);
 
                 return Self::copy_file_using_read_write_loop(
                     src,
@@ -7695,21 +7743,26 @@ impl NodeFS {
             let dest_fd = dest_file.fd();
 
             let mut size: usize = stat_.st_size.max(0) as usize;
+            let may_clone = mode.asks_for_clone() || sys::copy_file::is_worth_cloning(&stat_);
 
-            if sys::S::ISREG(stat_.st_mode as u32) && sys::copy_file::can_use_ioctl_ficlone() {
+            if sys::S::ISREG(stat_.st_mode as u32)
+                && may_clone
+                && sys::copy_file::can_use_ioctl_ficlone()
+            {
+                cut_to_source(dest_fd, stat_.st_size)?;
                 let rc = sys::linux::ioctl_ficlone(dest_fd, src_fd);
                 if rc == 0 {
                     let _ = sys::fchmod(dest_fd, stat_.st_mode as u32);
                     return Ok(());
                 }
-                sys::copy_file::disable_ioctl_ficlone();
+                turn_cloning_off_if_unsupported(rc);
             }
 
-            let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+            let mut out = CopyDest::new(dest_file, &stat_);
 
             let mut offsets = sys::linux::CopyOffsets::default();
 
-            if !sys::copy_file::can_use_copy_file_range_syscall() {
+            if !may_clone || !sys::copy_file::can_use_copy_file_range_syscall() {
                 return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(
                     src,
                     dest,
@@ -7857,7 +7910,7 @@ impl NodeFS {
                 }
             }
 
-            let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+            let mut out = CopyDest::new(dest_file, &stat_);
 
             let size: usize = stat_.st_size.max(0) as usize;
 
@@ -8496,25 +8549,85 @@ fn dt_delete_dir(parent: &sys::Dir, name: &ZStr) -> Result<(), E> {
     sys::rmdirat(parent.fd, name).map_err(|err| err.get_errno())
 }
 
+/// Before `FICLONE`, which leaves what a longer destination has behind the end of the source, and is refused where the
+/// source ends inside a block. A file that is copied onto itself keeps its size.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn cut_to_source(dest: FD, source_size: i64) -> Maybe<()> {
+    if sys::fstat(dest)?.st_size > source_size {
+        sys::ftruncate(dest, source_size)?;
+    }
+    Ok(())
+}
+
+/// `FICLONE` without another way to copy. A longer destination is cut only where its length is in the way, so it stays as it was on a
+/// file system that can't clone. Returns what the system call does, and whether the destination has been cut.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn clone_over(dest: FD, src: FD, dest_size: i64, source_size: i64) -> Maybe<(isize, bool)> {
+    let result = sys::linux::ioctl_ficlone(dest, src);
+    if dest_size <= source_size || !matches!(sys::get_errno(result), E::SUCCESS | E::EINVAL) {
+        return Ok((result, false));
+    }
+    sys::ftruncate(dest, source_size)?;
+    match result {
+        0 => Ok((0, true)),
+        _ => Ok((sys::linux::ioctl_ficlone(dest, src), true)),
+    }
+}
+
+/// Most file systems have no `FICLONE`, and are asked once.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn turn_cloning_off_if_unsupported(result: isize) {
+    if sys::copy_file::is_ficlone_unsupported(sys::get_errno(result)) {
+        sys::copy_file::disable_ioctl_ficlone();
+    }
+}
+
 #[cfg(unix)]
 fn is_device(mode: Mode) -> bool {
     sys::S::ISCHR(mode) || sys::S::ISBLK(mode)
 }
 
-/// A copy's destination, opened without `O_TRUNC`: cut to what was written however the copy ends.
+#[cfg(unix)]
+fn size_of_regular_file(file: FD) -> Option<u64> {
+    (sys::fstat(file).ok())
+        .filter(|stat| sys::is_regular_file(stat.st_mode as Mode))
+        .map(|stat| stat.st_size.max(0) as u64)
+}
+
+/// A terminal, a pipe or a device keeps its own mode.
+#[cfg(unix)]
+fn set_mode_of_copy(dest: FD, mode: Mode) {
+    if size_of_regular_file(dest).is_some() {
+        let _ = sys::fchmod(dest, mode);
+    }
+}
+
+/// A copy's destination, opened without `O_TRUNC`: cut to the size of the source before the copy, and to what was written if that ends
+/// early. Gets the mode of the source, if it is a regular file.
 #[cfg(unix)]
 struct CopyDest {
     file: sys::File,
+    is_regular: bool,
     mode: Mode,
+    /// 0 if it may be unknown, as in /proc.
+    source_size: u64,
     wrote: u64,
 }
 
 #[cfg(unix)]
 impl CopyDest {
-    fn new(file: sys::File, mode: Mode) -> Self {
+    fn new(file: sys::File, source: &sys::Stat) -> Self {
+        let source_size = source.st_size.max(0) as u64;
+        let size = size_of_regular_file(file.fd());
+        // See `sys::cut_to_length`.
+        if source_size > 0 && size.is_some_and(|size| size > source_size) {
+            let _ = sys::ftruncate(file.fd(), source.st_size);
+        }
         Self {
             file,
-            mode,
+            is_regular: size.is_some(),
+            mode: source.st_mode as Mode,
+            source_size,
             wrote: 0,
         }
     }
@@ -8523,27 +8636,42 @@ impl CopyDest {
 #[cfg(unix)]
 impl Drop for CopyDest {
     fn drop(&mut self) {
-        let _ = sys::ftruncate(self.file.fd(), (self.wrote & ((1u64 << 63) - 1)) as i64);
-        let _ = sys::fchmod(self.file.fd(), self.mode);
+        if !self.is_regular {
+            return;
+        }
+        let dest = self.file.fd();
+        if self.source_size == 0 || self.wrote < self.source_size {
+            sys::cut_to_length(dest, self.wrote);
+        }
+        let _ = sys::fchmod(dest, self.mode);
     }
 }
 
 struct DeleteTreeStackItem {
     name: ZBox,
     /// Non-owning alias of either `self_` (first item) or the previous stack
-    /// frame's `iter.dir()`. Ownership of the descriptor stays with the
+    /// frame's `dir`. Ownership of the descriptor stays with the
     /// owner; this is just the raw fd for `Dir::borrow` at call sites.
     parent_dir: FD,
-    iter: DirIterator::OwnedIterator,
-    has_missing_entry: bool,
-    /// A file system can keep listing an entry that it does not find.
-    had_missing_entry: bool,
+    iter: DirIterator::WrappedIterator,
+    read_ahead: sys::ReadAhead,
+    dir: sys::Dir,
+    attempts: sys::DeleteAttempts,
+}
+
+impl DeleteTreeStackItem {
+    fn next_entry(&mut self) -> crate::Result<Option<(&ZStr, bool)>> {
+        self.read_ahead
+            .next(&mut self.iter)
+            .map_err(|err| dt_err(err.get_errno()))
+    }
 }
 
 pub(crate) fn zig_delete_tree(
     self_: &sys::Dir,
     sub_path: &ZStr,
     kind_hint: sys::FileKind,
+    retries: sys::DeleteRetries,
 ) -> crate::Result<()> {
     let initial_iterable_dir =
         match zig_delete_tree_open_initial_subpath(self_, sub_path, kind_hint)? {
@@ -8560,24 +8688,17 @@ pub(crate) fn zig_delete_tree(
     stack.push(DeleteTreeStackItem {
         name: sub_path.to_zbox(),
         parent_dir: self_.fd,
-        iter: DirIterator::iterate_owned(initial_iterable_dir),
-        has_missing_entry: false,
-        had_missing_entry: false,
+        iter: DirIterator::iterate(initial_iterable_dir.fd),
+        read_ahead: sys::ReadAhead::new(false),
+        dir: initial_iterable_dir,
+        attempts: sys::DeleteAttempts::default(),
     });
 
     'process_stack: while !stack.is_empty() {
         let top_idx = stack.len() - 1;
-        let top_fd = stack[top_idx].iter.dir();
+        let top_fd = stack[top_idx].dir.fd;
         let has_room = stack.len() < stack.capacity();
-        loop {
-            let entry = match stack[top_idx].iter.next() {
-                Ok(Some(e)) => e,
-                Ok(None) => break,
-                Err(err) if err.get_errno() == E::ENOENT => break,
-                Err(err) => return Err(dt_err(err.get_errno())),
-            };
-            let entry_name = entry.name.as_zstr();
-            let mut treat_as_dir = entry.kind() == sys::FileKind::Directory;
+        while let Some((entry_name, mut treat_as_dir)) = stack[top_idx].next_entry()? {
             // Windows refuses to open a directory whose deletion is pending.
             let is_deleted = || {
                 cfg!(windows)
@@ -8595,9 +8716,10 @@ pub(crate) fn zig_delete_tree(
                                 stack.push(DeleteTreeStackItem {
                                     name,
                                     parent_dir: top_fd,
-                                    iter: DirIterator::iterate_owned(iterable_dir),
-                                    has_missing_entry: false,
-                                    had_missing_entry: false,
+                                    iter: DirIterator::iterate(iterable_dir.fd),
+                                    read_ahead: sys::ReadAhead::new(false),
+                                    dir: iterable_dir,
+                                    attempts: sys::DeleteAttempts::default(),
                                 });
                                 continue 'process_stack;
                             }
@@ -8630,7 +8752,8 @@ pub(crate) fn zig_delete_tree(
                         match zig_delete_tree_min_stack_size_with_kind_hint(
                             sys::Dir::borrow(&top_fd),
                             entry_name,
-                            entry.kind(),
+                            sys::FileKind::Directory,
+                            retries,
                         ) {
                             Ok(()) => break 'handle_entry false,
                             Err(crate::Error::FileNotFound) => break 'handle_entry true,
@@ -8675,20 +8798,24 @@ pub(crate) fn zig_delete_tree(
                     }
                 }
             };
-            stack[top_idx].has_missing_entry |= is_missing;
+            stack[top_idx].attempts.deleted += usize::from(!is_missing);
         }
 
         // On Windows, we can't delete until the dir's handle has been closed, so
         // close it before we try to delete.
-        let top = stack.pop().unwrap();
-        drop(top.iter);
+        let mut top = stack.pop().unwrap();
+        drop(top.dir);
 
         let parent_dir = top.parent_dir;
         let name: &ZStr = &top.name;
 
         let mut need_to_retry = false;
         match dt_delete_dir(sys::Dir::borrow(&parent_dir), name) {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(parent) = stack.last_mut() {
+                    parent.attempts.deleted += 1;
+                }
+            }
             Err(E::ENOENT) => {}
             Err(E::ENOTEMPTY) => need_to_retry = true,
             // Some OSes report EEXIST instead of ENOTEMPTY for a non-empty
@@ -8715,11 +8842,10 @@ pub(crate) fn zig_delete_tree(
         }
 
         if need_to_retry {
-            if top.has_missing_entry && top.had_missing_entry {
+            if !top.attempts.start_next(retries) {
                 return Err(dt_err(E::ENOTEMPTY));
             }
-            // Since we closed the handle that the previous iterator used, we
-            // need to re-open the dir and re-create the iterator.
+            // Since we closed the handle, we need to re-open the dir and list it again.
             let mut treat_as_dir = true;
             let iterable_dir = 'handle_entry: loop {
                 if treat_as_dir {
@@ -8759,9 +8885,10 @@ pub(crate) fn zig_delete_tree(
             stack.push(DeleteTreeStackItem {
                 name: top.name,
                 parent_dir,
-                iter: DirIterator::iterate_owned(iterable_dir),
-                has_missing_entry: false,
-                had_missing_entry: top.has_missing_entry,
+                iter: DirIterator::iterate(iterable_dir.fd),
+                read_ahead: sys::ReadAhead::new(false),
+                dir: iterable_dir,
+                attempts: top.attempts,
             });
             continue 'process_stack;
         }
@@ -8802,7 +8929,10 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
     self_: &sys::Dir,
     sub_path: &ZStr,
     kind_hint: sys::FileKind,
+    retries: sys::DeleteRetries,
 ) -> crate::Result<()> {
+    // For the directory that the last round did not find empty.
+    let mut attempts = sys::DeleteAttempts::default();
     'start_over: loop {
         let mut dir = match zig_delete_tree_open_initial_subpath(self_, sub_path, kind_hint)? {
             Some(d) => d,
@@ -8818,15 +8948,12 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
         // open it, and close the original directory. Repeat. Then start the entire operation over.
         let result: crate::Result<()> = 'scan_dir: loop {
             let mut dir_it = DirIterator::iterate(dir.fd);
-            'dir_it: loop {
-                let entry = match dir_it.next() {
-                    Ok(Some(e)) => e,
-                    Ok(None) => break 'dir_it,
-                    Err(err) if err.get_errno() == E::ENOENT => break 'dir_it,
-                    Err(err) => break 'scan_dir Err(dt_err(err.get_errno())),
-                };
-                let entry_name = entry.name.as_zstr();
-                let mut treat_as_dir = entry.kind() == sys::FileKind::Directory;
+            let mut read_ahead = sys::ReadAhead::new(true);
+            'dir_it: while let Some((entry_name, mut treat_as_dir)) =
+                read_ahead
+                    .next(&mut dir_it)
+                    .map_err(|err| dt_err(err.get_errno()))?
+            {
                 'handle_entry: loop {
                     if treat_as_dir {
                         match dt_open_dir(&dir, entry_name) {
@@ -8848,7 +8975,10 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
                         }
                     } else {
                         match dt_delete_file(&dir, entry_name) {
-                            Ok(()) => continue 'dir_it,
+                            Ok(()) => {
+                                attempts.deleted += 1;
+                                continue 'dir_it;
+                            }
                             Err(E::ENOENT) => continue 'dir_it,
                             Err(E::EISDIR) => {
                                 treat_as_dir = true;
@@ -8872,8 +9002,14 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
 
             if let Some(d) = cleanup_dir_parent {
                 match dt_delete_dir(&d, &dir_name) {
-                    Ok(()) | Err(E::ENOENT) | Err(E::ENOTEMPTY) | Err(E::EEXIST) => {
-                        // These two things can happen due to file system race conditions.
+                    Ok(()) | Err(E::ENOENT) => {
+                        attempts = sys::DeleteAttempts::default();
+                        continue 'start_over;
+                    }
+                    Err(E::ENOTEMPTY | E::EEXIST) => {
+                        if !attempts.start_next(retries) {
+                            return Err(dt_err(E::ENOTEMPTY));
+                        }
                         continue 'start_over;
                     }
                     Err(e) => {
@@ -8883,7 +9019,12 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
             } else {
                 match dt_delete_dir(self_, sub_path) {
                     Ok(()) | Err(E::ENOENT) => return Ok(()),
-                    Err(E::ENOTEMPTY) | Err(E::EEXIST) => continue 'start_over,
+                    Err(E::ENOTEMPTY | E::EEXIST) => {
+                        if !attempts.start_next(retries) {
+                            return Err(dt_err(E::ENOTEMPTY));
+                        }
+                        continue 'start_over;
+                    }
                     Err(e) => return Err(dt_err(e)),
                 }
             }

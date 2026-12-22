@@ -886,9 +886,24 @@ void JSDatabaseSync::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     Base::visitChildren(thisObject, visitor);
     visitor.append(thisObject->m_authorizer);
     visitor.append(thisObject->m_limits);
+    visitor.append(thisObject->m_runResultStructure);
     thisObject->m_callbacks.visit(thisObject, visitor);
 }
 DEFINE_VISIT_CHILDREN(JSDatabaseSync);
+
+Structure* JSDatabaseSync::createRunResultStructure(JSGlobalObject* lexicalGlobalObject)
+{
+    auto& vm = JSC::getVM(lexicalGlobalObject);
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    Structure* structure = globalObject->structureCache().emptyObjectStructureForPrototype(globalObject, globalObject->objectPrototype(), 2);
+    PropertyOffset offset;
+    structure = Structure::addPropertyTransition(vm, structure, Identifier::fromString(vm, "changes"_s), 0, offset);
+    RELEASE_ASSERT(offset == 0);
+    structure = Structure::addPropertyTransition(vm, structure, Identifier::fromString(vm, "lastInsertRowid"_s), 0, offset);
+    RELEASE_ASSERT(offset == 1);
+    m_runResultStructure.set(vm, this, structure);
+    return structure;
+}
 
 GCClient::IsoSubspace* JSDatabaseSync::subspaceForImpl(VM& vm)
 {
@@ -2426,21 +2441,22 @@ static EncodedJSValue statementStepRun(VM& vm, JSGlobalObject* globalObject, Thr
         throwSqliteError(globalObject, scope, db);
         return {};
     }
-    JSObject* result = constructEmptyObject(globalObject, globalObject->objectPrototype(), 2);
-    RETURN_IF_EXCEPTION(scope, {});
     sqlite3_int64 changes = sqlite3_changes64(db);
     sqlite3_int64 rowid = sqlite3_last_insert_rowid(db);
+    JSValue changesValue;
+    JSValue rowidValue;
     if (self->useBigInts()) {
-        JSValue changesValue = JSBigInt::createFrom(globalObject, static_cast<int64_t>(changes));
+        changesValue = JSBigInt::createFrom(globalObject, static_cast<int64_t>(changes));
         RETURN_IF_EXCEPTION(scope, {});
-        Bun::putDirectNamed(vm, result, "changes"_s, changesValue);
-        JSValue rowidValue = JSBigInt::createFrom(globalObject, static_cast<int64_t>(rowid));
+        rowidValue = JSBigInt::createFrom(globalObject, static_cast<int64_t>(rowid));
         RETURN_IF_EXCEPTION(scope, {});
-        Bun::putDirectNamed(vm, result, "lastInsertRowid"_s, rowidValue);
     } else {
-        Bun::putDirectNamed(vm, result, "changes"_s, jsNumber(static_cast<double>(changes)));
-        Bun::putDirectNamed(vm, result, "lastInsertRowid"_s, jsNumber(static_cast<double>(rowid)));
+        changesValue = jsNumber(static_cast<double>(changes));
+        rowidValue = jsNumber(static_cast<double>(rowid));
     }
+    JSObject* result = constructEmptyObject(vm, self->database()->runResultStructure(globalObject));
+    result->putDirectOffset(vm, 0, changesValue);
+    result->putDirectOffset(vm, 1, rowidValue);
     return JSValue::encode(result);
 }
 

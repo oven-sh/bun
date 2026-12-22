@@ -105,6 +105,8 @@ struct Inner {
     should_drain_eagerly: Cell<bool>,
     inflight_read: Cell<Option<InflightRequest>>,
     inflight_write: Cell<Option<InflightRequest>>,
+    /// Where the write in flight began in its buffer. `None` unless it is overlapped and owns the buffer.
+    owned_write_offset: Cell<Option<usize>>,
     eof_timer: Cell<EofTimer>,
     /// The flush, and then the timer.
     inflight_shutdown: Cell<Option<Request>>,
@@ -137,6 +139,7 @@ impl Pipe {
             should_drain_eagerly: Cell::new(false),
             inflight_read: Cell::new(None),
             inflight_write: Cell::new(None),
+            owned_write_offset: Cell::new(None),
             eof_timer: Cell::new(EofTimer::Off),
             inflight_shutdown: Cell::new(None),
         }))
@@ -321,6 +324,7 @@ impl Pipe {
         let Some(IoMode::Overlapped(file)) = this.io_mode.get() else {
             return self.write(Payload::Owned(buffer)).map(|()| None);
         };
+        this.owned_write_offset.set(Some(0));
         match file.try_write(buffer, this.make_owned_write_callback(0)) {
             Ok(request) => this.set_inflight_write(request.into()),
             Err(completion) if NT_ERROR(completion.status) => {
@@ -334,6 +338,38 @@ impl Pipe {
             }
         }
         Ok(None)
+    }
+
+    /// Takes back a write that completed synchronously, so it is not reported, and returns its buffer. `None` if a write is still under way, which may be that of the bytes that the first one left.
+    pub(super) fn finish_sync_write(&self) -> sys::Result<Option<Vec<u8>>> {
+        let this = &self.0;
+        loop {
+            let Some(offset) = this.owned_write_offset.get() else {
+                return Ok(None);
+            };
+            let Some(inflight) = this.inflight_write.take() else {
+                return Ok(None);
+            };
+            let completion = match inflight.request.take_sync_completion() {
+                Ok(completion) => completion,
+                Err(request) => {
+                    this.inflight_write.set(Some(request.into()));
+                    return Ok(None);
+                }
+            };
+            this.state.set_writing(false);
+            if NT_ERROR(completion.status) {
+                return Err(map_write_error(completion.status));
+            }
+            let offset = offset + completion.transferred;
+            if offset >= completion.buffer.len() {
+                return Ok(Some(completion.buffer));
+            }
+            if completion.transferred == 0 && named_pipe::set_blocking(this.handle.raw()).is_err() {
+                return Err(map_write_error(NTSTATUS::RETRY));
+            }
+            this.start_write(Payload::Owned(completion.buffer), offset)?;
+        }
     }
 
     /// A pipe has no half-close. Like `uv_shutdown`, this waits for the peer to read what was written, and reports `Eof` to the reader once there has been no input for `EOF_TIMEOUT`.
@@ -551,9 +587,10 @@ impl Inner {
         self.defer_read_unless(had_unread_data);
     }
 
-    /// A reader that has caught up lets timers and other I/O run, however fast the writer refills the pipe.
+    /// A reader that has caught up lets timers and other I/O run, however fast the writer refills the pipe. One that drains eagerly
+    /// always does: its reads are large, and each can bring many messages.
     fn defer_read_unless(&self, is_behind: bool) {
-        if !is_behind {
+        if !is_behind || self.should_drain_eagerly.get() {
             self.inflight_read.with_taken(|inflight| {
                 inflight
                     .as_ref()
@@ -634,7 +671,8 @@ impl Inner {
                 return self.set_inflight_read(result.inspect(Request::defer_to_next_iteration));
             }
             if buffer.len() >= target_len || read_count == MAX_READS_PER_EVENT {
-                return self.set_inflight_read(result);
+                self.set_inflight_read(result);
+                return self.defer_read_unless(true);
             }
             match result.map(Request::take_sync_completion) {
                 Ok(Ok(completion)) if completion.buffer.is_empty() => return,
@@ -781,6 +819,7 @@ impl Inner {
     }
 
     fn start_write(self: &Rc<Self>, payload: Payload, offset: usize) -> sys::Result<()> {
+        self.owned_write_offset.set(None);
         let inflight = match self.io_mode.get() {
             Some(IoMode::Overlapped(file)) => self.write_overlapped(file, payload, offset)?.into(),
             Some(IoMode::Synchronous) => self.spawn_blocking_write(payload.into_vec(), offset),
@@ -813,6 +852,7 @@ impl Inner {
     ) -> sys::Result<Request> {
         let result = match payload {
             Payload::Owned(buffer) => {
+                self.owned_write_offset.set(Some(offset));
                 file.write(buffer, offset, self.make_owned_write_callback(offset))
             }
             Payload::Shared(bytes) => {

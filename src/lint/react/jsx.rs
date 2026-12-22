@@ -14,6 +14,7 @@
 //! `&amp;` in them.
 
 use bun_lint::prelude::*;
+use bun_lint::utils::eslint_utils::{HasSideEffectOptions, has_side_effect};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
@@ -135,6 +136,16 @@ fn has_jsx_prop_ignore_case_bytes<'a>(node: Jsx<'a>, target_prop: &[u8]) -> Opti
 pub(crate) fn is_identifier_ignore_case(attr: Prop, name: &[u8]) -> bool {
     get_jsx_attribute_name(attr)
         .is_some_and(|it| it.eq_ignore_ascii_case(name) && is_identifier(it))
+}
+
+/// True if a fix can remove `attr` from `jsx` and nothing else changes. After a `{...props}` the value from `props` would
+/// take over, and a call in the attribute's value wouldn't run any more.
+pub(crate) fn can_remove_attribute(jsx: Jsx, attr: Prop) -> bool {
+    let mut attributes_before = jsx.attrs().iter().take_while(|it| it.span() != attr.span());
+    !attributes_before.any(|it| it.kind() == PropKind::Spread)
+        && !attr
+            .value()
+            .is_some_and(|it| has_side_effect(it, HasSideEffectOptions::default()))
 }
 
 /// Returns what follows an attribute's `=`. `None` for a bare `a` and for `{...a}`.

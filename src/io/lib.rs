@@ -251,6 +251,8 @@ pub mod file_poll {
 mod console_signals;
 #[cfg(not(windows))]
 pub mod fd_wait;
+#[cfg(target_os = "macos")]
+mod fifo_watch;
 #[path = "heap.rs"]
 pub mod heap;
 #[path = "MaxBuf.rs"]

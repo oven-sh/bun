@@ -993,6 +993,46 @@ impl<'p, 's> Checker<'p, 's> {
         types.mapping(mapper).iter().all(is_closed)
     }
 
+    /// True if tsgo reaches the depth limit when it instantiates `ty`, to which a mapper maps `param`, one level below the
+    /// current one. It goes through `T["a"]["b"]` from the last access to `T`, one level for each.
+    pub(super) fn is_access_too_deep(&self, param: TypeId, ty: TypeId) -> bool {
+        let outermost = self.instantiation_depth + 1;
+        let (mut depth, mut next) = (outermost, ty);
+        while depth < 100
+            && let TypeData::IndexedAccess { obj, .. } = *self.data(next)
+        {
+            (depth, next) = (depth + 1, obj);
+        }
+        depth >= 100
+            && param != ty
+            && self.does_access_reach_limit(ty, outermost, &mut Default::default())
+    }
+
+    /// The type arguments of an alias are instantiated before the rest. What is in `instantiated` isn't entered again.
+    #[cold]
+    fn does_access_reach_limit(
+        &self,
+        ty: TypeId,
+        depth: u32,
+        instantiated: &mut crate::util::FxHashSet<TypeId>,
+    ) -> bool {
+        if self.is_closed_type(ty) {
+            return false;
+        }
+        if depth >= 100 {
+            return true;
+        }
+        let TypeData::IndexedAccess { obj, .. } = *self.data(ty) else {
+            return false;
+        };
+        if !instantiated.insert(ty) {
+            return false;
+        }
+        let arguments = self.stored_alias(ty).map_or(&[][..], |alias| &alias.1);
+        (arguments.iter().chain([&obj]))
+            .any(|&part| self.does_access_reach_limit(part, depth + 1, instantiated))
+    }
+
     /// `instantiateType(t, c.restrictiveMapper)` and `instantiateType(t, c.permissiveMapper)`, with
     /// `map` as the mapper. A deferred type records the mapping of each of its outer type
     /// parameters, so a mapper reaches the type parameters `any_type_in` finds and no others.
@@ -1042,6 +1082,12 @@ impl<'p, 's> Checker<'p, 's> {
             // `ObjectFlags::HAS_OTHER_INSTANTIATION`.
             let mapper = self.mapper_of_context_not_mentioned_in(t);
             return (self.instantiate(t, mapper), MapperId::IDENTITY);
+        }
+        if let TypeData::Cond { mapper, .. } = *self.data(t)
+            && (self.types().mapping(mapper).iter())
+                .any(|&(param, ty)| self.is_access_too_deep(param, ty))
+        {
+            return (self.instantiation_too_deep(), MapperId::IDENTITY);
         }
         let pool = &self.type_parameters_in.pool;
         let mentioned = &pool[from as usize..middle as usize];

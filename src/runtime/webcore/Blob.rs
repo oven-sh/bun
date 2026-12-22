@@ -12,6 +12,7 @@ use core::ptr::NonNull;
 use bun_jsc::JsCell;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper};
 
+use crate::webcore::file_sink::{Hold, OldContent};
 use crate::webcore::jsc::{
     self as jsc, JSGlobalObject, JSPromise, JSValue, JsResult, VirtualMachine,
 };
@@ -1088,16 +1089,18 @@ impl BlobExt for Blob {
         }
 
         let is_path = matches!(file.pathlike, PathOrFileDescriptor::Path(_));
-        let reads_the_destination = readable_stream
-            .stat_file()
+        let mut origin = readable_stream.origin();
+        let reads_the_destination = origin
+            .file
+            .as_ref()
+            .and_then(|reader| reader.stat_file())
             .is_some_and(|source| is_same_regular_file(&source, stat_file(file)));
-        if (reads_the_destination || (is_path && readable_stream.waits_for_handler_only()))
-            && has_content_to_lose(&file.pathlike)
-        {
+        if reads_the_destination && !origin.is_pumped && has_content_to_lose(&file.pathlike) {
+            origin.file = None;
             if let Some(promise) = write_whole_stream(self, cx, readable_stream, options)? {
                 return Ok(promise);
             }
-            if reads_the_destination && is_path {
+            if is_path {
                 return Ok(cx
                     .global()
                     .err(
@@ -1111,8 +1114,16 @@ impl BlobExt for Blob {
         }
 
         let file = &file.pathlike;
+        let can_lose = reads_the_destination || origin.is_rewritten;
         let options = streams::FileSinkOptions {
-            truncate: matches!(file, PathOrFileDescriptor::Path(_)),
+            old_content: match is_path {
+                false => OldContent::Keep,
+                true if can_lose && has_content_to_lose(file) => OldContent::ReplaceLater(Hold {
+                    can_fail: origin.is_rewritten,
+                    reader: origin.file.filter(|_| reads_the_destination),
+                }),
+                true => OldContent::Replace,
+            },
             mkdirp: options.mkdirp_if_not_exists.unwrap_or(true),
             mode: options.mode.unwrap_or(WRITE_PERMISSIONS),
             ..Default::default()
@@ -1331,12 +1342,6 @@ impl BlobExt for Blob {
         // More from the end than there is: that's the whole file, which can grow.
         if relative_start == 0 && !end.is_number() && known_size == MAX_SIZE {
             relative_end = i64::try_from(known_size).unwrap_or(i64::MAX);
-            // Its size is the one that `start` was counted from, also if somebody has asked about the file before.
-            if size.is_some()
-                && let Some(store::Data::File(file)) = self.store().map(|store| &store.data)
-            {
-                resolve_file_stat(file);
-            }
         }
 
         let mut blob_content_type = BlobContentType::default();
@@ -2890,9 +2895,10 @@ fn start_file_sink(
         }
     };
     let flags = options.flags();
+    let replaces_content = options.replaces_content();
     let streams::FileSinkOptions {
         mode,
-        truncate,
+        old_content,
         mkdirp,
         ..
     } = options;
@@ -2911,8 +2917,11 @@ fn start_file_sink(
         }
         file => file?,
     };
-    node::fs::note_opened_for_write(path.slice(), truncate);
+    node::fs::note_opened_for_write(path.slice(), replaces_content);
     let sink = webcore::FileSink::init(file.fd(), event_loop);
+    if let OldContent::ReplaceLater(hold) = old_content {
+        sink.hold_content_of(file.fd(), hold);
+    }
     sink.start_writer(file.into())?;
     sink.close_with_graph(cx.context());
     Ok(sink)
@@ -3896,8 +3905,16 @@ fn write_bytes_to_file_fast(
         }
     };
 
+    // we only truncate if it's a path
+    // if it's a file descriptor, we assume they want manual control over that behavior
+    let truncates = matches!(pathlike, PathOrFileDescriptor::Path(_));
+    if truncates {
+        bun_sys::cut_to_length(file.get(), bytes.len() as u64);
+    }
+
     let mut written: usize = 0;
     let mut is_full = false;
+    let mut error = None;
     while written < bytes.len() {
         match bun_sys::write(file.get(), &bytes[written..]) {
             Ok(0) => break,
@@ -3906,16 +3923,20 @@ fn write_bytes_to_file_fast(
                 is_full = true;
                 break;
             }
-            Err(err) => return rejected(err),
+            Err(err) => {
+                error = Some(err);
+                break;
+            }
         }
     }
 
-    // we only truncate if it's a path
-    // if it's a file descriptor, we assume they want manual control over that behavior
-    if matches!(pathlike, PathOrFileDescriptor::Path(_)) {
-        let _ = bun_sys::ftruncate(file.get(), i64::try_from(written).expect("int cast"));
+    if truncates && written < bytes.len() {
+        bun_sys::cut_to_length(file.get(), written as u64);
     }
 
+    if let Some(err) = error {
+        return rejected(err);
+    }
     if is_full {
         return ShortWrite::Unfinished(write_file::Unfinished {
             file,
@@ -4427,10 +4448,15 @@ pub(crate) fn read_to_its_end(blob: &Blob) {
 /// can be made of what the stream has given, as when HTMLRewriter rewrites a file in place. A whole file that was empty or missing then may have
 /// some bytes by now, and the stream ends there. Those in /proc always say 0, which is no end.
 pub(crate) fn part_of_stream(blob: &Blob) -> SizeType {
-    if knows_size(blob) && blob.size.get() == 0 {
+    if was_empty(blob) {
         return (size_on_disk(blob).filter(|&size| size > 0)).unwrap_or(MAX_SIZE);
     }
     part_of_pipe(blob).min(blob.asked_size.get())
+}
+
+/// Whether `blob` is a whole file that was empty or missing when somebody asked for its size.
+pub(crate) fn was_empty(blob: &Blob) -> bool {
+    blob.size.get() == 0 && !blob.is_file_slice.get()
 }
 
 /// How much of `blob` is read if its file is a pipe by now, whose end may never come: no more than the file had when somebody asked. Of a
@@ -4671,7 +4697,7 @@ pub(crate) fn stat_file(file: &store::File) -> bun_sys::Result<bun_sys::Stat> {
 }
 
 /// Some systems report the unread bytes of a pipe as its size.
-fn size_of_regular_file(stat: &bun_sys::Stat) -> Option<SizeType> {
+pub(crate) fn size_of_regular_file(stat: &bun_sys::Stat) -> Option<SizeType> {
     bun_sys::S::ISREG(stat.st_mode as _).then(|| stat.st_size.max(0) as SizeType)
 }
 

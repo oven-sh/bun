@@ -1513,9 +1513,14 @@ fn copy_cache_entry(
     // Open the cache entry before changing anything, because it may no longer exist.
     let cached_package_folder = Dir::borrow(&cache_dir).open_dir(cache_dir_subpath, ITERATE)?;
 
-    // `from_parts` writes native separators.
-    let dest_subpath = OSPath::from_parts(&[to]);
-    let src_path = OSPath::from_parts(&[cache_path, cache_dir_subpath]);
+    // Windows takes the path of a file in the package only like this if it has more than 260 characters.
+    let long_path = |parts: &[&[u8]]| {
+        let mut path = OSPath::from_parts(parts);
+        path.make_long_path();
+        path
+    };
+    let dest_subpath = long_path(&[to]);
+    let src_path = long_path(&[cache_path, cache_dir_subpath]);
 
     FileCopier::init(cached_package_folder.fd, src_path, dest_subpath, &[]).copy()?;
     Ok(())

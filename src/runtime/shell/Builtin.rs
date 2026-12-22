@@ -15,17 +15,15 @@ use crate::shell::builtins::{
     yes,
 };
 use crate::shell::interpreter::{
-    EnvId, Interpreter, NodeId, ShellExecEnv, ShellInterpreter, is_pollable_from_mode, shell_openat,
+    EnvId, Interpreter, NodeId, ShellExecEnv, ShellInterpreter, is_pollable_from_mode,
+    redirection_openat,
 };
 use crate::shell::io::{InKind, OutKind};
 use crate::shell::io_reader::IOReader;
 use crate::shell::io_writer::{self, IOWriter};
 use crate::shell::states::cmd::{Cmd, CmdState, Exec, JsRedirect};
-use crate::shell::stdin_pipe::StdinPipe;
+use crate::shell::stdin_pipe::{Opened, StdinPipe};
 use crate::shell::yield_::Yield;
-use crate::webcore::blob::store::Data;
-use crate::webcore::file_reader::Lazy;
-use crate::webcore::node_types::PathOrFileDescriptor;
 
 pub(crate) type Arg = Vec<u8>;
 /// Arguments not yet processed.
@@ -339,26 +337,19 @@ impl Builtin {
                 let path: &bun_core::ZStr = &bun_core::ZBox::from_bytes(&raw[..raw.len() - 1]);
                 let perm: bun_sys::Mode = 0o666;
                 let cwd_fd = Self::cwd(interp, cmd);
+                let ctrl_c_count = interp.as_cmd(cmd).ctrl_c_count;
+                let open = |dir: bun_sys::Fd, path: &bun_core::ZStr, flags, perm| {
+                    redirection_openat(dir, path, flags, perm, ctrl_c_count)
+                };
 
                 if redirect.stdin() {
                     let flags = redirect.to_flags();
-                    let opened = shell_openat(cwd_fd, path, flags, perm).or_else(|error| {
+                    let opened = open(cwd_fd, path, flags, perm).or_else(|error| {
                         let cwd = Self::shell(interp, cmd).cwd();
                         open_embedded_shell_operand(cwd, path.as_bytes(), flags, error)
                     });
                     match opened {
-                        Err(e) => {
-                            let sys = e.to_shell_system_error();
-                            return Some(Self::cmd_write_failing_error(
-                                interp,
-                                cmd,
-                                format_args!(
-                                    "bun: {}: {}",
-                                    bstr::BStr::new(sys.message.byte_slice()),
-                                    bstr::BStr::new(path.as_bytes()),
-                                ),
-                            ));
-                        }
+                        Err(e) => return Some(Self::redirection_failed(interp, cmd, &e, path)),
                         Ok(f) => {
                             let r = interp.init_exclusive_reader(bun_sys::File::from_fd(f));
                             Self::of_mut(interp, cmd).stdin = BuiltinInput::Fd(r);
@@ -377,22 +368,11 @@ impl Builtin {
                         perm,
                         false,
                         is_pollable_from_mode,
-                        shell_openat,
+                        open,
                     )
                 });
                 let opened = match result {
-                    Err(e) => {
-                        let sys = e.to_shell_system_error();
-                        return Some(Self::cmd_write_failing_error(
-                            interp,
-                            cmd,
-                            format_args!(
-                                "bun: {}: {}",
-                                bstr::BStr::new(sys.message.byte_slice()),
-                                bstr::BStr::new(path.as_bytes()),
-                            ),
-                        ));
-                    }
+                    Err(e) => return Some(Self::redirection_failed(interp, cmd, &e, path)),
                     Ok(f) => {
                         note_shell_redirect(cwd, path.as_bytes(), redirect.to_flags());
                         f
@@ -464,6 +444,10 @@ impl Builtin {
         let set_stdin = |it| interp.with_mut(|interp| Self::of_mut(interp, cmd).stdin = it);
         let set_stdout = |it| interp.with_mut(|interp| Self::of_mut(interp, cmd).stdout = it);
         let set_stderr = |it| interp.with_mut(|interp| Self::of_mut(interp, cmd).stderr = it);
+        // A blob whose bytes have to be read first is an input like the body of a Response.
+        let mut unread = (jsval.as_class_ref::<crate::webcore::Blob>())
+            .filter(|blob| redirect.stdin() && (blob.needs_to_read_file() || blob.is_s3()))
+            .map(|blob| crate::webcore::body::Value::Blob(blob.dupe()));
 
         if jsval.js_type().is_array_buffer_like() {
             // Each slot gets its own pin + GC root.
@@ -479,10 +463,12 @@ impl Builtin {
             if redirect.stderr() {
                 set_stderr(BuiltinIO::ArrayBuf { buf: root()?, i: 0 });
             }
-        } else if let Some(body) = crate::webcore::body::Value::from_request_or_response(jsval) {
+        } else if let Some(body) = crate::webcore::body::Value::from_request_or_response(jsval)
             // SAFETY: returned a live JSC-owned `*mut Value` borrowed
             // from a Response/Request wrapper.
-            let body = unsafe { &mut *body };
+            .map(|body| unsafe { &mut *body })
+            .or(unread.as_mut())
+        {
             let is_file_blob = matches!(body, crate::webcore::body::Value::Blob(b)
                 if !b.needs_to_read_file());
             if (redirect.stdout() || redirect.stderr()) && !is_file_blob {
@@ -493,53 +479,23 @@ impl Builtin {
             if redirect.stdin() {
                 body.to_blob_if_possible();
             }
-            let store = match body {
-                crate::webcore::body::Value::Blob(blob) => blob.store().cloned(),
-                _ => None,
-            };
-            let piped = match redirect.stdin() {
-                true => StdinPipe::open(interp, global, body, true),
-                false => Ok(None),
-            };
-            let piped = match piped {
-                Ok(piped) => piped,
-                Err(thrown) => {
-                    let Some(Data::File(file)) = store.as_ref().map(|store| &store.data) else {
-                        return Err(thrown);
-                    };
-                    let (PathOrFileDescriptor::Path(path), Err(err)) =
-                        (&file.pathlike, Lazy::open_file_blob(file))
-                    else {
-                        return Err(thrown);
-                    };
-                    if !matches!(thrown, crate::jsc::JsError::Thrown)
-                        || !global.clear_exception_except_termination()
-                    {
-                        return Err(thrown);
+            if redirect.stdin() {
+                match StdinPipe::open(interp, global, body, true)? {
+                    Opened::AtHand => {}
+                    Opened::Piped(pipe, stdin) => {
+                        interp.with_mut(|interp| {
+                            let reader = interp.init_exclusive_reader(stdin);
+                            Self::of_mut(interp, cmd).stdin = BuiltinInput::Fd(reader);
+                            interp.as_cmd_mut(cmd).stdin_pipe = Some(pipe);
+                        });
+                        return Ok(None);
                     }
-                    // As for `< path`.
-                    return Ok(Some(interp.with_mut(|interp| {
-                        let message = err.to_shell_system_error().message;
-                        let (message, path) = (message.byte_slice(), path.slice());
-                        Self::cmd_write_failing_error(
-                            interp,
-                            cmd,
-                            format_args!(
-                                "bun: {}: {}",
-                                bstr::BStr::new(message),
-                                bstr::BStr::new(path)
-                            ),
-                        )
-                    })));
+                    Opened::Unreadable(message) => {
+                        return Ok(Some(interp.with_mut(|interp| {
+                            Self::cmd_write_failing_error(interp, cmd, format_args!("{message}"))
+                        })));
+                    }
                 }
-            };
-            if let Some((pipe, stdin)) = piped {
-                interp.with_mut(|interp| {
-                    let reader = interp.init_exclusive_reader(stdin);
-                    Self::of_mut(interp, cmd).stdin = BuiltinInput::Fd(reader);
-                    interp.as_cmd_mut(cmd).stdin_pipe = Some(pipe);
-                });
-                return Ok(None);
             }
             let blob = body.use_();
             if redirect.stdin() {
@@ -598,6 +554,25 @@ impl Builtin {
         }
         let parent = interp.as_cmd(cmd).base.parent;
         interp.child_done(parent, cmd, 1)
+    }
+
+    /// The file of a redirection could not be opened, so the command does not start.
+    pub(crate) fn redirection_failed(
+        interp: &mut Interpreter,
+        cmd: NodeId,
+        error: &bun_sys::Error,
+        path: &bun_core::ZStr,
+    ) -> Yield {
+        if error.get_errno() == bun_sys::E::EINTR {
+            let base = &mut interp.as_cmd_mut(cmd).base;
+            base.interrupted = true;
+            let parent = base.parent;
+            let exit_code = bun_sys::SignalCode::SIGINT.to_exit_code().into();
+            return interp.child_done(parent, cmd, exit_code);
+        }
+        let message = error.to_shell_system_error().message;
+        let path = bstr::BStr::new(path.as_bytes());
+        Self::cmd_write_failing_error(interp, cmd, format_args!("bun: {message}: {path}"))
     }
 
     pub(crate) fn done(interp: &mut Interpreter, cmd: NodeId, exit_code: ExitCode) -> Yield {

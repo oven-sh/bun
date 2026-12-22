@@ -152,19 +152,218 @@ fn liquid_end(start: &LeafStart<'_>, memo: &Cell<LeafMemo>) -> Option<OFF> {
     Some(end as OFF)
 }
 
+/// What the searches for the ends of MDX blocks have found out, so that they don't take quadratic time.
+#[derive(Copy, Clone, Default)]
+struct MdxMemo {
+    /// How many bytes `code_end` has read in vain.
+    read_in_vain: usize,
+    has_unclosed_comment: bool,
+}
+
+/// The end of a block in MDX that Prettier ends too early, because it has an empty line inside: `import`, `export`, JSX, or
+/// a comment in braces.
+fn mdx_block_end(start: &LeafStart<'_>, memo: &Cell<MdxMemo>) -> Option<OFF> {
+    match start.text[start.off as usize] {
+        b'<' => jsx_end(start, memo),
+        b'{' => comment_block_end(start, memo),
+        _ => es_syntax_end(start, memo),
+    }
+}
+
+/// `end_outside_brackets` for `rest`, the end of `text`. Returns `None` if there's no such end, or if earlier searches have
+/// read the length of the text many times without finding one.
+fn code_end(text: &[u8], rest: &[u8], is_jsx: bool, memo: &Cell<MdxMemo>) -> Option<usize> {
+    const MOST_READ_IN_VAIN: usize = 16;
+    let known = memo.get();
+    if known.read_in_vain / MOST_READ_IN_VAIN > text.len() {
+        return None;
+    }
+    let end = end_outside_brackets(rest, is_jsx);
+    if let Err(read) = end {
+        memo.set(MdxMemo {
+            read_in_vain: known.read_in_vain + read,
+            ..known
+        });
+    }
+    end.ok()
+}
+
+/// JSX at the start of a line that isn't in a container, if it has an empty line in brackets. Any other JSX is HTML.
+fn jsx_end(start: &LeafStart<'_>, memo: &Cell<MdxMemo>) -> Option<OFF> {
+    let off = start.off as usize;
+    let rest = &start.text[off..];
+    let name = &rest[1..];
+    if start.is_in_container
+        || start.interrupts_paragraph
+        || !name
+            .first()
+            .is_some_and(|it| it.is_ascii_alphabetic() || matches!(it, b'>' | b'_' | b'$'))
+    {
+        return None;
+    }
+    // An empty line doesn't end these.
+    let len = name
+        .iter()
+        .take_while(|it| it.is_ascii_alphanumeric())
+        .count();
+    let is_raw = [&b"script"[..], b"style", b"pre", b"textarea"]
+        .iter()
+        .any(|it| name[..len].eq_ignore_ascii_case(it));
+    if is_raw {
+        return None;
+    }
+    let first_empty_line = (0..rest.len()).find(|&at| is_before_empty_line(rest, at))?;
+    let end = code_end(start.text, rest, true, memo)?;
+    (end > first_empty_line).then_some((off + end) as OFF)
+}
+
+/// `{/* .. */}` on several lines, and nothing else on the last one.
+fn comment_block_end(start: &LeafStart<'_>, memo: &Cell<MdxMemo>) -> Option<OFF> {
+    if start.is_in_container || start.interrupts_paragraph || memo.get().has_unclosed_comment {
+        return None;
+    }
+    let text = start.text;
+    let skip = |from: usize| {
+        let spaces = text[from..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_whitespace());
+        from + spaces.count()
+    };
+    let open = skip(start.off as usize + 1);
+    if !text[open..].starts_with(b"/*") {
+        return None;
+    }
+    let Some(len) = bun_core::strings::index_of(&text[open + 2..], b"*/") else {
+        memo.set(MdxMemo {
+            has_unclosed_comment: true,
+            ..memo.get()
+        });
+        return None;
+    };
+    let brace = skip(open + 2 + len + 2);
+    let is_alone = text.get(brace) == Some(&b'}')
+        && text[brace + 1..line_end_in(text, brace)]
+            .iter()
+            .all(|&byte| is_space(byte));
+    let has_several_lines = len > line_end_in(text, open + 2) - (open + 2);
+    (is_alone && has_several_lines).then_some(brace as OFF + 1)
+}
+
+/// True if the line break at `at` is followed by an empty line.
+fn is_before_empty_line(text: &[u8], at: usize) -> bool {
+    text[at] == b'\n' && text[at + 1..].iter().find(|&&byte| !is_space(byte)) == Some(&b'\n')
+}
+
+/// Where the `import`, `export` or JSX at the start of `text` ends: at the first empty line that isn't in brackets, in a
+/// template literal or in a comment, or at the end of the text. If one of them isn't closed, or a bracket doesn't match, it's
+/// an error that has the number of bytes read.
+///
+/// It doesn't parse. Where it takes a character for something else, the brackets don't match in most cases, and the block
+/// ends at the first empty line, as in Prettier.
+fn end_outside_brackets(text: &[u8], is_jsx: bool) -> Result<usize, usize> {
+    let mut open: Vec<u8> = Vec::new();
+    let mut at = 0;
+    // The last byte that isn't white space.
+    let mut previous = b'\n';
+    while let Some(&byte) = text.get(at) {
+        let after = text.get(at + 1).copied();
+        // In JSX, what isn't in braces is text.
+        let is_code = !is_jsx || !open.is_empty();
+        if byte == b'\n' {
+            if open.is_empty() {
+                let ends = if is_jsx {
+                    is_before_empty_line(text, at)
+                } else {
+                    after == Some(b'\n')
+                };
+                if ends {
+                    return Ok(at);
+                }
+            } else if after == Some(b'\n') && starts_es_syntax(&text[at + 2..]) {
+                return Err(at);
+            }
+        }
+        if open.last() == Some(&b'`') {
+            match byte {
+                b'\\' => at += 1,
+                b'`' => drop(open.pop()),
+                b'$' if after == Some(b'{') => {
+                    open.push(b'{');
+                    at += 1;
+                }
+                _ => {}
+            }
+            at += 1;
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' if is_code || previous == b'=' => {
+                at = end_on_line(text, at, byte).unwrap_or(at);
+            }
+            b'`' if is_code => open.push(b'`'),
+            b'/' if is_code && after == Some(b'/') && previous != b':' => {
+                at = line_end_in(text, at);
+                continue;
+            }
+            b'/' if is_code && after == Some(b'*') => {
+                at += 3 + bun_core::strings::index_of(&text[at + 2..], b"*/").ok_or(text.len())?;
+            }
+            // A regular expression.
+            b'/' if is_code && b"(,=:[!&|?{};\n".contains(&previous) => {
+                at = end_on_line(text, at, b'/').unwrap_or(at);
+            }
+            b'{' => open.push(b'}'),
+            b'(' if is_code => open.push(b')'),
+            b'[' if is_code => open.push(b']'),
+            b')' | b']' | b'}' if is_code => {
+                if open.pop() != Some(byte) {
+                    return Err(at);
+                }
+            }
+            _ => {}
+        }
+        if !byte.is_ascii_whitespace() {
+            previous = byte;
+        }
+        at += 1;
+    }
+    match open.is_empty() {
+        true => Ok(text.len()),
+        false => Err(text.len()),
+    }
+}
+
+/// The next `quote` on the line after the one at `start`, if there is one that isn't escaped.
+fn end_on_line(text: &[u8], start: usize, quote: u8) -> Option<usize> {
+    let mut at = start + 1;
+    loop {
+        match *text.get(at)? {
+            b'\n' => return None,
+            b'\\' => at += 2,
+            byte if byte == quote => return Some(at),
+            _ => at += 1,
+        }
+    }
+}
+
+fn starts_es_syntax(text: &[u8]) -> bool {
+    (text.starts_with(b"import") || text.starts_with(b"export"))
+        && text.get(6).is_some_and(u8::is_ascii_whitespace)
+}
+
 /// Prettier's `tokenizeEsSyntax`: `import` or `export` at the start of a line that isn't in a container, up to the next
 /// empty line.
-fn es_syntax_end(start: &LeafStart<'_>) -> Option<OFF> {
+fn es_syntax_end(start: &LeafStart<'_>, memo: &Cell<MdxMemo>) -> Option<OFF> {
     if start.is_in_container || start.indent > 0 || start.interrupts_paragraph {
         return None;
     }
     let rest = &start.text[start.off as usize..];
-    if !(rest.starts_with(b"import") || rest.starts_with(b"export"))
-        || !rest.get(6).is_some_and(u8::is_ascii_whitespace)
-    {
+    if !starts_es_syntax(rest) {
         return None;
     }
-    let len = bun_core::strings::index_of(rest, b"\n\n").unwrap_or(rest.len());
+    let len = code_end(start.text, rest, false, memo)
+        .or_else(|| bun_core::strings::index_of(rest, b"\n\n"))
+        .unwrap_or(rest.len());
     Some(start.off + len as OFF)
 }
 
@@ -199,7 +398,8 @@ struct SpanMemo {
     no_bracket: (usize, usize),
 }
 
-/// Prettier's `tokenizeEsComment`: `{/* .. */}` on one line. Returns the range of its content, and its end.
+/// Prettier's `tokenizeEsComment`: `{/* .. */}`. Returns the range of its content, and its end. Prettier only knows it on one
+/// line. On several, it escapes the `*`, and that's no comment any more.
 fn es_comment(bytes: &[u8], start: usize) -> Option<((usize, usize), usize)> {
     let skip = |from: usize| {
         from + bytes[from..]
@@ -213,26 +413,31 @@ fn es_comment(bytes: &[u8], start: usize) -> Option<((usize, usize), usize)> {
     }
     let value_start = open + 2;
     let line_end = line_end_in(bytes, value_start);
-    // The last `*/` on the line that's followed by `}`.
-    let mut limit = line_end;
-    loop {
-        let close =
-            value_start + bun_core::strings::last_index_of(&bytes[value_start..limit], b"*/")?;
+    let comment = |close: usize| {
         let brace = skip(close + 2);
-        if bytes.get(brace) == Some(&b'}') {
+        (bytes.get(brace) == Some(&b'}')).then(|| {
             let value = &bytes[value_start..close];
             let leading = value.len() - bun_core::strings::trim_js_whitespace_start(value).len();
             let len = bun_core::strings::trim_js_whitespace_end(
                 bun_core::strings::trim_js_whitespace_start(value),
             )
             .len();
-            return Some((
-                (value_start + leading, value_start + leading + len),
-                brace + 1,
-            ));
+            let start = value_start + leading;
+            ((start, start + len), brace + 1)
+        })
+    };
+    // The last `*/` on the line that's followed by `}`.
+    let mut limit = line_end;
+    while let Some(len) = bun_core::strings::last_index_of(&bytes[value_start..limit], b"*/") {
+        let close = value_start + len;
+        let found = comment(close);
+        if found.is_some() {
+            return found;
         }
         limit = close + 1;
     }
+    let len = bun_core::strings::index_of(&bytes[line_end..], b"*/")?;
+    comment(line_end + len)
 }
 
 /// The email address that starts at `beg`.
@@ -1116,22 +1321,31 @@ impl Builder<'_> {
         }
     }
 
-    /// A block that `liquid_end` or `es_syntax_end` found.
+    /// A block that `liquid_end` or `mdx_block_end` found.
     fn extension(&mut self, line: &VerbatimLine) {
         let source = self
             .text
             .get(line.beg as usize..line.end as usize)
             .unwrap_or_default();
+        // Prettier ends the block at the empty line, and leaves code alone that it can't parse then. So the whole block stays
+        // as it is.
+        let is_mdx = self.syntax == Syntax::Mdx;
+        let is_left_alone = is_mdx
+            && (bun_core::strings::contains(source, b"\n\n")
+                || matches!(source.first(), Some(b'<' | b'{')));
         let (kind, len) = match source.first() {
-            Some(b'i') => (Kind::Import, source.len()),
-            Some(b'e') => (Kind::Export, source.len()),
+            Some(b'i') if !is_left_alone => (Kind::Import, source.len()),
+            Some(b'e') if !is_left_alone => (Kind::Export, source.len()),
             _ => (
-                Kind::LiquidNode,
+                match is_mdx {
+                    true => Kind::Jsx,
+                    false => Kind::LiquidNode,
+                },
                 source.len()
                     - source
                         .iter()
                         .rev()
-                        .take_while(|&&byte| is_space(byte))
+                        .take_while(|&&byte| is_space(byte) || byte == b'\n')
                         .count(),
             ),
         };
@@ -1139,6 +1353,7 @@ impl Builder<'_> {
         let node = self.add_leaf(kind, line.beg, end);
         if let Some(node) = self.tree.get_mut(node) {
             node.value = Str::source(line.beg, end);
+            node.number = u32::from(is_left_alone);
         }
     }
 
@@ -2213,8 +2428,9 @@ pub(crate) fn parse_lines(
         (options.micromark, options.micromark_to_the_letter) = (false, false);
     }
     let leaf_memo = Cell::new(LeafMemo::default());
+    let mdx_memo = Cell::new(MdxMemo::default());
     let leaf = |start: &LeafStart<'_>| match is_mdx {
-        true => es_syntax_end(start),
+        true => mdx_block_end(start, &mdx_memo),
         false => liquid_end(start, &leaf_memo),
     };
     let memo = Cell::new(SpanMemo::default());
@@ -2223,7 +2439,7 @@ pub(crate) fn parse_lines(
     let extensions = Extensions {
         leaf_bytes: match syntax {
             Syntax::Plain | Syntax::CommonMark { .. } => b"",
-            Syntax::Mdx => b"ie",
+            Syntax::Mdx => b"ie<{",
             Syntax::Markdown
             | Syntax::WithDirectives
             | Syntax::TwoLines

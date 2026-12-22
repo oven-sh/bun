@@ -104,18 +104,6 @@ enum CalleeKnowledge {
 }
 
 #[derive(Copy, Clone)]
-enum NodeBuiltin {
-    InProgram,
-    LeftToHost { name: &'static [u8] },
-}
-
-#[derive(Copy, Clone)]
-struct NameLookedUpInCache {
-    text: ValueId,
-    node_builtin: Option<NodeBuiltin>,
-}
-
-#[derive(Copy, Clone)]
 struct PlannedSite {
     target: ModuleRef,
     is_bare: bool,
@@ -1986,25 +1974,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             ModuleRef::Runtime(_) => self.file.builtin_named(written, module),
             _ => None,
         };
-        let Some((name, alias)) = read else {
+        let Some((name, _)) = read else {
             return self.emit_name_as_given(written, given);
         };
-        let is_as_written = name == self.file.queries.atom_bytes(written);
         let name = name.to_vec();
-        let gets_prefix = is_as_written
-            && alias.is_node_builtin()
-            && !name.starts_with(b"node:")
-            && self.file.inputs.modules.tracks_first_load(self.file.file);
-        if !gets_prefix {
-            return self.emit_text(&name);
-        }
-        let file = self.file.module_id();
-        let reads_as_written = self.builder.was_loaded_synchronously(file);
-        self.emit_one_of(
-            reads_as_written,
-            &mut |this| this.emit_text(&name),
-            &mut |this| this.emit_text(alias.path.as_bytes()),
-        )
+        self.emit_text(&name)
     }
 
     fn emit_one_of(
@@ -2061,12 +2035,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             && let Some(name) = self.try_emit_name_that_entry_in_cache_may_answer(module, written)
         {
             let referrer = self.referrer_of(site);
-            if site.form != SiteCall::ReadByTranspiler {
-                return self.emit_require_by_name(name.text, referrer);
-            }
-            return self.emit_require_beside_entry_in_cache(name, referrer, |this| {
-                this.emit_require_of_answer(&site.in_one_arm(true), specifier)
-            });
+            return self.emit_require_by_name(name, referrer);
         }
         self.emit_require_of_answer(site, specifier)
     }
@@ -2075,59 +2044,17 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         &mut self,
         module: ModuleRef,
         written: Atom,
-    ) -> Option<NameLookedUpInCache> {
+    ) -> Option<ValueId> {
         let modules = self.file.inputs.modules;
         if !modules.is_code_of_program(self.current_module()) {
             return None;
         }
-        let (name, alias) = self.file.builtin_named(written, module)?;
+        let (name, _) = self.file.builtin_named(written, module)?;
         if !modules.may_entry_in_cache_stand_under(name) {
             return None;
         }
         let name = name.to_vec();
-        let node_builtin = match matches!(module, ModuleRef::External { .. }) {
-            true => NodeBuiltin::LeftToHost {
-                name: alias.path.as_bytes(),
-            },
-            false => NodeBuiltin::InProgram,
-        };
-        Some(NameLookedUpInCache {
-            text: self.emit_text(&name),
-            node_builtin: alias.is_node_builtin().then_some(node_builtin),
-        })
-    }
-
-    fn emit_require_beside_entry_in_cache(
-        &mut self,
-        name: NameLookedUpInCache,
-        referrer: ModuleId,
-        mut emit_past_cache: impl FnMut(&mut Self) -> ValueId,
-    ) -> ValueId {
-        let modules = self.file.inputs.modules;
-        let tracked = (name.node_builtin).filter(|_| modules.tracks_first_load(self.file.file));
-        let Some(node_builtin) = tracked else {
-            return self.emit_require_by_name(name.text, referrer);
-        };
-        let file = self.file.module_id();
-        let reads_as_written = self.builder.was_loaded_synchronously(file);
-        self.emit_one_of(
-            reads_as_written,
-            &mut |this| this.emit_require_by_name(name.text, referrer),
-            &mut |this| match node_builtin {
-                NodeBuiltin::LeftToHost { name: with_prefix } => {
-                    let with_prefix = this.emit_text(with_prefix);
-                    this.emit_require_by_name(with_prefix, referrer)
-                }
-                NodeBuiltin::InProgram => emit_past_cache(this),
-            },
-        )
-    }
-
-    pub(in crate::lower) fn note_first_load(&mut self) {
-        if self.file.inputs.modules.tracks_first_load(self.file.file) {
-            let file = self.file.module_id();
-            self.builder.was_loaded_synchronously(file);
-        }
+        Some(self.emit_text(&name))
     }
 
     fn try_emit_call_of_get_builtin_module(
@@ -2727,13 +2654,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                         self.try_emit_name_that_entry_in_cache_may_answer(module, written)
                 {
                     let referrer = self.file.module_id();
-                    if form != SiteCall::ReadByTranspiler {
-                        return self.emit_require_by_name(name.text, referrer);
-                    }
-                    return self.emit_require_beside_entry_in_cache(name, referrer, |this| {
-                        let spelling = this.file.intern_atom(written);
-                        this.emit_require_of_candidate(module, spelling)
-                    });
+                    return self.emit_require_by_name(name, referrer);
                 }
                 let spelling = self.file.intern_atom(written);
                 self.emit_require_of_candidate(module, spelling)

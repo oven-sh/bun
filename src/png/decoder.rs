@@ -435,7 +435,7 @@ fn unfilter_last_row(filter_type: u8, rows: &mut [u8], stride: usize) -> Result<
     let (done, row) = rows.split_at_mut_checked(start).unwrap_or_default();
     match start.checked_sub(stride).and_then(|at| done.get(at..)) {
         Some(above) => filter::unfilter(filter_type, 4, row, above)?,
-        None => filter::unfilter(filter_type, 4, row, &filter::zeros(stride)?)?,
+        None => filter::unfilter_first(filter_type, 4, row)?,
     }
     Ok(row)
 }
@@ -562,18 +562,18 @@ fn read_any_layout(
                 idat.read(&mut line, pass.row_bytes + 1)?;
             }
             // Memory is written to only now that there is a row: a header can announce any size.
-            if y == 0 {
-                line_above.clear();
-                line_above.resize(line.len(), 0);
-                if pass.x_step != 1 {
-                    pass_rgba.resize(pass.width * 4, 0);
-                }
+            if y == 0 && pass.x_step != 1 {
+                pass_rgba.resize(pass.width * 4, 0);
             }
             let Some((&mut filter_type, row)) = line.split_first_mut() else {
                 return Err(Error::Internal);
             };
-            let above = line_above.get(1..).unwrap_or_default();
-            filter::unfilter(filter_type, bytes_per_pixel, row, above)?;
+            if y == 0 {
+                filter::unfilter_first(filter_type, bytes_per_pixel, row)?;
+            } else {
+                let above = line_above.get(1..).unwrap_or_default();
+                filter::unfilter(filter_type, bytes_per_pixel, row, above)?;
+            }
             if is_rgb8 {
                 filter::make_opaque(row);
             }

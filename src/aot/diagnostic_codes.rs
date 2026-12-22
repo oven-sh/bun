@@ -108,6 +108,7 @@ diagnostic_codes! {
         TextOfCodeEmbedded = 100178, Note, "The executable embeds the text of \"{0}\" ({1} bytes) because this reads it";
         RequiredTypeIsNotRead = 100177, Warning, "The build can't work out the type that these options specify, so this require() loads the file according to its extension. Write the type as a literal, as in require(\"./a.json\", { type: \"file\" })";
         FileBehindAssetSymlink = 100165, Warning, "This reads \"{0}\", but the executable has no file at that path: --asset doesn't follow symlinks inside a folder. Embed it with --asset {1}";
+        LibraryOfAddonNotEmbedded = 100170, Warning, "The addon \"{0}\" needs the library \"{1}\", which {2}";
     }
     Link 100200..=100299 {
         ExportNotFound = 100200, Error, "No matching export in \"{0}\" for import \"{1}\"";
@@ -121,7 +122,7 @@ diagnostic_codes! {
         InvalidRegExp = 100307, Error, "{0}";
         DependencyHasTypeErrors = 100308, Warning, "The package \"{0}\" has {1} in its compiled TypeScript. They don't stop your build. To list them, run bun check --aot --all";
         TypeOfPhaseImportIsNotRead = 100309, Warning, "The build can't work out the type that these options specify, so it treats the file according to its extension. Write the type as a literal, as in { with: { type: \"wasm\" } }";
-        TextIsReadDifferently = 100310, Error, "`bun run` reads this differently from here on. Put the expression in parentheses, or write it differently";
+        TextIsReadDifferently = 100310, Error, "`bun run` reads this differently from here on. Write the expression differently";
         LibraryFileHasTopLevelCode = 100501, Error, "A library file can only declare functions and types";
         InvalidRegExpFlags = 100515, Error, "Invalid flags \"{0}\" in regular expression";
     }

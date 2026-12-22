@@ -1,6 +1,6 @@
 use bun_lint::ast::walk::{Visitor, walk_node};
 use bun_lint::prelude::*;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 
 /// Disallow unreachable code after `return`, `throw`, `continue`, and `break` statements.
@@ -267,22 +267,53 @@ fn find_by_entering_all<'a>(file: &'a File<'a>) -> Vec<Span> {
     state.found
 }
 
-/// Explains why the statements in `range` are unreachable.
-fn hint<'a>(range: Span, file: &'a File<'a>) -> Option<String> {
-    let all = KINDS.iter().flat_map(|&kind| file.stmts_of_kind(kind));
-    let first = all.filter(|it| it.span().start == range.start && !it.is_reachable()).max_by_key(|it| it.span().end)?;
-    let list = match first.parent() {
-        Node::File(file) => file.body(),
-        Node::Func(func) => func.body_statements()?,
-        Node::Case(case) => case.body(),
-        Node::Stmt(block) => block.as_block()?,
-        _ => return None,
-    };
-    // Skip back over hoisted declarations. They're unreachable too, but aren't part of `range`.
-    let mut cause = list.before(first.span().start)?;
-    while !cause.is_reachable() {
-        cause = list.before(cause.span().start)?;
+/// What the hints of a file have in common.
+#[derive(Default)]
+struct Hints<'a> {
+    /// The unreachable statement that starts at an offset, the outermost one if there are several.
+    unreachable: FxHashMap<u32, Stmt<'a>>,
+    /// For the first statement of each range so far, by its start: the statement that nothing runs after.
+    causes: FxHashMap<u32, (Stmt<'a>, Stmt<'a>)>,
+}
+
+impl<'a> Hints<'a> {
+    fn new(file: &'a File<'a>) -> Self {
+        let mut hints = Hints::default();
+        let all = KINDS.iter().flat_map(|&kind| file.stmts_of_kind(kind));
+        for stmt in all.filter(|it| !it.is_reachable()) {
+            let outermost = hints.unreachable.entry(stmt.span().start).or_insert(stmt);
+            if outermost.span().end <= stmt.span().end {
+                *outermost = stmt;
+            }
+        }
+        hints
     }
+
+    /// The last reachable statement before the first one of `range`, in the same list.
+    fn cause_of(&mut self, range: Span) -> Option<Stmt<'a>> {
+        let first = *self.unreachable.get(&range.start)?;
+        let list = match first.parent() {
+            Node::File(file) => file.body(),
+            Node::Func(func) => func.body_statements()?,
+            Node::Case(case) => case.body(),
+            Node::Stmt(block) => block.as_block()?,
+            _ => return None,
+        };
+        // Skip back over hoisted declarations, which are unreachable too but aren't part of `range`, and over earlier ranges.
+        let mut cause = list.before(first.span().start)?;
+        while !cause.is_reachable() {
+            cause = match self.causes.get(&cause.span().start) {
+                Some(&(stmt, known)) if stmt == cause => known,
+                _ => list.before(cause.span().start)?,
+            };
+        }
+        self.causes.insert(first.span().start, (first, cause));
+        Some(cause)
+    }
+}
+
+/// Explains why the statements in a range are unreachable.
+fn hint<'a>(cause: Stmt<'a>, file: &'a File<'a>) -> Option<String> {
     let line = file.line_of(cause.span().start);
     let nothing_after = |jump: &str| format!("Nothing runs after the {jump} on line {line}.");
     let every_path_through = |construct: &str| {
@@ -362,8 +393,12 @@ impl Rule for NoUnreachable {
         cx.state.enter_unreachable_statements();
         cx.state.report_range(None);
         debug_assert!(!entered_only_unreachable || cx.state.found == find_by_entering_all(cx.file()));
+        let mut hints = None;
         for &range in &cx.state.found {
-            cx.report(range, UNREACHABLE_CODE).hint_with(|| hint(range, cx.file()));
+            cx.report(range, UNREACHABLE_CODE).hint_with(|| {
+                let hints = hints.get_or_insert_with(|| Hints::new(cx.file()));
+                hint(hints.cause_of(range)?, cx.file())
+            });
         }
     }
 }

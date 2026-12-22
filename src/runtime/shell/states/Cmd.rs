@@ -8,13 +8,13 @@ use crate::shell::ExitCode;
 use crate::shell::ast::{self, IoKind};
 use crate::shell::builtin::{Builtin, Kind as BuiltinKind};
 use crate::shell::interpreter::{
-    EnvId, Interpreter, Node, NodeId, OwnedFd, ShellInterpreter, StateKind, log,
+    EnvId, Interpreter, Node, NodeId, OwnedFd, ShellInterpreter, StateKind, log, redirection_openat,
 };
 use crate::shell::io::{IO, OutKind as IoOutKind};
 use crate::shell::states::assigns::{AssignCtx, Assigns};
 use crate::shell::states::base::Base;
 use crate::shell::states::expansion::Expansion;
-use crate::shell::stdin_pipe::StdinPipe;
+use crate::shell::stdin_pipe::{Opened, StdinPipe};
 use crate::shell::subproc::{ShellIO, ShellSubprocess, SpawnArgs, Spawned, StdioKind};
 use crate::shell::util::{OutKind, Stdio};
 use crate::shell::yield_::Yield;
@@ -33,6 +33,8 @@ pub(crate) struct Cmd<'a> {
     pub args: Vec<Vec<u8>>,
     pub(crate) redirection_file: Vec<u8>,
     pub(crate) exit_code: Option<ExitCode>,
+    /// `ctrl_c::count()` at the creation: a redirection is not opened once it has changed.
+    pub(crate) ctrl_c_count: u32,
 }
 
 #[derive(Default, strum::IntoStaticStr)]
@@ -143,6 +145,7 @@ impl<'a> Cmd<'a> {
             redirection_file: Vec::new(),
             exec: Exec::None,
             exit_code: None,
+            ctrl_c_count: bun_spawn::ctrl_c::count(),
         }))
     }
 
@@ -278,6 +281,10 @@ impl<'a> Cmd<'a> {
             me.exit_code = Some(1);
             me.state = CmdState::Done;
             return Yield::Next(this);
+        }
+        // A Ctrl+C that the command of an expansion handled is used up with it, as in `propagate_interrupt`.
+        if bun_spawn::ctrl_c::Child::alive() == 0 {
+            interp.as_cmd_mut(this).ctrl_c_count = bun_spawn::ctrl_c::count();
         }
         // Collect output from Expansion children before freeing them; then
         // advance the state machine.
@@ -478,11 +485,16 @@ impl<'a> Cmd<'a> {
         let mut _stdin = None;
         if let Some(redirect) = js_redirect {
             match Self::init_subproc_js_redirect(interp, redirect, &mut spawn_args) {
-                Ok(None) => {}
-                Ok(Some((pipe, stdin))) => {
+                Ok(Opened::AtHand) => {}
+                Ok(Opened::Piped(pipe, stdin)) => {
                     spawn_args.stdio[STDIN_NO] = Stdio::Fd(stdin.fd());
                     _stdin = Some(stdin);
                     interp.with_mut(|interp| interp.as_cmd_mut(this).stdin_pipe = Some(pipe));
+                }
+                Ok(Opened::Unreadable(message)) => {
+                    return interp.with_mut(|interp| {
+                        Builtin::cmd_write_failing_error(interp, this, format_args!("{message}"))
+                    });
                 }
                 Err(_) => return Yield::Failed(this),
             }
@@ -592,8 +604,9 @@ impl<'a> Cmd<'a> {
                 let shell = Builtin::shell(interp, this);
                 let cwd_fd = shell.cwd_fd.fd();
                 let refused = refuse_shell_redirect(shell.cwd(), path.as_bytes(), flags.to_flags());
+                let ctrl_c_count = interp.as_cmd(this).ctrl_c_count;
                 let opened = refused.and_then(|()| {
-                    crate::shell::interpreter::shell_openat(cwd_fd, path, flags.to_flags(), 0o666)
+                    redirection_openat(cwd_fd, path, flags.to_flags(), 0o666, ctrl_c_count)
                 });
                 let opened = opened.inspect(|_| {
                     note_shell_redirect(shell.cwd(), path.as_bytes(), flags.to_flags());
@@ -609,16 +622,7 @@ impl<'a> Cmd<'a> {
                 let redirfd = match opened {
                     Ok(fd) => redirection_fd.insert(OwnedFd(fd)),
                     Err(e) => {
-                        let sys_err = e.to_shell_system_error();
-                        return Some(Builtin::cmd_write_failing_error(
-                            interp,
-                            this,
-                            format_args!(
-                                "bun: {}: {}",
-                                sys_err.message,
-                                bstr::BStr::new(path.as_bytes())
-                            ),
-                        ));
+                        return Some(Builtin::redirection_failed(interp, this, &e, path));
                     }
                 };
                 set_stdio_from_redirect(stdio, flags, redirfd.fd());
@@ -631,7 +635,7 @@ impl<'a> Cmd<'a> {
         interp: &ShellInterpreter,
         (flags, val): JsRedirect,
         spawn_args: &mut SpawnArgs<'_>,
-    ) -> crate::jsc::JsResult<Option<(StdinPipe, bun_sys::File)>> {
+    ) -> crate::jsc::JsResult<Opened> {
         let stdio = &mut spawn_args.stdio;
         let (global, jsval) = interp.global_and_jsobj(val.idx)?;
 
@@ -689,8 +693,9 @@ impl<'a> Cmd<'a> {
             if flags.stdin() {
                 let body = req.get_body_value();
                 let is_file_slice = matches!(&*body, crate::webcore::body::Value::Blob(blob) if crate::webcore::blob::is_slice_of_its_own(blob));
-                if let Some(piped) = StdinPipe::open(interp, global, body, is_file_slice)? {
-                    return Ok(Some(piped));
+                match StdinPipe::open(interp, global, body, is_file_slice)? {
+                    Opened::AtHand => {}
+                    opened => return Ok(opened),
                 }
                 let b = req.get_body_value().use_as_any_blob();
                 stdio[STDIN_NO].extract_blob(global, b, STDIN_NO as i32)?;
@@ -709,7 +714,7 @@ impl<'a> Cmd<'a> {
                 jsval.fmt_string(global)
             )));
         }
-        Ok(None)
+        Ok(Opened::AtHand)
     }
 
     /// Called by `Builtin::done` / subprocess exit handler.

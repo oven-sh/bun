@@ -22,6 +22,7 @@ use crate::lower::hoist_test_mocks::{MockApi, is_test_module};
 use crate::parse::parse_entry::Options as ParserOptions;
 use crate::parser::prefill;
 use crate::renamer;
+use crate::typescript::typescript_only;
 use crate::{
     ARGUMENTS_STR as arguments_str, Consumer, DeferredArrowArgErrors, DeferredErrors,
     DeferredImportNamespace, EXPORTS_STRING_NAME as exports_string_name, ExprBindingTuple,
@@ -191,13 +192,13 @@ pub enum ReactRefreshExportKind {
 // P — the parser struct.
 // `'a` covers borrowed init() params (define/source) AND the arena (`bump`).
 // ─────────────────────────────────────────────────────────────────────────────
-pub struct P<'a, 'log, const TYPESCRIPT: bool> {
+pub struct P<'a, 'log> {
     /// The file is only parsed, for its imports.
     pub(crate) scan_only: bool,
     /// Runtime JSX transform mode. Was the `<J: JsxT>` const-generic type
     /// parameter; demoted to a field because JSX only affects a handful of
     /// expression arms (see the `bun .` startup note in `parser.rs`) and the
-    /// 4× monomorphization (TYPESCRIPT × JSX) faulted in four copies of every
+    /// 4× monomorphization (TypeScript × JSX) faulted in four copies of every
     /// parser / visitor / lowerer body at startup.
     pub(crate) jsx_transform: JSXTransformType,
     pub(crate) macro_: MacroState<'a>,
@@ -212,13 +213,6 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
 
     pub(crate) has_top_level_return: bool,
     pub(crate) did_warn_about_commonjs_in_esm: bool,
-    pub(crate) stores_on_exports_in_esm: bool,
-    /// The file uses `exports` other than to access a property, so any code may store names on it.
-    pub(crate) exports_escape: bool,
-    /// A call of `exports.foo()` passes the whole object as `this`.
-    pub(crate) passes_exports_as_this: bool,
-    /// See `Ast::reads_any_own_export`.
-    pub(crate) reads_any_own_export: bool,
     pub(crate) has_commonjs_check_in_esm: bool,
     pub(crate) latest_return_had_semicolon: bool,
     pub(crate) has_import_meta: bool,
@@ -340,8 +334,12 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) is_module_hidden: bool,
     /// Also for "var module = module || {}", which only keeps the value while there is a wrapper.
     pub(crate) is_module_initialized: bool,
-    /// In a bundle, where `is_module_hidden` begins to hold for `module.require`.
+    /// For "{ function module() {} }" where `module` stays that of the CommonJS wrapper.
+    pub(crate) has_function_named_module_in_block: bool,
+    /// If `is_module_initialized`, where `module.require` can begin to be another than that of the wrapper.
     pub(crate) module_require_hidden_from: bun_ast::Loc,
+    /// The variable for what `module.require` is before an entry point runs. Set on first use.
+    pub(crate) module_require_ref: Ref,
     pub(crate) commonjs_named_exports_needs_conversion: u32,
     pub(crate) had_commonjs_named_exports_this_visit: bool,
     pub(crate) part_has_inferred_pure_call: bool,
@@ -475,6 +473,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) did_apply_test_feature: bool,
     /// Also computed outside `bun test`, for `uses_test_api()`.
     pub(crate) has_hoisted_mock_stmt: bool,
+    /// Names in the file that a generated one could be. Only filled where imports become `await import()`.
+    pub(crate) numbered_names: HashMap<&'a [u8], ()>,
 
     pub(crate) import_meta_glob_use: crate::lower::import_meta_glob::ImportMetaGlobUse,
     pub(crate) import_meta_glob_imports: List<'a, Stmt>,
@@ -648,6 +648,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
 
     // Temporary variables used for lowering
     pub(crate) temp_ref_count: i32,
+    /// For each undeclared name that a sloppy file assigns: the variable that holds the value meanwhile.
+    pub(crate) assigned_values: Vec<(&'a [u8], Ref)>,
 
     /// `(inner_class_name_ref, class name)` of each enclosing class whose body
     /// reads the class through the former. A write to the name targets
@@ -685,6 +687,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) build_time_values: bun_ast::ast_result::ConstValuesMap,
     pub(crate) is_in_macro_args: bool,
     pub(crate) is_in_specifier: bool,
+    /// Whether a constant was inlined into the specifier that was visited last.
+    pub(crate) specifier_has_constant: bool,
 
     // These are backed by stack fallback allocators in _parse, and are uninitialized until then.
     pub(crate) binary_expression_stack: ListManaged<'a, BinaryExpressionVisitor>,
@@ -718,9 +722,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
-    pub(crate) const IS_TYPESCRIPT_ENABLED: bool = TYPESCRIPT;
-
+impl<'a, 'log> P<'a, 'log> {
     /// Not under `bun run`, which would repeat the warning on every start, or in `Bun.Transpiler`, which throws it.
     pub(crate) fn warns_about_weird_code(&self) -> bool {
         // Each one costs the length of its line, which in generated code is the whole file
@@ -794,14 +796,17 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
         Some(core::mem::replace(&mut self.current_scope, parent))
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn new_expr<T>(&mut self, t: T, loc: bun_ast::Loc) -> Expr
     where
         T: js_ast::expr::IntoExprData,
     {
         // The import-record side-effect is order-independent of `Expr.init`'s
         // Store allocation.
-        let expr = Expr::init(t, loc);
+        let expr = Expr {
+            loc,
+            data: t.into_data_store(),
+        };
         if let js_ast::ExprData::ECall(call) = expr.data
             && self.scan_only
         {
@@ -845,7 +850,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
     }
 }
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     pub(crate) const ALLOW_MACROS: bool = !cfg!(target_family = "wasm");
 
     /// use this instead of checking p.source.index
@@ -1414,6 +1419,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         })
     }
 
+    /// Whether a constant is all or a part of what was written for `path`, the argument of the call at `call`. Without
+    /// minifying, such a path is for run time, so it's no error here if nothing has that name.
+    fn is_inlined_path(&self, path: &[u8], loc: bun_ast::Loc, call: bun_ast::Loc) -> bool {
+        // An inlined value has the position of the constant's declaration, and a template its own.
+        self.options.features.inlining
+            && ((0..call.start).contains(&loc.start)
+                || (self.specifier_has_constant && !self.is_written_at(path, loc)))
+    }
+
+    /// Whether the string literal at `loc` is `text`.
+    fn is_written_at(&self, text: &[u8], loc: bun_ast::Loc) -> bool {
+        let literal = self.source.text_for_range(self.source.range_of_string(loc));
+        matches!(literal, [_, written @ .., _] if written == text)
+    }
+
     pub(crate) fn transpose_import(&mut self, arg: Expr, state: &TransposeState) -> Expr {
         // The argument must be a string
         if let Some(mut str_) = arg.data.as_e_string() {
@@ -1424,8 +1444,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 return self.new_expr(E::Null {}, arg.loc);
             }
 
-            let import_record_index =
-                self.add_import_record(ImportKind::Dynamic, arg.loc, str_.slice(self.arena));
+            let path = str_.slice(self.arena);
+            let is_for_run_time = self.is_inlined_path(path, arg.loc, state.loc);
+            // Bundled, it could become a file of its own, for which there may be no place.
+            if is_for_run_time && path.starts_with(b"data:") {
+                return self.new_expr(
+                    E::Import {
+                        expr: arg,
+                        options: state.import_options,
+                        import_record_index: E::Import::no_record(state.import_phase),
+                        namespace_ref: Ref::NONE,
+                    },
+                    state.loc,
+                );
+            }
+            let import_record_index = self.add_import_record(ImportKind::Dynamic, arg.loc, path);
 
             self.import_records.items_mut()[import_record_index as usize].phase =
                 state.import_phase;
@@ -1442,7 +1475,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         Consumer::Await => self.fn_or_arrow_data_visit.try_body_count != 0,
                         Consumer::CatchChain => true,
                         Consumer::Declaration | Consumer::Other => false,
-                    },
+                    } || is_for_run_time,
                 );
             self.import_records_for_current_part
                 .push(import_record_index);
@@ -1630,16 +1663,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return self.new_expr(E::Null {}, arg.loc);
         }
 
-        let handles_import_errors =
-            self.fn_or_arrow_data_visit.try_body_count != 0 || self.may_require_own_path();
-        let import_record_index = self.add_import_record(
-            ImportKind::RequireResolve,
-            arg.loc,
-            arg.data
-                .e_string()
-                .expect("infallible: variant checked")
-                .string(self.arena),
-        );
+        let path = (arg.data.e_string())
+            .expect("infallible: variant checked")
+            .string(self.arena);
+        let handles_import_errors = self.fn_or_arrow_data_visit.try_body_count != 0
+            || self.may_require_own_path()
+            || self.is_inlined_path(path, arg.loc, loc);
+        let import_record_index = self.add_import_record(ImportKind::RequireResolve, arg.loc, path);
         self.import_records.items_mut()[import_record_index as usize]
             .flags
             .set(
@@ -1670,6 +1700,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         match arg.data {
+            js_ast::ExprData::EString(mut path)
+                if state.may_be_own_module_require && !self.is_control_flow_dead =>
+            {
+                path.resolve_rope_if_needed(self.arena);
+                if self.needs_original_module_require(path.string(self.arena)) {
+                    self.record_usage_of_runtime_require();
+                    let require = self.value_for_require(arg.loc);
+                    let call = self.call_own_module_require_or(require, &[arg]);
+                    return self.new_expr(call, arg.loc);
+                }
+                let without_own = TransposeState {
+                    may_be_own_module_require: false,
+                    ..*state
+                };
+                let bundled = self.transpose_require(arg, &without_own);
+                self.prefer_own_module_require(arg, bundled, state.loc)
+            }
             js_ast::ExprData::EString(mut str_) => {
                 // Ignore calls to require() if the control flow is provably dead here.
                 // We don't want to spend time scanning the required files if they will
@@ -1764,6 +1811,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     );
                 }
 
+                let is_for_run_time =
+                    was_aliased_require || self.is_inlined_path(pathname, arg.loc, state.loc);
                 let import_record_index = self.add_import_record_by_range_and_path(
                     ImportKind::Require,
                     self.source.range_of_string(arg.loc),
@@ -1773,13 +1822,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     .flags
                     .set(
                         bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
-                        handles_import_errors,
+                        handles_import_errors || is_for_run_time,
                     );
                 self.import_records.items_mut()[import_record_index as usize]
                     .flags
                     .set(
                         bun_ast::ImportRecordFlags::WAS_ALIASED_REQUIRE,
-                        was_aliased_require,
+                        is_for_run_time,
                     );
                 self.import_records_for_current_part
                     .push(import_record_index);
@@ -1798,6 +1847,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             _ => {
                 self.check_dynamic_specifier(arg, arg.loc, "require()");
                 self.record_usage_of_runtime_require();
+                if state.may_be_own_module_require {
+                    let require = self.value_for_require(arg.loc);
+                    let call = self.call_own_module_require_or(require, &[arg]);
+                    return self.new_expr(call, arg.loc);
+                }
                 self.new_expr(
                     E::Call {
                         target: self.value_for_require(arg.loc),
@@ -2045,21 +2099,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     /// The current part's use entry for `ref_`, created if absent.
+    #[inline(always)]
     fn part_use(&mut self, ref_: Ref) -> &mut js_ast::symbol::Use {
+        let index = match self.part_use_slot.get(ref_.inner_index() as usize) {
+            Some(&slot) if (slot >> 32) as u32 == self.part_generation => slot as u32 as usize,
+            _ => self.first_part_use(ref_),
+        };
+        &mut self.part_uses[index].1
+    }
+
+    #[inline(never)]
+    fn first_part_use(&mut self, ref_: Ref) -> usize {
         let i = ref_.inner_index() as usize;
         if i >= self.part_use_slot.len() {
             self.part_use_slot.resize(self.symbols.len(), 0);
         }
-        let slot = self.part_use_slot[i];
-        let index = if (slot >> 32) as u32 == self.part_generation {
-            slot as u32 as usize
-        } else {
-            let index = self.part_uses.len();
-            self.part_use_slot[i] = (u64::from(self.part_generation) << 32) | index as u64;
-            self.part_uses.push((ref_, js_ast::symbol::Use::default()));
-            index
-        };
-        &mut self.part_uses[index].1
+        let index = self.part_uses.len();
+        self.part_use_slot[i] = (u64::from(self.part_generation) << 32) | index as u64;
+        self.part_uses.push((ref_, js_ast::symbol::Use::default()));
+        index
     }
 
     fn existing_part_use(&mut self, ref_: Ref) -> Option<&mut js_ast::symbol::Use> {
@@ -2103,28 +2161,31 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// `scope_use = false`: the reference can never be captured by renaming
     /// another binding (an unbound global, whose name every scope already
     /// avoids), so `scope_uses` skips it.
+    #[inline(always)]
     pub(crate) fn record_usage_impl(&mut self, ref_: Ref, scope_use: bool) {
         // The use count stored in the symbol is used for generating symbol names
         // during minification. These counts shouldn't include references inside dead
         // code regions since those will be culled.
-        if self.is_control_flow_dead && self.in_deleted_export {
-            self.record_usage_by_deleted_export(ref_);
-        }
         if !self.is_control_flow_dead {
             debug_assert!(self.symbols.len() > ref_.inner_index() as usize);
             self.symbols[ref_.inner_index() as usize].use_count_estimate += 1;
             self.part_use(ref_).add_scoped(1);
-            if scope_use {
+            if scope_use && self.track_scope_uses {
                 self.record_scope_use(ref_);
             }
-        } else if self.is_in_dead_clause {
-            self.count_commonjs_use_in_dead_clause(ref_, 1);
+        } else {
+            if self.in_deleted_export {
+                self.record_usage_by_deleted_export(ref_);
+            }
+            if self.is_in_dead_clause {
+                self.count_commonjs_use_in_dead_clause(ref_, 1);
+            }
         }
 
         // The correctness of TypeScript-to-JavaScript conversion relies on accurate
         // symbol use counts for the whole file, including dead code regions. This is
         // tracked separately in a parser-only data structure.
-        if TYPESCRIPT {
+        if self.options.ts {
             self.ts_use_counts[ref_.inner_index() as usize] += 1;
         }
     }
@@ -2223,6 +2284,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 && !self.could_be_shadowed_by_direct_eval(ref_)
             {
                 self.ignore_usage(ref_);
+                self.specifier_has_constant |= self.is_in_specifier;
                 return replacement;
             }
             if used_as.is_assigned()
@@ -2320,7 +2382,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return self.new_expr(E::ImportIdentifier::new(ref_), loc);
         }
 
-        if TYPESCRIPT {
+        if self.options.ts {
             if let Some(member_data) = self.ref_to_ts_namespace_member.get(&ref_) {
                 match member_data {
                     js_ast::ts::Data::EnumNumber(num) => {
@@ -2945,8 +3007,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             len: text.len() as i32,
         };
         let is_module = self.has_es_module_syntax || self.is_file_considered_to_have_esm_exports;
-        if is_open && (TYPESCRIPT || is_module) {
-            let place = if TYPESCRIPT {
+        if is_open && (self.options.ts || is_module) {
+            let place = if self.options.ts {
                 "TypeScript"
             } else {
                 "ECMAScript modules"
@@ -3028,8 +3090,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     b"exports" | b"require" | b"module" | b"__filename" | b"__dirname"
                 ) =>
             {
-                self.options.module_type != options::ModuleType::Cjs
-                    && !matches!(self.source.path.name().ext, b".cjs" | b".cts")
+                let can_be_script = self.options.module_type != options::ModuleType::Cjs
+                    && !matches!(self.source.path.name().ext, b".cjs" | b".cts");
+                self.has_function_named_module_in_block |= !can_be_script && name == b"module";
+                can_be_script
             }
             _ => true,
         }
@@ -3038,7 +3102,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// A top-level enum or namespace is printed as a `var`, which the engine would assign this function to.
     pub(crate) fn would_block_level_fn_replace_enum(&self, name: Ref) -> bool {
         use js_ast::symbol::Kind;
-        TYPESCRIPT
+        self.options.ts
             && !self.will_use_renamer()
             && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
             && self
@@ -3571,9 +3635,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// make it a compile error
     #[inline]
     pub(crate) fn mark_type_script_only(&self) {
-        // Const-generic specialization can't express a compile error in stable
-        // Rust, so this is a runtime assertion instead.
-        if !TYPESCRIPT {
+        if !self.options.ts {
             unreachable!();
         }
     }
@@ -4065,6 +4127,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Self::push_symbol(
             &mut self.symbols,
             &mut self.ts_use_counts,
+            self.options.ts,
             self.source,
             kind,
             identifier,
@@ -4075,6 +4138,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn push_symbol(
         symbols: &mut ListManaged<'a, Symbol<'a>>,
         ts_use_counts: &mut List<'a, u32>,
+        counts_ts_uses: bool,
         source: &bun_ast::Source<'_>,
         kind: js_ast::symbol::Kind,
         identifier: &'a [u8],
@@ -4086,7 +4150,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             ..Default::default()
         });
 
-        if TYPESCRIPT {
+        if counts_ts_uses {
             ts_use_counts.push(0);
         }
 
@@ -4117,6 +4181,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         exported_members: &mut js_ast::TSNamespaceMemberMap,
         binding: Binding,
     ) {
+        typescript_only!(Self::define_exported_namespace_binding);
         match binding.data {
             js_ast::b::B::BMissing(_) => {}
             js_ast::b::B::BIdentifier(id) => {
@@ -4228,6 +4293,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         name: &[u8],
         is_export: bool,
     ) -> js_ast::StoreRef<js_ast::TSNamespaceMemberMap> {
+        typescript_only!(Self::get_or_create_exported_namespace_members);
         // Merge with a sibling namespace from the same scope
         if let Some(existing_member) = self.current_scope.members.get(name) {
             if let Some(member_data) = self.ref_to_ts_namespace_member.get(&existing_member.ref_) {
@@ -4567,7 +4633,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let symbol_idx = existing.ref_.inner_index() as usize;
 
             use js_ast::scope::SymbolMergeResult as MR;
-            let merge = js_ast::Scope::can_merge_symbol_kinds::<TYPESCRIPT>(
+            let merge = js_ast::Scope::can_merge_symbol_kinds(
+                self.options.ts,
                 scope_kind,
                 self.symbols[symbol_idx].kind,
                 kind,
@@ -4685,7 +4752,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn store_name_in_ref(&mut self, name: &'a [u8]) -> Ref {
         if self.parse_pass_symbol_uses.is_some() {
             self.mark_name_as_used(name);
@@ -4708,17 +4775,22 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 js_ast::base::RefTag::SourceContentsSlice,
             )
         } else {
-            // `allocated_names.len()` is bounded by the
-            // symbol budget (asserted by Ref::pack's INNER_INDEX_BITS check).
-            let inner_index = self.allocated_names.len();
-            debug_assert!(inner_index <= u32::MAX as usize);
-            self.allocated_names.push(name);
-            Ref::new(
-                inner_index as u32,
-                self.source.index.0,
-                js_ast::base::RefTag::AllocatedName,
-            )
+            self.store_allocated_name_in_ref(name)
         }
+    }
+
+    #[inline(never)]
+    fn store_allocated_name_in_ref(&mut self, name: &'a [u8]) -> Ref {
+        // `allocated_names.len()` is bounded by the
+        // symbol budget (asserted by Ref::pack's INNER_INDEX_BITS check).
+        let inner_index = self.allocated_names.len();
+        debug_assert!(inner_index <= u32::MAX as usize);
+        self.allocated_names.push(name);
+        Ref::new(
+            inner_index as u32,
+            self.source.index.0,
+            js_ast::base::RefTag::AllocatedName,
+        )
     }
 
     // load_name_from_ref() lives in the impl block above (deduped).
@@ -4871,7 +4943,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match &mut expr.data {
             js_ast::ExprData::EArray(ex) => ex.is_parenthesized = true,
             js_ast::ExprData::EObject(ex) => ex.is_parenthesized = true,
-            js_ast::ExprData::EBinary(ex) if TYPESCRIPT => {
+            js_ast::ExprData::EBinary(ex) if self.options.ts => {
                 self.latest_parenthesized_right_loc = ex.right.loc
             }
             js_ast::ExprData::EFunction(ex) => ex.func.flags |= Flags::Function::IsParenthesized,
@@ -5301,7 +5373,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             export.assign_count = export.assign_count.saturating_add(1);
         }
         if used_as.is_callee() {
-            self.passes_exports_as_this = true;
             self.symbols[ref_.inner_index() as usize].set_called_as_method(true);
             let call = self
                 .import_symbol_property_uses
@@ -5501,7 +5572,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // do it at compile time using expression substitution here.
                 let exports_ref = self.exports_ref;
                 self.record_usage(exports_ref);
-                self.exports_escape = true;
                 self.deoptimize_common_js_named_exports();
                 return Some(self.new_expr(
                     E::Identifier {
@@ -6833,7 +6903,7 @@ fn path_package_name<'a>(path: &fs::Path<'a>) -> Option<&'a [u8]> {
     Some(pkgname)
 }
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     /// What `emitDecoratorMetadata` appends to the decorators of a class member.
     #[cold]
     #[inline(never)]
@@ -7279,7 +7349,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // that later reuses the index must not inherit their namespace data.
         if self.symbols.len() > snapshot.symbols_len {
             self.symbols.truncate(snapshot.symbols_len);
-            if TYPESCRIPT {
+            if self.options.ts {
                 self.ts_use_counts.truncate(snapshot.symbols_len);
             }
             let stale: Vec<Ref> = self
@@ -7865,7 +7935,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 // ═══════════════════════════════════════════════════════════════════════════
 // P::to_ast — final assembly P→Ast.
 // ═══════════════════════════════════════════════════════════════════════════
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     pub(crate) fn to_ast(
         &mut self,
         parts: &mut ListManaged<'a, js_ast::Part>,
@@ -7887,7 +7957,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let bundling = self.options.bundle;
 
-        if TYPESCRIPT {
+        if self.options.ts {
             self.scan_for_unused_ts_import_equals(parts);
         }
 
@@ -8349,10 +8419,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             require_ref,
 
             force_cjs_to_esm,
-            stores_on_own_namespace: exports_kind == js_ast::ExportsKind::Esm
-                && uses_exports_ref
-                && self.may_store_on_exports(),
-            reads_any_own_export: self.reads_any_own_export,
             commonjs_lifted_to_esm: force_cjs_to_esm && !self.has_es_module_syntax,
             uses_module_ref,
             uses_exports_ref,
@@ -8518,7 +8584,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 }
 
-impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
+impl<'a, 'log> P<'a, 'log> {
     /// PERF: `P` is over 4 KiB. The literal is the tail expression, with no `Result`, so it is written in the caller's frame.
     pub fn init(
         arena: &'a Bump,
@@ -8552,7 +8618,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
         let track_scope_uses = opts.bundle && !opts.features.minify_identifiers;
         lexer.track_react_suppressions = opts.features.react_compiler.is_enabled();
 
-        if !TYPESCRIPT {
+        if !opts.ts {
             // This is so it doesn't impact runtime transpiler caching when not in use
             opts.features.emit_decorator_metadata = false;
         }
@@ -8644,10 +8710,6 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             allow_private_identifiers: false,
             has_top_level_return: false,
             did_warn_about_commonjs_in_esm: false,
-            stores_on_exports_in_esm: false,
-            exports_escape: false,
-            passes_exports_as_this: false,
-            reads_any_own_export: false,
             has_commonjs_check_in_esm: false,
             latest_return_had_semicolon: false,
             has_import_meta: false,
@@ -8708,7 +8770,9 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             module_exports_rewrite_count: 0,
             is_module_hidden: false,
             is_module_initialized: false,
+            has_function_named_module_in_block: false,
             module_require_hidden_from: bun_ast::Loc::EMPTY,
+            module_require_ref: Ref::NONE,
             commonjs_named_exports_needs_conversion: u32::MAX,
             had_commonjs_named_exports_this_visit: false,
             part_has_inferred_pure_call: false,
@@ -8738,6 +8802,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             chai_imports: Default::default(),
             did_apply_test_feature: false,
             has_hoisted_mock_stmt: false,
+            numbered_names: Default::default(),
             import_meta_glob_use: Default::default(),
             import_meta_glob_imports: BumpVec::new_in(arena),
             import_meta_glob_eager_calls: BumpVec::new_in(arena),
@@ -8776,6 +8841,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             has_non_local_export_declare_inside_namespace: false,
             await_target: None,
             temp_ref_count: 0,
+            assigned_values: Vec::new(),
             decorated_class_names: BumpVec::new_in(arena),
             super_ctor: None,
             relocated_top_level_vars: BumpVec::new_in(arena),
@@ -8784,6 +8850,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             build_time_values: Default::default(),
             is_in_macro_args: false,
             is_in_specifier: false,
+            specifier_has_constant: false,
             binary_expression_stack: BumpVec::new_in(arena),
             ref_to_ts_namespace_member: Default::default(),
             ts_namespace: RecentlyVisitedTSNamespace {
@@ -8817,7 +8884,7 @@ pub(crate) struct LowerUsingDeclarationsContext {
 }
 
 impl LowerUsingDeclarationsContext {
-    pub(crate) fn init<'a, const T: bool>(p: &mut P<'a, '_, T>) -> Self {
+    pub(crate) fn init<'a>(p: &mut P<'a, '_>) -> Self {
         Self {
             first_using_loc: bun_ast::Loc::EMPTY,
             stack_ref: p.generate_temp_ref(Some(b"__stack")),
@@ -8825,11 +8892,7 @@ impl LowerUsingDeclarationsContext {
         }
     }
 
-    pub(crate) fn scan_stmts<'a, const T: bool>(
-        &mut self,
-        p: &mut P<'a, '_, T>,
-        stmts: &mut [Stmt],
-    ) {
+    pub(crate) fn scan_stmts<'a>(&mut self, p: &mut P<'a, '_>, stmts: &mut [Stmt]) {
         for stmt in stmts.iter_mut() {
             // Match the `StoreRef` by value (Copy ptr)
             // so DerefMut writes through to the arena slot.
@@ -8892,12 +8955,7 @@ impl LowerUsingDeclarationsContext {
         }
     }
 
-    fn declare_var<const T: bool>(
-        p: &mut P<'_, '_, T>,
-        name: LocRef,
-        value: Expr,
-        loc: bun_ast::Loc,
-    ) -> Stmt {
+    fn declare_var(p: &mut P<'_, '_>, name: LocRef, value: Expr, loc: bun_ast::Loc) -> Stmt {
         let decls = G::DeclList::init_one(G::Decl {
             binding: p.b(B::Identifier { r#ref: name.ref_ }, name.loc),
             value: Some(value),
@@ -8912,9 +8970,9 @@ impl LowerUsingDeclarationsContext {
     }
 
     /// With `is_module`, every declaration stays visible outside of the `try`.
-    pub(crate) fn finalize<'a, const T: bool>(
+    pub(crate) fn finalize<'a>(
         &mut self,
-        p: &mut P<'a, '_, T>,
+        p: &mut P<'a, '_>,
         stmts: &'a mut [Stmt],
         is_module: bool,
     ) -> ListManaged<'a, Stmt> {

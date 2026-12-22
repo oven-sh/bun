@@ -364,26 +364,37 @@ pub mod ShellCompletions {
 // ──────────────────────────────────────────────────────────────────────────
 pub struct RunCommand;
 
-/// A copy of a file under a name of its own. The name goes when this is dropped, and links to the copy stay.
+/// A copy of a file, or a link to it, under a name of its own. The name goes when this is dropped, and links to the copy stay.
 #[cfg(windows)]
-struct TemporaryCopy {
+struct TemporaryFile {
     nt_path: bun_paths::OSPath,
 }
 
 #[cfg(windows)]
-impl TemporaryCopy {
-    fn make(file: &bun_core::WStr, dir: &[u16]) -> Option<TemporaryCopy> {
+impl TemporaryFile {
+    fn choose_path(dir: &[u16]) -> bun_paths::OSPath {
         let mut path = bun_paths::OSPath::from(dir);
         path.push(format!("{:x}.tmp", bun_core::fast_random()).as_bytes());
+        path
+    }
+
+    fn copy(file: &bun_core::WStr, dir: &[u16]) -> Option<TemporaryFile> {
+        let path = Self::choose_path(dir);
         let long_path = bun_sys::long_path(&path, bun_sys::Tag::copyfile).ok()?;
         let nt_path = bun_sys::nt_path(&path, bun_sys::Tag::copyfile).ok()?;
         bun_sys::windows::CopyFileW(file, &long_path, true).ok()?;
-        Some(TemporaryCopy { nt_path })
+        Some(TemporaryFile { nt_path })
+    }
+
+    fn link(file: &bun_core::WStr, dir: &[u16]) -> Option<TemporaryFile> {
+        let nt_path = bun_sys::nt_path(&Self::choose_path(dir), bun_sys::Tag::link).ok()?;
+        bun_sys::windows::CreateHardLinkW(&nt_path, file).ok()?;
+        Some(TemporaryFile { nt_path })
     }
 }
 
 #[cfg(windows)]
-impl Drop for TemporaryCopy {
+impl Drop for TemporaryFile {
     fn drop(&mut self) {
         let _ = bun_sys::windows::DeleteFileBun(
             &self.nt_path,
@@ -435,9 +446,33 @@ impl RunCommand {
         })
     }
 
+    /// The `node` that [`Self::create_fake_temporary_node_executable`] makes, or `None` without a folder for it.
+    pub fn bun_node_file() -> Option<&'static bun_core::ZStr> {
+        static FILE: std::sync::OnceLock<Option<bun_core::ZBox>> = std::sync::OnceLock::new();
+        FILE.get_or_init(|| {
+            #[cfg(not(windows))]
+            let mut node = bun_paths::Path::from(Self::bun_node_dir());
+            #[cfg(windows)]
+            let mut node = bun_paths::Path::from(Self::windows_node_shim_dir()?);
+            node.push(const_format::concatcp!("node", std::env::consts::EXE_SUFFIX).as_bytes());
+            Some(bun_core::ZBox::from_bytes(node.as_bytes()))
+        })
+        .as_deref()
+    }
+
+    /// What [`Self::windows_node_shim_dir`] is called under `%TEMP%`.
+    #[cfg(windows)]
+    pub const WINDOWS_TEMP_DIR_NAME: &'static str = if bun_core::env::IS_DEBUG {
+        "bun-node-debug"
+    } else if bun_core::env::GIT_SHA_SHORT.is_empty() {
+        "bun-node"
+    } else {
+        const_format::concatcp!("bun-node-", bun_core::env::GIT_SHA_SHORT)
+    };
+
     /// Under `%TEMP%`, or beside bun.exe when that is another drive, which no hard link reaches. Beside it other users may not
-    /// be able to make files, unless they can replace bun.exe too. If they are, it's under `%TEMP%` too, with links to a copy of
-    /// bun.exe.
+    /// be able to make files, unless they can replace bun.exe too. If they are, it's under `%TEMP%` too, with a copy of bun.exe as
+    /// `node.exe`.
     #[cfg(windows)]
     pub fn windows_node_shim_dir() -> Option<&'static bun_paths::OSPath> {
         static DIR: std::sync::OnceLock<Option<bun_paths::OSPath>> = std::sync::OnceLock::new();
@@ -448,13 +483,6 @@ impl RunCommand {
     fn choose_windows_node_shim_dir() -> Option<bun_paths::OSPath> {
         use bun_sys::windows as win;
 
-        const TEMP_DIR_NAME: &str = if bun_core::env::IS_DEBUG {
-            "bun-node-debug"
-        } else if bun_core::env::GIT_SHA_SHORT.is_empty() {
-            "bun-node"
-        } else {
-            const_format::concatcp!("bun-node-", bun_core::env::GIT_SHA_SHORT)
-        };
         const BESIDE_EXE_DIR_NAME: &str = "bun-node";
 
         // The case of a drive letter varies.
@@ -481,7 +509,7 @@ impl RunCommand {
                 (!win::private_folder::is_folder_as_closed_as(&exe)).then(choose_temp_dir)
             });
         let (parent, name) = if let Some(temp_dir) = &temp_dir {
-            (&temp_dir[..], TEMP_DIR_NAME)
+            (&temp_dir[..], Self::WINDOWS_TEMP_DIR_NAME)
         } else {
             let exe_dir = bun_paths::dirname(image_path)?;
             // In a nested `bun run` the process is the `bun.exe` link, which is in the directory.
@@ -682,78 +710,96 @@ impl RunCommand {
 
             let image_path = win::exe_path_w();
             // A hard link has no target to read back, so compare file identity instead.
-            let image_stat = bun_sys::File::openat_os_path(
+            let image = bun_sys::File::openat_os_path(
                 bun_sys::Fd::cwd(),
                 image_path,
                 bun_sys::O::RDONLY,
                 0,
             )
-            .and_then(|image| image.stat())
+            .and_then(|image| Ok((image.stat()?, image)))
             .ok();
-            // As in the POSIX EEXIST branch: a rebuilt bun is a different file.
-            let leads_to_image = |link_path: &bun_paths::OSPath, image: &bun_sys::Stat| {
-                bun_sys::openat_windows(
-                    bun_sys::Fd::cwd(),
-                    link_path,
-                    bun_sys::O::RDONLY | bun_sys::O::NOFOLLOW,
-                    0,
-                )
-                .map(bun_sys::File::from_fd)
-                .and_then(|link| link.stat())
-                .is_ok_and(|link| {
-                    let is_same = link.st_dev == image.st_dev && link.st_ino == image.st_ino;
-                    // A copy has the size and the time of the original.
-                    let of_content =
-                        |it: &bun_sys::Stat| (it.st_size, it.st_mtime, it.st_mtime_nsec);
-                    is_same || of_content(&link) == of_content(image)
-                })
+            // The headers of a program have the time of its link. A copy has the same ones, and so has another install.
+            let have_same_headers = |a: &bun_sys::File, b: &bun_sys::File| {
+                let read = |file: &bun_sys::File| {
+                    let mut headers = [0; 1024];
+                    let len = file.pread_all(&mut headers, 0).ok()?;
+                    Some((len, headers))
+                };
+                read(a).is_some_and(|headers| read(b) == Some(headers))
             };
+            // As in the POSIX EEXIST branch: a rebuilt bun is a different program.
+            let leads_to_image =
+                |link_path: &bun_paths::OSPath, image: &(bun_sys::Stat, bun_sys::File)| {
+                    let (image_stat, image) = image;
+                    bun_sys::openat_windows(
+                        bun_sys::Fd::cwd(),
+                        link_path,
+                        bun_sys::O::RDONLY | bun_sys::O::NOFOLLOW,
+                        0,
+                    )
+                    .map(bun_sys::File::from_fd)
+                    .and_then(|link| Ok((link.stat()?, link)))
+                    .is_ok_and(|(stat, link)| {
+                        (stat.st_dev, stat.st_ino) == (image_stat.st_dev, image_stat.st_ino)
+                            || (stat.st_size == image_stat.st_size
+                                && have_same_headers(&link, image))
+                    })
+                };
             let is_in_lasting_temp_dir = || {
                 bun_resolver::fs::RealFS::lasting_platform_temp_dir().is_some_and(|temp_dir| {
                     dir.dirname() == Some(&bun_paths::OSPath::from(temp_dir)[..])
                 })
             };
-            // On another volume than bun.exe, or if this user may not write to bun.exe, the two are links to a copy of it.
-            let mut copy: Option<TemporaryCopy> = None;
+            // On another volume than bun.exe, or if this user may not write to bun.exe, `node.exe` is a copy of it.
+            let mut copy: Option<TemporaryFile> = None;
             let mut tried_to_copy = false;
 
-            for name in [strings::w!("node.exe"), strings::w!("bun.exe")] {
+            for (name, may_be_copy) in [
+                (strings::w!("node.exe"), true),
+                (strings::w!("bun.exe"), false),
+            ] {
                 let link_path = bun_paths::OSPath::from_parts(&[&nt_dir, name]);
                 let mut made_dir = false;
-                let mut replaced = false;
                 loop {
                     let target: &bun_core::WStr = match &copy {
-                        Some(copy) => &copy.nt_path,
-                        None => image_path,
+                        Some(copy) if may_be_copy => &copy.nt_path,
+                        _ => image_path,
                     };
                     let Err(err) = win::CreateHardLinkW(&link_path, target) else {
                         break;
                     };
                     match err {
                         win::Win32Error::ALREADY_EXISTS => {
-                            let keep = image_stat
+                            let keep = image
                                 .as_ref()
                                 .is_none_or(|image| leads_to_image(&link_path, image));
-                            if keep || replaced {
-                                break;
+                            // In one step: a script that another process starts now finds one of the two. Windows
+                            // replaces no program that runs. Then the one of another install of this version stays.
+                            if !keep && let Some(new) = TemporaryFile::link(target, dir) {
+                                let flags = win::MOVEFILE_REPLACE_EXISTING;
+                                let _ = win::MoveFileExW(&new.nt_path, &link_path, flags);
                             }
-                            let _ =
-                                win::DeleteFileBun(&link_path, win::DeleteFileOptions::default());
-                            replaced = true;
+                            break;
                         }
                         _ if !made_dir => {
                             let _ = bun_sys::mkdir_w(&nt_dir);
                             made_dir = true;
                         }
+                        // Scripts that run `bun` get the one in the rest of PATH, and no copy.
+                        win::Win32Error::NOT_SAME_DEVICE | win::Win32Error::ACCESS_DENIED
+                            if !may_be_copy =>
+                        {
+                            break;
+                        }
                         win::Win32Error::NOT_SAME_DEVICE | win::Win32Error::ACCESS_DENIED
                             if !tried_to_copy && is_in_lasting_temp_dir() =>
                         {
-                            if (image_stat.as_ref())
+                            if (image.as_ref())
                                 .is_some_and(|image| leads_to_image(&link_path, image))
                             {
                                 break;
                             }
-                            copy = TemporaryCopy::make(image_path, dir);
+                            copy = TemporaryFile::copy(image_path, dir);
                             tried_to_copy = true;
                         }
                         _ => {

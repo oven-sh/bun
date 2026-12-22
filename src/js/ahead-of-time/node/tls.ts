@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 82d8c0d4ffd26b2d4e560bc4cff666250db2e441297bab89471c550b338a6f3d.
+// Written against that file with the SHA-256 a52e9e3bddb57e15c5e3b6f2e1528d02f8fda1f225bc559c863871e686a1f811.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -189,6 +189,11 @@ const selectServerName: (
   contexts: Map<string, $Node.SecureContext>,
   servername: string,
 ) => $Node.SecureContext | undefined = $newCppFunction("NodeTLS.cpp", "selectServerName", 2);
+const x509CertificateFromDER: (der: Uint8Array) => import("node:crypto").X509Certificate = $newCppFunction(
+  "NodeTLS.cpp",
+  "x509CertificateFromDER",
+  1,
+);
 let _VALID_CIPHERS_SET: Set<string> | undefined;
 function getValidCiphersSet() {
   if (!_VALID_CIPHERS_SET) {
@@ -1072,13 +1077,12 @@ TLSSocket.prototype.getPeerX509Certificate = function getPeerX509Certificate(thi
   if (!cert || !cert.raw) {
     return this._handle?.getPeerX509Certificate?.();
   }
-  const { X509Certificate } = require("node:crypto");
   const seen = new Map();
   const toX509 = (chainCert: $Node.PeerCertificate | undefined) => {
     if (!chainCert || !chainCert.raw) return undefined;
     const cached = seen.get(chainCert);
     if (cached) return cached;
-    const x509 = new X509Certificate(chainCert.raw);
+    const x509 = x509CertificateFromDER(chainCert.raw);
     seen.set(chainCert, x509);
     const issuerCertificate = chainCert.issuerCertificate;
     if (issuerCertificate && issuerCertificate !== chainCert) {

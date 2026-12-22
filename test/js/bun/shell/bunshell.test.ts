@@ -4277,3 +4277,128 @@ describe.concurrent("builtin errors", () => {
     expect(await run(script, { file: "x" })).toEqual({ seen: expected, stderr: "", exitCode: 0 });
   });
 });
+
+/** The text is the source of the command. */
+async function outputOfSource(source: string, cwd = process.cwd()) {
+  const strings = Object.assign([source], { raw: [source] });
+  const { stdout, stderr, exitCode } = await $(strings as any)
+    .cwd(cwd)
+    .quiet();
+  return { stdout: stdout.toString(), stderr: stderr.toString(), exitCode };
+}
+
+async function outputOfScript(script: string) {
+  using dir = tempDir("shell-script", { "script.sh": script });
+  await using proc = Bun.spawn({
+    cmd: [BUN, "run", "./script.sh"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+
+describe.concurrent("a comment ends with its line", () => {
+  const cases: [name: string, script: string, stdout: string][] = [
+    ["after a word", "echo a # c\necho b", "a\nb\n"],
+    ["after a variable", "A=1\necho $A # c\necho b", "1\nb\n"],
+    ["after a quote", "echo 'a' # it's c\necho b", "a\nb\n"],
+    ["after an assignment", "A=1 # c\necho $A b", "1 b\n"],
+    ["after a redirection", "echo a > out.txt # c\ncat out.txt\necho b", "a\nb\n"],
+    ["after [[ ]]", "[[ -n a ]] # c\necho b", "b\n"],
+    ["after ;", "echo a; # c\necho b", "a\nb\n"],
+    ["after &&", "echo a && # c\n# d\n\necho b", "a\nb\n"],
+    ["after ||", "echo a || # c\necho b", "a\n"],
+    ["after |", "echo a | # c\ncat\necho b", "a\nb\n"],
+    ["on a line of its own", "# c\necho a\n  # d\necho b\n# e", "a\nb\n"],
+    ["several", "echo a # c\n# d\n\n# e\necho b # f\n", "a\nb\n"],
+    ["that ends with a backslash", "echo a # c \\\necho b", "a\nb\n"],
+    ["after a line that goes on", "echo a \\\n# c\necho b", "a\nb\n"],
+    ["in ( )", "(echo a # c )\necho b # d\n)", "a\nb\n"],
+    ["in $( )", "echo $(echo a # c )\necho b # d\n)", "a b\n"],
+    ["in if", "if true # c\nthen # d\necho a # e\necho b\nelse # f\necho c\nfi # g\necho d", "a\nb\nd\n"],
+    ["# in a word", "echo a#b 'c # d' \\# e\necho b", "a#b c # d # e\nb\n"],
+  ];
+
+  test.each(cases)("Bun.$: %s", async (_, script, stdout) => {
+    using dir = tempDir("shell-comment", {});
+    expect(await outputOfSource(script, String(dir))).toMatchObject({ stdout, stderr: "" });
+  });
+
+  test("a script in a file", async () => {
+    expect(await outputOfScript(cases.map(([, script]) => script).join("\n"))).toEqual({
+      stdout: cases.map(([, , stdout]) => stdout).join(""),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
+describe.concurrent("a line goes on after an operator", () => {
+  test.each([
+    ["&&", "echo a &&\n\necho b", "a\nb\n"],
+    ["||", "false ||\necho b", "b\n"],
+    ["|", "echo a |\n\ncat |\ncat", "a\n"],
+  ])("%s", async (_, script, stdout) => {
+    expect(await outputOfSource(script)).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+});
+
+describe.concurrent("a tab separates words", () => {
+  test.each([
+    ["between words", "echo\ta \t b", "a b\n"],
+    ["in front of a command", "\techo a\n\t\techo b", "a\nb\n"],
+    ["at the end of a line", "echo a\t\n(echo b)\t\n[[ -n c ]]\t\nif true; then echo d; fi\t\necho e", "a\nb\nd\ne\n"],
+    ["next to operators", "echo a\t&&\techo b\t|\tcat;\techo c", "a\nb\nc\n"],
+    ["after an assignment", "A=1\techo a\tb", "a b\n"],
+    ["in $( )", "echo $(\techo a\t)", "a\n"],
+  ])("%s", async (_, script, stdout) => {
+    expect(await outputOfSource(script)).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test("but not in quotes, after a backslash or in a value", async () => {
+    expect(await outputOfSource("echo 'a\tb' \"c\td\" e\\\tf")).toEqual({
+      stdout: "a\tb c\td e\tf\n",
+      stderr: "",
+      exitCode: 0,
+    });
+    expect((await $`echo ${"a\tb\r\n"}${"c\r"}`.quiet()).stdout.toString()).toBe("a\tb\r\nc\r\n");
+  });
+});
+
+describe.concurrent("lines that end with a carriage return and a newline", () => {
+  const script = [
+    "# a comment",
+    "echo a",
+    "",
+    "A=1",
+    "echo $A 'b' # a comment",
+    "(echo c)",
+    "[[ -n d ]]",
+    "if true; then",
+    "  echo d",
+    "else",
+    "  echo no",
+    "fi",
+    "echo e &&",
+    "  echo f;",
+    "echo g \\",
+    "  h",
+    "echo $(echo i",
+    "echo j)",
+    "echo k > out.txt",
+    "cat out.txt",
+    "",
+  ].join("\r\n");
+  const stdout = "a\n1 b\nc\nd\ne\nf\ng h\ni j\nk\n";
+
+  test("in a file", async () => {
+    expect(await outputOfScript(script)).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test("a carriage return elsewhere is text", async () => {
+    expect(await outputOfSource("echo a\rb 'c\r\nd'")).toEqual({ stdout: "a\rb c\r\nd\n", stderr: "", exitCode: 0 });
+  });
+});

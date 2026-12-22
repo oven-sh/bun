@@ -854,19 +854,30 @@ impl H2FrameParser {
         }
     }
 
-    /// Drops the DATA a closed stream still had queued and calls the write callbacks.
+    fn take_queued_data(&self, stream: &Stream) -> VecDeque<PendingFrame> {
+        let frames = stream.queue.take();
+        let unsent: usize = frames.iter().map(|frame| frame.unsent().len()).sum();
+        self.queued_data_size
+            .set(self.queued_data_size.get() - unsent as u64);
+        self.outbound_queue_size
+            .set(self.outbound_queue_size.get() - frames.len());
+        frames
+    }
+
+    /// Drops the DATA a closed stream still had queued and completes the writes.
     fn drop_queued_data(&self, stream: &Stream) {
         // A write callback can destroy the session and drop the socket's ref on this parser.
         let _keepalive = self.keepalive();
-        for frame in stream.queue.take() {
-            self.queued_data_size
-                .set(self.queued_data_size.get() - frame.unsent().len() as u64);
-            self.outbound_queue_size
-                .set(self.outbound_queue_size.get() - 1);
+        for frame in self.take_queued_data(stream) {
             if let Some(callback) = frame.callback.get() {
                 self.dispatch_write_callback(callback);
             }
         }
+    }
+
+    /// Drops the DATA a stream still had queued. Its `Http2Stream` fails the write when it's destroyed.
+    fn cancel_queued_data(&self, stream: &Stream) {
+        drop(self.take_queued_data(stream));
     }
 
     /// We sent END_STREAM. Tells JS the state the stream is in now and returns it. `quiet` skips that for half-closed (local).
@@ -1044,7 +1055,11 @@ impl H2FrameParser {
         stream.close_delivered.set(true);
         let context = stream.context();
         context.ensure_still_alive();
-        self.drop_queued_data(stream);
+        if rst_code == ErrorCode::NO_ERROR {
+            self.drop_queued_data(stream);
+        } else {
+            self.cancel_queued_data(stream);
+        }
         if on_wire {
             // Written before the handler runs: it can submit a queued request, whose HEADERS must follow this frame.
             self.write_frame(
@@ -2683,7 +2698,11 @@ impl H2FrameParser {
             );
         }
         stream.close_delivered.set(true);
-        self.drop_queued_data(stream);
+        if code == ErrorCode::NO_ERROR.0 {
+            self.drop_queued_data(stream);
+        } else {
+            self.cancel_queued_data(stream);
+        }
     }
 }
 
@@ -3134,6 +3153,8 @@ impl H2FrameParser {
         streams.get(stream_id).is_none_or(|stream| {
             if unread {
                 streams.remember_unread(&stream, &self.global());
+            } else {
+                stream.forget_write_callbacks();
             }
             streams.release(&stream)
         })
@@ -4386,7 +4407,7 @@ impl H2FrameParser {
         let _keepalive = this.keepalive();
         this.abort_handle.leave();
         for stream in this.engine.streams.snapshot() {
-            this.drop_queued_data(&stream);
+            this.cancel_queued_data(&stream);
         }
         this.engine.streams.clear();
         // Its buffer outlives the parser's, and the frames count as sent.

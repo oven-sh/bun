@@ -22,6 +22,9 @@ pub(crate) struct FormatJsArrowFunctionExpressionOptions {
     pub(crate) call_argument_layout: Option<GroupedCallArgumentLayout>,
     /// Controls whether the formatted output is cached so it can be written again.
     pub(crate) cache_mode: FunctionCacheMode,
+    /// It's the body of an arrow function that writes the trailing comma and the line break after both of them. In
+    /// Prettier, both arrow functions write them.
+    pub(crate) outer_ends_line: bool,
 }
 
 /// The call argument that's hugged: printed right after the `(` or right before the `)`, while the others stay on one
@@ -174,9 +177,13 @@ fn write_arrow<'a>(
         && add_parens_if_not_break
         && conditional_body_breaks_with_the_chain(f);
 
+    let is_last_on_line = expand_last_arg && !options.outer_ends_line;
     let format_body = FormatArrowBody {
         arrow: tail,
-        options,
+        options: FormatJsArrowFunctionExpressionOptions {
+            outer_ends_line: options.outer_ends_line || !is_body_on_same_line,
+            ..options
+        },
         has_own_line_comment,
     };
     // Prettier's `bodyComments`: the trailing comments of the arrow functions after the first in a chain.
@@ -195,9 +202,9 @@ fn write_arrow<'a>(
             }
             return write!(f, [space(), format_body, format_body_comments]);
         }
-        let trailing_comma = expand_last_arg.then_some(FormatTrailingCommas::All);
+        let trailing_comma = is_last_on_line.then_some(FormatTrailingCommas::All);
         // The `)` of the call, or the `}` in JSX, goes on its own line if the body does.
-        let should_add_soft_line = (expand_last_arg
+        let should_add_soft_line = (is_last_on_line
             || matches!(e.ast_parent(), AstNodes::JSXExpressionContainer(_)))
             && !f.comments().has_comments(arrow.as_ast_nodes());
         let trailing_line = should_add_soft_line.then_some(soft_line_break());

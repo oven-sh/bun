@@ -270,16 +270,29 @@ test.skipIf(isWindows)("a unix socket that is not there rejects with the code of
   });
 });
 
+type ServerError = Parameters<typeof pgErrorResponse>[0];
+
+/** A statement's name without the part that is random for each connection. */
+const numberOf = (name: string) => name.replace(/_[0-9a-f]{16}$/, "");
+
 /**
  * Prepares and binds like a server, and answers a Bind with its first parameter in the column `v`. `bindError` can fail
- * a Bind. `wire` is what it was asked to Parse, Close and Bind. With `hold`, the ReadyForQuery after the first error
- * waits for `release()`.
+ * a Bind, `parseError` a Parse, and `columns` describes the result. `wire` is what it was asked to Parse, Close and Bind,
+ * `names` the whole names of the Parses and `declared` their types. With `hold`, the ReadyForQuery after the first
+ * error waits for `release()`.
  */
 async function statementServer(
-  bindError: (statement: string) => Parameters<typeof pgErrorResponse>[0] | undefined,
-  hold = false,
+  bindError: (statement: string) => ServerError | undefined,
+  {
+    hold = false,
+    parseError = (): ServerError | undefined => undefined,
+    columns = () => [{ name: "v", typeOid: 25 }],
+    parameter = 25,
+  } = {},
 ) {
   const wire: string[] = [];
+  const names: string[] = [];
+  const declared: number[][] = [];
   let failed = false;
   let row: Buffer | null = null;
   const mock = await pgMockServer((type, body) => {
@@ -292,16 +305,24 @@ async function statementServer(
     // After an error a server skips what comes before the Sync.
     if (failed) return;
     switch (type) {
-      case "P":
-        wire.push("P " + body.toString("latin1", 0, body.indexOf(0)));
-        return pgParseComplete();
+      case "P": {
+        const nameEnd = body.indexOf(0);
+        names.push(body.toString("latin1", 0, nameEnd));
+        const types = body.subarray(body.indexOf(0, nameEnd + 1) + 3);
+        declared.push(Array.from({ length: types.length / 4 }, (_, i) => types.readUInt32BE(i * 4)));
+        wire.push("P " + numberOf(names.at(-1)!));
+        const refusal = parseError();
+        failed = refusal !== undefined;
+        return refusal ? pgErrorResponse(refusal) : pgParseComplete();
+      }
       case "C":
-        wire.push("C " + body.toString("latin1", 1, body.length - 1));
+        wire.push("C " + numberOf(body.toString("latin1", 1, body.length - 1)));
         return pgCloseComplete();
       case "D":
-        return [pgParameterDescription([25]), pgRowDescription([{ name: "v", typeOid: 25 }])];
+        return [pgParameterDescription([parameter]), pgRowDescription(columns())];
       case "B": {
-        const { statement, params } = pgDecodeBind(body);
+        const { statement: name, params } = pgDecodeBind(body);
+        const statement = numberOf(name);
         wire.push("B " + statement);
         const error = bindError(statement);
         failed = error !== undefined;
@@ -315,10 +336,22 @@ async function statementServer(
   return {
     url: `postgres://u@127.0.0.1:${mock.port}/db`,
     wire,
+    names,
+    declared,
     release: mock.release,
     [Symbol.dispose]: () => void mock.server.close(),
   };
 }
+
+test.concurrent("two connections give their statements different names", async () => {
+  using server = await statementServer(() => undefined);
+  for (const v of ["a", "b"]) {
+    await using sql = new SQL(server.url, { max: 1 });
+    expect(await sql`select ${v} as v`).toEqual([{ v }]);
+  }
+  expect(server.names).toEqual(Array(2).fill(expect.stringMatching(/^P0_[0-9a-f]{16}$/)));
+  expect(server.names[0]).not.toBe(server.names[1]);
+});
 
 describe.concurrent("a Bind that finds its prepared statement lost", () => {
   const lost = (statement: string) => ({
@@ -327,7 +360,28 @@ describe.concurrent("a Bind that finds its prepared statement lost", () => {
     M: `prepared statement "${statement}" does not exist`,
   });
 
-  test("is retried once", async () => {
+  /** Loses each named statement before its Bind. */
+  const forgetfulServer = (isForgetful: () => boolean, parameter?: number) =>
+    statementServer(statement => (statement !== "" && isForgetful() ? lost(statement) : undefined), { parameter });
+
+  test("is retried under the same name, and then with the unnamed statement", async () => {
+    let forgetful = false;
+    using server = await forgetfulServer(() => forgetful);
+    await using sql = new SQL(server.url, { max: 1 });
+    const echo = (v: string) => settled(sql`select ${v} as v`);
+    expect(await echo("a")).toEqual([{ v: "a" }]);
+
+    forgetful = true;
+    expect(await echo("b")).toEqual([{ v: "b" }]);
+    forgetful = false;
+    expect(await echo("c")).toEqual([{ v: "c" }]);
+    const first = ["P P0", "B P0"];
+    const again = ["C P0", ...first];
+    expect(server.wire).toEqual([...first, "B P0", ...again, "P ", "B ", ...again]);
+    expect(new Set(server.names).size).toBe(2);
+  });
+
+  test("is not sent a fourth time", async () => {
     let forgetful = false;
     using server = await statementServer(statement => (forgetful ? lost(statement) : undefined));
     await using sql = new SQL(server.url, { max: 1 });
@@ -335,16 +389,80 @@ describe.concurrent("a Bind that finds its prepared statement lost", () => {
     expect(await echo("a")).toEqual([{ v: "a" }]);
 
     forgetful = true;
-    expect(await echo("b")).toMatchObject({ errno: "26000", message: lost("P1").M });
-    forgetful = false;
+    expect(await echo("b")).toMatchObject({ errno: "26000", message: lost("").M });
+    expect(server.wire).toEqual(["P P0", "B P0", "B P0", "C P0", "P P0", "B P0", "P ", "B "]);
+  });
+
+  test("sends the same value with the unnamed statement, which declares the type the server described", async () => {
+    let forgetful = false;
+    const jsonb = 3802;
+    using server = await forgetfulServer(() => forgetful, jsonb);
+    await using sql = new SQL(server.url, { max: 1 });
+    const echo = (v: string) => settled(sql`select ${v}::jsonb as v`);
+    expect(await echo("a")).toEqual([{ v: '"a"' }]);
+
+    forgetful = true;
+    expect(await echo("b")).toEqual([{ v: '"b"' }]);
+    expect(server.wire.slice(-2)).toEqual(["P ", "B "]);
+    expect(server.declared.at(-1)).toEqual([jsonb]);
+  });
+
+  test("gives it a new name when the server describes it differently", async () => {
+    let forgotten = false;
+    let name = "v";
+    const bindError = (statement: string) => {
+      if (!forgotten) return;
+      forgotten = false;
+      return lost(statement);
+    };
+    using server = await statementServer(bindError, { columns: () => [{ name, typeOid: 25 }] });
+    await using sql = new SQL(server.url, { max: 1 });
+    const echo = (v: string) => settled(sql`select ${v} as v`);
+    expect(await echo("a")).toEqual([{ v: "a" }]);
+
+    forgotten = true;
+    name = "renamed";
+    expect(await echo("b")).toEqual([{ renamed: "b" }]);
+    expect(await echo("c")).toEqual([{ renamed: "c" }]);
+    expect(server.wire).toEqual(["P P0", "B P0", "B P0", "C P0", "P P0", "C P0", "P P1", "B P1", "B P1"]);
+  });
+
+  test.each([
+    ["25P02", "P0"],
+    ["40P01", "P0"],
+    ["42501", "P0"],
+    ["42P01", "P0"],
+    ["55P03", "P0"],
+    ["42703", "P1"],
+  ])("rejects with %s when that refuses the second Parse, and the next query prepares %s", async (errno, next) => {
+    let forgotten = false;
+    let refused = false;
+    const bindError = (statement: string) => {
+      if (!forgotten) return;
+      forgotten = false;
+      refused = true;
+      return lost(statement);
+    };
+    const parseError = () => {
+      if (!refused) return;
+      refused = false;
+      return { S: "ERROR", C: errno, M: "refused" };
+    };
+    using server = await statementServer(bindError, { parseError });
+    await using sql = new SQL(server.url, { max: 1 });
+    const echo = (v: string) => settled(sql`select ${v} as v`);
+    expect(await echo("a")).toEqual([{ v: "a" }]);
+
+    forgotten = true;
+    expect(await echo("b")).toMatchObject({ errno, message: "refused" });
     expect(await echo("c")).toEqual([{ v: "c" }]);
-    expect(server.wire).toEqual(["P P0", "B P0", "B P0", "C P0", "P P1", "B P1", "C P1", "P P2", "B P2"]);
+    expect(server.wire).toEqual(["P P0", "B P0", "B P0", "C P0", "P P0", "C P0", `P ${next}`, `B ${next}`]);
   });
 
   // What is written behind a query runs whatever becomes of that query, so only the last one is written again.
-  test("rejects every query of a burst on a server that keeps no statement", async () => {
+  test("rejects every query of a burst but the last on a server that keeps no statement", async () => {
     let forgetful = false;
-    using server = await statementServer(statement => (forgetful ? lost(statement) : undefined));
+    using server = await forgetfulServer(() => forgetful);
     await using sql = new SQL(server.url, { max: 1 });
     const echo = (v: string) => settled(sql`select ${v} as v`);
     expect(await echo("a")).toEqual([{ v: "a" }]);
@@ -353,7 +471,7 @@ describe.concurrent("a Bind that finds its prepared statement lost", () => {
     expect(await Promise.all([echo("b"), echo("c"), echo("d")])).toMatchObject([
       { errno: "26000", message: lost("P0").M },
       { errno: "26000", message: lost("P0").M },
-      { errno: "26000", message: lost("P1").M },
+      [{ v: "d" }],
     ]);
     forgetful = false;
     expect(await echo("e")).toEqual([{ v: "e" }]);
@@ -364,11 +482,13 @@ describe.concurrent("a Bind that finds its prepared statement lost", () => {
       "B P0",
       "B P0",
       "C P0",
-      "P P1",
-      "B P1",
-      "C P1",
-      "P P2",
-      "B P2",
+      "P P0",
+      "B P0",
+      "P ",
+      "B ",
+      "C P0",
+      "P P0",
+      "B P0",
     ]);
   });
 
@@ -394,7 +514,12 @@ describe.concurrent("a Bind that finds its prepared statement lost", () => {
   // The server flushes an ErrorResponse, so the ReadyForQuery of the batch can come in a later read.
   test("is retried ahead of a query that is handed over before the ReadyForQuery of the failed batch", async () => {
     let forgotten: string | undefined;
-    using server = await statementServer(statement => (statement === forgotten ? lost(statement) : undefined), true);
+    const bindError = (statement: string) => {
+      if (statement !== forgotten) return;
+      forgotten = undefined;
+      return lost(statement);
+    };
+    using server = await statementServer(bindError, { hold: true });
     await using sql = new SQL(server.url, { max: 1 });
     const echo = (v: string) => sql`select ${v} as v`;
     const other = (v: string) => sql`select ${v}::text as v`;
@@ -407,17 +532,17 @@ describe.concurrent("a Bind that finds its prepared statement lost", () => {
     const between = other("e").execute();
     server.release();
     expect(await Promise.all([retried, between])).toEqual([[{ v: "d" }], [{ v: "e" }]]);
-    expect(server.wire.slice(4)).toEqual(["B P1", "B P0", "C P0", "P P2", "B P2", "B P1"]);
+    expect(server.wire.slice(4)).toEqual(["B P1", "B P0", "C P0", "P P0", "B P0", "B P1"]);
   });
 });
 
 // A timeout or a CancelRequest can land between two messages of a batch.
 test.concurrent.each([
-  { errno: "57014", parameters: 0, sent: ["Parse P0", "Close P0", "Parse P0"] },
-  { errno: "57014", parameters: 1, sent: ["Parse P0", "Close P0", "Parse P0"] },
-  { errno: "53200", parameters: 0, sent: ["Parse P0", "Close P0", "Parse P1"] },
-  { errno: "53200", parameters: 1, sent: ["Parse P0", "Close P0", "Parse P1"] },
-])("$errno between ParseComplete and the description, $parameters parameters", async ({ errno, parameters, sent }) => {
+  { errno: "57014", parameters: 0 },
+  { errno: "57014", parameters: 1 },
+  { errno: "53200", parameters: 0 },
+  { errno: "53200", parameters: 1 },
+])("$errno between ParseComplete and the description, $parameters parameters", async ({ errno, parameters }) => {
   const wire: string[] = [];
   const stored = new Set<string>();
   let failed = false;
@@ -426,7 +551,7 @@ test.concurrent.each([
   const { port, server } = await pgMockServer((type, body) => {
     if (type === "S") return ((failed = false), pgReadyForQuery());
     if (failed) return;
-    const name = body.toString("latin1", type === "C" ? 1 : 0, body.indexOf(0));
+    const name = numberOf(body.toString("latin1", type === "C" ? 1 : 0, body.indexOf(0)));
     switch (type) {
       case "P":
         wire.push(`Parse ${name}`);
@@ -452,7 +577,7 @@ test.concurrent.each([
       [{ v: "ok" }],
       [{ v: "ok" }],
     ]);
-    expect(wire).toEqual(sent);
+    expect(wire).toEqual(["Parse P0", "Close P0", "Parse P1"]);
   } finally {
     server.close();
   }
@@ -1637,7 +1762,7 @@ describeWithContainer("postgres", { image: "postgres_plain", concurrent: true },
     // A simple query prepares nothing itself.
     const onServer = async (sql: SQL) =>
       [...(await sql`select name, statement from pg_prepared_statements order by prepare_time`.simple())].map(
-        row => [row.name, row.statement] as [string, string],
+        row => [numberOf(row.name), row.statement] as [string, string],
       );
 
     test("NULL runs the statement that another value of the parameter prepared", async () => {
@@ -1777,8 +1902,7 @@ describeWithContainer("postgres", { image: "postgres_plain", concurrent: true },
         await sql`deallocate all`.simple();
         expect(await burst()).toEqual([...Array(14).fill(expect.objectContaining({ errno: "26000" })), [{ x: 8 }]]);
         expect(await burst()).toEqual(expected);
-        // The last one of the burst before is prepared by now, the server has said int4, and so it takes the 7 too.
-        expect(await onServer(sql)).toHaveLength(5);
+        expect(await onServer(sql)).toHaveLength(6);
         expect(conversions).toBe(3);
       });
 
@@ -1851,7 +1975,7 @@ describeWithContainer("postgres", { image: "postgres_plain", concurrent: true },
           expect.objectContaining({ errno: "26000" }),
           [],
         ]);
-        expect((await onServer(sql)).map(([name]) => name)).toEqual(["P1"]);
+        expect((await onServer(sql)).map(([name]) => name)).toEqual(["P0"]);
         expect(await sql`select tag, count(*)::int as rows from committed group by tag order by tag`.simple()).toEqual([
           { tag: 0, rows: 1 },
           { tag: 2, rows: 1 },

@@ -2,14 +2,19 @@
 
 use bun_ast::G::Decl;
 use bun_ast::b::B as BData;
-use bun_ast::symbol::{Kind, Use, follow_symbols};
-use bun_ast::{Expr, ExprData, Loc, OpCode, Part, Range, Ref, Stmt, StmtData};
+use bun_ast::symbol::{Kind, follow_symbols};
+use bun_ast::{
+    B, DeclaredSymbol, DeclaredSymbolList, E, Expr, ExprData, ExprNodeList, G, Loc, LocalKind,
+    OpCode, Part, Range, Ref, S, Stmt, StmtData, Target,
+};
+use bun_collections::VecExt as _;
 use bun_core::strings;
+use bun_resolve_builtins::{Alias, Cfg};
 
 use crate::p::P;
-use crate::parser::UsedAs;
+use crate::parser::options::Format;
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     pub(crate) fn declare_exports_and_module(&mut self) {
         // You can still use "require" in ESM, just not "module" or "exports". Unlike
         // esbuild, only syntax counts: Bun runs CommonJS in a "type": "module" package.
@@ -98,7 +103,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             harmless > linked
         };
         let is_hidden = !has_only_harmless(false);
-        let require_hidden_from = if !is_hidden || self.reassignments.assigns_module_require {
+        // There, each module has a `require` of its own, so that it has one does not tell whose it is.
+        let is_own_in_dev_server = self.reassignments.assigns_module_require
+            && self.options.output_format == Format::InternalBakeDev;
+        let require_hidden_from = if is_own_in_dev_server {
             Loc::EMPTY
         } else if has_only_harmless(true) {
             Loc { start: i32::MAX }
@@ -137,7 +145,163 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let runs_before = loc.start < end
             && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
             && self.field_init_class_bodies.is_empty();
-        self.is_module_hidden && end != i32::MAX && !runs_before
+        self.is_module_initialized && end != i32::MAX && !runs_before
+    }
+
+    /// Whether this can be "module.require" in a bundled file that also declares `module`, other than with a plain "var module".
+    pub(crate) fn is_require_of_declared_module(&self, expr: Expr) -> bool {
+        self.options.bundle
+            && (self.is_module_initialized || self.has_function_named_module_in_block)
+            && match expr.data {
+                ExprData::EDot(e) => self.is_named_module(e.target),
+                // "module[q]" can become it when `q` is replaced by its value.
+                ExprData::EIndex(e) => self.is_named_module(e.target),
+                _ => false,
+            }
+    }
+
+    fn own_module_require(&mut self, loc: Loc) -> Expr {
+        self.record_usage(self.module_ref);
+        let require = E::Dot {
+            target: Expr::init_identifier(self.module_ref, loc),
+            name: b"require".as_slice().into(),
+            name_loc: loc,
+            ..Default::default()
+        };
+        self.new_expr(require, loc)
+    }
+
+    /// The `module` of a bundled file has no `require`. If there is one, the file or a function that it passed `module` to has set
+    /// it. In the entry point of a CommonJS bundle, `module` is that of the runtime: "module.require !== module_require".
+    fn has_own_module_require(&mut self, loc: Loc) -> Expr {
+        let left = self.own_module_require(loc);
+        let Some(right) = self.original_module_require(loc) else {
+            return left;
+        };
+        let is_other = E::Binary {
+            left,
+            right,
+            op: OpCode::BinStrictNe,
+        };
+        self.new_expr(is_other, loc)
+    }
+
+    fn has_module_of_runtime(&self) -> bool {
+        self.options.output_format == Format::Cjs && self.options.is_entry_point
+    }
+
+    /// Whether `module.require` of this path must not become `require`: the file can assign to that, and the path is not bundled.
+    pub(crate) fn needs_original_module_require(&mut self, path: &[u8]) -> bool {
+        self.has_module_of_runtime()
+            && self.reassignments.may_assign(b"require", self.define)
+            && (path.starts_with(b"bun:") || Alias::has(path, Target::Node, Cfg::default()))
+    }
+
+    /// What `module.require` is before the entry point of a CommonJS bundle runs. The variable `require` does not tell, as a file
+    /// can assign to it, and it is another function in Node.js.
+    fn original_module_require(&mut self, loc: Loc) -> Option<Expr> {
+        if !self.has_module_of_runtime() {
+            return None;
+        }
+        if !self.module_require_ref.is_valid() {
+            self.module_require_ref = self.declare_generated_symbol(Kind::Other, b"module_require");
+        }
+        self.record_usage(self.module_require_ref);
+        Some(Expr::init_identifier(self.module_require_ref, loc))
+    }
+
+    /// "var module_require = module && module.require", in front of the file's code.
+    pub(crate) fn declaration_of_module_require(&mut self) -> Option<Part> {
+        let ref_ = self.module_require_ref;
+        if !ref_.is_valid() {
+            return None;
+        }
+        let loc = Loc::EMPTY;
+        self.record_usage(self.module_ref);
+        let value = E::Binary {
+            left: Expr::init_identifier(self.module_ref, loc),
+            right: self.own_module_require(loc),
+            op: OpCode::BinLogicalAnd,
+        };
+        let local = S::Local {
+            kind: LocalKind::KVar,
+            decls: G::DeclList::init_one(Decl {
+                binding: self.b(B::Identifier { r#ref: ref_ }, loc),
+                value: Some(self.new_expr(value, loc)),
+            }),
+            ..Default::default()
+        };
+        let mut declared_symbols = DeclaredSymbolList::init_capacity(1).expect("oom");
+        declared_symbols.append_assume_capacity(DeclaredSymbol {
+            ref_,
+            is_top_level: true,
+        });
+        let stmt = self.s(local, loc);
+        Some(Part {
+            stmts: self.arena.alloc_slice_copy(&[stmt]).into(),
+            declared_symbols,
+            symbol_uses: self.take_symbol_uses(),
+            ..Default::default()
+        })
+    }
+
+    /// "module.require ? module.require(path) : require(path)", for a path that is bundled.
+    pub(crate) fn prefer_own_module_require(
+        &mut self,
+        path: Expr,
+        bundled: Expr,
+        loc: Loc,
+    ) -> Expr {
+        let test = self.has_own_module_require(loc);
+        let own = E::Call {
+            target: self.own_module_require(loc),
+            args: ExprNodeList::init_one(path),
+            ..Default::default()
+        };
+        let yes = self.new_expr(own, loc);
+        self.new_expr(
+            E::If {
+                test,
+                yes,
+                no: bundled,
+            },
+            loc,
+        )
+    }
+
+    /// "(module.require ? module.require : require).call(module, ...args)", for a path that is only known at run time.
+    pub(crate) fn call_own_module_require_or(&mut self, require: Expr, args: &[Expr]) -> E::Call {
+        let loc = require.loc;
+        let no = match self.original_module_require(loc) {
+            Some(left) => {
+                let either = E::Binary {
+                    left,
+                    right: require,
+                    op: OpCode::BinLogicalOr,
+                };
+                self.new_expr(either, loc)
+            }
+            None => require,
+        };
+        let either = E::If {
+            test: self.has_own_module_require(loc),
+            yes: self.own_module_require(loc),
+            no,
+        };
+        let call = E::Dot {
+            target: self.new_expr(either, loc),
+            name: b"call".as_slice().into(),
+            name_loc: loc,
+            ..Default::default()
+        };
+        self.record_usage(self.module_ref);
+        let mut all = vec![Expr::init_identifier(self.module_ref, loc)];
+        all.extend_from_slice(args);
+        E::Call {
+            target: self.new_expr(call, loc),
+            args: ExprNodeList::from_slice(&all),
+            ..Default::default()
+        }
     }
 
     pub(crate) fn is_named_module(&self, expr: Expr) -> bool {
@@ -172,36 +336,66 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// `yes` or `no`, if `test` is "module", "!module" or "typeof module === 'object'", in the CommonJS wrapper.
+    /// `yes` or `no`, if `test` checks for `module`, in the CommonJS wrapper.
     fn choose_by_module<T>(&self, test: Expr, yes: T, no: T) -> Option<T> {
-        let is_type = |it| {
-            bun_ast::simplify::operand_of(it, OpCode::UnTypeof)
-                .is_some_and(|it| self.is_named_module(it))
-        };
-        match test.data {
-            ExprData::EUnary(e) if e.op == OpCode::UnNot => {
-                self.is_named_module(e.value).then_some(no)
-            }
-            ExprData::EBinary(e) => {
-                let name = if is_type(e.left) {
-                    e.right
-                } else if is_type(e.right) {
-                    e.left
-                } else {
-                    return None;
-                };
-                let is_object = name.data.e_string()?.eql_comptime(b"object");
+        self.choose_by_check((b"module", b"object"), test, yes, no)
+    }
+
+    /// `yes` or `no`, if `test` checks for a variable that is there and has this type: "module", "!module", "module !== void 0",
+    /// "typeof module === 'object'" or "typeof module < 'u'".
+    pub(crate) fn choose_by_check<T>(
+        &self,
+        (name, type_name): (&[u8], &[u8]),
+        mut test: Expr,
+        yes: T,
+        no: T,
+    ) -> Option<T> {
+        let is_variable = |it: Expr| matches!(it.data, ExprData::EIdentifier(id) if self.load_name_from_ref(id.ref_) == name);
+        let is_type =
+            |it| bun_ast::simplify::operand_of(it, OpCode::UnTypeof).is_some_and(is_variable);
+        let mut is_negated = false;
+        while let Some(negated) = bun_ast::simplify::operand_of(test, OpCode::UnNot) {
+            test = negated;
+            is_negated = !is_negated;
+        }
+        let is_true = match test.data {
+            ExprData::EBinary(e) if is_type(e.left) || is_type(e.right) => {
+                let is_left = is_type(e.left);
+                let other = if is_left { e.right } else { e.left };
+                let order = type_name.cmp(other.data.e_string()?.string(self.arena));
+                let order = if is_left { order } else { order.reverse() };
                 match e.op {
-                    OpCode::BinLooseEq | OpCode::BinStrictEq => {
-                        Some(if is_object { yes } else { no })
-                    }
-                    OpCode::BinLooseNe | OpCode::BinStrictNe => {
-                        Some(if is_object { no } else { yes })
-                    }
-                    _ => None,
+                    OpCode::BinLooseEq | OpCode::BinStrictEq => order.is_eq(),
+                    OpCode::BinLooseNe | OpCode::BinStrictNe => order.is_ne(),
+                    OpCode::BinLt => order.is_lt(),
+                    OpCode::BinLe => order.is_le(),
+                    OpCode::BinGt => order.is_gt(),
+                    OpCode::BinGe => order.is_ge(),
+                    _ => return None,
                 }
             }
-            _ => self.is_named_module(test).then_some(yes),
+            ExprData::EBinary(e)
+                if (is_variable(e.left) && self.is_undefined_or_null(e.right))
+                    || (is_variable(e.right) && self.is_undefined_or_null(e.left)) =>
+            {
+                match e.op {
+                    OpCode::BinLooseEq | OpCode::BinStrictEq => false,
+                    OpCode::BinLooseNe | OpCode::BinStrictNe => true,
+                    _ => return None,
+                }
+            }
+            _ if is_variable(test) => true,
+            _ => return None,
+        };
+        Some(if is_true != is_negated { yes } else { no })
+    }
+
+    fn is_undefined_or_null(&self, expr: Expr) -> bool {
+        match expr.data {
+            ExprData::ENull(_) | ExprData::EUndefined(_) => true,
+            ExprData::EUnary(e) => e.op == OpCode::UnVoid && e.value.is_primitive_literal(),
+            ExprData::EIdentifier(id) => self.load_name_from_ref(id.ref_) == b"undefined",
+            _ => false,
         }
     }
 
@@ -227,34 +421,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// An ES module stores `exports.foo` on its namespace object unless a top-level statement declares the export, so
-    /// the parts that name it need that object.
-    pub(crate) fn use_exports_for_undeclared_names(&mut self, parts: &mut [Part]) {
-        // A named use does not count as one of the object.
-        self.reads_any_own_export = self.passes_exports_as_this
-            || self.symbols[self.exports_ref.inner_index() as usize].use_count_estimate > 0;
-        for export in self.commonjs_named_exports.values() {
-            if !export.needs_decl {
-                continue;
-            }
-            for part in parts.iter_mut() {
-                let Some(uses) = part.symbol_uses.get(&export.loc_ref.ref_) else {
-                    continue;
-                };
-                let count = uses.count_estimate();
-                (part.symbol_uses)
-                    .get_or_put_value(self.exports_ref, Use::default())
-                    .value_ptr
-                    .merge(Use::unscoped(count));
-                self.symbols[self.exports_ref.inner_index() as usize].use_count_estimate += count;
-            }
-        }
-    }
-
     /// "typeof exports" => "typeof undefined" in a bundled ES module, and the same for "module"
     pub(crate) fn fold_commonjs_check_in_esm(&mut self, operand: &mut Expr) {
         // CommonJS that is written in TypeScript has "export" too, if only for its types.
-        if !TYPESCRIPT
+        if !self.options.ts
             && self.options.bundle
             && let ExprData::EIdentifier(id) = operand.data
             && (id.ref_.eql(self.exports_ref) || id.ref_.eql(self.module_ref))
@@ -308,35 +478,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         (!is_declared).then_some((name, Range { loc: root.loc, len }))
     }
 
-    /// "exports.foo = ...", "exports[foo] = ..." and "module.exports.foo = ..."
-    pub(crate) fn note_store_on_exports_in_esm(&mut self, assign_target: Expr) {
-        if self.options.bundle
-            && !self.stores_on_exports_in_esm
-            && !self.is_control_flow_dead
-            && self.why_es_module().is_some()
-        {
-            let object = match assign_target.data {
-                ExprData::EDot(dot) => dot.target,
-                ExprData::EIndex(index) => index.target,
-                _ => return,
-            };
-            self.stores_on_exports_in_esm = self.root_of_exports(object).is_some();
-        }
-    }
-
-    pub(crate) fn note_use_of_exports_object(&mut self, used_as: UsedAs) {
-        self.exports_escape |= !self.is_control_flow_dead
-            && !used_as.is_object()
-            && used_as != UsedAs::ObjectKeysArgument;
-    }
-
-    pub(crate) fn may_store_on_exports(&self) -> bool {
-        self.stores_on_exports_in_esm || self.exports_escape
-    }
-
     /// "module.exports = ...", "exports.foo = ..." and "module.exports.foo = ..."
     pub(crate) fn warn_about_commonjs_export_in_esm(&mut self, assign_target: Expr) {
-        if !TYPESCRIPT
+        if !self.options.ts
             && let ExprData::EDot(dot) = assign_target.data
             && !self.is_control_flow_dead
             && !self.did_warn_about_commonjs_in_esm

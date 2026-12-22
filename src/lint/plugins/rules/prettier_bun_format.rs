@@ -12,8 +12,11 @@ impl<const PRETTIER: bool> Rule for Format<PRETTIER> {
     const META: Meta = match PRETTIER {
         true => Meta::plugin(Plugin::Prettier, "prettier", Kind::Layout)
             .fixable(Fixable::Code)
+            .changes_comments()
             .hands_back(),
-        false => Meta::plugin(Plugin::Bun, "format", Kind::Layout).fixable(Fixable::Code),
+        false => Meta::plugin(Plugin::Bun, "format", Kind::Layout)
+            .fixable(Fixable::Code)
+            .changes_comments(),
     };
     const ON: On = On::new().finish();
     no_state!();

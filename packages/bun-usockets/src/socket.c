@@ -168,11 +168,20 @@ int us_socket_queued_input(struct us_socket_t *s) {
     return bsd_queued_input(us_poll_fd(&s->p));
 }
 
+int us_internal_reset_would_drop_output(struct us_socket_t *s) {
+#ifdef _WIN32
+    /* There a reset also drops what the peer's kernel has acknowledged and its program hasn't read, and between two segments the kernel shows
+     * nothing on its way. Input that came after the last send is taken as a sign that the peer got it: a client that stops a download still resets. */
+    if (s->sent_since_input) return 1;
+#endif
+    return bsd_has_undelivered_output(us_poll_fd(&s->p));
+}
+
 int us_socket_close_would_drop_output(struct us_socket_t *s) {
     if (s->flags.is_closed || !us_socket_is_established(s)) {
         return 0;
     }
-    return bsd_has_undelivered_output(us_poll_fd(&s->p)) && bsd_queued_input(us_poll_fd(&s->p)) == LIBUS_QUEUED_INPUT_DATA;
+    return us_internal_reset_would_drop_output(s) && bsd_queued_input(us_poll_fd(&s->p)) == LIBUS_QUEUED_INPUT_DATA;
 }
 
 /* Detach c from its group + drop the borrowed SSL_CTX ref, but leave c
@@ -465,6 +474,12 @@ struct us_socket_t *us_internal_socket_close_after_rejected_send(struct us_socke
  * take any failed send for backpressure. */
 static ssize_t us_internal_reject_excess_send(struct us_socket_t *s, ssize_t written, size_t length) {
     if (written < 0 || (size_t) written <= length) {
+#ifdef _WIN32
+        if (written > 0) {
+            s->sent_since_input = 1;
+            s->bytes_sent += written;
+        }
+#endif
         return written;
     }
 #ifdef _WIN32
@@ -512,6 +527,12 @@ int us_socket_delivered_bytes(struct us_socket_t *s, uint64_t *bytes) {
     }
     return bsd_socket_delivered_bytes(us_poll_fd(&s->p), bytes);
 }
+
+#ifdef _WIN32
+int us_socket_has_undelivered_output(struct us_socket_t *s) {
+    return !us_socket_is_closed(s) && !bsd_has_delivered(us_poll_fd(&s->p), s->bytes_sent);
+}
+#endif
 
 int us_socket_delivered_since(struct us_socket_t *s, uint64_t *mark, uint64_t min_bytes) {
     uint64_t now;

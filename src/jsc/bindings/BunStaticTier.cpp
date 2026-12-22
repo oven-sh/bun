@@ -554,10 +554,20 @@ extern "C" bool Bun__StaticTier__hasNoOptions() { return embedded.hasSystem == 1
 static bool hasOwnImage() { return embedded.offset && embedded.hasPayload == !!*Bun__getStandaloneModuleGraphELFVaddr(); }
 
 #if !ASAN_ENABLED
-// The heap of libc starts anywhere in the gigabyte behind the executable, unless that place is taken. The initializer of any library may use it.
-extern "C" void Bun__StaticTier__reserveAddresses(int argc, char** argv, char**)
+// The arguments of a compiled executable are its program's. It is too early for getenv().
+static bool mayHaveCommandLineOfBun(char** variables)
 {
-    if (hasOwnImage() || (argc > 2 && !strcmp(argv[1], names.command) && argv[2][0] != '-'))
+    for (; *variables; variables++) {
+        if (!strncmp(*variables, names.beBun, strlen(names.beBun)))
+            return true;
+    }
+    return !*Bun__getStandaloneModuleGraphELFVaddr();
+}
+
+// The heap of libc starts anywhere in the gigabyte behind the executable, unless that place is taken. The initializer of any library may use it.
+extern "C" void Bun__StaticTier__reserveAddresses(int argc, char** argv, char** variables)
+{
+    if (hasOwnImage() || (argc > 2 && !strcmp(argv[1], names.command) && argv[2][0] != '-' && mayHaveCommandLineOfBun(variables)))
         reserveAddresses();
 }
 [[gnu::used, gnu::section(".preinit_array")]] static auto* reserveFirst = Bun__StaticTier__reserveAddresses;

@@ -430,6 +430,17 @@ test.skipIf(!hasTier)("AOT is not asked about a large program with nothing to fi
   expect([new Set(stdout.trim().split("\n")), exitCode]).toEqual([new Set(["false"]), 0]);
 });
 
+test.skipIf(!hasTier)("an ordinary executable takes no addresses for an argument --static-tier", async () => {
+  using directory = tempDir("bun-static-shipping", {
+    "main.js": `const maps = require("fs").readFileSync("/proc/self/maps", "latin1");
+      console.log(process.argv.slice(2).join(), /^\\w{8}-1\\w{8} /m.test(maps));`,
+  });
+  const cwd = `${directory}`;
+  expect(await run(cwd, bunExe(), "build", "--compile", "main.js", "--outfile", "main")).toMatchObject({ exitCode: 0 });
+  const result = await run(cwd, "./main", "--static-tier", "a");
+  expect(result).toEqual({ stdout: "--static-tier,a false\n", stderr: "", exitCode: 0 });
+});
+
 // Only a Bun that was linked for trimming can fail this.
 test.skipIf(!hasTier)("a program with no engine leaves out as much of Bun as AOT does", async () => {
   using directory = tempDir("bun-static-shipping", {

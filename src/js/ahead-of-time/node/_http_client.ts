@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 46f9db3b8cdb8ba82d5d9fc1ce323afec6ffa6472b75a3ec8cff44fe13e98d3a.
+// Written against that file with the SHA-256 e8e5781f2703c8509bbb7d1d4964fa1c6624fc9915e678dd0ad837b861885ff9.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -37,6 +37,7 @@ const kOutHeaders: typeof http.kOutHeaders = http.kOutHeaders;
 const kNeedDrain: typeof http.kNeedDrain = http.kNeedDrain;
 const kProxyConfig: typeof http.kProxyConfig = http.kProxyConfig;
 const kPerRequestCheckServerIdentity: typeof http.kPerRequestCheckServerIdentity = http.kPerRequestCheckServerIdentity;
+const kError: typeof http.kError = http.kError;
 const { validateInteger, validateBoolean, validateString, validateOneOf } = require("internal/validators");
 const { getTimerDuration } = require("internal/timers");
 const { addAbortSignal } = require("internal/streams/add-abort-signal");
@@ -45,6 +46,7 @@ const finished = require("internal/streams/end-of-stream");
 const ObjectAssign = Object.assign;
 const ObjectDefineProperty = Object.defineProperty;
 const ObjectKeys = Object.keys;
+const ObjectPrototypePropertyIsEnumerable = Object.prototype.propertyIsEnumerable;
 const NumberIsFinite = Number.isFinite;
 const ArrayIsArray = Array.isArray;
 
@@ -74,9 +76,9 @@ function onCreateConnection(this: $Node.ClientRequest, err: unknown, socket?: $N
   }
 }
 
+const RegExpPrototypeExec = RegExp.prototype.exec;
 const INVALID_PATH_REGEX = /[^\u0021-\u00ff]/;
 let perRequestCheckServerIdentityIndex = 0;
-const kError = Symbol("kError");
 const kPath = Symbol("kPath");
 // Chunks queued while parser.execute() is already running on this socket
 // (undefined when no execute() is in progress).
@@ -263,7 +265,6 @@ declare global {
       setNoDelay(noDelay?: boolean): void;
       setSocketKeepAlive(enable?: boolean, initialDelay?: number): void;
       clearTimeout(callback?: () => void): void;
-      [kError]?: Error | null;
       [kPath]: string;
       [kClientAsyncContext]?: import("./async_hooks").Frame;
       [kTraceRequestActive]?: boolean;
@@ -360,6 +361,16 @@ function ClientRequest(
     protocol === "https:" &&
     checkServerIdentity !== require("node:tls").checkServerIdentity &&
     this.agent?.options?.checkServerIdentity === undefined
+  ) {
+    options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
+  }
+
+  // The same mark keeps what this request's key established out of the Agent's pools and sessions.
+  // The Agent spreads its options over the request's, so only a callback that a spread copies replaces this one.
+  if (
+    options.pskCallback &&
+    protocol === "https:" &&
+    !ObjectPrototypePropertyIsEnumerable.$call(this.agent?.options ?? kEmptyObject, "pskCallback")
   ) {
     options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
   }
@@ -527,13 +538,13 @@ function ClientRequest(
       }
 
       rewriteForProxiedHttp(this, optsWithoutSignal);
-      this._storeHeader(this.method + " " + this.path + " HTTP/1.1\r\n", this[kOutHeaders]);
+      this._storeHeader(requestLine(this), this[kOutHeaders]);
     } else {
       rewriteForProxiedHttp(this, optsWithoutSignal);
     }
   } else {
     rewriteForProxiedHttp(this, optsWithoutSignal);
-    this._storeHeader(this.method + " " + this.path + " HTTP/1.1\r\n", optionsHeaders);
+    this._storeHeader(requestLine(this), optionsHeaders);
   }
 
   this[kUniqueHeaders] = parseUniqueHeadersOption(options.uniqueHeaders);
@@ -624,11 +635,20 @@ ClientRequest.prototype._finish = function _finish(this: $Node.ClientRequest) {
   }
 };
 
+// The method and the path can have changed since the constructor checked them.
+function requestLine(req: $Node.ClientRequest): string {
+  const method = "" + req.method;
+  if (!checkIsHttpToken(method)) throw $ERR_INVALID_HTTP_TOKEN("Method", method);
+  const path = "" + req.path;
+  if (RegExpPrototypeExec.$call(INVALID_PATH_REGEX, path) !== null) throw $ERR_UNESCAPED_CHARACTERS("Request path");
+  return method + " " + path + " HTTP/1.1\r\n";
+}
+
 ClientRequest.prototype._implicitHeader = function _implicitHeader(this: $Node.ClientRequest) {
   if (this._header) {
     throw $ERR_HTTP_HEADERS_SENT("render");
   }
-  this._storeHeader(this.method + " " + this.path + " HTTP/1.1\r\n", this[kOutHeaders]);
+  this._storeHeader(requestLine(this), this[kOutHeaders]);
 };
 
 ClientRequest.prototype.abort = function abort(this: $Node.ClientRequest) {
@@ -1013,6 +1033,8 @@ function parserOnIncomingClient(this: $Node.HTTPParser, res: $Node.IncomingMessa
 // client
 function responseKeepAlive(req: $Node.ClientRequest) {
   const socket = req.socket!;
+  // Its listeners still have to report the error and close the request.
+  if (socket.errored) return;
 
   $debug("AGENT socket keep-alive");
   if (req.timeoutCb) {

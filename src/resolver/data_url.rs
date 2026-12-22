@@ -77,7 +77,7 @@ impl PercentEncoding {
             | b'='
             | b':'
             | b'@' => true,
-            b'%' => str.len() >= 3 && str[1].is_ascii_hexdigit() && str[2].is_ascii_hexdigit(),
+            b'%' => matches!(str, [_, a, b, ..] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit()),
             _ => false,
         }
     }
@@ -99,16 +99,15 @@ impl PercentEncoding {
                 && path[i + 1].is_ascii_hexdigit()
                 && path[i + 2].is_ascii_hexdigit()
             {
-                if ret.is_none() {
+                let buf = ret.get_or_insert_with(|| {
                     let mut buf = vec![0u8; path.len()];
                     buf[..i].copy_from_slice(&path[0..i]);
-                    ret = Some(buf);
                     ret_index = i;
-                }
+                    buf
+                });
 
                 // charToDigit can't fail because the chars are validated earlier
-                ret.as_mut().unwrap()[ret_index] =
-                    bun_core::fmt::hex_pair_value(path[i + 1], path[i + 2]).unwrap();
+                buf[ret_index] = bun_core::fmt::hex_pair_value(path[i + 1], path[i + 2]).unwrap();
                 ret_index += 1;
                 i += 2;
             } else if path[i] != b'/' && !Self::is_pchar(&path[i..]) && strict {
@@ -247,7 +246,7 @@ impl<'a> DataURL<'a> {
                 break 'use_base64;
             }
 
-            if counter.len > total_base64_encode_len {
+            if counter.len >= total_base64_encode_len {
                 break 'use_base64;
             }
 

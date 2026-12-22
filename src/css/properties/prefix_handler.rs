@@ -3,6 +3,7 @@ use crate::css_properties::custom::UnparsedProperty;
 use crate::css_properties::{Property, PropertyIdTag};
 use crate::generics::{DeepClone as _, IsCompatible as _};
 use bun_alloc::ArenaVecExt as _;
+use bun_sort::SortByNumber;
 
 /// *NOTE* The struct field names must match their corresponding variants in `Property`!
 #[derive(Default)]
@@ -66,8 +67,8 @@ impl FallbackHandler {
                     }
 
                     if $self_field.last.is_none()
-                        || (context.targets.browsers.is_some()
-                            && !($ic)(&val, &context.targets.browsers.unwrap()))
+                        || (context.targets.browsers.as_ref())
+                            .is_some_and(|browsers| !($ic)(&val, browsers))
                     {
                         $self_field.push(dest.len());
                         dest.push(Property::$Variant(val));
@@ -184,9 +185,13 @@ impl FallbackHandler {
         if self.overridden.is_empty() {
             return;
         }
-        self.overridden.sort_unstable();
+        self.overridden.sort_numbers();
         let mut overridden = self.overridden.drain(..).peekable();
-        let mut indices = 0..;
-        declarations.retain(|_| overridden.next_if_eq(&indices.next().unwrap()).is_none());
+        let mut index = 0;
+        declarations.retain(|_| {
+            let keep = overridden.next_if_eq(&index).is_none();
+            index += 1;
+            keep
+        });
     }
 }

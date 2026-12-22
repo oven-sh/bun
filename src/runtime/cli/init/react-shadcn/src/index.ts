@@ -1,6 +1,11 @@
 import { serve } from "bun";
 import index from "./index.html";
 
+// `bun dev` passes --hot. Deploy with `bun start`.
+const isDevelopment =
+  process.env.NODE_ENV !== "production" &&
+  process.execArgv.some((flag) => flag === "--hot" || flag === "--watch");
+
 const server = serve({
   routes: {
     // Serve index.html for all unmatched routes.
@@ -29,7 +34,7 @@ const server = serve({
     },
   },
 
-  development: process.env.NODE_ENV !== "production" && {
+  development: isDevelopment && {
     // Enable browser hot reloading in development
     hmr: true,
 

@@ -54,6 +54,7 @@ const makeRoutes = () => ({
 
 const server = serve({
   port: 0,
+  hostname: "127.0.0.1",
   tls: args.tls ? tlsCert : undefined,
   http2: true,
   http1: args.http1,
@@ -332,6 +333,8 @@ async function handler(req: Request, server: Bun.Server<undefined>): Promise<Res
     case "/release":
       gate(url.searchParams.get("gate")!).resolve();
       return new Response("released");
+    case "/rss":
+      return new Response(String(process.memoryUsage.rss()));
     case "/sweep":
       await sweep();
       return new Response(String(server.pendingRequests - 1));

@@ -79,6 +79,7 @@ pub(super) fn collect_reports(
             .statistics
             .get(StatisticId::DependencyFilesNotVerified),
         names_added_to_builtins: build.names_added_to_builtins.clone(),
+        importers: build.importers.clone(),
         compiler_called_at,
         load_time: Duration::from_nanos(build.statistics.get(Stage::Load.time())),
         check_time: compute_check_time(&build.statistics),

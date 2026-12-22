@@ -1,0 +1,29 @@
+warning: this exit drops the promises that the loop has not got to
+  --> $DIR/promise_abandoned.rs:33:9
+   |
+LL |         task.cancel()?;
+   |         ^^^^^^^^^^^^^^
+   |
+note: this call can settle one
+  --> $DIR/promise_abandoned.rs:33:9
+   |
+LL |         task.cancel()?;
+   |         ^^^^^^^^^^^^^
+   = help: keep the first error and finish the loop
+   = note: `#[warn(promise_abandoned)]` on by default
+
+warning: this call can return a new promise, and this function does not look at it
+  --> $DIR/promise_abandoned.rs:84:5
+   |
+LL |     connect();
+   |     ^^^^^^^^^
+   |
+note: this function makes it
+  --> $DIR/promise_abandoned.rs:64:4
+   |
+LL | fn connect() -> Promise {
+   |    ^^^^^^^
+   = help: return it, chain to it or mark it as handled
+
+warning: 2 warnings emitted
+

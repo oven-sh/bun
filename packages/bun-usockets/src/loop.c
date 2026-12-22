@@ -20,11 +20,12 @@
 #include "quic.h"
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
-#include <mimalloc.h>
+#include "bun_malloc.h"
 #ifndef WIN32
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -51,8 +52,6 @@
 extern const size_t Bun__lock__size;
 #endif
 
-extern void Bun__internal_ensureDateHeaderTimerIsEnabled(struct us_loop_t *loop);
-
 #define LIBUS_TIMEOUT_GRANULARITY_NS ((long long) LIBUS_TIMEOUT_GRANULARITY * 1000000000LL)
 
 #ifndef LIBUS_USE_IOCP
@@ -73,7 +72,6 @@ void us_internal_enable_sweep_timer(struct us_loop_t *loop) {
     loop->data.sweep_timer_count++;
     if (loop->data.sweep_timer_count == 1) {
         us_internal_restart_sweep_timer(loop);
-        Bun__internal_ensureDateHeaderTimerIsEnabled(loop);
     }
 }
 
@@ -118,13 +116,14 @@ static void us_internal_trim_scratch(struct us_loop_t *loop) {
 }
 
 #ifndef _WIN32
-/* More than a stray CRLF or HTTP/2 frame is an upload, which is what lingering is for. */
-static int us_internal_lingers_idly(struct us_socket_t *s) {
-    return s->lingering && s->lingered_bytes <= 1024 && !s->ssl_spilled;
+/* Whether only the peer still has something to do here. More than a stray CRLF or HTTP/2 frame is an upload, which is what lingering is for. */
+static int us_internal_waits_for_peer(struct us_socket_t *s, int is_uploading) {
+    return s->lingering && !s->ssl_spilled && (s->lingered_bytes > 1024) == is_uploading &&
+           (is_uploading || us_socket_queued_input(s) != LIBUS_QUEUED_INPUT_DATA);
 }
 
 /* Whether a reset would cut off what the kernel has yet to send. Elsewhere that can't be told from what a vanished peer never acknowledges. */
-static int us_internal_has_unsent_bytes(struct us_socket_t *s) {
+int us_internal_has_unsent_bytes(struct us_socket_t *s) {
     int unsent = 0;
 #ifdef __linux__
     ioctl(us_poll_fd(&s->p), SIOCOUTQNSD, &unsent);
@@ -134,8 +133,8 @@ static int us_internal_has_unsent_bytes(struct us_socket_t *s) {
     return unsent > 0;
 }
 
-/* For a listener that has no descriptor to accept with. Runs close handlers. */
-static void us_internal_close_oldest_lingering_sockets(struct us_loop_t *loop) {
+/* Returns how many it closed. Runs close handlers. */
+static int us_internal_close_oldest_lingering_sockets_of_kind(struct us_loop_t *loop, int is_uploading) {
     enum { MAX_CLOSED = 32 };
     struct us_socket_t *oldest[MAX_CLOSED];
     size_t left = loop->data.num_lingering, found = 0;
@@ -144,7 +143,7 @@ static void us_internal_close_oldest_lingering_sockets(struct us_loop_t *loop) {
         /* Newest first. */
         for (struct us_socket_t *s = group->head_sockets; s && left; s = s->next) {
             left -= s->lingering;
-            if (!us_internal_lingers_idly(s) || s->timeout > deadline || us_internal_has_unsent_bytes(s)) continue;
+            if (!s->lingering || s->timeout > deadline || !us_internal_waits_for_peer(s, is_uploading) || us_internal_has_unsent_bytes(s)) continue;
             if (s->timeout < deadline) {
                 deadline = s->timeout;
                 found = 0;
@@ -152,11 +151,21 @@ static void us_internal_close_oldest_lingering_sockets(struct us_loop_t *loop) {
             oldest[found++ % MAX_CLOSED] = s;
         }
     }
+    int closed = 0;
     for (size_t i = 0; i < found && i < MAX_CLOSED; i++) {
         struct us_socket_t *s = oldest[i];
-        if (!us_socket_is_closed(s) && us_internal_lingers_idly(s) && us_socket_queued_input(s) != LIBUS_QUEUED_INPUT_DATA) {
+        if (!us_socket_is_closed(s) && us_internal_waits_for_peer(s, is_uploading)) {
             us_internal_socket_close_raw(s, LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN, NULL);
+            closed++;
         }
+    }
+    return closed;
+}
+
+/* For a listener that has no descriptor to accept with. An upload is cut off only once no idle socket is left. */
+static void us_internal_close_oldest_lingering_sockets(struct us_loop_t *loop) {
+    if (!us_internal_close_oldest_lingering_sockets_of_kind(loop, 0)) {
+        us_internal_close_oldest_lingering_sockets_of_kind(loop, 1);
     }
 }
 #endif
@@ -211,36 +220,86 @@ static void us_internal_accept_retry_if_due(struct us_loop_t *loop) {
 }
 #endif
 
-/* The soonest of the sweep, staggered-connect, accept-retry and scratch deadlines, or -1. */
-static long long us_internal_next_tick_ns(struct us_loop_t *loop) {
-    long long next = loop->data.sweep_next_tick_ns;
-    long long connect = loop->data.connect_next_tick_ns;
-    if (connect >= 0 && (next < 0 || connect < next)) next = connect;
-    long long trim = loop->data.scratch_trim_ns;
-    if (trim && (next < 0 || trim < next)) next = trim;
-    long long retry = loop->data.accept_retry_ns;
-    if (UNLIKELY(retry) && (next < 0 || retry < next)) next = retry;
-    return next;
+/* -1 is never. */
+static long long us_internal_sooner(long long a, long long b) {
+    return (unsigned long long) a < (unsigned long long) b ? a : b;
 }
 
-long long us_internal_sweep_timeout_ns(struct us_loop_t *loop) {
-    long long next = us_internal_next_tick_ns(loop);
-    if (next < 0) {
-        return -1;
+/* A day. Keeps the poll timeout within what kevent() accepts. */
+static const uint32_t MAX_IDLE_SWEEPS = 24 * 60 * 60 / LIBUS_TIMEOUT_GRANULARITY;
+
+/* How many of the next sweeps would find no timeout due. */
+static uint32_t us_internal_idle_sweeps(struct us_loop_t *loop) {
+    const struct us_internal_loop_data_t *data = &loop->data;
+    if (!data->sweep_timer_count || data->low_prio_head || data->sweep_due_tick <= data->sweep_tick) {
+        return 0;
     }
+    const uint32_t count = data->sweep_due_tick - data->sweep_tick - 1;
+    return count < MAX_IDLE_SWEEPS ? count : MAX_IDLE_SWEEPS;
+}
+
+/* Counts the idle sweeps that the poll slept through as if they had run on time. */
+static void us_internal_skip_idle_sweeps(struct us_loop_t *loop, uint32_t idle_sweeps, long long wait_end_ns) {
+    struct us_internal_loop_data_t *data = &loop->data;
+    const long long now = (long long) us_internal_monotonic_ns();
+    const long long since_first = us_internal_sooner(now, wait_end_ns) - data->sweep_next_tick_ns;
+    if (since_first < 0) {
+        return;
+    }
+    long long skipped = since_first / LIBUS_TIMEOUT_GRANULARITY_NS + 1;
+    if (skipped > idle_sweeps) skipped = idle_sweeps;
+    long long last_ns = data->sweep_next_tick_ns + (skipped - 1) * LIBUS_TIMEOUT_GRANULARITY_NS;
+    /* A second late: the process was stopped in the poll, and gets a period to catch up before a timeout fires.
+     * A stop that ends sooner can't be told from sleep. */
+    if (skipped == idle_sweeps && now - wait_end_ns > 1000000000LL) last_ns = now;
+    data->sweep_tick += (uint32_t) skipped;
+    data->sweep_next_tick_ns = last_ns + LIBUS_TIMEOUT_GRANULARITY_NS;
+    /* The coarse reading comes first, as in us_internal_restart_sweep_timer. */
+    data->sweep_time_ms = us_internal_coarse_ms();
+    data->sweep_time_ms -= (us_internal_monotonic_ns() - (uint64_t) last_ns) / 1000000;
+}
+
+/* The one place that decides when the loop wakes next: ns from now, or -1 for never.
+ * `timeout` is the caller's bound (on a JS thread, its soonest timer), or NULL. `*now` is -1 until a deadline needs the clock. */
+static long long us_internal_next_wakeup_ns(struct us_loop_t *loop, const struct timespec *timeout, long long *now) {
+    struct us_internal_loop_data_t *data = &loop->data;
+
+    long long wait = -1;
+    if (timeout) {
+        const long long max_sec = LLONG_MAX / 1000000000LL - 1;
+        wait = timeout->tv_sec < 0 ? 0 : (timeout->tv_sec < max_sec ? timeout->tv_sec : max_sec) * 1000000000LL + timeout->tv_nsec;
+    }
+    if (data->quic_next_tick_us >= 0) wait = us_internal_sooner(wait, data->quic_next_tick_us * 1000);
+    /* Only a loop iteration releases a parked socket (us_internal_handle_low_priority_sockets), or frees a closed one, which counts as a poll until then. */
+    if (data->low_prio_head || data->closed_head || data->closed_udp_head) wait = 0;
+
+    long long deadline = data->connect_next_tick_ns;
+    if (data->scratch_trim_ns) deadline = us_internal_sooner(deadline, data->scratch_trim_ns);
+    if (UNLIKELY(data->accept_retry_ns)) deadline = us_internal_sooner(deadline, data->accept_retry_ns);
+    if (deadline < 0 && !data->sweep_timer_count) {
+        return wait;
+    }
+
     /* Its own reading, deliberately: this bounds the poll so no deadline is
      * starved, and a caller's older reading would round the deadline up. */
-    long long diff = next - (long long) us_internal_monotonic_ns();
-    return diff > 0 ? diff : 0;
+    if (*now < 0) *now = (long long) us_internal_monotonic_ns();
+
+    const uint32_t idle_sweeps = us_internal_idle_sweeps(loop);
+    /* However long a handler blocked the loop, that counts as one late sweep: the sockets could not be read meanwhile. */
+    if (idle_sweeps && data->sweep_next_tick_ns < *now) data->sweep_next_tick_ns = *now;
+    deadline = us_internal_sooner(deadline, data->sweep_next_tick_ns + idle_sweeps * LIBUS_TIMEOUT_GRANULARITY_NS);
+
+    return us_internal_sooner(wait, deadline > *now ? deadline - *now : 0);
 }
 
-void us_internal_sweep_if_due(struct us_loop_t *loop) {
+static void us_internal_sweep_if_due(struct us_loop_t *loop, uint32_t idle_sweeps) {
 #ifdef LIBUS_USE_EPOLL
     if (UNLIKELY(loop->data.accept_retry_ns)) {
         us_internal_accept_retry_if_due(loop);
     }
 #endif
-    if (us_internal_next_tick_ns(loop) < 0) {
+    /* A turn skips sweeps or runs one, never both, so a process that was stopped in a long poll reads its sockets before they time out. */
+    if ((idle_sweeps || !loop->data.sweep_timer_count) && !loop->data.scratch_trim_ns && loop->data.connect_next_tick_ns < 0) {
         return;
     }
     long long now = (long long) us_internal_monotonic_ns();
@@ -250,7 +309,7 @@ void us_internal_sweep_if_due(struct us_loop_t *loop) {
     if (loop->data.connect_next_tick_ns >= 0 && now >= loop->data.connect_next_tick_ns) {
         us_internal_connect_sweep(loop);
     }
-    if (loop->data.sweep_next_tick_ns < 0 || now < loop->data.sweep_next_tick_ns) {
+    if (idle_sweeps || loop->data.sweep_next_tick_ns < 0 || now < loop->data.sweep_next_tick_ns) {
         return;
     }
     us_internal_timer_sweep(loop);
@@ -268,7 +327,8 @@ int us_internal_loop_data_init(struct us_loop_t *loop,
     loop->data.sweep_next_tick_ns = -1;
     loop->data.connect_next_tick_ns = -1;
     loop->data.sweep_timer_count = 0;
-    loop->data.recv_buf = us_malloc(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
+    loop->data.sweep_due_tick = LIBUS_NO_TIMEOUT;
+    loop->data.recv_buf = us_malloc_bytes(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
     loop->data.send_buf = us_malloc(LIBUS_SEND_BUFFER_LENGTH);
     /* Every read on this loop writes into recv_buf; a NULL here makes each one
      * fail with EFAULT for the life of the process. */
@@ -387,6 +447,7 @@ void us_internal_timer_sweep(struct us_loop_t *loop) {
         us_internal_restart_sweep_timer(loop);
     }
     const uint32_t tick = ++loop_data->sweep_tick;
+    uint32_t soonest = LIBUS_NO_TIMEOUT;
     /* For all socket groups in this loop */
     loop_data->iterator = loop_data->head;
     while (loop_data->iterator) {
@@ -402,6 +463,7 @@ void us_internal_timer_sweep(struct us_loop_t *loop) {
                 if (tick >= s->timeout) {
                     break;
                 }
+                if (s->timeout < soonest) soonest = s->timeout;
 
                 /* Did we reach the end without a find? */
                 if ((s = s->next) == 0) {
@@ -411,6 +473,8 @@ void us_internal_timer_sweep(struct us_loop_t *loop) {
 
             /* Here we have a timeout to emit (slow path) */
             group->iterator = s;
+            /* The handler can set timeouts and move sockets behind the walk, so leave it to the next sweep to find the soonest. */
+            soonest = tick + 1;
 
             s->timeout = LIBUS_NO_TIMEOUT;
             /* close(2) over unread input is a reset, which drops what the kernel hasn't sent. */
@@ -437,6 +501,7 @@ void us_internal_timer_sweep(struct us_loop_t *loop) {
         loop_data->iterator = group->next;
         outer_continue:;
     }
+    loop_data->sweep_due_tick = soonest;
 
     /* Sockets parked in the low-priority queue are unlinked from head_sockets
      * (the queue reuses prev/next), so the walk above never visits them. The
@@ -472,11 +537,8 @@ void us_internal_timer_sweep(struct us_loop_t *loop) {
  * (us_internal_timer_sweep). */
 static const int MAX_LOW_PRIO_SOCKETS_PER_LOOP_ITERATION = 5;
 
-/* An accepted socket's handlers run inside the accept loop, so a batch ends for timers and other sockets to run. The listener's poll is
- * level-triggered and reports the rest on the next tick. Past the minimum a batch gets the time that the loop spent on anything but
- * batches since the listener's last one: a fixed count is a fixed rate on a busy loop, and the accept queue overflows. */
-static const int MIN_ACCEPTS_PER_BATCH = 32;
-static const uint64_t MAX_ACCEPT_BATCH_NS = 50 * 1000 * 1000;
+/* Once this many sockets of an accept batch linger, it ends with what is queued by then. The next tick's poll reports the rest. */
+static const int LINGERING_ACCEPTS_TO_END_BATCH = 32;
 
 void us_internal_handle_low_priority_sockets(struct us_loop_t *loop) {
     struct us_internal_loop_data_t *loop_data = &loop->data;
@@ -628,30 +690,7 @@ void us_internal_loop_post(struct us_loop_t *loop) {
     loop->data.post_cb(loop);
 }
 
-/* Bound `timeout` (NULL == forever) by the loop's own pending work: parked TLS handshakes, and the sweep and staggered-connect deadlines. */
-static const struct timespec *us_internal_clamp_timeout(struct us_loop_t *loop, const struct timespec *timeout, struct timespec *storage) {
-    /* Only a loop iteration releases a parked socket (us_internal_handle_low_priority_sockets). */
-    if (loop->data.low_prio_head) {
-        storage->tv_sec = 0;
-        storage->tv_nsec = 0;
-        return storage;
-    }
-    long long ns = us_internal_sweep_timeout_ns(loop);
-    if (ns < 0) {
-        return timeout;
-    }
-    long long sweep_sec = ns / 1000000000LL;
-    long long sweep_nsec = ns % 1000000000LL;
-    if (timeout && (timeout->tv_sec < sweep_sec ||
-                    (timeout->tv_sec == sweep_sec && timeout->tv_nsec <= sweep_nsec))) {
-        return timeout;
-    }
-    storage->tv_sec = (time_t) sweep_sec;
-    storage->tv_nsec = (long) sweep_nsec;
-    return storage;
-}
-
-extern void Bun__JSC_onBeforeWait(void * _Nonnull jsc_vm, int * _Nonnull released_heap_access);
+extern bool Bun__JSC_onBeforeWait(void * _Nonnull jsc_vm, int * _Nonnull released_heap_access);
 extern void Bun__JSC_acquireHeapAccessAfterWait(void * _Nonnull jsc_vm);
 
 void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout, uint64_t now_ns) {
@@ -661,32 +700,25 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
     /* Emit pre callback */
     us_internal_loop_pre(loop);
 
-    /* loop_pre ran the QUIC drivers and stored the soonest tick they want, so their timers fire without other I/O. The pass can have freed the last driver. */
-    struct timespec quic_ts;
-    if (loop->data.quic_next_tick_us >= 0) {
-        long long us = loop->data.quic_next_tick_us;
-        if (!timeout ||
-            (long long) timeout->tv_sec * 1000000 + timeout->tv_nsec / 1000 > us) {
-            quic_ts.tv_sec = (time_t)(us / 1000000);
-            quic_ts.tv_nsec = (long)((us % 1000000) * 1000);
-            timeout = &quic_ts;
-        }
-    }
-
-    struct timespec sweep_ts;
-    timeout = us_internal_clamp_timeout(loop, timeout, &sweep_ts);
+    long long wait_start_ns = -1;
+    long long wait_ns = us_internal_next_wakeup_ns(loop, timeout, &wait_start_ns);
 
     const unsigned int had_wakeups = __atomic_exchange_n(&loop->pending_wakeups, 0, __ATOMIC_ACQUIRE);
-    int will_idle_inside_event_loop = had_wakeups == 0 && (!timeout || (timeout->tv_nsec != 0 || timeout->tv_sec != 0));
+    int will_idle_inside_event_loop = had_wakeups == 0 && wait_ns != 0;
     /* `now_ns` is the reading the JS side took to pick `timeout`
      * (timer::All::get_timeout), reused here to rate-limit the idle sweep; 0
      * if it had none to share. */
     int released_heap_access = 0;
-    if (will_idle_inside_event_loop && loop->data.jsc_vm)
-        Bun__JSC_onBeforeWait(loop->data.jsc_vm, &released_heap_access);
+    if (will_idle_inside_event_loop && loop->data.jsc_vm) {
+        static const struct timespec no_wait = {0, 0};
+        const bool queued_task = Bun__JSC_onBeforeWait(loop->data.jsc_vm, &released_heap_access);
+        /* A finalizer can have queued a task, closed a socket or set a timeout. */
+        wait_ns = us_internal_next_wakeup_ns(loop, queued_task ? &no_wait : timeout, &wait_start_ns);
+    }
+    const uint32_t idle_sweeps = us_internal_idle_sweeps(loop);
 
     /* Must come after everything that can change a poll. */
-    if (us_internal_loop_prepare_wait(loop))
+    if (us_internal_loop_prepare_wait(loop) || wait_ns == 0)
         will_idle_inside_event_loop = 0;
 
     /* The scavenger sweeps our heaps while we are in the kernel. Must come after
@@ -706,17 +738,21 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
         }
     }
 
-    us_internal_loop_wait(loop, timeout, now_ns, will_idle_inside_event_loop);
+    const struct timespec wait_ts = {(time_t) (wait_ns / 1000000000LL), (long) (wait_ns % 1000000000LL)};
+    us_internal_loop_wait(loop, wait_ns < 0 ? NULL : &wait_ts, now_ns, will_idle_inside_event_loop);
 
     /* Before anything can allocate again. */
     if (handed_off)
         mi_on_thread_idle_end();
+    /* Before anything can set a timeout, which counts from sweep_tick. */
+    if (idle_sweeps)
+        us_internal_skip_idle_sweeps(loop, idle_sweeps, wait_start_ns + wait_ns);
     /* Before anything touches the JS heap again (this may run a finished collection's epilogue, i.e. destructors). */
     if (released_heap_access)
         Bun__JSC_acquireHeapAccessAfterWait(loop->data.jsc_vm);
 
     us_internal_loop_dispatch(loop);
-    us_internal_sweep_if_due(loop);
+    us_internal_sweep_if_due(loop, idle_sweeps);
 
     /* Emit post callback */
     us_internal_loop_post(loop);
@@ -785,11 +821,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
 #endif
 #endif
                 } else {
-                    int accepted = 0, lingering = 0, last = INT_MAX;
-                    const uint64_t start = us_internal_monotonic_ns();
-                    const uint64_t budget = start - loop->data.accept_batches_ns - listen_socket->last_batch_ns;
-                    const uint64_t deadline = start + (budget < MAX_ACCEPT_BATCH_NS ? budget : MAX_ACCEPT_BATCH_NS);
-                    listen_socket->last_batch_ns += budget;
+                    int64_t accepted = 0, lingering = 0, last = INT64_MAX;
                     do {
                         struct us_poll_t *accepted_p = us_create_poll(loop, sizeof(struct us_socket_t) - sizeof(struct us_poll_t) + listen_socket->socket_ext_size);
                         us_poll_init(accepted_p, client_fd, POLL_TYPE_SOCKET);
@@ -841,14 +873,13 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                         }
 
                         /* Only the poll gives these descriptors back, so they pile up if the peers that were just answered fill the queue again. */
-                        if (s && s->lingering && ++lingering == MIN_ACCEPTS_PER_BATCH) {
+                        if (s && s->lingering && ++lingering == LINGERING_ACCEPTS_TO_END_BATCH) {
                             const int queued = bsd_accept_queue_length(us_poll_fd(p));
                             if (queued >= 0) last = accepted + queued;
                         }
 
-                    } while ((++accepted < MIN_ACCEPTS_PER_BATCH || (accepted <= last && us_internal_monotonic_ns() < deadline)) &&
+                    } while (++accepted <= last &&
                              (client_fd = bsd_accept_socket(us_poll_fd(p), &addr, listen_socket->shared)) != LIBUS_SOCKET_ERROR);
-                    loop->data.accept_batches_ns += us_internal_monotonic_ns() - start;
                 }
             }
         break;

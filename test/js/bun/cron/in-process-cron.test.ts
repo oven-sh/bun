@@ -1,3 +1,4 @@
+import { timerInternals } from "bun:internal-for-testing";
 import { describe, expect, jest, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, normalizeBunSnapshot, tempDir } from "harness";
 import { join } from "node:path";
@@ -185,13 +186,31 @@ describe("Bun.cron (in-process)", () => {
   });
 });
 
+// A job fires as soon after it is made as the clock that it reads stands before the end of a minute.
+const endOfMinute = Math.ceil(Date.now() / 60_000) * 60_000;
+const setClock = `require("bun:internal-for-testing").timerInternals.setCronClock`;
+const minuteEndsSoon = `${setClock}(${endOfMinute - 50});`;
+function everyMinuteFromSoon(callback: (this: Bun.CronJob) => unknown) {
+  timerInternals.setCronClock(endOfMinute - 50);
+  try {
+    return Bun.cron("* * * * *", callback);
+  } finally {
+    timerInternals.setCronClock();
+  }
+}
+
 describe.concurrent("Bun.cron (in-process) — firing", () => {
+  test("the clock that jobs read is the wall clock", () => {
+    const [before, read, after] = [Date.now(), timerInternals.setCronClock(), Date.now()];
+    expect(read).toBeWithin(before - 1000, after + 1000);
+  });
+
   test("callback fires at minute boundary, this === job", async () => {
     let fired = 0;
     let thisInCallback: unknown;
     const { promise, resolve } = Promise.withResolvers<void>();
 
-    using job = Bun.cron("* * * * *", function () {
+    using job = everyMinuteFromSoon(function () {
       fired++;
       thisInCallback = this;
       resolve();
@@ -207,7 +226,7 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
     const handler = Promise.withResolvers<void>();
     const fire = Promise.withResolvers<void>();
 
-    using job = Bun.cron("* * * * *", async () => {
+    using job = everyMinuteFromSoon(async () => {
       fires++;
       fire.resolve();
       await handler.promise;
@@ -227,6 +246,7 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
         bunExe(),
         "-e",
         `
+        ${minuteEndsSoon}
         Bun.cron("* * * * *", () => { console.log("fired"); process.exit(0); });
         Bun.gc(true);
         Bun.gc(true);
@@ -264,6 +284,7 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
     using dir = tempDir("cron-worker", {
       "worker.ts": `
         let fired = false;
+        ${minuteEndsSoon}
         Bun.cron("* * * * *", async () => {
           fired = true;
           self.postMessage("fired");
@@ -280,7 +301,7 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
         "-e",
         `
         const w = new Worker("./worker.ts");
-        w.onmessage = () => w.terminate();
+        w.onmessage = ({ data }) => (console.log(data), w.terminate());
         w.addEventListener("close", () => {
           Bun.gc(true);
           console.log("ok");
@@ -293,7 +314,7 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     if (exitCode !== 0) console.error(stderr);
-    expect(stdout.trim()).toBe("ok");
+    expect(stdout).toBe("fired\nok\n");
     expect(exitCode).toBe(0);
   }, 130_000);
 
@@ -304,9 +325,10 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
     // leaves the exception pending; cron's catch block must not hand that to
     // uncaughtException(), or the lazy process-object init asserts in
     // VMTraps::deferTerminationSlow. Use several workers so the timing lines
-    // up at least once per minute-boundary.
+    // up at least once.
     using dir = tempDir("cron-worker-term", {
       "worker.ts": `
+        ${minuteEndsSoon}
         Bun.cron("* * * * *", () => {
           self.postMessage("fired");
           while (true) { for (let i = 0; i < 1e6; i++); }
@@ -350,6 +372,7 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
         `
         let caught;
         process.on("uncaughtException", e => { caught = e.message; });
+        ${minuteEndsSoon}
         const job = Bun.cron("* * * * *", () => {
           setTimeout(() => { job.stop(); console.log("caught=" + caught); process.exit(0); }, 100);
           throw new Error("sync-boom");
@@ -373,6 +396,7 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
         `
         let caught;
         process.on("unhandledRejection", (e, p) => { caught = e.message + ":" + (p instanceof Promise); });
+        ${minuteEndsSoon}
         const job = Bun.cron("* * * * *", async () => {
           setTimeout(() => { job.stop(); console.log("caught=" + caught); process.exit(0); }, 100);
           await Bun.sleep(1);
@@ -398,6 +422,7 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
           console.log("caught=" + e.message + ":" + (p instanceof Promise));
           process.exit(0);
         });
+        ${minuteEndsSoon}
         let job = Bun.cron("* * * * *", async () => {
           job.stop();
           job = null;
@@ -422,6 +447,7 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
         bunExe(),
         "-e",
         `
+        ${minuteEndsSoon}
         Bun.cron("* * * * *", () => { throw new Error("boom"); });
         setTimeout(() => console.log("still alive"), 61000);
       `,
@@ -446,9 +472,12 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
         const m = process.env.MARKERS;
         writeFileSync(m + "/v1.evaluated", "");
         // A fire before the v2 reload is legitimate (not a ghost) — only
-        // write the marker if v2 has already evaluated.
+        // write the marker if v2 has already evaluated. Each minute takes 50 ms.
+        let clock = ${endOfMinute - 50};
+        ${setClock}(clock);
         Bun.cron("* * * * *", () => {
           if (existsSync(m + "/v2.evaluated")) writeFileSync(m + "/ghost.fired", "");
+          ${setClock}((clock += 60_000));
         });
       `,
     });
@@ -471,14 +500,15 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
 
     await waitFor("v1.evaluated");
 
-    // Delete the ghost cron; replace with a sentinel that fires on the same
-    // boundary. When the sentinel fires, ghost.fired must NOT exist.
+    // Delete the ghost cron; replace with a sentinel that is due after the
+    // ghost. When the sentinel fires, ghost.fired must NOT exist.
     await Bun.write(
       join(String(dir), "app.ts"),
       `
         import { writeFileSync, existsSync } from "node:fs";
         const m = process.env.MARKERS;
         writeFileSync(m + "/v2.evaluated", "");
+        ${setClock}(${endOfMinute - 100});
         Bun.cron("* * * * *", () => {
           writeFileSync(m + "/result", existsSync(m + "/ghost.fired") ? "GHOST_FIRED" : "ok");
           process.exit(0);

@@ -46,7 +46,6 @@ pub enum CommonStringsForRust {
     FetchOptionUnix = 31,
     FetchOptionVerbose = 32,
     FetchBasic = 33,
-    None = 34,
 }
 
 unsafe extern "C" {
@@ -177,10 +176,5 @@ impl<'a> CommonStrings<'a> {
     #[inline]
     pub fn write(self) -> JSValue {
         CommonStringsForRust::Write.to_js(self.global_object)
-    }
-    /// `"none"`
-    #[inline]
-    pub fn none(self) -> JSValue {
-        CommonStringsForRust::None.to_js(self.global_object)
     }
 }

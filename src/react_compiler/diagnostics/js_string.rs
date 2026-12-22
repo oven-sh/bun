@@ -2,18 +2,17 @@
 //!
 //! Thin newtype over the parser's own `E::EString` arena node, so lowering is
 //! a pointer copy and codegen hands the same node back. The wrapper exists
-//! only to give `PrimitiveValue` value-semantic `PartialEq`/`Hash`/`Display`
+//! only to give `PrimitiveValue` value-semantic `PartialEq`/`Display`
 //! (`StoreRef` is pointer-identity).
 
 use core::fmt;
-use core::hash::{Hash, Hasher};
 
 use bun_alloc::{AstAlloc, AstVec};
 use bun_ast::{E, StoreRef, expr};
 use bun_core::{BStr, strings};
 
-/// Invariant: the wrapped `EString` is never roped (`next.is_none()`).
-/// Lowering flattens the rare rope case so every consumer here can ignore it.
+/// Invariant: the wrapped `EString` is never roped (`next.is_none()`), and its bytes are UTF-8.
+/// Lowering converts the rare other cases so every consumer here can ignore them.
 #[derive(Clone, Copy)]
 pub struct JsString(StoreRef<E::EString>);
 
@@ -32,7 +31,7 @@ impl JsString {
 
     /// Arena-allocate an `EString` from WTF-8 input. ASCII stays 8-bit;
     /// non-ASCII is widened to UTF-16 to match the parser's `EString`
-    /// encoding convention (so `eql_string`/`hash` agree across sources).
+    /// encoding convention.
     pub fn from_wtf8_bytes(bytes: &[u8]) -> Self {
         let s = if strings::first_non_ascii(bytes).is_none() {
             E::EString::init(bun_ast::data_store_dupe_str(bytes))
@@ -67,22 +66,12 @@ impl JsString {
     #[inline]
     pub fn as_bytes(&self) -> Option<&[u8]> {
         let s = self.0.get();
-        (!s.is_utf16).then(|| s.slice8())
+        (!s.is_utf16()).then(|| s.slice8())
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.0.get().data.is_empty()
-    }
-
-    /// JS `String.prototype.length` (UTF-16 code-unit count).
-    pub fn len_utf16(&self) -> usize {
-        let s = self.0.get();
-        if let Some(n) = s.javascript_length() {
-            return n as usize;
-        }
-        // 8-bit non-ASCII WTF-8
-        strings::element_length_utf8_into_utf16(s.slice8())
     }
 }
 
@@ -93,18 +82,12 @@ impl PartialEq for JsString {
 }
 impl Eq for JsString {}
 
-impl Hash for JsString {
-    fn hash<H: Hasher>(&self, h: &mut H) {
-        self.0.get().hash().hash(h);
-    }
-}
-
 impl fmt::Display for JsString {
     /// Debug-printer form: WTF-8 bytes via `BStr`; UTF-16 with lone surrogates
     /// rendered as lowercase `\udXXX` escapes (matches `JSON.stringify`).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = self.0.get();
-        if !s.is_utf16 {
+        if !s.is_utf16() {
             return BStr::new(s.slice8()).fmt(f);
         }
         for r in char::decode_utf16(s.slice16().iter().copied()) {

@@ -20,10 +20,9 @@
  * trigger a spurious rust-analyzer / cargo reanalysis.
  */
 
-import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Config } from "./config.ts";
-import { writeIfChanged } from "./fs.ts";
+import type { Graph } from "./graph.ts";
 import { allRustTargets, rustTarget } from "./rust.ts";
 
 /** OS component of a Rust target triple (`x86_64-unknown-linux-gnu` → `"linux"`). */
@@ -64,7 +63,7 @@ function linkerFor(triple: string, cfg: Config): string {
  * doesn't take `-fuse-ld=lld`; that path is handled entirely in `rust.ts`
  * (`-C linker=<cfg.msvcLinker>` on the rustc edges).
  */
-export function generateCargoConfig(cfg: Config): string {
+export function generateCargoConfig(n: Graph, cfg: Config): string {
   const outPath = resolve(cfg.cwd, ".cargo", "config.toml");
   const host = rustTarget(cfg);
 
@@ -102,7 +101,5 @@ export function generateCargoConfig(cfg: Config): string {
   }
   lines.push("");
 
-  mkdirSync(resolve(cfg.cwd, ".cargo"), { recursive: true });
-  writeIfChanged(outPath, lines.join("\n"));
-  return outPath;
+  return n.file(outPath, lines.join("\n"));
 }

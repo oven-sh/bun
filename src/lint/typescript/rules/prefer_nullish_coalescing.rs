@@ -99,14 +99,14 @@ fn is_built_in_boolean_call(node: Node) -> bool {
     };
     // tsgolint doesn't treat a parenthesized callee as an identifier.
     call.callee().is_ident("Boolean")
-        && !(call.callee().is_parenthesized() && expression.file().language().is_oxlint)
+        && !(call.callee().is_parenthesized() && expression.file().language().is_oxlint())
         && !call.args().is_empty()
         // tsgolint requires every declaration of the callee's symbol to be in a declaration file.
-        && match expression.file().language().is_oxlint {
-            true => call.callee().ts_symbol().is_none_or(|symbol| {
+        && match expression.file().language().tool() {
+            Tool::Oxlint => call.callee().ts_symbol().is_none_or(|symbol| {
                 symbol.declarations().all(|it| it.get_source_file().is_declaration_file())
             }),
-            false => find_variable(node.scope(), "Boolean").is_none(),
+            Tool::Eslint => find_variable(node.scope(), "Boolean").is_none(),
         }
 }
 
@@ -126,7 +126,7 @@ fn is_logical_expression(mut node: Expr) -> bool {
 }
 
 fn is_boolean_constructor_context(mut node: Expr) -> bool {
-    let is_oxlint = node.file().language().is_oxlint;
+    let is_oxlint = node.file().language().is_oxlint();
     loop {
         let parent = node.parent();
         let Node::Expr(expression) = parent else {
@@ -225,7 +225,7 @@ fn is_mixed_logical_expression<'a>(node: Expr<'a>, left: Expr<'a>, right: Expr<'
     let parent_of = |it: Expr<'a>| it.parent().as_expr().filter(|_| it.with_jsdoc_cast() == it);
     // In tsgolint the parent of an `a ||= b` operand is a `ParenthesizedExpression`, which isn't a logical expression,
     // so tsgolint only searches below the `||=`.
-    if is_logical_or_operator(node) || !node.file().language().is_oxlint {
+    if is_logical_or_operator(node) || !node.file().language().is_oxlint() {
         queue.extend(parent_of(node));
     }
     queue.extend([left.with_jsdoc_cast(), right.with_jsdoc_cast()]);
@@ -255,7 +255,7 @@ fn is_mixed_logical_expression<'a>(node: Expr<'a>, left: Expr<'a>, right: Expr<'
 /// True if two nodes access the same members in the same order, ignoring optional chaining: `a.b.c`, `a?.b.c`,
 /// `a.b?.c`, `(a?.b).c` and `(a.b)?.c` are similar.
 fn are_nodes_similar_member_access<'a>(mut a: Expr<'a>, mut b: Expr<'a>) -> bool {
-    if a.file().language().is_oxlint {
+    if a.file().language().is_oxlint() {
         return tsgolint_are_nodes_similar_member_access(a, b);
     }
     let is_private = |name: Ident<'a>| name.bytes().starts_with(b"#");
@@ -429,7 +429,7 @@ fn get_operator_and_nodes_inside_test_expression(
         } => {
             // tsgolint doesn't treat a parenthesized operand as a comparison.
             if (left.is_parenthesized() || right.is_parenthesized())
-                && test.file().language().is_oxlint
+                && test.file().language().is_oxlint()
             {
                 return (Nodes::new(), None);
             }
@@ -496,11 +496,11 @@ impl PreferNullishCoalescing {
     /// True if a type that's tested for truthiness can be converted to a nullishness check.
     fn is_type_eligible_for_prefer_nullish(&self, ty: Type) -> bool {
         // tsgolint doesn't treat `void` as nullable.
-        let is_nullable = match ty.file().language().is_oxlint {
-            true => get_type_flags(ty).intersects(
+        let is_nullable = match ty.file().language().tool() {
+            Tool::Oxlint => get_type_flags(ty).intersects(
                 TypeFlags::ANY | TypeFlags::UNKNOWN | TypeFlags::NULL | TypeFlags::UNDEFINED,
             ),
-            false => is_nullable_type(ty),
+            Tool::Eslint => is_nullable_type(ty),
         };
         if !is_nullable || ty.is_unresolved() {
             return false;
@@ -540,7 +540,7 @@ impl PreferNullishCoalescing {
                 matches!(node.kind(), ExprKind::Cond { .. })
                     && matches!(node.parent(), Node::Expr(parent) if matches!(parent.kind(), ExprKind::Call(_)))
                     // In tsgolint the parent of a parenthesized node isn't the call.
-                    && !(node.is_parenthesized() && node.file().language().is_oxlint)
+                    && !(node.is_parenthesized() && node.file().language().is_oxlint())
             };
             if self.ignore_boolean_coercion
                 && ask_outermost(
@@ -581,7 +581,7 @@ impl PreferNullishCoalescing {
             .suggest_with(SUGGEST_NULLISH, &[("equals", equals.as_bytes())], |fixer| {
                 let mut fixes = Vec::new();
                 // Parentheses are nodes in tsgolint.
-                let is_oxlint = fixer.file().language().is_oxlint;
+                let is_oxlint = fixer.file().language().is_oxlint();
                 let is_in_logical_or = node.parent().as_expr().is_some_and(is_logical_or_operator)
                     && !(is_oxlint && node.is_parenthesized());
                 if is_in_logical_or {
@@ -671,7 +671,7 @@ impl PreferNullishCoalescing {
             true
         } else {
             // For an `if`, tsgolint uses the type of the assignment target at the assignment.
-            let is_assigned_to = node.is_none() && test.file().language().is_oxlint;
+            let is_assigned_to = node.is_none() && test.file().language().is_oxlint();
             let checked_node = if is_assigned_to { non_nullish_node } else { nullish_coalescing_left_node };
             let flags = get_type_flags(checked_node.ty());
             if flags.intersects(TypeFlags::ANY | TypeFlags::UNKNOWN) {
@@ -795,7 +795,7 @@ impl PreferNullishCoalescing {
                 };
                 // tsgolint keeps the source text from the first comment before the assignment on, and drops everything
                 // after it.
-                let is_oxlint = file.language().is_oxlint;
+                let is_oxlint = file.language().is_oxlint();
                 let mut text = match file.comments_before(assignment_expression).next().filter(|_| is_oxlint) {
                     Some(first) => file.slice(Span::before(first.start(), assignment_expression.span())).to_vec(),
                     None => format_comments(file.comments_before(assignment_expression), separator),

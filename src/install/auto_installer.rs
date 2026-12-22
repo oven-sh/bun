@@ -34,7 +34,7 @@ use crate::lockfile;
 use crate::package_manager::package_manager_directories as directories;
 use crate::package_manager::package_manager_enqueue as enqueue;
 use crate::resolution;
-use crate::{PackageID, PackageManager, PreinstallState};
+use crate::{OptionalPackageID, PackageID, PackageManager, PreinstallState};
 
 // ─── Static layout asserts (Resolution overlay) ───────────────────────────
 // `resolution::ResolutionType<u64>` and `hooks::Resolution` are distinct
@@ -175,7 +175,7 @@ impl hooks::AutoInstaller for PackageManager {
     // ── Lockfile reads ────────────────────────────────────────────────────
 
     fn lockfile_package_dependencies(&self, id: PackageID) -> hooks::DependencySlice {
-        let s = self.lockfile.packages.get(id as usize).dependencies;
+        let s = self.lockfile.packages.get(id.index()).dependencies;
         // `lockfile::DependencySlice` and `hooks::DependencySlice` are both
         // `ExternalSlice<Dependency>` (same `Dependency` after MOVE_DOWN), so
         // this is a no-op; spelled via `new` for nominal-type clarity.
@@ -183,12 +183,12 @@ impl hooks::AutoInstaller for PackageManager {
     }
 
     fn lockfile_package_resolutions(&self, id: PackageID) -> hooks::ResolutionSlice {
-        let s = self.lockfile.packages.get(id as usize).resolutions;
+        let s = self.lockfile.packages.get(id.index()).resolutions;
         hooks::ResolutionSlice::new(s.off, s.len)
     }
 
     fn lockfile_package_resolution(&self, id: PackageID) -> hooks::Resolution {
-        resolution_to_hooks(&self.lockfile.packages.get(id as usize).resolution)
+        resolution_to_hooks(&self.lockfile.packages.get(id.index()).resolution)
     }
 
     fn lockfile_dependencies_buf(&self) -> &[hooks::Dependency] {
@@ -196,7 +196,7 @@ impl hooks::AutoInstaller for PackageManager {
         self.lockfile.buffers.dependencies.as_slice()
     }
 
-    fn lockfile_resolutions_buf(&self) -> &[PackageID] {
+    fn lockfile_resolutions_buf(&self) -> &[OptionalPackageID] {
         self.lockfile.buffers.resolutions.as_slice()
     }
 
@@ -300,7 +300,7 @@ impl hooks::AutoInstaller for PackageManager {
                     bun_core::fmt::escape_control_chars(
                         self.lockfile
                             .packages
-                            .get(package_id as usize)
+                            .get(package_id.index())
                             .name
                             .slice(buf)
                     ),
@@ -373,9 +373,8 @@ impl hooks::AutoInstaller for PackageManager {
         sliced: &SlicedString,
         log: Option<&bun_ast::Log>,
     ) -> Option<hooks::DependencyVersion> {
-        // `pm` is threaded so `parse_with_tag` can record `npm:` aliases into
-        // `pm.known_npm_aliases`.
-        dependency::parse(name, name_hash, version, sliced, log, Some(self))
+        let aliases = &mut self.known_npm_aliases;
+        dependency::parse(name, name_hash, version, sliced, log, aliases)
     }
 
     fn parse_dependency_with_tag(
@@ -405,14 +404,7 @@ fn __bun_resolver_parse_dependency(
     sliced: &SlicedString,
     log: Option<&bun_ast::Log>,
 ) -> Option<hooks::DependencyVersion> {
-    dependency::parse(
-        name,
-        name_hash,
-        version,
-        sliced,
-        log,
-        None::<&mut PackageManager>,
-    )
+    dependency::parse(name, name_hash, version, sliced, log, None)
 }
 
 // ─── Lazy factory (resolver → install link-time hook) ─────────────────────
@@ -424,15 +416,13 @@ fn __bun_resolver_parse_dependency(
 //
 // SAFETY (callee contract):
 //   • The manager stores `log`, so only the calling thread may access that field afterwards.
-//   • `install` is `BundleOptions.install` (`?*Api.BunInstall`). The pointee is
-//     the CLI-owned `Box<BunInstall>` (process-lifetime), read-only.
 //   • `env` is the resolver's unwrapped `env_loader` (Transpiler-owned,
 //     process-lifetime). `init_with_runtime` stores it as `NonNull<Loader>`.
 #[bun_core::define_linked(bun_resolver)]
 #[inline(never)]
 unsafe fn __bun_resolver_init_package_manager(
     log: &'static bun_ast::Log,
-    install: Option<core::ptr::NonNull<crate::bun_schema::api::BunInstall>>,
+    bun_install: Option<&crate::bun_schema::api::BunInstall>,
     mut env: core::ptr::NonNull<bun_dotenv::Loader>,
     prefer_offline: bool,
     importer_dir: &[u8],
@@ -444,10 +434,6 @@ unsafe fn __bun_resolver_init_package_manager(
     // Idempotent.
     bun_http::http_thread::init(&Default::default());
 
-    // SAFETY: when `Some`, `install` points at a live `Api::BunInstall`
-    // (see `run_command::wire_transpiler_from_ctx`); read-only borrow.
-    let bun_install: Option<&crate::bun_schema::api::BunInstall> =
-        install.map(|p| unsafe { p.as_ref() });
     // SAFETY: caller guarantees `env` points at process-lifetime
     // Transpiler-owned storage with no aliasing `&mut` live across this call.
     let env_ref = unsafe { env.as_mut() };

@@ -118,13 +118,14 @@ class QuicEndpointStats {
   /**
    * @param {symbol} privateSymbol
    * @param {ArrayBuffer} buffer
+   * @param {number} [byteOffset]
    */
-  constructor(privateSymbol, buffer) {
+  constructor(privateSymbol, buffer, byteOffset = 0) {
     assertIsPrivateConstructor(privateSymbol);
     if (!isArrayBuffer(buffer)) {
       throw $ERR_INVALID_ARG_TYPE("buffer", ["ArrayBuffer"], buffer);
     }
-    this.#handle = new BigUint64Array(buffer);
+    this.#handle = new BigUint64Array(buffer, byteOffset);
   }
 
   /** @type {bigint} */

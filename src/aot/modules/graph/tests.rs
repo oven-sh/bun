@@ -1,4 +1,5 @@
 use super::*;
+use crate::ir::generated::ModuleRequestKind;
 use crate::modules::order::OrderParts;
 use crate::modules::testing::{file_named, member_named, symbol_named, with_graph};
 use crate::modules::{
@@ -35,8 +36,7 @@ fn export(name: Atom, binding: ExportBinding) -> ModuleExport {
     ModuleExport {
         name,
         binding,
-        is_from_star_export: false,
-        can_be_ambiguous: false,
+        origin: ExportOrigin::Own,
         is_read_from_object: true,
     }
 }
@@ -61,14 +61,20 @@ fn source_text_file(file: FileId) -> FileRow {
         members: Vec::new(),
         accessed: Vec::new(),
         fixed_members: Vec::new(),
+        namespaces_spread: Vec::new(),
         named_members: Vec::new(),
         jsx: Vec::new(),
         namespace_values: Vec::new(),
         evaluating_sites: Vec::new(),
         unread_sites: Vec::new(),
         destructured_holders: Vec::new(),
+        patterns_of_import_calls: Vec::new(),
+        members_of_import_calls: Vec::new(),
+        owners_behind_import_calls: Vec::new(),
         holders: Vec::new(),
         holders_by_call: OnceLock::new(),
+        names_of_dynamic_stars: OnceLock::new(),
+        requests_by_target: OnceLock::new(),
         answer_members: Vec::new(),
         names_read_on_answers: Vec::new(),
         exports: Vec::new(),
@@ -244,8 +250,7 @@ fn possibly_ambiguous_export_is_unknown() {
     let atoms = Interner::new_in(&session);
     let [ambiguous, single] = [b"a", b"b"].map(|name| atoms.intern(name));
     let star_export = |name, id, can_be_ambiguous| ModuleExport {
-        is_from_star_export: true,
-        can_be_ambiguous,
+        origin: ExportOrigin::Star { can_be_ambiguous },
         ..export(name, variable(1, id))
     };
     let file = FileRow {
@@ -417,7 +422,7 @@ fn member_binding_is_found_by_expression() {
     let imported_from = |file| AccessedModule {
         module: file_module(file),
         name: known::default,
-        is_imported: true,
+        request_kind: ModuleRequestKind::Import,
     };
     let first = FileRow {
         members: vec![
@@ -445,15 +450,18 @@ fn member_binding_is_found_by_expression() {
 
 #[test]
 fn required_member_of_commonjs_file_has_no_member_binding() {
-    let accessed = |is_imported| AccessedModule {
+    let accessed = |request_kind| AccessedModule {
         module: file_module(1),
         name: known::default,
-        is_imported,
+        request_kind,
     };
     let binding = ImportBinding::Synthetic(SyntheticExportId(0));
     let importer = FileRow {
         members: vec![(ExprId(3), binding), (ExprId(7), binding)],
-        accessed: vec![(ExprId(3), accessed(true)), (ExprId(7), accessed(false))],
+        accessed: vec![
+            (ExprId(3), accessed(ModuleRequestKind::Import)),
+            (ExprId(7), accessed(ModuleRequestKind::Require)),
+        ],
         ..source_text_file(FileId(0))
     };
     let exporter = FileRow {

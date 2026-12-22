@@ -4,9 +4,16 @@ use bun_lint::utils::string_utils::is_letter;
 use bun_lint::utils::{ast_utils, text};
 use std::borrow::Cow;
 
+/// The first option.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Capitalize {
+    Never,
+    Always,
+}
+
 /// Enforce or disallow capitalization of the first letter of a comment.
 pub struct CapitalizedComments {
-    is_always: bool,
+    capitalize: Capitalize,
     line: CommentOptions,
     block: CommentOptions,
 }
@@ -129,7 +136,7 @@ impl CapitalizedComments {
             return false;
         };
         match rest.iter().find(|b| !matches!(b, 0x09..=0x0D | b' ' | b'*')) {
-            Some(first) if self.is_always => first.is_ascii() && !first.is_ascii_lowercase(),
+            Some(first) if self.capitalize == Capitalize::Always => first.is_ascii() && !first.is_ascii_lowercase(),
             Some(first) => first.is_ascii() && !first.is_ascii_uppercase(),
             None => true,
         }
@@ -156,23 +163,23 @@ impl CapitalizedComments {
         let Some(letter) = value.get(at..at + char::from_u32(first).map_or(1, char::len_utf8)) else {
             return;
         };
-        let expected = || match self.is_always {
-            true => text::to_upper_case(letter),
-            false => text::to_lower_case(letter),
+        let expected = || match self.capitalize {
+            Capitalize::Always => text::to_upper_case(letter),
+            Capitalize::Never => text::to_lower_case(letter),
         };
-        let is_as_expected = match (letter, self.is_always) {
-            ([letter], true) => !letter.is_ascii_lowercase(),
-            ([letter], false) => !letter.is_ascii_uppercase(),
+        let is_as_expected = match (letter, self.capitalize) {
+            ([letter], Capitalize::Always) => !letter.is_ascii_lowercase(),
+            ([letter], Capitalize::Never) => !letter.is_ascii_uppercase(),
             _ => *expected() == *letter,
         };
         if is_as_expected {
             return;
         }
-        let is_directive = match cx.language().is_oxlint {
-            true => oxlint_is_directive(comment, value),
+        let is_directive = match cx.language().tool() {
+            Tool::Oxlint => oxlint_is_directive(comment, value),
             // Without a config, both tools' directive comments count.
-            false if cx.language().has_no_foreign_config && oxlint_is_directive(comment, value) => true,
-            false => ast_utils::matches_comments_ignore_pattern(value) || is_maybe_url(value),
+            Tool::Eslint if cx.language().has_no_foreign_config() && oxlint_is_directive(comment, value) => true,
+            Tool::Eslint => ast_utils::matches_comments_ignore_pattern(value) || is_maybe_url(value),
         };
         if is_directive
             || (options.ignore_pattern.as_ref()).is_some_and(|it| it.test(&without_asterisks(value)))
@@ -181,14 +188,14 @@ impl CapitalizedComments {
         {
             return;
         }
-        let message = match self.is_always {
-            true => UNEXPECTED_LOWERCASE_COMMENT,
-            false => UNEXPECTED_UPPERCASE_COMMENT,
+        let message = match self.capitalize {
+            Capitalize::Always => UNEXPECTED_LOWERCASE_COMMENT,
+            Capitalize::Never => UNEXPECTED_UPPERCASE_COMMENT,
         };
         // The 2 skips the `//` or `/*`. ESLint also uses 2 for a `<!--`.
-        let start = match cx.language().is_oxlint {
-            true => comment.comment_value_span().start + at as u32,
-            false => comment.start() + 2 + at as u32,
+        let start = match cx.language().tool() {
+            Tool::Oxlint => comment.comment_value_span().start + at as u32,
+            Tool::Eslint => comment.start() + 2 + at as u32,
         };
         cx.report(comment, message)
             .fix(|fixer| fixer.replace(Span::new(start, start + letter.len() as u32), expected()));
@@ -203,7 +210,7 @@ impl Rule for CapitalizedComments {
     fn new(options: &Options) -> Self {
         let raw = options.object(1);
         CapitalizedComments {
-            is_always: options.str(0) != Some("never"),
+            capitalize: if options.str(0) != Some("never") { Capitalize::Always } else { Capitalize::Never },
             line: CommentOptions::new(raw, "line"),
             block: CommentOptions::new(raw, "block"),
         }

@@ -37,7 +37,6 @@
 #include <wtf/text/StringImpl.h>
 
 namespace WebCore {
-class AbortSignal;
 }
 
 namespace Bun {
@@ -118,7 +117,7 @@ JSC::JSObject* extractSizeAlgorithm(const QueuingStrategyDict&); // userJS: no �
 // spec IsNonNegativeNumber(v) — pure type + range test, NO coercion.
 bool isNonNegativeNumber(JSC::JSValue); // userJS: no — WebStreamsMisc.cpp
 // spec TransferArrayBuffer(O). Throws TypeError on a non-transferable buffer.
-// (Runs no JS, but DETACHES `buffer`: callers must re-read any cached view length/vector()
+// (Runs no JS, but DETACHES `buffer`, or copies it if it is pinned: callers must re-read any cached view length/vector()
 // of the SOURCE buffer afterward.)
 RefPtr<JSC::ArrayBuffer> transferArrayBufferImpl(JSC::JSGlobalObject*, JSC::ArrayBuffer&); // userJS: no — WebStreamsMisc.cpp
 bool canTransferArrayBuffer(JSC::ArrayBuffer&); // userJS: no — WebStreamsMisc.cpp
@@ -658,8 +657,10 @@ WTF::String withoutUTF8BOM(const WTF::String&); // userJS: no — BunStreamConsu
 // U+FFFD, so the pair always agrees; plain simdutf::utf8_length_from_utf16 does not.
 size_t utf8ByteLengthWithReplacement(WTF::StringView); // userJS: no — BunStreamConsumers.cpp
 size_t writeUTF8WithReplacement(WTF::StringView, std::span<uint8_t> destination); // userJS: no — BunStreamConsumers.cpp
+// The bytes of chunks on their way into one string or buffer. (StringImplMalloc: they lie among bytes.)
+using ChunkBytes = WTF::Vector<uint8_t, 0, WTF::CrashOnOverflow, 16, WTF::StringImplMalloc>;
 // Appends `string` UTF-8 encoded; false = over the string limit or allocation failed.
-bool appendUTF8WithinStringLimit(const WTF::String&, WTF::Vector<uint8_t>& bytes); // userJS: no — BunStreamConsumers.cpp
+bool appendUTF8WithinStringLimit(const WTF::String&, ChunkBytes& bytes); // userJS: no — BunStreamConsumers.cpp
 
 // The three *Direct conversion paths.
 JSC::JSValue readableStreamToTextDirect(JSC::JSGlobalObject*, JSReadableStream*); // userJS: yes — BunStreamConsumers.cpp
@@ -708,6 +709,7 @@ void ReadableStream__cancelWithReason(JSC::EncodedJSValue possibleReadableStream
 uint8_t ReadableStream__bodyFacts(JSC::EncodedJSValue possibleReadableStream); // userJS: no
 void ReadableStream__setBodyFacts(JSC::EncodedJSValue possibleReadableStream, uint8_t facts); // userJS: no
 bool ReadableStream__isClosedUnread(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject*); // userJS: no
+JSC::EncodedJSValue ReadableStream__storedError(JSC::EncodedJSValue possibleReadableStream); // userJS: no
 void ReadableStream__markConsumedAsBody(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject*); // userJS: no
 void ReadableStream__closeConsumedAsBody(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject*); // userJS: no
 JSC::EncodedJSValue ReadableStream__empty(Zig::GlobalObject*); // userJS: no

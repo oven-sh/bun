@@ -2,11 +2,13 @@
 
 use super::*;
 use crate::fold::{FoldInputs, FoldOptions};
+use crate::hir::ImportPhase;
 use crate::hir_from_data::{DataModule, DataModuleTree, DataValue, HostValue, module_from_data};
 use crate::resolve::{
-    CodeHost, CodeImportKind, CodeOptions, CodeParseRequest, CodeRead, CodeRequest, FinishedFile,
-    HostPayload, HostResolution, LoaderRequest, MacroRequest, ParsedCode, ParsedFile,
-    TransformRequest, TreeChange, is_declaration_file_name, parent_directory,
+    CaseSensitivity, CodeHost, CodeImportKind, CodeOptions, CodeParseRequest, CodeRead,
+    CodeRequest, FinishedFile, HostPayload, HostResolution, JsDocComments, LoaderRequest,
+    MacroRequest, ParsedCode, ParsedFile, TransformRequest, TreeChange, is_declaration_file_name,
+    parent_directory,
 };
 use bun_threading::io_thread_pool;
 use std::sync::Once;
@@ -47,6 +49,7 @@ pub(super) struct ParsePayload {
 
 pub(super) struct StatementsHost {
     pub(super) files: &'static [(&'static str, &'static str)],
+    pub(super) resolve_dir: Option<&'static str>,
     pub(super) claims: Vec<(&'static str, HostResolution)>,
     pub(super) runtime_modules: Vec<(&'static str, HostResolution)>,
     pub(super) code_request_count: AtomicUsize,
@@ -67,7 +70,7 @@ pub(super) struct StatementsHost {
     pub(super) transformed: &'static [&'static str],
     pub(super) evaluated_texts: &'static [&'static str],
     pub(super) events: Guarded<Vec<HostEvent>>,
-    pub(super) is_case_sensitive: bool,
+    pub(super) case_sensitivity: CaseSensitivity,
     pub(super) threads: usize,
     pub(super) io_pool: Option<&'static bun_threading::ThreadPool>,
 }
@@ -76,6 +79,7 @@ impl Default for StatementsHost {
     fn default() -> StatementsHost {
         StatementsHost {
             files: &[],
+            resolve_dir: None,
             claims: Vec::new(),
             runtime_modules: Vec::new(),
             code_request_count: AtomicUsize::new(0),
@@ -96,7 +100,7 @@ impl Default for StatementsHost {
             transformed: &[],
             evaluated_texts: &[],
             events: Guarded::new(Vec::new()),
-            is_case_sensitive: true,
+            case_sensitivity: CaseSensitivity::Sensitive,
             threads: 1,
             io_pool: None,
         }
@@ -143,7 +147,7 @@ impl StatementsHost {
     }
 
     fn is_at_path(&self, file: &str, path: &[u8]) -> bool {
-        is_same_path(file.as_bytes(), path, self.is_case_sensitive)
+        is_same_path(file.as_bytes(), path, self.case_sensitivity)
     }
 
     fn find_by_path<'t, T>(&self, table: &'t [(&'static str, T)], path: &[u8]) -> Option<&'t T> {
@@ -161,7 +165,7 @@ impl StatementsHost {
 
     fn child_name<'p>(&self, directory: &[u8], path: &'p [u8]) -> Option<&'p [u8]> {
         let (start, rest) = path.split_at_checked(directory.len())?;
-        if !is_same_path(start, directory, self.is_case_sensitive) {
+        if !is_same_path(start, directory, self.case_sensitivity) {
             return None;
         }
         let rest = match directory.ends_with(b"/") {
@@ -178,8 +182,9 @@ impl StatementsHost {
             return FileKind::Declaration;
         }
         match plugin_language.or_else(|| ScriptKind::from_file_name(path)) {
-            Some(ScriptKind::Ts) | None => FileKind::Ts,
-            Some(ScriptKind::Tsx | ScriptKind::Js | ScriptKind::Jsx) => FileKind::Tsx,
+            Some(ScriptKind::Ts) | None => FileKind::Code(ScriptKind::Ts),
+            Some(ScriptKind::Tsx) => FileKind::Code(ScriptKind::Tsx),
+            Some(ScriptKind::Js | ScriptKind::Jsx) => FileKind::Code(ScriptKind::Jsx),
         }
     }
 }
@@ -200,7 +205,7 @@ impl Host for StatementsHost {
     }
 
     fn is_dir(&self, path: &[u8]) -> bool {
-        let is_same = |directory: &[u8]| is_same_path(directory, path, self.is_case_sensitive);
+        let is_same = |directory: &[u8]| is_same_path(directory, path, self.case_sensitivity);
         let mut directories =
             (self.files.iter()).flat_map(|file| ancestors(parent_directory(file.0.as_bytes())));
         directories.any(is_same)
@@ -218,8 +223,8 @@ impl Host for StatementsHost {
         names
     }
 
-    fn is_case_sensitive(&self) -> bool {
-        self.is_case_sensitive
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        self.case_sensitivity
     }
 
     fn script_kind(&self, path: &[u8]) -> Option<ScriptKind> {
@@ -245,7 +250,6 @@ impl Host for StatementsHost {
     ) -> hir::File<'s> {
         let file = FileBuilder {
             kind: self.file_kind(path),
-            is_js: is_javascript_file(self, path),
             legacy_decorators: options.experimental_decorators,
             source_len: text.len() as u32,
             ..FileBuilder::default()
@@ -292,6 +296,10 @@ impl Host for StatementsHost {
 }
 
 impl CodeHost for StatementsHost {
+    fn resolve_dir_of(&self, _path: &[u8]) -> Option<Vec<u8>> {
+        self.resolve_dir.map(Vec::from)
+    }
+
     fn parse_runtime_tsconfig(&self, _arena: &Arena, text: &[u8]) -> Option<Json> {
         let names = strings::split(text, b"\n").filter(|name| !name.is_empty());
         let flags = names
@@ -427,7 +435,7 @@ impl CodeHost for StatementsHost {
             host_values,
             payload: Some(Box::new(ParsePayload {
                 path: request.path.to_vec(),
-                reads_jsdoc: request.reads_jsdoc,
+                reads_jsdoc: request.jsdoc == JsDocComments::Read,
             })),
         }
     }
@@ -548,7 +556,7 @@ impl<'s> StatementParser<'_, '_, 's> {
 
     fn finish(mut self, statements: &[StmtId], arena: &'s Arena) -> hir::File<'s> {
         self.file.body = self.file.list(statements);
-        if self.file.is_js && self.file.has_module_syntax {
+        if self.file.is_js() && self.file.has_module_syntax {
             self.file.set_strict_by_syntax();
         }
         let (mut file, _) = self.file.into_arena(arena, self.atoms.session());
@@ -715,7 +723,7 @@ impl<'s> StatementParser<'_, '_, 's> {
             named: Span::EMPTY,
             has_named_imports: false,
             type_only,
-            is_deferred: false,
+            phase: ImportPhase::Evaluation,
             mode: ResolutionMode::None,
             stmt: StmtId::NONE,
             attributes,
@@ -814,15 +822,19 @@ impl<'s> StatementParser<'_, '_, 's> {
         let arguments = self.arguments()?;
         self.add_call_specifier_use(arguments[0], SpecifierKind::ImportCall);
         let args = self.file.list(&arguments);
-        Some(
-            self.file
-                .expr(ExprKind::ImportCall { args }, start, self.offset()),
-        )
+        Some(self.file.expr(
+            ExprKind::ImportCall {
+                args,
+                phase: ImportPhase::Evaluation,
+            },
+            start,
+            self.offset(),
+        ))
     }
 
     fn call(&mut self, callee: ExprId, start: u32) -> Option<ExprId> {
         let arguments = self.arguments()?;
-        let is_require_call = self.file.is_js
+        let is_require_call = self.file.is_js()
             && arguments.len() == 1
             && matches!(self.file[callee].kind, ExprKind::Ident(known::require));
         if is_require_call {
@@ -966,6 +978,7 @@ fn with_compile_inputs<'s, R>(
         code: &build.code,
         fold: &fold,
         atoms: Interner::new_in(session),
+        run: None,
     })
 }
 

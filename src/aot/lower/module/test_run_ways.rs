@@ -1,5 +1,6 @@
 use bun_sema::atom::{Atom, known};
 use bun_sema::program::{FileId, Sym};
+use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::imports::RequestedImport;
@@ -9,8 +10,8 @@ use crate::ir::{BlockId, Edge, TypeTable, ValueId, VariableKey};
 use crate::lower::FunctionLowering;
 use crate::lower::member::PropertyName;
 use crate::modules::{
-    ExportBinding, ImportBinding, ModuleExport, ModuleGraph, ModuleRef, ModuleRequest,
-    SyntheticExport,
+    ExportBinding, ExportOrigin, ImportBinding, ModuleExport, ModuleGraph, ModuleRef,
+    ModuleRequest, SyntheticExport,
 };
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -24,6 +25,14 @@ pub(super) enum AskedBy {
     Statement,
     Name,
     Star,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum NamespaceAsked {
+    AsImported,
+    BehindItsMock,
+    /// Of a built-in module, through a star of this file.
+    ThroughStarOf(FileId),
 }
 
 #[derive(Copy, Clone)]
@@ -40,8 +49,7 @@ pub(super) enum Step {
     ModuleWithoutTable {
         module: ModuleRef,
         name: Atom,
-        is_behind_its_mock: bool,
-        holder_of_star_to_built_in: Option<FileId>,
+        asked: NamespaceAsked,
     },
     FileItself {
         file: FileId,
@@ -58,7 +66,7 @@ pub(super) enum Step {
 
 /// Whether the file or one of its mocks may have the name.
 fn may_have_name(modules: &ModuleGraph, file: FileId, name: Atom) -> bool {
-    let is_dynamic = |request: &ModuleRequest| request.is_dynamic_star_export;
+    let is_dynamic = ModuleRequest::is_dynamic_star_export;
     let Some(of_mocks) = modules.names_of_mocks(file) else {
         return true;
     };
@@ -80,7 +88,7 @@ struct PlacesOfStars {
 
 impl PlacesOfStars {
     fn add(&mut self, modules: &ModuleGraph, place: u32, target: ModuleRef) {
-        let is_dynamic = |request: &ModuleRequest| request.is_dynamic_star_export;
+        let is_dynamic = ModuleRequest::is_dynamic_star_export;
         let next = match target {
             ModuleRef::File(next)
                 if (!modules.holds_mock_in_variable(next)
@@ -118,7 +126,7 @@ impl PlacesOfStars {
             false => &[],
         };
         let mut places = [&self.asked_for_every_name[..], for_name, mocked].concat();
-        places.sort_unstable();
+        places.sort_numbers();
         places.dedup();
         places
     }
@@ -192,7 +200,7 @@ impl KeptBetweenWays {
     }
 
     fn stars_that_bring(&mut self, modules: &ModuleGraph, file: FileId) -> &StarsThatBring {
-        let is_dynamic = |request: &ModuleRequest| request.is_dynamic_star_export;
+        let is_dynamic = ModuleRequest::is_dynamic_star_export;
         self.stars_that_bring.entry(file).or_insert_with(|| {
             let mut stars = StarsThatBring {
                 has_dynamic_star: modules.requests(file).iter().any(is_dynamic),
@@ -214,9 +222,7 @@ impl KeptBetweenWays {
         let written = self.stars_as_written.entry(file).or_insert_with(|| {
             let requests = modules.in_order_of_stars(ModuleRef::File(file), modules.requests(file));
             let stars = requests.iter().copied();
-            let stars: Vec<ModuleRequest> = stars
-                .filter(|it| it.is_star_export || it.is_dynamic_star_export)
-                .collect();
+            let stars: Vec<ModuleRequest> = stars.filter(|it| it.is_star_export()).collect();
             let mut places = PlacesOfStars::default();
             for (place, star) in (0..).zip(&stars) {
                 places.add(modules, place, star.target);
@@ -250,13 +256,39 @@ struct EmittedFile {
     is_found: bool,
 }
 
+enum Search {
+    ForDeclaration {
+        asking_file: Option<FileId>,
+        declared_in: Option<FileId>,
+    },
+    ForWriter {
+        station: (FileId, Atom),
+    },
+    FoundWriter {
+        way: Vec<(FileId, Atom)>,
+    },
+}
+
+impl Search {
+    fn asking_file(&self) -> Option<FileId> {
+        match *self {
+            Search::ForDeclaration { asking_file, .. } => asking_file,
+            Search::ForWriter { .. } | Search::FoundWriter { .. } => None,
+        }
+    }
+
+    fn declared_in(&self) -> Option<FileId> {
+        match *self {
+            Search::ForDeclaration { declared_in, .. } => declared_in,
+            Search::ForWriter { .. } | Search::FoundWriter { .. } => None,
+        }
+    }
+}
+
 struct WayToDeclaration<'a> {
     modules: &'a ModuleGraph,
     kept: Option<&'a mut KeptBetweenWays>,
-    station_of_writer: Option<(FileId, Atom)>,
-    way_to_writer: Option<Vec<(FileId, Atom)>>,
-    asking_file: Option<FileId>,
-    declared_in: Option<FileId>,
+    search: Search,
     steps: Vec<Step>,
     path: Vec<(FileId, Atom)>,
     names_on_path: FxHashSet<(FileId, Atom)>,
@@ -273,16 +305,12 @@ impl<'a> WayToDeclaration<'a> {
     fn new(
         modules: &'a ModuleGraph,
         kept: Option<&'a mut KeptBetweenWays>,
-        asking_file: Option<FileId>,
-        declared_in: Option<FileId>,
+        search: Search,
     ) -> WayToDeclaration<'a> {
         WayToDeclaration {
             modules,
             kept,
-            station_of_writer: None,
-            way_to_writer: None,
-            asking_file,
-            declared_in,
+            search,
             steps: Vec::new(),
             path: Vec::new(),
             names_on_path: FxHashSet::default(),
@@ -302,7 +330,7 @@ impl<'a> WayToDeclaration<'a> {
     }
 
     fn ask(&mut self, file: FileId, name: Atom, asked_by: AskedBy) -> bool {
-        if self.way_to_writer.is_some() {
+        if let Search::FoundWriter { .. } = self.search {
             return true;
         }
         if self.names_on_path.contains(&(file, name)) {
@@ -311,10 +339,10 @@ impl<'a> WayToDeclaration<'a> {
             self.outermost_ring = self.outermost_ring.min(place.unwrap_or(usize::MAX));
             return false;
         }
-        let is_station = Some(file) != self.asking_file
+        let is_station = Some(file) != self.search.asking_file()
             && self.modules.holds_mock_in_variable(file)
             && (asked_by != AskedBy::Star || may_have_name(self.modules, file, name));
-        if let Some(sought) = self.station_of_writer {
+        if let Search::ForWriter { station: sought } = self.search {
             let kept = self
                 .kept
                 .as_deref()
@@ -324,7 +352,9 @@ impl<'a> WayToDeclaration<'a> {
                 .map(|&(_, writer)| writer);
             let asking = (is_station && (file, name) == sought).then(|| self.last_file_on_path());
             if let Some(asked_from) = told.map(Some).or(asking) {
-                self.way_to_writer = Some(self.path.clone());
+                self.search = Search::FoundWriter {
+                    way: self.path.clone(),
+                };
                 self.steps.push(Step::Station {
                     file: sought.0,
                     name: sought.1,
@@ -406,14 +436,17 @@ impl<'a> WayToDeclaration<'a> {
         }
         let place_on_path = self.path.len() - 1;
         let outermost_ring = core::mem::replace(&mut self.outermost_ring, usize::MAX);
-        let is_named = asked_by != AskedBy::Star || (is_station && self.declared_in == Some(file));
+        let is_named =
+            asked_by != AskedBy::Star || (is_station && self.search.declared_in() == Some(file));
         let is_found = match asked_by == AskedBy::Star && self.lacks_table(file, name) {
             true => {
                 self.steps.push(Step::ModuleWithoutTable {
                     module: ModuleRef::File(file),
                     name,
-                    is_behind_its_mock: is_station,
-                    holder_of_star_to_built_in: None,
+                    asked: match is_station {
+                        true => NamespaceAsked::BehindItsMock,
+                        false => NamespaceAsked::AsImported,
+                    },
                 });
                 false
             }
@@ -492,33 +525,37 @@ impl<'a> WayToDeclaration<'a> {
             return self.ask(next, name, AskedBy::Name);
         }
         let export = self.find_listed(file, name);
-        match export.map(|export| (export.binding, export.is_from_star_export)) {
+        match export.map(|export| (export.binding, export.origin)) {
             Some((
                 ExportBinding::Indirect {
                     module,
                     name: listed,
                 },
-                is_from_star,
+                origin,
             )) => match module {
-                _ if is_from_star => self.ask_stars_as_written(file, name),
+                _ if origin != ExportOrigin::Own => self.ask_stars_as_written(file, name),
                 ModuleRef::File(next) => self.ask(next, listed, AskedBy::Name),
                 _ => false,
             },
-            Some((ExportBinding::Variable(symbol), is_from_star)) if symbol.file != file => {
-                if is_from_star && let Some(is_found) = self.ask_stars_that_bring(file, name) {
+            Some((ExportBinding::Variable(symbol), origin)) if symbol.file != file => {
+                if origin != ExportOrigin::Own
+                    && let Some(is_found) = self.ask_stars_that_bring(file, name)
+                {
                     return is_found;
                 }
-                let asked_by = match is_from_star {
-                    true => AskedBy::Star,
-                    false => AskedBy::Name,
+                let asked_by = match origin {
+                    ExportOrigin::Star { .. } => AskedBy::Star,
+                    ExportOrigin::Own => AskedBy::Name,
                 };
                 match self.find_declared(symbol, name) {
                     Some(declared) => self.ask(symbol.file, declared.name, asked_by),
                     None => false,
                 }
             }
-            Some((ExportBinding::Synthetic(handed_on), is_from_star)) => {
-                if is_from_star && let Some(is_found) = self.ask_stars_that_bring(file, name) {
+            Some((ExportBinding::Synthetic(handed_on), origin)) => {
+                if origin != ExportOrigin::Own
+                    && let Some(is_found) = self.ask_stars_that_bring(file, name)
+                {
                     return is_found;
                 }
                 match *modules.synthetic_export(handed_on) {
@@ -541,7 +578,7 @@ impl<'a> WayToDeclaration<'a> {
 
     /// The read without mocks reads what the import is bound to. A way that has left the files behind that binding, past a mock that lacks the name, ends at another declaration: the run is asked for it.
     fn end_at_declaration(&mut self, file: FileId, name: Atom) -> bool {
-        let is_of_binding = (self.declared_in)
+        let is_of_binding = (self.search.declared_in())
             .is_none_or(|end| self.path.iter().any(|&(on_path, _)| on_path == end));
         self.steps.push(match is_of_binding {
             true => Step::Declaration,
@@ -564,7 +601,7 @@ impl<'a> WayToDeclaration<'a> {
             return (is_found || rings_met != self.rings_met).then_some(is_found);
         }
         let mut requests = self.modules.requests(file).iter();
-        if requests.any(|request| request.is_dynamic_star_export) {
+        if requests.any(ModuleRequest::is_dynamic_star_export) {
             return Some(self.ask_stars_as_written(file, name));
         }
         let rings_met = self.rings_met;
@@ -574,13 +611,11 @@ impl<'a> WayToDeclaration<'a> {
     }
 
     fn ask_stars(&mut self, file: FileId, name: Atom) -> bool {
-        self.ask_stars_that(file, name, |request| request.is_dynamic_star_export)
+        self.ask_stars_that(file, name, ModuleRequest::is_dynamic_star_export)
     }
 
     fn ask_stars_as_written(&mut self, file: FileId, name: Atom) -> bool {
-        self.ask_stars_that(file, name, |request| {
-            request.is_star_export || request.is_dynamic_star_export
-        })
+        self.ask_stars_that(file, name, ModuleRequest::is_star_export)
     }
 
     fn ask_stars_that(
@@ -594,7 +629,7 @@ impl<'a> WayToDeclaration<'a> {
         }
         let modules = self.modules;
         let holder = self.last_file_on_path();
-        let holder = holder.or(self.asking_file).unwrap_or(file);
+        let holder = holder.or_else(|| self.search.asking_file()).unwrap_or(file);
         if let Some(kept) = self.kept.as_deref_mut() {
             let stars = kept.find_stars_as_written(modules, file, name);
             let mut stars = stars.iter().filter(|request| is_asked(request));
@@ -613,8 +648,7 @@ impl<'a> WayToDeclaration<'a> {
                     self.steps.push(Step::ModuleWithoutTable {
                         module,
                         name,
-                        is_behind_its_mock: false,
-                        holder_of_star_to_built_in: Some(holder),
+                        asked: NamespaceAsked::ThroughStarOf(holder),
                     });
                 }
                 false
@@ -643,7 +677,11 @@ fn find_way_to_declaration_in(
     if !modules.reaches_mock(asked.0) && !leads_to_mocked_built_in {
         return Vec::new();
     }
-    let mut way = WayToDeclaration::new(modules, kept, asking_file, declared_in);
+    let search = Search::ForDeclaration {
+        asking_file,
+        declared_in,
+    };
+    let mut way = WayToDeclaration::new(modules, kept, search);
     way.ask(asked.0, asked.1, AskedBy::Statement);
     way.steps
 }
@@ -672,8 +710,8 @@ pub(crate) fn find_file_that_asks_mock(
     if !modules.reaches_mock(holder) || !modules.holds_mock_in_variable(declared.0) {
         return None;
     }
-    let mut way = WayToDeclaration::new(modules, Some(kept), None, None);
-    way.station_of_writer = Some(declared);
+    let search = Search::ForWriter { station: declared };
+    let mut way = WayToDeclaration::new(modules, Some(kept), search);
     way.ask(holder, export.name, AskedBy::Statement);
     let writer = way.steps.iter().find_map(|step| match *step {
         Step::Station {
@@ -684,7 +722,10 @@ pub(crate) fn find_file_that_asks_mock(
         } if (file, name) == declared => asked_from,
         _ => None,
     });
-    let on_the_way = way.way_to_writer.unwrap_or_default();
+    let on_the_way = match way.search {
+        Search::FoundWriter { way } => way,
+        Search::ForDeclaration { .. } | Search::ForWriter { .. } => Vec::new(),
+    };
     if let Some(writer) = writer.filter(|_| way.rings_met == 0) {
         let is_told = |&(file, _): &(FileId, Atom)| {
             modules.kind(file) != ModuleKind::CommonJs && !modules.holds_mock_in_variable(file)
@@ -716,7 +757,7 @@ fn has_declaration(steps: &[Step]) -> bool {
             step,
             Step::Declaration
                 | Step::ModuleWithoutTable {
-                    is_behind_its_mock: true,
+                    asked: NamespaceAsked::BehindItsMock,
                     ..
                 }
         )
@@ -935,8 +976,7 @@ pub(super) fn emit_behind_stations(
             Step::ModuleWithoutTable {
                 module: ModuleRef::Runtime(module),
                 name,
-                holder_of_star_to_built_in: Some(_),
-                ..
+                asked: NamespaceAsked::ThroughStarOf(_),
             } if runtime_station == Some((module, name))
         )
     });
@@ -1020,18 +1060,19 @@ pub(super) fn emit_behind_stations(
             Step::ModuleWithoutTable {
                 module,
                 name,
-                is_behind_its_mock,
-                holder_of_star_to_built_in,
-            } if is_way_left || !is_behind_its_mock => {
-                Some((module, name, is_behind_its_mock, holder_of_star_to_built_in))
+                asked,
+            } if is_way_left || asked != NamespaceAsked::BehindItsMock => {
+                Some((module, name, asked))
             }
-            Step::FileItself { file, name, .. } => Some((ModuleRef::File(file), name, true, None)),
+            Step::FileItself { file, name, .. } => {
+                Some((ModuleRef::File(file), name, NamespaceAsked::BehindItsMock))
+            }
             Step::OtherDeclaration { file, name } => {
-                Some((ModuleRef::File(file), name, false, None))
+                Some((ModuleRef::File(file), name, NamespaceAsked::AsImported))
             }
             _ => None,
         };
-        if let Some((module, name, is_behind_its_mock, holder_of_star_to_built_in)) = asked_of_run {
+        if let Some((module, name, asked)) = asked_of_run {
             let requested_module = module;
             let linked_file = match module {
                 ModuleRef::File(file) if reads_links && modules.has_instances(file) => Some(file),
@@ -1040,30 +1081,32 @@ pub(super) fn emit_behind_stations(
             let module = modules.facade(module).unwrap_or(module);
             let module = lowering.file.fragment.declare_module(module);
             let phase = ImportPhase::Evaluation;
-            let object = match holder_of_star_to_built_in {
-                Some(holder)
+            let object = match asked {
+                NamespaceAsked::ThroughStarOf(holder)
                     if let Some((built_in, path)) =
                         find_linked_built_in(holder, requested_module) =>
                 {
                     lowering.emit_built_in_namespace(&path, built_in)
                 }
-                Some(holder) => {
+                NamespaceAsked::ThroughStarOf(holder) => {
                     let holder = (lowering.file.fragment).declare_module(ModuleRef::File(holder));
                     let reader = reader_through(holder);
                     lowering.builder.namespace_seen_by(module, holder, reader)
                 }
-                None => match linked_file.and_then(find_path_to_holder) {
-                    Some(path) => {
-                        let target = *path.last().expect("a path has a last file");
-                        lowering.emit_linked_namespace(target, phase, &path)
+                NamespaceAsked::AsImported | NamespaceAsked::BehindItsMock => {
+                    match linked_file.and_then(find_path_to_holder) {
+                        Some(path) => {
+                            let target = *path.last().expect("a path has a last file");
+                            lowering.emit_linked_namespace(target, phase, &path)
+                        }
+                        None => (lowering.builder).module_namespace(
+                            module,
+                            phase,
+                            asked == NamespaceAsked::BehindItsMock,
+                            false,
+                        ),
                     }
-                    None => (lowering.builder).module_namespace(
-                        module,
-                        phase,
-                        is_behind_its_mock,
-                        false,
-                    ),
-                },
+                }
             };
             let key = lowering.file.name_key(name);
             let has = lowering.emit_has(object, PropertyName::Constant(key));

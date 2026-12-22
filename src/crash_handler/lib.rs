@@ -28,9 +28,6 @@
 #[path = "CPUFeatures.rs"]
 pub mod cpu_features;
 
-#[path = "handle_oom.rs"]
-pub mod handle_oom;
-
 pub mod error;
 pub use error::{Error, Result};
 
@@ -41,8 +38,13 @@ mod compiled_frames;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod fault_registers;
+mod packed_text;
+#[cfg(unix)]
+mod program_file;
 mod stopped_builds;
 pub use compiled_frames::{DecodedReport, ShortBuildId, keep_own_segments, report_compiled_frames};
+#[cfg(unix)]
+pub use program_file::watch_program_file;
 pub use stopped_builds::{BuildDescribers, DescribeBuild, report_stopped_builds};
 
 /// Link-time target for `bun_alloc::out_of_memory()` — declared
@@ -231,14 +233,13 @@ pub mod debug {
         fn lookup_module_dl(&mut self, address: usize) -> Result<&mut Module, Error> {
             let m =
                 bun_sys::elf::find_loaded_module(address).ok_or(crate::Error::MissingDebugInfo)?;
-            if !self.address_map.contains_key(&m.base_address) {
-                let obj_di = Box::new(Module {
+            Ok(self.address_map.entry(m.base_address).or_insert_with(|| {
+                Box::new(Module {
                     base_address: m.base_address,
-                    name: m.name,
-                });
-                self.address_map.insert(m.base_address, obj_di);
-            }
-            Ok(self.address_map.get_mut(&m.base_address).unwrap())
+                    // SAFETY: an object with a frame on the stack is loaded.
+                    name: unsafe { m.name() }.into(),
+                })
+            }))
         }
 
         #[cfg(target_vendor = "apple")]
@@ -251,22 +252,20 @@ pub mod debug {
                 return Err(crate::Error::MissingDebugInfo);
             }
             let base_address = info.dli_fbase as usize;
-            if !self.address_map.contains_key(&base_address) {
+            Ok(self.address_map.entry(base_address).or_insert_with(|| {
                 let name = match info.dli_fname {
                     None => Box::default(),
                     Some(name) => name.to_cstr().to_bytes().to_vec().into_boxed_slice(),
                 };
-                self.address_map
-                    .insert(base_address, Box::new(Module { base_address, name }));
-            }
-            Ok(self.address_map.get_mut(&base_address).unwrap())
+                Box::new(Module { base_address, name })
+            }))
         }
     }
 
     impl Module {
         /// Port of `Module.getSymbolAtAddress`.
         #[cfg(windows)]
-        pub fn get_symbol_at_address(&mut self, address: usize) -> Result<SymbolInfo, Error> {
+        pub fn get_symbol_at_address(&mut self, address: usize) -> SymbolInfo {
             // Windows symbol resolution via the loaded PE's PDB
             // (`dbghelp.dll` `SymFromAddr`) is not implemented yet, so
             // every Windows backtrace currently prints bare addresses even
@@ -275,15 +274,15 @@ pub mod debug {
             // address line, but the dbghelp lookup must be implemented
             // before Windows crash reports are usable.
             let _ = (address, self.base_address);
-            Ok(SymbolInfo {
+            SymbolInfo {
                 name: b"???".to_vec().into_boxed_slice(),
                 compile_unit_name: bun_paths::basename(&self.name).to_vec().into_boxed_slice(),
                 source_location: None,
-            })
+            }
         }
         /// Port of `Module.getSymbolAtAddress`.
         #[cfg(not(windows))]
-        pub fn get_symbol_at_address(&mut self, address: usize) -> Result<SymbolInfo, Error> {
+        pub fn get_symbol_at_address(&mut self, address: usize) -> SymbolInfo {
             let _ = self.base_address;
             let mut info = DlInfo::default();
             // SAFETY: the names are copied before this returns. Nothing stops another thread's dlclose meanwhile.
@@ -291,31 +290,32 @@ pub mod debug {
             let Some(name) = info.dli_sname.filter(|_| rc != 0) else {
                 // Return a default-initialized `Symbol` (name "???") here
                 // rather than erroring, so the caller still prints the address line.
-                return Ok(SymbolInfo {
+                return SymbolInfo {
                     name: b"???".to_vec().into_boxed_slice(),
                     compile_unit_name: bun_paths::basename(&self.name).to_vec().into_boxed_slice(),
                     source_location: None,
-                });
+                };
             };
             let name = name.to_cstr().to_bytes().to_vec().into_boxed_slice();
             let file = info
                 .dli_fname
                 .map_or(&*self.name, |file| file.to_cstr().to_bytes());
             let compile_unit_name = bun_paths::basename(file).to_vec().into_boxed_slice();
-            Ok(SymbolInfo {
+            SymbolInfo {
                 name,
                 compile_unit_name,
                 // DWARF line-table lookup is not ported; dladdr does not provide
                 // file:line. `print_line_info` handles `None` by printing `???:?:?`.
                 source_location: None,
-            })
+            }
         }
     }
 
     #[cfg(not(any(target_vendor = "apple", windows)))]
     fn lookup_module_name_dl(address: usize) -> Option<Box<[u8]>> {
-        bun_sys::elf::find_loaded_module(address)
-            .map(|m| bun_paths::basename(&m.name).to_vec().into_boxed_slice())
+        let module = bun_sys::elf::find_loaded_module(address)?;
+        // SAFETY: an object with a frame on the stack is loaded.
+        Some(bun_paths::basename(unsafe { module.name() }).into())
     }
 
     #[cfg(target_vendor = "apple")]
@@ -439,8 +439,9 @@ mod draft {
     #[cfg(unix)]
     use bun_core::signal::{DefaultAction, sigaction, sigemptyset};
     use bun_core::strings;
-    use bun_core::{Environment, Global, Output, env_var, fmt as bun_fmt};
+    use bun_core::{Environment, Global, Output, env_var, fmt as bun_fmt, pretty_fmt};
 
+    use super::packed_text::{self, PackedText};
     use super::{FmtAdapter, Write, debug, stderr_writer};
 
     /// D101: maps the `bun_io::Write::write_fmt` error into this crate's Error so
@@ -454,6 +455,10 @@ mod draft {
     /// `AtomicBool` static. Re-exported here for shorter call sites.
     use bun_core::output::enable_ansi_colors_stderr;
 
+    /// After an `abort()` of the C runtime the process ends with the exit code that it has when nobody handles it, 0xC0000409.
+    #[cfg(windows)]
+    static HAS_ABORTED: AtomicBool = AtomicBool::new(false);
+
     /// On POSIX this is `libc::abort()` (async-signal-safe).
     /// On Windows this is *not* MSVCRT `abort()` — it is
     /// `if (Debug) breakpoint(); kernel32.ExitProcess(3);`. UCRT `abort()` would
@@ -463,6 +468,9 @@ mod draft {
     fn abort() -> ! {
         #[cfg(windows)]
         {
+            if HAS_ABORTED.load(Ordering::Relaxed) {
+                std::process::abort()
+            }
             #[cfg(debug_assertions)]
             core::intrinsics::breakpoint();
             bun_sys::windows::kernel32::ExitProcess(3)
@@ -762,9 +770,9 @@ mod draft {
         }
     }
 
-    /// Too little memory or stack for a build is an error of the build: a message and exit code 1.
+    /// For a stop that is no bug of Bun: a message and exit code 1.
     #[cold]
-    fn end_build_out_of(lacked: &[u8], place: &crate::stopped_builds::PlaceInBuild) -> ! {
+    fn end_with_error(message: &[&[u8]]) -> ! {
         // Held until the process ends: of the threads that stop together, the first one speaks.
         let _speaker = PANIC_MUTEX.lock();
         Output::flush();
@@ -775,10 +783,10 @@ mod draft {
         } else {
             b"error".as_slice()
         });
-        let _ = writer.write_all(b": Out of ");
-        let _ = writer.write_all(lacked);
-        let _ = writer.write_all(b" while compiling\n");
-        let _ = writer.write_all(place.lines());
+        let _ = writer.write_all(b": ");
+        for part in message {
+            let _ = writer.write_all(part);
+        }
         #[cfg(windows)]
         bun_sys::windows::kernel32::ExitProcess(1);
         #[cfg(not(windows))]
@@ -802,12 +810,21 @@ mod draft {
                 if matches!(reason, CrashReason::OutOfMemory)
                     && let Some(place) = crate::stopped_builds::place_of_this_thread()
                 {
-                    end_build_out_of(b"memory", &place);
+                    end_with_error(&[b"Out of memory while compiling\n", place.lines()]);
                 }
                 if has_run_out_of_stack(&reason, &seed)
                     && let Some(place) = crate::stopped_builds::place_of_this_thread()
                 {
-                    end_build_out_of(b"stack", &place);
+                    end_with_error(&[b"Out of stack while compiling\n", place.lines()]);
+                }
+                #[cfg(unix)]
+                if let Some(path) = crate::program_file::path_if_written_over() {
+                    end_with_error(&[
+                        b"\"",
+                        path,
+                        b"\" was written over while the program ran from it\n",
+                        b"note: replace a program file with mv, which leaves a running program alone\n",
+                    ]);
                 }
                 let _ = PANICKING.fetch_add(1, Ordering::SeqCst);
                 let addresses_in_trace: [usize; 20];
@@ -834,7 +851,7 @@ mod draft {
                     // checks for this CLI flag.
                     let debug_trace = Environment::SHOW_CRASH_TRACE
                         && 'check_flag: {
-                            for arg in bun_core::argv() {
+                            for arg in bun_core::argv_if_initialized() {
                                 if arg == &b"--debug-crash-handler-use-trace-string"[..] {
                                     break 'check_flag false;
                                 }
@@ -902,7 +919,7 @@ mod draft {
                     } else {
                         if enable_ansi_colors_stderr() {
                             if writer
-                                .write_all(&Output::pretty_fmt::<true>("<red>"))
+                                .write_all(pretty_fmt!("<red>", true).as_bytes())
                                 .is_err()
                             {
                                 abort();
@@ -913,18 +930,17 @@ mod draft {
                         }
                         if enable_ansi_colors_stderr() {
                             if writer
-                                .write_all(&Output::pretty_fmt::<true>(
-                                    "<r><d>: multiple threads are crashing<r>\n",
-                                ))
+                                .write_all(
+                                    pretty_fmt!("<r><d>: multiple threads are crashing<r>\n", true)
+                                        .as_bytes(),
+                                )
                                 .is_err()
                             {
                                 abort();
                             }
                         } else {
                             if writer
-                                .write_all(&Output::pretty_fmt::<true>(
-                                    ": multiple threads are crashing\n",
-                                ))
+                                .write_all(b": multiple threads are crashing\n")
                                 .is_err()
                             {
                                 abort();
@@ -935,7 +951,7 @@ mod draft {
                     if !matches!(reason, CrashReason::OutOfMemory) || debug_trace {
                         if enable_ansi_colors_stderr() {
                             if writer
-                                .write_all(&Output::pretty_fmt::<true>("<red>"))
+                                .write_all(pretty_fmt!("<red>", true).as_bytes())
                                 .is_err()
                             {
                                 abort();
@@ -948,7 +964,7 @@ mod draft {
 
                         if enable_ansi_colors_stderr() {
                             if writer
-                                .write_all(&Output::pretty_fmt::<true>("<r><d>"))
+                                .write_all(pretty_fmt!("<r><d>", true).as_bytes())
                                 .is_err()
                             {
                                 abort();
@@ -988,7 +1004,7 @@ mod draft {
                         }
                         if enable_ansi_colors_stderr() {
                             if writer
-                                .write_all(&Output::pretty_fmt::<true>("<r>"))
+                                .write_all(pretty_fmt!("<r>", true).as_bytes())
                                 .is_err()
                             {
                                 abort();
@@ -1076,13 +1092,13 @@ mod draft {
                             }
                             if enable_ansi_colors_stderr() {
                                 if writer
-                                    .write_all(&Output::pretty_fmt::<true>("<r><d>:<r> "))
+                                    .write_all(pretty_fmt!("<r><d>:<r> ", true).as_bytes())
                                     .is_err()
                                 {
                                     abort();
                                 }
                             } else {
-                                if writer.write_all(&Output::pretty_fmt::<true>(": ")).is_err() {
+                                if writer.write_all(b": ").is_err() {
                                     abort();
                                 }
                             }
@@ -1123,7 +1139,7 @@ mod draft {
 
                         if enable_ansi_colors_stderr() {
                             if writer
-                                .write_all(&Output::pretty_fmt::<true>("<cyan>"))
+                                .write_all(pretty_fmt!("<cyan>", true).as_bytes())
                                 .is_err()
                             {
                                 abort();
@@ -1174,7 +1190,7 @@ mod draft {
 
                     if enable_ansi_colors_stderr() {
                         if writer
-                            .write_all(&Output::pretty_fmt::<true>("<r>\n"))
+                            .write_all(pretty_fmt!("<r>\n", true).as_bytes())
                             .is_err()
                         {
                             abort();
@@ -1223,7 +1239,7 @@ mod draft {
 
                     bun_removable_features::removable_body!(HotReload, Abort, {
                         IS_RELOADING_PROCESS.store(true, Ordering::Relaxed);
-                        bun_core::reload_process(false, true);
+                        bun_core::reload_process(false, bun_core::OnReloadFailure::Return);
                     });
                 }
             }
@@ -1686,7 +1702,7 @@ mod draft {
     }
 
     #[cfg(unix)]
-    fn update_posix_segfault_handler(mut act: Option<&mut libc::sigaction>) -> crate::Result<()> {
+    fn update_posix_segfault_handler(mut act: Option<&mut libc::sigaction>) {
         if let Some(act_) = act.as_deref_mut() {
             // SAFETY: single global; only mutated during signal-handler setup
             if !DID_REGISTER_SIGALTSTACK.load(Ordering::Relaxed) {
@@ -1715,7 +1731,6 @@ mod draft {
                 libc::sigaction(signal, act_ptr, core::ptr::null_mut());
             }
         }
-        Ok(())
     }
 
     // Windows VEH handle storage lives at T0 (`bun_core::WINDOWS_SEGFAULT_HANDLE`,
@@ -1734,7 +1749,7 @@ mod draft {
         act.sa_sigaction = handle_segfault_posix as *const () as usize;
         act.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART | libc::SA_RESETHAND;
         sigemptyset(&mut act.sa_mask);
-        let _ = update_posix_segfault_handler(Some(&mut act));
+        update_posix_segfault_handler(Some(&mut act));
     }
 
     /// For a process whose threads may crash at the same moment, as the threads of a build do that meet the same broken
@@ -1745,7 +1760,7 @@ mod draft {
         if Environment::ENABLE_ASAN || !bun_core::CRASH_HANDLER_INSTALLED.load(Ordering::Relaxed) {
             return;
         }
-        let _ = update_posix_segfault_handler(Some(&mut repeated_crash_action()));
+        update_posix_segfault_handler(Some(&mut repeated_crash_action()));
     }
 
     #[cfg(unix)]
@@ -1846,24 +1861,14 @@ mod draft {
             reset_on_posix();
         }
 
-        install_hooks();
-    }
-
-    #[cfg(windows)]
-    static REPORTS_ABORTS: core::sync::atomic::AtomicBool =
-        core::sync::atomic::AtomicBool::new(false);
-
-    /// For a process that has loaded a compiled program or compiles one: an assertion of the engine that fails there calls `abort()`, which on Windows raises no exception.
-    pub fn report_aborts() {
+        // `abort()` raises no exception on Windows. An assertion of the engine that fails calls it.
         #[cfg(windows)]
         {
-            if !bun_core::CRASH_HANDLER_INSTALLED.load(Ordering::Relaxed) {
-                return;
-            }
-            REPORTS_ABORTS.store(true, Ordering::Relaxed);
             bun_sys::windows::set_abort_handler(Some(handle_abort_windows));
             WTFSetAbortReporter(Some(report_abort_windows));
         }
+
+        install_hooks();
     }
 
     /// One-shot state registration into lower-tier crates. Storage moved down:
@@ -1930,7 +1935,7 @@ mod draft {
 
             let debug_trace = Environment::SHOW_CRASH_TRACE
                 && 'check_flag: {
-                    for arg in bun_core::argv() {
+                    for arg in bun_core::argv_if_initialized() {
                         if arg == &b"--debug-crash-handler-use-trace-string"[..] {
                             break 'check_flag false;
                         }
@@ -1950,11 +1955,11 @@ mod draft {
             let _ = print_metadata(writer);
 
             if enable_ansi_colors_stderr() {
-                let _ = writer.write_all(&Output::pretty_fmt::<true>("<red>"));
+                let _ = writer.write_all(pretty_fmt!("<red>", true).as_bytes());
             }
             let _ = writer.write_all(b"panic");
             if enable_ansi_colors_stderr() {
-                let _ = writer.write_all(&Output::pretty_fmt::<true>("<r>"));
+                let _ = writer.write_all(pretty_fmt!("<r>", true).as_bytes());
             }
             let _ = writeln!(writer, ": {}", reason);
 
@@ -1983,7 +1988,7 @@ mod draft {
             } else {
                 let _ = writer.write_all(b"oh no");
                 if enable_ansi_colors_stderr() {
-                    let _ = writer.write_all(&Output::pretty_fmt::<true>("<r><d>:<r> "));
+                    let _ = writer.write_all(pretty_fmt!("<r><d>:<r> ", true).as_bytes());
                 } else {
                     let _ = writer.write_all(b": ");
                 }
@@ -1993,7 +1998,7 @@ mod draft {
                   please file a GitHub issue using the link below:\n\n ",
                 );
                 if enable_ansi_colors_stderr() {
-                    let _ = writer.write_all(&Output::pretty_fmt::<true>("<cyan>"));
+                    let _ = writer.write_all(pretty_fmt!("<cyan>", true).as_bytes());
                 }
                 let _ = write!(
                     trace_str_buf.writer(),
@@ -2008,7 +2013,7 @@ mod draft {
                 let _ = writer.write_all(b"\n");
             }
             if enable_ansi_colors_stderr() {
-                let _ = writer.write_all(&Output::pretty_fmt::<true>("<r>\n"));
+                let _ = writer.write_all(pretty_fmt!("<r>\n", true).as_bytes());
             } else {
                 let _ = writer.write_all(b"\n");
             }
@@ -2093,10 +2098,8 @@ mod draft {
             // SAFETY: no memory-safety preconditions; clears the top-level
             // filter back to the OS default.
             unsafe { bun_sys::windows::kernel32::SetUnhandledExceptionFilter(None) };
-            if REPORTS_ABORTS.swap(false, Ordering::Relaxed) {
-                bun_sys::windows::set_abort_handler(None);
-                WTFSetAbortReporter(None);
-            }
+            bun_sys::windows::set_abort_handler(None);
+            WTFSetAbortReporter(None);
             return;
         }
 
@@ -2105,8 +2108,7 @@ mod draft {
             let mut act: libc::sigaction = bun_core::ffi::zeroed();
             act.sa_sigaction = libc::SIG_DFL;
             sigemptyset(&mut act.sa_mask);
-            // To avoid a double-panic, do nothing if an error happens here.
-            let _ = update_posix_segfault_handler(Some(&mut act));
+            update_posix_segfault_handler(Some(&mut act));
         }
     }
 
@@ -2261,6 +2263,7 @@ mod draft {
     /// first statement of `handle_abort_windows` the `abort()` of a second thread ends the process.
     #[cfg(windows)]
     extern "C" fn report_abort_windows() {
+        HAS_ABORTED.store(true, Ordering::Relaxed);
         bun_core::debug::with_current_context(|pc, context| {
             let context = Some(context);
             crash_handler(CrashReason::Abort, TraceSeed::Fault { pc, context })
@@ -2291,7 +2294,7 @@ mod draft {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe extern "C" {
         /// Returns a static NUL-terminated string.
-        safe fn gnu_get_libc_version() -> *const c_char;
+        safe fn gnu_get_libc_version() -> bun_core::CStrRef<'static>;
     }
 
     // Only populated after JSC::VM::tryCreate. C++ writes this as a plain
@@ -2309,7 +2312,7 @@ mod draft {
         }
 
         if enable_ansi_colors_stderr() {
-            writer.write_all(&Output::pretty_fmt::<true>("<r><d>"))?;
+            writer.write_all(pretty_fmt!("<r><d>", true).as_bytes())?;
         }
 
         #[cfg(target_arch = "x86_64")]
@@ -2333,13 +2336,7 @@ mod draft {
                 let platform = bun_analytics::GenerateHeader::generate_platform::for_os();
                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
                 {
-                    let version = gnu_get_libc_version();
-                    let version_bytes: &[u8] = if version.is_null() {
-                        b""
-                    } else {
-                        // SAFETY: non-null branch — gnu_get_libc_version returned a valid C string.
-                        unsafe { bun_core::ffi::cstr(version) }.to_bytes()
-                    };
+                    let version_bytes = gnu_get_libc_version().to_cstr().to_bytes();
                     let kernel_version =
                         bun_analytics::GenerateHeader::generate_platform::kernel_version();
                     if platform.os == bun_analytics::OperatingSystem::Wsl {
@@ -2422,7 +2419,7 @@ mod draft {
 
             write!(writer, "Args: ").map_err(fmt_err)?;
             let mut arg_chars_left: usize = if cfg!(debug_assertions) { 4096 } else { 196 };
-            for (i, arg) in bun_core::argv().iter().enumerate() {
+            for (i, arg) in bun_core::argv_if_initialized().iter().enumerate() {
                 if i != 0 {
                     writer.write_all(b" ")?;
                 }
@@ -2498,7 +2495,7 @@ mod draft {
         }
 
         if enable_ansi_colors_stderr() {
-            writer.write_all(&Output::pretty_fmt::<true>("<r>"))?;
+            writer.write_all(pretty_fmt!("<r>", true).as_bytes())?;
         }
         writer.write_all(b"\n")?;
 
@@ -2608,21 +2605,19 @@ mod draft {
         "unknown"
     };
 
-    struct StackLine {
+    struct StackLine<'a> {
         address: i32,
         // None -> from bun.exe
-        object: Option<Box<[u8]>>,
-        // Box<[u8]> rather than a borrowed slice into caller's `name_bytes`,
-        // since the only caller writes into a stack buffer and the value is consumed immediately.
+        object: Option<&'a [u8]>,
     }
 
-    impl StackLine {
+    impl<'a> StackLine<'a> {
         /// `None` implies the trace is not known.
-        fn from_address(addr: usize, name_bytes: &mut [u8]) -> Option<StackLine> {
+        fn from_address(addr: usize, name_bytes: &'a mut [u8]) -> Option<StackLine<'a>> {
             if let Some(address) = crate::compiled_frames::offset_in_code(addr.saturating_sub(1)) {
                 return Some(StackLine {
                     address,
-                    object: Some(crate::compiled_frames::object_name(false)),
+                    object: Some(crate::compiled_frames::OBJECT_NAME),
                 });
             }
 
@@ -2647,8 +2642,8 @@ mod draft {
 
                     object: if name != image_path.as_slice() {
                         let basename = bun_paths::basename(name);
-                        Some(Box::<[u8]>::from(
-                            &*strings::convert_utf16_to_utf8_in_buffer(name_bytes, basename),
+                        Some(&*strings::convert_utf16_to_utf8_in_buffer(
+                            name_bytes, basename,
                         ))
                     } else {
                         None
@@ -2728,7 +2723,10 @@ mod draft {
             }
         }
 
-        fn write_encoded(self_: Option<&StackLine>, writer: &mut impl Write) -> crate::Result<()> {
+        fn write_encoded(
+            self_: Option<&StackLine<'_>>,
+            writer: &mut impl Write,
+        ) -> crate::Result<()> {
             let Some(known) = self_ else {
                 writer.write_all(b"_")?;
                 return Ok(());
@@ -2785,14 +2783,14 @@ mod draft {
 
         let mut name_bytes: [u8; 1024] = [0; 1024];
 
-        let mut names_build = true;
+        let mut name_with_build = crate::compiled_frames::object_name_with_build();
         for &addr in opts.trace {
             let mut line = StackLine::from_address(addr, &mut name_bytes);
             let is_compiled =
                 crate::compiled_frames::offset_in_code(addr.saturating_sub(1)).is_some();
-            if let Some(line) = line.as_mut().filter(|_| is_compiled && names_build) {
-                line.object = Some(crate::compiled_frames::object_name(true));
-                names_build = false;
+            let name = name_with_build.take_if(|_| is_compiled);
+            if let (Some(line), Some(name)) = (&mut line, &name) {
+                line.object = Some(name);
             }
             StackLine::write_encoded(line.as_ref(), writer)?;
         }
@@ -2802,27 +2800,14 @@ mod draft {
         // The following switch must be kept in sync with `bun.report`'s decoder implementation.
         match opts.reason {
             CrashReason::Panic(message) => {
-                use bun_zlib::deflate;
                 writer.write_byte(b'0')?;
 
-                let mut compressed = Vec::new();
-                let options = deflate::Options {
-                    level: deflate::Level::BEST,
-                    ..Default::default()
-                };
-                deflate::compress(message, &mut compressed, deflate::Container::Zlib, options)
-                    .map_err(|error| match error {
-                        bun_zlib::Error::Alloc(error) => crate::Error::Alloc(error),
-                        _ => crate::Error::Unexpected,
-                    })?;
+                let packed = PackedText::new(message);
+                let mut b64_bytes = [0; packed_text::MAX_ENCODED_LEN];
+                let b64_len = bun_base64::encode(&mut b64_bytes, packed.as_bytes());
+                let encoded = b64_bytes.get(..b64_len).unwrap_or_default();
 
-                let mut b64_bytes: [u8; 2048] = [0; 2048];
-                if bun_base64::encode_len(&compressed) > b64_bytes.len() {
-                    return Err(crate::Error::Sys(bun_errno::SystemErrno::ENOSPC));
-                }
-                let b64_len = bun_base64::encode(&mut b64_bytes, &compressed);
-
-                writer.write_all(strings::trim_right(&b64_bytes[0..b64_len], b"="))?;
+                writer.write_all(strings::trim_right(encoded, b"="))?;
             }
 
             CrashReason::Unreachable => writer.write_byte(b'1')?,
@@ -3008,23 +2993,8 @@ mod draft {
                 cmd_line.const_slice().as_ptr().cast(),
                 core::ptr::null(),
             ];
-            // SAFETY: fork is async-signal-safe; we're already in the crash path
-            let result = unsafe { libc::fork() };
-            match result {
-                // child
-                0 => {
-                    let _ = bun_sys::close(bun_sys::Fd::stdin());
-                    let _ = bun_sys::close(bun_sys::Fd::stdout());
-                    // SAFETY: argv is NUL-terminated array of NUL-terminated strings; environ is the
-                    // process environment block
-                    unsafe {
-                        libc::execve(argv[0], argv.as_ptr(), bun_core::c_environ());
-                    }
-                    Global::_exit(0);
-                }
-                // success and failure cases: ignore the result
-                _ => {}
-            }
+            // SAFETY: argv is a NULL-terminated array of NUL-terminated strings.
+            unsafe { bun_sys::start_process_after_crash(&argv) };
         }
     }
 
@@ -3408,13 +3378,7 @@ mod draft {
             Err(e) => return Err(e),
         };
 
-        let symbol_info = match module.get_symbol_at_address(address) {
-            Ok(s) => s,
-            Err(crate::Error::MissingDebugInfo) => {
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        };
+        let symbol_info = module.get_symbol_at_address(address);
 
         Ok(Some(SourceAtAddress {
             source_location: symbol_info.source_location,
@@ -3440,17 +3404,12 @@ mod draft {
         let base_path: &[u8] = &base_path;
         {
             if let Some(sl) = source_location {
-                if sl.file_name.starts_with(base_path) {
+                if let Some(rest) = sl.file_name.strip_prefix(base_path) {
                     tty_config.set_color(out_stream, Color::Dim)?;
                     out_stream.write_all(base_path)?;
                     tty_config.set_color(out_stream, Color::Reset)?;
                     tty_config.set_color(out_stream, Color::Bold)?;
-                    write!(
-                        out_stream,
-                        "{}",
-                        bstr::BStr::new(&sl.file_name[base_path.len()..])
-                    )
-                    .map_err(fmt_err)?;
+                    write!(out_stream, "{}", bstr::BStr::new(rest)).map_err(fmt_err)?;
                 } else {
                     tty_config.set_color(out_stream, Color::Bold)?;
                     write!(out_stream, "{}", bstr::BStr::new(&sl.file_name)).map_err(fmt_err)?;
@@ -3676,32 +3635,27 @@ mod draft {
         panic_impl(msg.slice(), None);
     }
 
-    /// # Safety
-    /// `message_ptr` must be valid for reads of `message_len` bytes.
     #[unsafe(no_mangle)]
-    unsafe extern "C" fn Bun__crashHandler(message_ptr: *const u8, message_len: usize) -> ! {
-        // SAFETY: caller passes a valid (ptr, len) byte slice
-        let msg = unsafe { core::slice::from_raw_parts(message_ptr, message_len) };
+    extern "C" fn Bun__crashHandler(message: bun_core::ffi::FfiSlice<'_>) -> ! {
         crash_handler(
-            CrashReason::Panic(msg),
+            CrashReason::Panic(message.as_slice()),
             TraceSeed::BeginAddr(debug::return_address()),
         );
     }
 
     /// Sets the thread's action to `Dlopen(path)`. `CrashHandler__endDlOpenAction` restores the previous action.
     /// # Safety
-    /// `path` must be a valid NUL-terminated C string that outlives the returned guard.
+    /// The guard must be dropped, not leaked.
     #[unsafe(no_mangle)]
     unsafe extern "C" fn CrashHandler__beginDlOpenAction(
-        path: *const c_char,
-    ) -> Box<ActionGuard<'static>> {
-        // SAFETY: path is a valid NUL-terminated C string that outlives the guard (caller contract)
-        let s: &'static [u8] = unsafe { bun_core::ffi::cstr(path) }.to_bytes();
+        path: bun_core::CStrRef<'_>,
+    ) -> Box<ActionGuard<'_>> {
+        let action = Action::Dlopen(path.to_cstr().to_bytes());
         // SAFETY: `CrashHandler__endDlOpenAction` drops it (caller contract)
-        Box::new(unsafe { ActionGuard::new(Action::Dlopen(s)) })
+        Box::new(unsafe { ActionGuard::new(action) })
     }
 
     /// On the thread that called `CrashHandler__beginDlOpenAction`.
     #[unsafe(no_mangle)]
-    extern "C" fn CrashHandler__endDlOpenAction(_: Box<ActionGuard<'static>>) {}
+    extern "C" fn CrashHandler__endDlOpenAction(_: Box<ActionGuard<'_>>) {}
 } // end mod draft

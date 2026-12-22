@@ -242,7 +242,7 @@ impl ShellRmTask {
             running,
             err: bun_threading::Guarded::new(None),
             join_style: JoinStyle::from_path(root_path),
-            was_on_disk: !root_path.is_empty() && is_on_disk_at(cwd, root_path),
+            was_on_disk: is_on_disk_at(cwd, root_path),
             task: ShellTask::new(interp),
         });
         DirTask::schedule(DirTaskKind::Root(this), interp.owner(), cmd);
@@ -307,11 +307,6 @@ impl ShellRmTask {
     /// Removes what takes no walk. `Some` is the directory to walk.
     fn remove_or_open(&self, dir_task: &DirTask, path: &ZStr) -> Maybe<Option<File>> {
         let is_operand = matches!(dir_task.kind(), DirTaskKind::Root(_));
-        // NT opens the working directory for an empty name.
-        if cfg!(windows) && path.is_empty() {
-            let missing = bun_sys::Error::from_code(E::ENOENT, bun_sys::Tag::unlink);
-            return self.forgive(dir_task, path, &missing).map(|()| None);
-        }
         if names_two_files(path) {
             return Err(bun_sys::Error::from_code(E::EINVAL, bun_sys::Tag::unlink).with_path(path));
         }
@@ -376,7 +371,7 @@ impl ShellRmTask {
             }
             i += 1;
             let name = current.name.slice_u8();
-            if current.kind == bun_sys::EntryKind::Directory {
+            if current.kind() == bun_sys::EntryKind::Directory {
                 self.enqueue(dir_task, Self::join(path, name));
                 continue;
             }

@@ -1,5 +1,5 @@
-import { beforeAll, expect, it, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir, tempDirWithFiles } from "harness";
+import { afterAll, beforeAll, expect, it, test } from "bun:test";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
 
 test.skipIf(isWindows)("verify that we can call sigint 4096 times", () => {
@@ -86,11 +86,13 @@ test.skipIf(isWindows)("verify that we forward SIGINT from parent to child in bu
 // a registry.
 //
 // No test changes the project directory, so all of them share one install.
-let projectDir: string;
+let projectDir: ReturnType<typeof tempDir>;
 let installExitCode: number | null;
 
+afterAll(() => projectDir[Symbol.dispose]());
+
 beforeAll(() => {
-  projectDir = tempDirWithFiles("ctrlc", {
+  projectDir = tempDir("ctrlc", {
     "package.json": JSON.stringify({
       name: "ctrlc",
       scripts: {
@@ -107,16 +109,17 @@ beforeAll(() => {
       version: "1.0.0",
       bin: { "long-running": "cli.js" },
     }),
-    // The timer only limits how long a stray process outlives a failed test.
+    // On Windows the bin outlives the bun that was killed. It ends with the folder.
     "long-running-src/cli.js": `#!/usr/bin/env node
 if (process.platform !== "win32") process.on("SIGUSR2", () => console.log("long-running got SIGUSR2"));
 console.log("long-running is ready");
-setTimeout(() => {}, 60_000);
+setInterval(() => require("fs").existsSync("package.json") || process.exit(), 20);
+setTimeout(process.exit, 60_000);
 `,
   });
   installExitCode = Bun.spawnSync({
     cmd: [bunExe(), "install"],
-    cwd: projectDir,
+    cwd: String(projectDir),
     env: bunEnv,
     stdin: "inherit",
     stdout: "inherit",
@@ -135,11 +138,10 @@ for (const mode of [
   it("kills on SIGINT in: 'bun " + mode.join(" ") + "'", async () => {
     expect(installExitCode).toBe(0);
     // A failed case must not leave bun running. SIGKILL, because a bun that
-    // ignores SIGINT can ignore SIGTERM too: the dispose waits for the exit, and
-    // the test would time out and hide the failed assertion.
+    // ignores SIGINT can ignore SIGTERM too, and the dispose waits for the exit.
     await using proc = Bun.spawn({
       cmd: [bunExe(), ...mode],
-      cwd: projectDir,
+      cwd: String(projectDir),
       stdin: "inherit",
       stdout: "pipe",
       stderr: "inherit",
@@ -179,8 +181,7 @@ for (const mode of [
     // send sigint
     process.kill(proc.pid, "SIGINT");
 
-    // wait for exit (or 300ms max — same total grace period as before)
-    await Promise.race([proc.exited, Bun.sleep(300)]);
+    await proc.exited;
 
     expect({
       killed: proc.killed,

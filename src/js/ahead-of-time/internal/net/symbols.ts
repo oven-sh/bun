@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/net/symbols.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 647eb43fbafa30dc3a9e490ca8a8a20fde8011041f081edcf23bd755c3feec37.
+// Written against that file with the SHA-256 40309142a58a93df7f0254d9e9c3809901ab288eb031c291ffb9004214f74d0a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 export default {
@@ -11,11 +11,17 @@ export default {
   kDestroyOnRead: Symbol("kDestroyOnRead"),
   // True on a TLSSocket whose connection node:http's responses write to as well. They would overtake a write that waits in the stream's buffer.
   kSharesWrites: Symbol("kSharesWrites"),
+  // True on a socket whose connection an http2 session writes its frames to.
+  kCarriesHttp2: Symbol("kCarriesHttp2"),
   // net.Server.prototype method. node:http calls it on its own server, whose connections uWS accepts.
   kForeignListener: Symbol("kForeignListener"),
   // A function that node:http puts on a socket it handed to 'connect' or 'upgrade'. net.Socket calls it when the connection has closed.
   kHandleClosed: Symbol("kHandleClosed"),
   kPreHandshakeWrite: Symbol("kPreHandshakeWrite"),
+  // What readPskOptions() of internal/tls answered, on a TLSSocket and on the options of a listener.
+  kPsk: Symbol("kPsk"),
+  // http.Server.prototype method that starts the native server. process.send() asks a net.Server for it, and that loads none of node:http.
+  kRealListen: Symbol("kRealListen"),
   // net.Socket.prototype method for child_process: Node's handle.readStop().
   kReadStop: Symbol("kReadStop"),
   // Internal handshake-settled signal: server-side sockets emit no user
@@ -51,9 +57,12 @@ export default {
   readonly kArmHandshakeTimeout: unique symbol;
   readonly kDestroyOnRead: unique symbol;
   readonly kSharesWrites: unique symbol;
+  readonly kCarriesHttp2: unique symbol;
   readonly kForeignListener: unique symbol;
   readonly kHandleClosed: unique symbol;
   readonly kPreHandshakeWrite: unique symbol;
+  readonly kPsk: unique symbol;
+  readonly kRealListen: unique symbol;
   readonly kReadStop: unique symbol;
   readonly kSecureConnectDone: unique symbol;
   readonly kSNIError: unique symbol;

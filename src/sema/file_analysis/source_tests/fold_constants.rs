@@ -1,5 +1,6 @@
 mod support;
 use bun_sema::fold::MadeByCall;
+use bun_sema::resolve::ScriptKind;
 use support::*;
 
 use Data::{Boolean, Number, String as Text};
@@ -124,6 +125,11 @@ const REPLACED_AT_AN_END: &[FoldedRow] = &[
 ];
 
 const CONST_READS: &[FoldedRow] = &[
+    (
+        "a.mjs",
+        "switch (a) { case 1: const X = 1; case 2: v(X); }",
+        OutsideDeadZone(Number(1.0)),
+    ),
     (
         "a.mjs",
         "f(); const X = 1; v(X);",
@@ -1131,8 +1137,7 @@ fn check_specifiers(rows: &[SpecifierRow]) {
 
 fn nested_arrays<'s>(w: &Workspace<'s>, depth: usize) -> (File<'s>, ExprId) {
     let mut file = FileBuilder {
-        kind: FileKind::Tsx,
-        is_js: true,
+        kind: FileKind::Code(ScriptKind::Jsx),
         ..FileBuilder::default()
     };
     let mut root = file.expr(ExprKind::Array(IdList::EMPTY), 0, 0);
@@ -1335,6 +1340,41 @@ const INITIALIZED_READS: &[(&str, &str, bool)] = &[
         r#"import "./b"; var X = 1; function g() { v(X); }"#,
         true,
     ),
+    (
+        "a.cjs",
+        "var A = 1, B = 2; var X = (A + B + 1); function g() { v(X); }",
+        true,
+    ),
+    (
+        "a.cjs",
+        "var A = 15; var B = (1 << A) - 1; var X = -B | 0; function g() { v(X); }",
+        true,
+    ),
+    (
+        "a.mjs",
+        "const A = 1; const X = A * 2; function g() { v(X); }",
+        true,
+    ),
+    (
+        "a.cjs",
+        "var X = A + 1; var A = 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.cjs",
+        "var A = 1; A = 2; var X = A + 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.cjs",
+        "var A = 1; g(); var X = A + 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.cjs",
+        "var A = 1; var X = A + f(); function g() { v(X); }",
+        false,
+    ),
     ("a.cjs", "v(X); var X = 1;", false),
     ("a.cjs", "var X = 1; X = 2; v(X);", false),
     ("a.cjs", "{ var X = 1; } v(X);", false),
@@ -1429,6 +1469,27 @@ fn initialized_reads() {
         analyzed(path, text, |s| {
             let read = s.analysis.decisions.constant_read(probe(s));
             assert_eq!(read.is_some(), is_initialized, "{text}");
+        });
+    }
+}
+
+#[test]
+fn reads_above_a_declaration_find_its_constant_outside_the_dead_zone() {
+    let cases = [
+        ("function g() { v(X); } const X = 'a';", true),
+        ("function g() { v(X); } let X = 'a';", true),
+        ("class C { m() { v(X); } } const X = 'a' + 'b';", true),
+        ("function g() { v(X); } var X = 'a';", false),
+        ("function g() { v(X); } let X = 'a'; X = 'b';", false),
+        ("function g() { v(X); } const X = f();", false),
+        ("function g() { v(X); } const { X } = { X: 'a' };", false),
+    ];
+    for (text, is_constant) in cases {
+        analyzed("a.mjs", text, |s| {
+            let decisions = &s.analysis.decisions;
+            let found = decisions.constant_outside_dead_zone(probe(s));
+            assert_eq!(found.is_some(), is_constant, "{text}");
+            assert_eq!(constant(s, probe(s)), FoldedValue::Unknown, "{text}");
         });
     }
 }

@@ -1,4 +1,4 @@
-// `bun compile --explain`, `bun check --aot --explain` and `aotExplain` give one report. Its text, its JSON and its closing
+// `bun compile --explain`, `bun check --aot --explain` and `explain` give one report. Its text, its JSON and its closing
 // lines say the same, an entry stands at the line that an untyped value comes from, and asking for it changes nothing of
 // what is built. The wording of single entries is tested beside the code that writes it: src/aot/report.
 import { expect } from "bun:test";
@@ -1363,7 +1363,7 @@ console.log(total);
 const loadedAtRunTime: Files = {
   "main.ts": `const plugin = await import(String(process.argv));
 const { measure } = require(String(process.argv));
-const { show } = await import("./show.ts");
+const { show } = { ...(await import("./show.ts")) };
 const tool = require(String(process.argv));
 for (let i = 0; i < 1000; i++) show(plugin.step(measure(tool.run(i))));
 `,
@@ -1433,7 +1433,7 @@ console.log(new RegExp(process.argv[2]!));
 
 const buildScript = `const result = await Bun.build({
   entrypoints: ["./main.ts"],
-  compile: { aot: true, outfile: "./from-build", aotExplain: ["text", "json"] },
+  compile: { aot: true, outfile: "./from-build", explain: ["text", "json"] },
 });
 const logs = result.logs.map(log => ({ level: log.level, texts: [log.message, ...log.notes.map(note => note.message)] }));
 console.log(JSON.stringify(logs));
@@ -1798,6 +1798,17 @@ describe.concurrent("--explain", () => {
       ]);
     }));
 
+  test.each([
+    `const { show } = await import("./show.ts");\nfor (let i = 0; i < 1000; i++) show(i);\n`,
+    `const names = await import("./show.ts");\nfor (let i = 0; i < 1000; i++) names.show(i);\n`,
+  ])("a loop that calls an export read by name from import() is not listed: %j", main =>
+    slot(async () => {
+      const { numbers, causes } = await explain({ ...loadedAtRunTime, "main.ts": main });
+      expect(numbers.calls.unknown).toBe(0);
+      expect(causes.filter(cause => !needsNoFix(cause))).toEqual([]);
+    }),
+  );
+
   // Another thread looks at such a file while its types are checked.
   test("a large file gets the report of a small one", () =>
     slot(async () => {
@@ -1894,7 +1905,7 @@ describe.concurrent("--explain", () => {
           "main.ts": `import "@shop/Prices";\n`,
           "build.ts": `const result = await Bun.build({
   entrypoints: ["./main.ts"],
-  compile: { aot: true, outfile: "./from-build", aotExplain: ["json"] },
+  compile: { aot: true, outfile: "./from-build", explain: ["json"] },
   plugins: [{
     name: "custom",
     setup(build) {
@@ -2024,7 +2035,7 @@ console.log(total);
   );
 
   test(
-    "aotExplain adds what the command prints to the logs of Bun.build",
+    "explain adds what the command prints to the logs of Bun.build",
     () =>
       slot(async () => {
         const { stdout } = await run({ ...example, "build.ts": buildScript }, "build.ts");

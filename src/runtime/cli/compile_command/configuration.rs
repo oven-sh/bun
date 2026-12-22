@@ -1,24 +1,24 @@
 use core::ptr::NonNull;
-use std::io::Write as _;
 
 use super::entry_points::{
     EntryPointError, NamedEntryPoint, find_default_entry_point, find_named_entry_point,
     find_package_name, is_script_without_extension,
 };
 use super::{BundlerInputs, CompileProduct, CompileRequest, ExecutableSettings, RequestOrigin};
+use crate::cli::build_command::build_preserves_symlinks;
 pub(super) use crate::cli::build_command::compile_outfile;
+use crate::cli::build_command::{name_of_program_file, refuse_fast_refresh_in_production};
 use crate::cli::command::Context;
 use crate::cli::run_compiled;
 use bun_aot::report::build_rows::write_note_row;
 use bun_bundler::aot::expand_entry_points;
 use bun_bundler::options;
 use bun_bundler::transpiler::Transpiler;
-use bun_core::env::OperatingSystem;
 use bun_core::strings;
 use bun_core::{Global, Output, fmt as bun_fmt};
 use bun_event_loop::AnyEventLoop;
 use bun_js_parser::parser::Runtime;
-use bun_options_types::compile_target::CompileTarget;
+use bun_options_types::aot_options::CompiledOutput;
 use bun_options_types::context::{ContextData, MacroOptions};
 use bun_options_types::schema::api;
 use bun_resolver::fs::FileSystem;
@@ -27,8 +27,8 @@ use bun_sys::Fd;
 
 pub(crate) const DEFAULT_LIBRARY_OUTDIR: &[u8] = b"dist";
 
-pub(super) struct Configuration {
-    pub(super) transpiler: &'static mut Transpiler<'static>,
+pub(super) struct Configuration<'a> {
+    pub(super) transpiler: &'a mut Transpiler<'a>,
     pub(super) arena: &'static bun_alloc::Arena,
     pub(super) outfile: Box<[u8]>,
     pub(super) was_renamed_from_index: bool,
@@ -42,6 +42,23 @@ pub(super) struct OutputLocation {
 struct ExecutableName {
     outfile: Box<[u8]>,
     was_renamed_from_index: bool,
+}
+
+/// Who chooses the name of the output file.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum NamedBy {
+    User,
+    Build,
+}
+
+impl NamedBy {
+    /// `outfile`: `--outfile` as it was written.
+    pub(super) fn of(outfile: &[u8]) -> NamedBy {
+        match compile_outfile(outfile) == outfile {
+            true => NamedBy::User,
+            false => NamedBy::Build,
+        }
+    }
 }
 
 pub(super) fn use_default_entry_point(ctx: &mut ContextData) {
@@ -66,7 +83,7 @@ pub(super) fn use_default_entry_point(ctx: &mut ContextData) {
 
 /// `bun compile rollup` compiles the file that `bun run rollup` runs.
 pub(super) fn use_installed_executable(ctx: &mut ContextData) {
-    let Some(written) = ctx.args.entry_points.first() else {
+    let Some(written) = ctx.args.entry_points.first_mut() else {
         return;
     };
     let working_directory = ctx
@@ -79,10 +96,10 @@ pub(super) fn use_installed_executable(ctx: &mut ContextData) {
         Ok(NamedEntryPoint::Library { executable_names }) => {
             note_library_entry_point(written, &executable_names);
         }
-        Ok(NamedEntryPoint::SourceFile(path)) => ctx.args.entry_points[0] = path,
+        Ok(NamedEntryPoint::SourceFile(path)) => *written = path,
         Ok(NamedEntryPoint::Executable(found)) => {
             note_installed_executable(working_directory, written, &found.path);
-            ctx.args.entry_points[0] = found.path;
+            *written = found.path;
             if ctx.bundler_options.outfile.is_empty() {
                 ctx.bundler_options.outfile = found.executable_name;
             }
@@ -141,7 +158,7 @@ fn note_installed_executable(working_directory: &[u8], name: &[u8], path: &[u8])
     let mut row = Vec::new();
     let has_colors = Output::enable_ansi_colors_stderr();
     write_note_row("note", &[line], has_colors, &mut row);
-    let _ = Output::error_writer().write_all(&row);
+    Output::error_writer().write_all(&row);
     Output::flush();
 }
 
@@ -196,10 +213,14 @@ fn add_target_defines(ctx: &mut ContextData) {
     }
 }
 
-pub(super) fn configure(ctx: Context<'_>) -> Result<Configuration, crate::Error> {
+pub(super) fn configure<'a>(
+    ctx: Context<'_>,
+    named_by: NamedBy,
+) -> Result<Configuration<'a>, crate::Error> {
     if let Some(aot) = ctx.bundler_options.aot.as_mut() {
         let user_defines = ctx.args.define.as_ref();
         aot.user_defined_names = user_defines.map_or(Vec::new(), |define| define.keys.clone());
+        aot.file_with_defines.clone_from(&ctx.file_with_defines);
     }
     // A test may redefine `process.platform` to take the path of another platform.
     let aot = ctx.bundler_options.aot.as_ref();
@@ -221,10 +242,7 @@ pub(super) fn configure(ctx: Context<'_>) -> Result<Configuration, crate::Error>
         .is_some_and(|aot| aot.missing_tsconfig_override.is_some());
 
     let arena: &'static bun_alloc::Arena = crate::cli::cli_arena();
-    let this_transpiler: &'static mut Transpiler<'static> =
-        arena.alloc(Transpiler::init(arena, ctx.log, ctx.args.clone(), None)?);
-    let args = &this_transpiler.options.transform_options;
-    bun_options_types::context::set_shared_args(std::sync::Arc::clone(args));
+    let this_transpiler = arena.alloc(Transpiler::init(arena, ctx.log, ctx.args.clone(), None)?);
     if reads_no_configuration {
         this_transpiler.options.load_tsconfig_json = false;
         this_transpiler.resolver.opts.load_tsconfig_json = false;
@@ -245,7 +263,7 @@ pub(super) fn configure(ctx: Context<'_>) -> Result<Configuration, crate::Error>
         .unwrap_or_default();
 
     apply_bundler_options(ctx, this_transpiler);
-    let name = name_executable(ctx, this_transpiler, &first_entry_point);
+    let name = name_executable(ctx, this_transpiler, &first_entry_point, named_by);
     resolve_root_directory(ctx, this_transpiler);
     finish(ctx, this_transpiler)?;
 
@@ -258,7 +276,7 @@ pub(super) fn configure(ctx: Context<'_>) -> Result<Configuration, crate::Error>
 }
 
 /// A preload is named like an import, where `\` is `/`. In an entry point it is not.
-fn find_preloads_with_backslash(ctx: &ContextData, this_transpiler: &mut Transpiler<'static>) {
+fn find_preloads_with_backslash(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) {
     for entry in this_transpiler.options.entry_points.iter_mut() {
         if cfg!(windows) || !strings::contains_char(entry, b'\\') || !ctx.preloads.contains(entry) {
             continue;
@@ -273,7 +291,7 @@ fn find_preloads_with_backslash(ctx: &ContextData, this_transpiler: &mut Transpi
     }
 }
 
-fn expand_entry_patterns(this_transpiler: &mut Transpiler<'static>) {
+fn expand_entry_patterns(this_transpiler: &mut Transpiler<'_>) {
     // After a failure the patterns stay as written: the build expands them again and reports it.
     let unreported = bun_ast::Log::init();
     let expanded = expand_entry_points(
@@ -289,7 +307,7 @@ fn expand_entry_patterns(this_transpiler: &mut Transpiler<'static>) {
 }
 
 /// A native addon among the assets is a further entry point.
-fn add_addons_among_assets(ctx: &ContextData, this_transpiler: &mut Transpiler<'static>) {
+fn add_addons_among_assets(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) {
     let working_directory = FileSystem::get().top_level_dir();
     let unreported = bun_ast::Log::init();
     let mut addons: Vec<Vec<u8>> = Vec::new();
@@ -319,7 +337,7 @@ fn add_addons_among_assets(ctx: &ContextData, this_transpiler: &mut Transpiler<'
     }
 }
 
-fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'static>) {
+fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) {
     this_transpiler.options.source_map = options::SourceMapOption::from_api(ctx.args.source_map);
 
     this_transpiler.options.compile_mode = options::CompileMode::Executable;
@@ -369,9 +387,11 @@ fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'st
     this_transpiler.options.code_splitting = ctx.bundler_options.code_splitting;
     this_transpiler.options.split_require = ctx.bundler_options.split_require;
     this_transpiler.options.minify_syntax = ctx.bundler_options.minify_syntax;
+    this_transpiler.options.minify_restructure = ctx.bundler_options.minify_restructure;
     this_transpiler.options.minify_whitespace = ctx.bundler_options.minify_whitespace;
     this_transpiler.options.minify_identifiers = ctx.bundler_options.minify_identifiers;
     this_transpiler.options.keep_names = ctx.bundler_options.keep_names;
+    this_transpiler.options.tree_shaking_override = ctx.bundler_options.tree_shaking;
     this_transpiler.options.emit_dce_annotations = ctx.bundler_options.emit_dce_annotations;
     this_transpiler.options.deprecated_namespace_object_setters =
         ctx.bundler_options.deprecated_namespace_object_setters;
@@ -381,7 +401,12 @@ fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'st
         std::borrow::Cow::Owned(ctx.bundler_options.banner.clone().into_vec());
     this_transpiler.options.footer =
         std::borrow::Cow::Owned(ctx.bundler_options.footer.clone().into_vec());
+    this_transpiler.options.output = ctx.bundler_options.output;
     this_transpiler.options.drop = ctx.args.drop.clone().into();
+    this_transpiler
+        .options
+        .drop_labels
+        .clone_from(&ctx.bundler_options.drop_labels);
     {
         let flags: Vec<&[u8]> = ctx.args.feature_flags.iter().map(|s| &**s).collect();
         this_transpiler.options.bundler_feature_flags =
@@ -397,6 +422,8 @@ fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'st
             options::AllowUnresolved::All
         };
     this_transpiler.options.css_chunking = ctx.bundler_options.css_chunking;
+    this_transpiler.options.css_target =
+        crate::cli::arguments::css_target(&ctx.bundler_options.css_target);
     this_transpiler.options.min_chunk_size = ctx.bundler_options.min_chunk_size;
     this_transpiler.options.module_preload = ctx.bundler_options.module_preload;
     this_transpiler.options.metafile =
@@ -417,8 +444,9 @@ fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'st
 
 fn name_executable(
     ctx: &ContextData,
-    this_transpiler: &mut Transpiler<'static>,
+    this_transpiler: &mut Transpiler<'_>,
     first_entry_point: &[u8],
+    named_by: NamedBy,
 ) -> ExecutableName {
     let compile_target = &ctx.bundler_options.compile_target;
     let mut outfile: &[u8] = &ctx.bundler_options.outfile;
@@ -439,7 +467,7 @@ fn name_executable(
         this_transpiler.options.source_map = options::SourceMapOption::External;
     }
 
-    let base_public_path = target_base_public_path(compile_target.os, b"root/");
+    let base_public_path = target_base_public_path(compile_target.os);
 
     this_transpiler.options.public_path = base_public_path.into();
 
@@ -461,7 +489,15 @@ fn name_executable(
         }
     }
 
-    if outfile == b"bun" || outfile == b"bunx" {
+    let output = (ctx.bundler_options.aot.as_ref()).map_or_default(|aot| aot.output);
+    let program_file;
+    if (output, named_by) == (CompiledOutput::ProgramFile, NamedBy::Build) {
+        program_file = name_of_program_file(outfile);
+        outfile = &program_file;
+        was_renamed_from_index = false;
+    }
+
+    if output == CompiledOutput::WithRuntime && (outfile == b"bun" || outfile == b"bunx") {
         bun_core::pretty_errorln!(
             "<r><red>error<r><d>:<r> cannot use --compile with an output file named 'bun' because bun won't realize it's a standalone executable. Please choose a different name for --outfile"
         );
@@ -477,7 +513,7 @@ fn name_executable(
     }
 }
 
-fn resolve_root_directory(ctx: &ContextData, this_transpiler: &mut Transpiler<'static>) {
+fn resolve_root_directory(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) {
     let path: &[u8] = &ctx.bundler_options.root_dir;
     if path.is_empty() {
         // The build derives it from the entry points, once their patterns are expanded.
@@ -513,10 +549,7 @@ fn resolve_root_directory(ctx: &ContextData, this_transpiler: &mut Transpiler<'s
     this_transpiler.options.root_dir = src_root_dir.into();
 }
 
-fn finish(
-    ctx: &ContextData,
-    this_transpiler: &mut Transpiler<'static>,
-) -> Result<(), crate::Error> {
+fn finish(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) -> Result<(), crate::Error> {
     this_transpiler.options.code_splitting = ctx.bundler_options.code_splitting;
 
     this_transpiler.options.env.behavior = ctx.bundler_options.env_behavior;
@@ -526,13 +559,10 @@ fn finish(
         .prefix
         .clone_from(&ctx.bundler_options.env_prefix);
 
-    if ctx.bundler_options.production {
-        // SAFETY: `env` is a process-lifetime singleton set in `Transpiler::init`.
-        unsafe { (*this_transpiler.env).map.put(b"NODE_ENV", b"production")? };
-    }
-
+    this_transpiler.set_node_env_of_process(ctx.bundler_options.node_env);
     this_transpiler.configure_defines()?;
-    this_transpiler.configure_linker();
+    this_transpiler.configure_from_tsconfig();
+    refuse_fast_refresh_in_production(&this_transpiler.options);
 
     this_transpiler.options.compile_target_builtins = options::CompileTargetBuiltins::Host;
 
@@ -540,13 +570,16 @@ fn finish(
         this_transpiler
             .options
             .conditions
-            .append_slice(&[b"development" as &[u8]])?;
+            .append_slice(&[b"development" as &[u8]]);
     }
+
+    let runs_in_place = (ctx.bundler_options.aot.as_ref()).is_some_and(|aot| aot.runs_in_place);
+    this_transpiler.options.preserve_symlinks = !runs_in_place && build_preserves_symlinks(ctx);
 
     this_transpiler.sync_resolver_opts();
     this_transpiler.resolver.env_loader = NonNull::new(this_transpiler.env);
 
-    if (ctx.bundler_options.aot.as_ref()).is_some_and(|aot| aot.runs_in_place) {
+    if runs_in_place {
         let preserves_symlinks = match this_transpiler.env().get(b"NODE_PRESERVE_SYMLINKS") {
             Some(value) => value == b"1",
             None => ctx.args.preserve_symlinks == Some(true),
@@ -554,7 +587,7 @@ fn finish(
         this_transpiler.resolver.opts.preserve_symlinks = preserves_symlinks;
     }
 
-    if ctx.bundler_options.production {
+    if this_transpiler.builds_for_production() {
         this_transpiler.options.jsx.development = false;
         this_transpiler.resolver.opts.jsx.development = false;
     }
@@ -583,14 +616,14 @@ fn finish(
     Ok(())
 }
 
-pub(super) fn request_from_context<'r>(
+pub(super) fn request_from_context<'r, 'a>(
     ctx: &'r mut ContextData,
-    configuration: Configuration,
-    event_loop: &'r AnyEventLoop,
+    configuration: Configuration<'a>,
+    event_loop: &'a AnyEventLoop,
     product: CompileProduct<'r>,
     root_dir: Fd,
     origin: RequestOrigin,
-) -> CompileRequest<'r, 'static> {
+) -> CompileRequest<'r, 'a> {
     let Configuration {
         transpiler, arena, ..
     } = configuration;
@@ -613,7 +646,7 @@ pub(super) fn request_from_context<'r>(
         bundler: Some(BundlerInputs {
             transpiler,
             arena,
-            event_loop: Some(NonNull::from(event_loop)),
+            event_loop,
             worker_pool: None,
             plugins: None,
             file_map: run_compiled::files_in_memory(),
@@ -666,9 +699,9 @@ pub(super) fn request_from_context<'r>(
 }
 
 pub(super) fn output_location(
-    target: &CompileTarget,
     outfile: &[u8],
     was_renamed_from_index: bool,
+    extension: &[u8],
 ) -> OutputLocation {
     let mut output_dir: &[u8] = b"";
     if !outfile.is_empty() {
@@ -695,10 +728,9 @@ pub(super) fn output_location(
 
     let mut outfile = compile_outfile(outfile);
 
-    let mut outfile_owned: Vec<u8>;
-    if target.os == OperatingSystem::Windows && !strings::has_suffix_comptime(outfile, b".exe") {
-        outfile_owned = Vec::new();
-        write!(&mut outfile_owned, "{}.exe", bstr::BStr::new(outfile)).expect("unreachable");
+    let outfile_owned: Vec<u8>;
+    if !outfile.ends_with(extension) {
+        outfile_owned = [outfile, extension].concat();
         outfile = &outfile_owned;
     } else if was_renamed_from_index && outfile != b"index" {
         // A directory of that name would fail the write with EISDIR.

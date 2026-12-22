@@ -33,7 +33,7 @@ const repo = resolve(import.meta.dirname, "..");
 const isWindows = process.platform === "win32";
 
 // To add a crate it must have at least one `#[test]` and link by itself.
-const windowsCrates = ["bun_iocp"];
+const windowsCrates = ["bun_iocp", "bun_malloc"];
 const crates = [
   "bun_aot",
   "bun_base64",
@@ -55,6 +55,7 @@ const crates = [
   "bun_icu",
   "bun_icu_data",
   "bun_lint_react_compiler",
+  "bun_malloc",
   "bun_md",
   "bun_options_types",
   "bun_paths",
@@ -69,7 +70,7 @@ const crates = [
   "bun_sema_standalone",
   "bun_shell_parser",
   "bun_shim_impl",
-  "bun_sort_by_number",
+  "bun_sort",
   "bun_sql",
   "bun_sql_jsc",
   "bun_standalone_graph",
@@ -192,6 +193,18 @@ if (extraArgs.length || isWindows) {
   const args = extraArgs.length ? extraArgs : ["--lib", ...windowsCrates.flatMap(crate => ["-p", crate])];
   await run("cargo", ["test", "--no-fail-fast", ...args], env);
   process.exit(0);
+}
+
+// What the allocator does for a build with `--cfg=bun_hardened_malloc`. Other flags need another target folder.
+if (process.platform === "linux") {
+  const args = ["test", "-p", "bun_malloc"];
+  const flags = "--cfg=bun_hardened_malloc --cfg=bun_hardened";
+  programs.push(
+    start("bun_malloc with domains", "cargo", args, {
+      cwd: repo,
+      env: { ...env, [flagsOfHost]: `${env[flagsOfHost]} ${flags}`, CARGO_TARGET_DIR: resolve(repo, "target/domains") },
+    }),
+  );
 }
 
 // The crates of the list whose documentation has examples that run. `--no-run` builds none of them.

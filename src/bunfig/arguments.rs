@@ -43,14 +43,9 @@ fn get_home_config_path() -> Option<Path> {
 }
 
 /// Like npm, skips a config file that was found automatically but can't be read.
-fn unreadable_config(
-    cmd: CommandTag,
-    auto_loaded: bool,
-    err: &bun_sys::Error,
-    config_path: &[u8],
-) -> Result<(), crate::Error> {
+fn unreadable_config(cmd: CommandTag, auto_loaded: bool, err: &bun_sys::Error, config_path: &[u8]) {
     if auto_loaded {
-        return Ok(());
+        return;
     }
     bun_core::pretty_errorln!(
         "{}\nwhile reading config \"{}\"",
@@ -86,7 +81,8 @@ fn load_bunfig(
         match bun_ast::to_source(config_path, bun_ast::ToSourceOptions { convert_bom: true }) {
             Ok(s) => s,
             Err(err) => {
-                return unreadable_config(cmd, auto_loaded, &err, config_path.as_bytes());
+                unreadable_config(cmd, auto_loaded, &err, config_path.as_bytes());
+                return Ok(());
             }
         };
 
@@ -222,11 +218,7 @@ fn report_bunfig_load_failure_as(
     Global::exit(exit_code_of_failure(cmd));
 }
 
-pub fn load_config(
-    cmd: CommandTag,
-    user_config_path_: Option<&[u8]>,
-    ctx: Context<'_>,
-) -> Result<(), crate::Error> {
+pub fn load_config(cmd: CommandTag, user_config_path_: Option<&[u8]>, ctx: Context<'_>) {
     load_config_for_tool(cmd, user_config_path_, ctx, None)
 }
 
@@ -236,7 +228,7 @@ pub fn load_config_for_tool(
     user_config_path_: Option<&[u8]>,
     ctx: Context<'_>,
     tool: Option<&mut ToolReader<'_>>,
-) -> Result<(), crate::Error> {
+) {
     // If running as a standalone executable with autoloadBunfig disabled, skip config loading
     // unless an explicit config path was provided via --config
     if user_config_path_.is_none() {
@@ -244,7 +236,7 @@ pub fn load_config_for_tool(
             if graph.flags.contains(
                 bun_standalone_graph::StandaloneModuleGraph::Flags::DISABLE_AUTOLOAD_BUNFIG,
             ) {
-                return Ok(());
+                return;
             }
         }
     }
@@ -258,14 +250,10 @@ pub fn load_config_for_tool(
         && (user_config_path_.is_some()
             || ALWAYS_LOADS_CONFIG[cmd]
             || (cmd == CommandTag::AutoCommand
-                && (
-                    // "bun"
-                    ctx.positionals.is_empty()
-                        // "bun file.js"
-                        || (!ctx.positionals.is_empty()
-                            && options::DEFAULT_LOADERS
-                                .contains_key(bun_paths::extension(&ctx.positionals[0])))
-                ))
+                // "bun" or "bun file.js"
+                && ctx.positionals.first().is_none_or(|first| {
+                    options::DEFAULT_LOADERS.contains_key(bun_paths::extension(first))
+                }))
             // "bun [run] --filter/--workspaces/--parallel/--sequential": these
             // dispatch to their own runners right after argument parsing and
             // never reach the lazy load in `RunCommand::exec_with_cfg`. Loading
@@ -278,22 +266,23 @@ pub fn load_config_for_tool(
         auto_loaded = true;
     }
 
-    if config_path_.is_empty() {
-        return Ok(());
-    }
-    let config_path = if config_path_[0] == b'/' {
+    let Some(&first) = config_path_.first() else {
+        return;
+    };
+    let config_path = if first == b'/' {
         Path::from(config_path_)
     } else {
-        if ctx.args.absolute_working_dir.is_none() {
-            let mut secondbuf = bun_paths::path_buffer_pool::get();
-            let cwd_len = match bun_sys::getcwd(&mut *secondbuf) {
-                Ok(n) => n,
-                Err(_) => return Ok(()),
-            };
-            ctx.args.absolute_working_dir = Some(Box::<[u8]>::from(&secondbuf[..cwd_len]));
-        }
-
-        let cwd = ctx.args.absolute_working_dir.as_deref().unwrap();
+        let cwd: &[u8] = match &mut ctx.args.absolute_working_dir {
+            Some(cwd) => cwd,
+            unset @ None => {
+                let mut secondbuf = bun_paths::path_buffer_pool::get();
+                let cwd_len = match bun_sys::getcwd(&mut *secondbuf) {
+                    Ok(n) => n,
+                    Err(_) => return,
+                };
+                unset.insert(Box::<[u8]>::from(&secondbuf[..cwd_len]))
+            }
+        };
         let mut config_path = Path::resolve(&[
             cwd,
             &bun_sys::typed_spelling(cwd, config_path_, bun_paths::from_portable),
@@ -317,7 +306,6 @@ pub fn load_config_for_tool(
     if let Err(err) = load_config_path_for_tool(cmd, auto_loaded, &config_path, ctx, tool) {
         report_bunfig_load_failure(cmd, ctx.log, err);
     }
-    Ok(())
 }
 
 /// Whether `bun lint` or `bun fmt` goes on to the bunfig.toml of the directory above.
@@ -392,6 +380,6 @@ pub fn load_config_with_cmd_args(
     cmd: CommandTag,
     args: &bun_clap::Args<bun_clap::Help>,
     ctx: Context<'_>,
-) -> Result<(), crate::Error> {
+) {
     load_config(cmd, args.option(b"--config"), ctx)
 }

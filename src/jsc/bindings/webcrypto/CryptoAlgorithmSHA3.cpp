@@ -29,7 +29,7 @@
 #if ENABLE(WEB_CRYPTO)
 
 #include "CryptoDigest.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 
 namespace WebCore {
 

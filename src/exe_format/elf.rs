@@ -9,11 +9,11 @@
 
 use core::mem::size_of;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::Ordering;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use bun_core::env_var;
-use bun_core::{slice_to_nul, strings};
+use bun_core::{AtomicTriState, TriState, env_var};
+use bun_core::{LosslessFrom, slice_to_nul, strings};
 
 use crate::read_struct;
 
@@ -82,14 +82,14 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
         }
 
         for i in 0..ehdr.e_phnum as usize {
-            let phdr_offset = usize::try_from(ehdr.e_phoff).expect("int cast") + i * phdr_size;
+            let phdr_offset = usize::lossless_from(ehdr.e_phoff) + i * phdr_size;
             let phdr: Elf64_Phdr = read_struct(&self.data[phdr_offset..][..phdr_size]);
             if phdr.p_type != PT_INTERP {
                 continue;
             }
 
-            let interp_offset = usize::try_from(phdr.p_offset).expect("int cast");
-            let interp_filesz = usize::try_from(phdr.p_filesz).expect("int cast");
+            let interp_offset = usize::lossless_from(phdr.p_offset);
+            let interp_filesz = usize::lossless_from(phdr.p_filesz);
             let is_interp_in_file = interp_offset
                 .checked_add(interp_filesz)
                 .is_some_and(|interp_end| interp_end <= self.data.len());
@@ -178,11 +178,11 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
         }
         // reshaped for borrowck — copy strtab bounds out so we can
         // re-borrow self.data mutably below.
-        let strtab_off = usize::try_from(strtab_shdr.sh_offset).expect("int cast");
-        let strtab_len = usize::try_from(strtab_shdr.sh_size).expect("int cast");
+        let strtab_off = usize::lossless_from(strtab_shdr.sh_offset);
+        let strtab_len = usize::lossless_from(strtab_shdr.sh_size);
 
-        for i in 0..shnum as usize {
-            let shdr = self.read_shdr(ehdr.e_shoff, u16::try_from(i).expect("int cast"));
+        for i in 0..shnum {
+            let shdr = self.read_shdr(ehdr.e_shoff, i);
             if shdr.sh_name as usize >= strtab_len {
                 continue;
             }
@@ -193,7 +193,7 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
             }
 
             // sh_size @ +32 in Elf64_Shdr
-            let shdr_offset = usize::try_from(ehdr.e_shoff).expect("int cast") + i * shdr_size;
+            let shdr_offset = usize::lossless_from(ehdr.e_shoff) + usize::from(i) * shdr_size;
             write_u64_le(&mut self.data[shdr_offset + 32..][..8], new_size);
             return;
         }
@@ -228,12 +228,12 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
         if !is_strtab_in_file {
             return Err(ElfError::InvalidElfFile);
         }
-        let strtab = &self.data[usize::try_from(strtab_offset).expect("int cast")..]
-            [..usize::try_from(strtab_size).expect("int cast")];
+        let strtab =
+            &self.data[usize::lossless_from(strtab_offset)..][..usize::lossless_from(strtab_size)];
 
         // Search for .bun section
-        for i in 0..shnum as usize {
-            let shdr = self.read_shdr(shdr_table_offset, u16::try_from(i).expect("int cast"));
+        for i in 0..shnum {
+            let shdr = self.read_shdr(shdr_table_offset, i);
             let name_offset = shdr.sh_name;
 
             if (name_offset as usize) < strtab.len() {
@@ -243,7 +243,7 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
                         file_offset: shdr.sh_offset,
                         vaddr: shdr.sh_addr,
                         size: shdr.sh_size,
-                        section_index: u16::try_from(i).expect("int cast"),
+                        section_index: i,
                     });
                 }
             }
@@ -254,9 +254,7 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
 
     pub(crate) fn read_shdr(&self, table_offset: u64, index: u16) -> Elf64_Shdr {
         let offset = table_offset + index as u64 * size_of::<Elf64_Shdr>() as u64;
-        read_struct(
-            &self.data[usize::try_from(offset).expect("int cast")..][..size_of::<Elf64_Shdr>()],
-        )
+        read_struct(&self.data[usize::lossless_from(offset)..][..size_of::<Elf64_Shdr>()])
     }
 
     pub(crate) fn write_ehdr_shoff(&mut self, new_shoff: u64) {
@@ -344,7 +342,7 @@ fn host_uses_nix_store_interpreter() -> bool {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        static COMPUTED: AtomicU8 = AtomicU8::new(0); // 0 unknown, 1 no, 2 yes
+        static COMPUTED: AtomicTriState = AtomicTriState::unknown();
 
         fn check() -> bool {
             // Test-only override: lets #29290's regression test force the
@@ -397,14 +395,14 @@ fn host_uses_nix_store_interpreter() -> bool {
             }
 
             for i in 0..ehdr.e_phnum as usize {
-                let off = usize::try_from(ehdr.e_phoff).expect("int cast") + i * phdr_size;
+                let off = usize::lossless_from(ehdr.e_phoff) + i * phdr_size;
                 let phdr: Elf64_Phdr = read_struct(&data[off..][..phdr_size]);
                 if phdr.p_type != PT_INTERP {
                     continue;
                 }
 
-                let interp_off = usize::try_from(phdr.p_offset).expect("int cast");
-                let interp_sz = usize::try_from(phdr.p_filesz).expect("int cast");
+                let interp_off = usize::lossless_from(phdr.p_offset);
+                let interp_sz = usize::lossless_from(phdr.p_filesz);
                 let is_interp_in_data = interp_off
                     .checked_add(interp_sz)
                     .is_some_and(|interp_end| interp_end <= data.len());
@@ -419,12 +417,15 @@ fn host_uses_nix_store_interpreter() -> bool {
         }
 
         match COMPUTED.load(Ordering::Acquire) {
-            1 => return false,
-            2 => return true,
-            _ => {}
+            TriState::No => return false,
+            TriState::Yes => return true,
+            TriState::Unknown => {}
         }
         let result = check();
-        COMPUTED.store(if result { 2 } else { 1 }, Ordering::Release);
+        COMPUTED.store(
+            if result { TriState::Yes } else { TriState::No },
+            Ordering::Release,
+        );
         result
     }
 }

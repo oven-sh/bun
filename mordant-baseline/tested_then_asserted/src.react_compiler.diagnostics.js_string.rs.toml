@@ -1,0 +1,2 @@
+[bun_react_compiler]
+"tested_then_asserted:src/react_compiler/diagnostics/js_string.rs" = 2

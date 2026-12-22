@@ -63,6 +63,58 @@ class MatchLenBefore(MatchLen):
         return [Loops("len", lambda s: {"len": ULE(s["len"], s["room"])}, up("len"))]
 
 
+def is_trail(w, it):
+    is_near = Or(it.distance == 0, it.start == it.end, w.reaches(it.distance, it.start))
+    return {"trail": And(it.is_defined, order(it.start, it.end, w.end), ULE(it.end - it.start, 255), is_near)}
+
+
+advancing = lambda it: If(it.distance == 0, number(0), ~(it.start + it.end))
+TRAILING = ["trail.start", "trail.end", "trail.distance", "trail.trust", "trail.replaced"]
+TRAILING += ["trail.credit", "trail.rest", "trail.next_rest"]
+
+
+class Advance(Plain):
+    refs, sets = {"trail": "Trail"}, TRAILING
+
+    def pre(self, s, a):
+        return is_trail(self.w, a.trail)
+
+    def post(self, s, a, result):
+        now = a.trail.now(s)
+        is_on = And(ULE(a.trail.end, now.start), Or(ULE(a.trail.end + 3, now.end), now.start == self.w.end))
+        return is_trail(self.w, now) | {"on": Or(now.distance == 0, is_on)}
+
+    def cuts(self, a):
+        def found(s):
+            passed, added, many = s["passed"], s["added"], s["many"]
+            is_in = And(ULE(s["at"] + added + 4, self.w.end), ULE(passed - added + 4, s["old_len"]))
+            return {"found": If(passed == many, added == 0, And(order(added, passed, many - 1), is_in))}
+
+        def both(s):
+            passed, added = s["both_passed"], s["both_added"]
+            is_in = And(ULE(s["at"] + added + 4, self.w.end), ULE(passed - added + 4, s["old_len"]))
+            return {"both": And(ULE(s["both_len"], 64), Or(s["both_len"] == 0, And(order(added, passed, 512), is_in)))}
+
+        lines = lambda s: {"i": And(s["i"] & 31 == 0, ULE(s["i"], s["many"]))} | found(s) | both(s)
+        defined = ["both_passed", "both_added", "both_len"]
+        return [
+            Loop("i <= kFew", lambda s: {"i": ULE(s["i"], 9)} | found(s), up("i")),
+            Loop(": many);", lines, up("i"), defined=defined),
+            Loop("k += kFew", lambda s: {"k": order(16, s["k"], s["many"] + 32)} | both(s), up("k"), defined=defined),
+        ]
+
+
+class IsShorter(Plain):
+    def pre(self, s, a):
+        most = a.at + self.w.older_len
+        return {"at": And(ULE(a.at, self.w.end), ULE(a.distance, most), ULE(a.other, most))}
+
+
+def hopping(w):
+    holds = lambda s: {"at": And(ULE(s["at"], w.end), ULE(s["distance"], s["at"] + w.older_len))}
+    return Loop("while (at < std::min(end, r.end)", holds, up("at"), defined=["budget"])
+
+
 class Grow(Plain):
     """Nothing else changes `log`, so tables are always initialized so far."""
 
@@ -500,6 +552,7 @@ class Forget(Step):
         return [Loop("count : counts)", fading, lambda s: ~at(s, "__begin")), Loop("i += 3)", variant=up("i"))]
 
 
-STEPS = {CommonLen: 1, OlderMatchLen: 1, MatchLen: 1, MatchLenBefore: 1, Grow: 1, IndexEach: 6, IndexAll: 1, Mark: 1}
+STEPS = {CommonLen: 1, OlderMatchLen: 1, MatchLen: 1, MatchLenBefore: 1, Advance: 1, IsShorter: 1}
+STEPS |= {Grow: 1, IndexEach: 6, IndexAll: 1, Mark: 1}
 STEPS |= {PickMarked: 1, PickRare: 1, Exchange: 3, IndexSome: 2, Override: 3, IndexAbove: 1, Cover: 1, Fill: 1}
 STEPS |= {Skip: 1, Review: 1, Forget: 1}

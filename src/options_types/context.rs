@@ -6,9 +6,6 @@
 
 use crate::schema::api;
 use bun_collections::ArrayHashMap;
-use bun_core::AtomicCell;
-use core::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::Arc;
 
 use crate::bundle_enums;
 use crate::code_coverage_options::CodeCoverageOptions;
@@ -25,6 +22,9 @@ pub struct ContextData {
     pub log: &'static bun_ast::Log,
     pub positionals: Vec<Box<[u8]>>,
     pub passthrough: Vec<Box<[u8]>>,
+    /// `--runExternalCode`, typed by the person who ran the command: `--check` runs the content mappers that
+    /// tsconfig.json lists. Nothing but the command line sets this.
+    pub runs_external_code: bool,
     pub install: Option<Box<api::BunInstall>>,
 
     pub debug: DebugOptions,
@@ -41,6 +41,8 @@ pub struct ContextData {
 
     pub preloads: Vec<Box<[u8]>>,
     pub has_loaded_global_config: bool,
+    /// The bunfig.toml file that `args.define` comes from.
+    pub file_with_defines: Option<Box<[u8]>>,
     /// Where the process started, if a relative `--cwd` changed its directory. Parsing the same arguments again gives the same result only from here.
     pub original_cwd: Option<Box<[u8]>>,
 }
@@ -70,6 +72,7 @@ impl ContextData {
             log,
             positionals: Vec::new(),
             passthrough: Vec::new(),
+            runs_external_code: false,
             install: None,
             debug: DebugOptions::default(),
             test_options: TestOptions::default(),
@@ -83,6 +86,7 @@ impl ContextData {
             no_exit_on_error: false,
             preloads: Vec::new(),
             has_loaded_global_config: false,
+            file_with_defines: None,
             original_cwd: None,
         }
     }
@@ -102,6 +106,8 @@ pub struct BundlerOptions {
     pub entry_naming: Box<[u8]>,
     pub chunk_naming: Box<[u8]>,
     pub asset_naming: Box<[u8]>,
+    pub drop_labels: Box<[Box<[u8]>]>,
+    pub jsx_preserve: bool,
     pub react_fast_refresh: bool,
     /// `--check`: type check the entry points and what they import, and do not bundle if there are errors.
     pub check: bool,
@@ -115,10 +121,12 @@ pub struct BundlerOptions {
     pub transform_only: bool,
     pub inline_entrypoint_import_meta_main: bool,
     pub minify_syntax: bool,
+    pub minify_restructure: bool,
     pub minify_whitespace: bool,
     pub minify_identifiers: bool,
     pub keep_names: bool,
     pub ignore_dce_annotations: bool,
+    pub tree_shaking: bundle_enums::TreeShaking,
     pub emit_dce_annotations: bool,
     pub deprecated_namespace_object_setters: bool,
     pub output_format: bundle_enums::Format,
@@ -129,7 +137,10 @@ pub struct BundlerOptions {
     pub bytecode_order: Vec<Box<[u8]>>,
     pub banner: Box<[u8]>,
     pub footer: Box<[u8]>,
+    pub output: crate::output_options::OutputOptions,
     pub css_chunking: bool,
+    /// The values of `--css-target`.
+    pub css_target: Vec<Box<[u8]>>,
     /// `None`: the target's default (`bun_bundler::options::default_min_chunk_size`).
     pub min_chunk_size: Option<u64>,
     pub module_preload: bool,
@@ -137,7 +148,7 @@ pub struct BundlerOptions {
     pub bake_debug_dump_server: bool,
     pub bake_debug_disable_minify: bool,
 
-    pub production: bool,
+    pub node_env: bundle_enums::RequestedNodeEnv,
 
     pub env_behavior: api::DotEnvBehavior,
     pub env_prefix: Box<[u8]>,
@@ -176,6 +187,8 @@ impl Default for BundlerOptions {
             entry_naming: Box::from(&b"[dir]/[name].[ext]"[..]),
             chunk_naming: Box::from(&b"./[name]-[hash].[ext]"[..]),
             asset_naming: Box::from(&b"./[name]-[hash].[ext]"[..]),
+            drop_labels: Box::default(),
+            jsx_preserve: false,
             react_fast_refresh: false,
             check: false,
             dts: false,
@@ -187,12 +200,14 @@ impl Default for BundlerOptions {
             transform_only: false,
             inline_entrypoint_import_meta_main: false,
             minify_syntax: false,
+            minify_restructure: false,
             minify_whitespace: false,
             minify_identifiers: false,
             keep_names: false,
             ignore_dce_annotations: false,
+            tree_shaking: bundle_enums::TreeShaking::WhenBundling,
             emit_dce_annotations: true,
-            deprecated_namespace_object_setters: true,
+            deprecated_namespace_object_setters: false,
             output_format: bundle_enums::Format::Esm,
             bytecode: false,
             bytecode_depth: u32::MAX,
@@ -200,13 +215,15 @@ impl Default for BundlerOptions {
             bytecode_order: Vec::new(),
             banner: Box::default(),
             footer: Box::default(),
+            output: Default::default(),
             css_chunking: false,
+            css_target: Vec::new(),
             min_chunk_size: None,
             module_preload: true,
             bake: false,
             bake_debug_dump_server: false,
             bake_debug_disable_minify: false,
-            production: false,
+            node_env: bundle_enums::RequestedNodeEnv::Unspecified,
             env_behavior: api::DotEnvBehavior::disable,
             env_prefix: Box::default(),
             elide_lines: None,
@@ -229,27 +246,6 @@ impl Default for BundlerOptions {
 }
 
 pub type Context<'a> = &'a mut ContextData;
-
-const DEFAULT_CONSOLE_LOG_DEPTH: u16 = 2;
-/// `--console-depth`, `console.depth` in bunfig.toml
-pub static CONSOLE_DEPTH: AtomicCell<u16> = AtomicCell::new(DEFAULT_CONSOLE_LOG_DEPTH);
-/// `--silent`, `run.silent` in bunfig.toml
-pub static SILENT: AtomicCell<bool> = AtomicCell::new(false);
-static SHARED_ARGS: AtomicPtr<api::TransformOptions> = AtomicPtr::new(core::ptr::null_mut());
-
-/// Publishes a copy of [`ContextData::args`]. Call it before a macro can run or an HTML route can be built.
-pub fn set_shared_args(args: Arc<api::TransformOptions>) {
-    SHARED_ARGS.store(Arc::into_raw(args).cast_mut(), Ordering::Release);
-}
-
-/// The last value passed to [`set_shared_args`].
-pub fn shared_args() -> &'static api::TransformOptions
-where
-    api::TransformOptions: Sync,
-{
-    // SAFETY: null, or the value of an `Arc` whose ref `set_shared_args` never releases.
-    unsafe { SHARED_ARGS.load(Ordering::Acquire).as_ref() }.expect("set by the command")
-}
 
 pub struct DebugOptions {
     pub hot_reload: HotReload,
@@ -276,7 +272,6 @@ pub struct DebugOptions {
     pub package_bundle_map: ArrayHashMap<Box<[u8]>, bundle_enums::BundlePackage>,
 
     pub test_directory: Box<[u8]>,
-    pub output_file: Box<[u8]>,
 }
 
 impl Default for DebugOptions {
@@ -298,7 +293,6 @@ impl Default for DebugOptions {
             editor: Box::default(),
             package_bundle_map: ArrayHashMap::default(),
             test_directory: Box::default(),
-            output_file: Box::default(),
         }
     }
 }
@@ -375,6 +369,8 @@ pub struct TestOptions {
     /// Internal: this process is a `--parallel` worker. Files arrive over
     /// fd 3, results are written back over fd 3; no discovery, no header.
     pub test_worker: bool,
+    /// Flags of the command line that go into the argv of each `--parallel` worker as they are.
+    pub flags_for_workers: Vec<Box<[u8]>>,
     /// `bun test --changed[=<since>]`. When set, only test files whose
     /// module graph reaches a file changed according to git are run.
     /// None = flag not passed. "" = compare against uncommitted changes.
@@ -520,6 +516,7 @@ impl Default for TestOptions {
             parallel: 0,
             parallel_delay_ms: None,
             test_worker: false,
+            flags_for_workers: Vec::new(),
             changed: None,
             shard: None,
             timings_files: Vec::new(),

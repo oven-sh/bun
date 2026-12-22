@@ -2582,30 +2582,26 @@ it.concurrent.skipIf(isWindows)(
         Bun.gc(true);
       }
 
-      // Count live mimalloc pages across the size bins of small blocks. Each leaked
-      // TCPSocket struct is ~300-400 bytes; 8k of them fill ~25 pages
-      // (release). Unlike RSS this is the allocator's own bookkeeping, so
-      // it's independent of OS page reclamation.
+      // Live mimalloc pages by size of block. Unlike RSS this is the allocator's own
+      // bookkeeping, so it's independent of OS page reclamation.
       // JSC takes the 16 KB blocks of its heap from mimalloc too. They come and go
       // about 20 pages at a time, in any round, so they don't count.
-      function pageCount() {
-        return heapStats().mimalloc.page_bins.reduce((a, b) => (b.block_size < 16384 ? a + b.current : a), 0);
+      function pageCounts() {
+        return heapStats().mimalloc.page_bins.map(bin => (bin.block_size < 16384 ? bin.current : 0));
       }
 
       // Warm up with the SAME workload as the measured run: on builds where
       // JSC shares mimalloc, its heap keeps growing until the first full-size
       // batch, so equal batches make the delta isolate the per-run leak.
       await run(${iterations});
-      const before = pageCount();
+      const before = pageCounts();
       await run(${iterations});
-      const after = pageCount();
-      console.log(JSON.stringify({ before, after, delta: after - before }));
+      console.log(JSON.stringify(pageCounts().map((after, bin) => after - before[bin])));
     `;
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", script],
       env: {
         ...bunEnv,
-        BUN_GARBAGE_COLLECTOR_LEVEL: "0",
         ...(isASAN && {
           BUN_DESTRUCT_VM_ON_EXIT: "1",
           ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=1"].filter(Boolean).join(":"),
@@ -2618,9 +2614,8 @@ it.concurrent.skipIf(isWindows)(
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     // LeakSanitizer reports to stderr.
     expect(stderr).toBe("");
-    const { before, after, delta } = JSON.parse(stdout.trim().split("\n").pop()!);
-    // Without the balancing deref: +31 to +39 pages (release, x64). With it: -3 to +7.
-    expect(delta, `mimalloc page count: ${before} -> ${after}`).toBeLessThan(20);
+    // The leaked structs are of one size: 31 pages (release, x64). A thread that starts adds a page to many sizes, 4 at most.
+    expect(Math.max(...JSON.parse(stdout))).toBeLessThan(12);
     expect(exitCode).toBe(0);
   },
   60_000,
@@ -4565,8 +4560,9 @@ describe("net.Server.listen({ fd })", () => {
 // listener-throw-*-fixture.js files run unchanged under node; the expected
 // event logs below are what Node v26.3.0 prints for them.
 describe.concurrent("uncaughtException from socket listeners", () => {
-  async function runFixture(name: string, env?: Record<string, string>) {
-    const { stdout, stderr, exitCode } = await bunRun(join(import.meta.dir, `listener-throw-${name}-fixture.js`), env);
+  async function runFixture(name: string, env?: Record<string, string>, preload?: string) {
+    const fixture = join(import.meta.dir, `listener-throw-${name}-fixture.js`);
+    const { stdout, stderr, exitCode } = await bunRun(preload ? ["--preload", preload, fixture] : fixture, env);
     return { stdout, exitCode, ...(exitCode === 0 ? {} : { stderr }) };
   }
   const tlsEnv = { TLS_FIXTURE: JSON.stringify(tlsCert) };
@@ -4633,6 +4629,39 @@ describe.concurrent("uncaughtException from socket listeners", () => {
     expect(stdout).not.toContain("socket-error:");
     expect(stderr).toContain("fatal-boom");
     expect(exitCode).toBe(1);
+  });
+
+  // Node's modules never read the global reportError. A program that has its own function there before node:net
+  // first loads, or a getter that throws, gets the same log (`node -r` for the preload).
+  // One at a time: the processes of the tests above already fill a debug build's time limit.
+  describe.serial("every listener and callback that a socket event calls", () => {
+    const preload = join(import.meta.dir, "listener-throw-reporterror-preload.js");
+
+    it.each(["replaced", "getter"])("with the global reportError %s", async kind => {
+      const env = { ...tlsEnv, REPORT_ERROR: kind };
+      expect(await runFixture("every-site", env, preload)).toEqual({
+        stdout: JSON.stringify([
+          "uncaught:connect",
+          "uncaught:connection",
+          "uncaught:data",
+          "uncaught:onread buffer",
+          "uncaught:onread function",
+          "uncaught:secureConnection",
+          "uncaught:secureConnect",
+          // https://github.com/oven-sh/bun/issues/46473 is about what the socket does after this throw.
+          "uncaught:checkServerIdentity",
+        ]),
+        exitCode: 0,
+      });
+    });
+
+    it("without an uncaughtException handler the process crashes, with the global reportError replaced", async () => {
+      const fixture = join(import.meta.dir, "listener-throw-no-handler-fixture.js");
+      const { stdout, stderr, exitCode } = await bunRun(["--preload", preload, fixture], { REPORT_ERROR: "replaced" });
+      expect(stdout).toBe("");
+      expect(stderr).toContain("fatal-boom");
+      expect(exitCode).toBe(1);
+    });
   });
 });
 
@@ -4971,6 +5000,40 @@ describe("connect() replaced on the handle", () => {
       socket.destroy();
     }
   });
+});
+
+it("writes through a replaced _writeGeneric()", async () => {
+  const socket = new Socket();
+  try {
+    const connecting = Promise.withResolvers<any>();
+    const ended = Promise.withResolvers<void>();
+    socket.on("error", connecting.reject);
+    socket.once("connectionAttempt", () => {
+      // @ts-expect-error
+      socket._handle.connect = req => connecting.resolve(req);
+    });
+    const written: [boolean, unknown][] = [];
+    // @ts-expect-error
+    socket._writeGeneric = (writev, data, encoding, callback) => {
+      written.push([writev, writev ? data.map(it => it.chunk) : data]);
+      if (written.length === 2) ended.resolve();
+      setImmediate(callback);
+    };
+    socket.connect({ host: "127.0.0.1", port: 1 });
+    const req = await connecting.promise;
+    // @ts-expect-error
+    req.oncomplete(0, socket._handle, req, true, true);
+    socket.write("a");
+    socket.write("b");
+    socket.write("c");
+    await ended.promise;
+    expect(written).toEqual([
+      [false, "a"],
+      [true, ["b", "c"]],
+    ]);
+  } finally {
+    socket.destroy();
+  }
 });
 
 describe("bytesWritten", () => {
@@ -6218,7 +6281,7 @@ describe.concurrent.skipIf(!isWindows)("named pipes", () => {
       const script = `
         const timeout = Number(process.env.BUN_DEBUG_TEST_PIPE_CONNECT_TIMEOUT_MS);
         const occupy = path => (createPipe(PIPE_ACCESS_DUPLEX, 0, path), require("fs").openSync(path, "r+"));
-        const report = async (label, failed, start = performance.now()) => {
+        const report = async (label, start, failed) => {
           await failed;
           console.log(label, performance.now() - start >= timeout);
         };
@@ -6227,12 +6290,13 @@ describe.concurrent.skipIf(!isWindows)("named pipes", () => {
         // The start times are the input, so each step has to let time pass.
         const earlyFailed = once(net.connect(name), "error");
         await Bun.sleep(timeout / 5);
-        const early = report("early, since an instance was free", earlyFailed);
+        const early = report("early, since an instance was free", performance.now(), earlyFailed);
         occupy(name);
         await Bun.sleep(timeout / 5);
-        const late = report("late", once(net.connect(name), "error"));
+        const late = report("late", performance.now(), once(net.connect(name), "error"));
         await Bun.sleep(timeout / 5);
-        await Promise.all([early, late, report("other pipe", once(net.connect(name + "-other"), "error"))]);
+        const other = report("other pipe", performance.now(), once(net.connect(name + "-other"), "error"));
+        await Promise.all([early, late, other]);
       `;
       const env = { ...bunEnv, BUN_DEBUG_TEST_PIPE_CONNECT_TIMEOUT_MS: "1000" };
       expect(await runWithEnv(env, prelude + script, pipeName())).toEqual(

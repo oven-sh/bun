@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/http.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 416d6684b00bd0c8ee13102d907851f361b252d4ddd32cb3ce064940ccce4df7.
+// Written against that file with the SHA-256 c4f873b1a7f9049bdd75c6dce36d6d8d2afa9c7e4d469da4535e4580135809ff.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 const { isIPv4 } = require("internal/net/isIP");
@@ -17,7 +17,6 @@ const kMadeOverHandle = Symbol("handle");
 const kLeaveHttp = Symbol("kLeaveHttp");
 // On a server socket: the stream that 'upgrade' got in its place, while the body of the request is incomplete.
 const kUpgradeStream = Symbol("kUpgradeStream");
-const kRealListen = Symbol("kRealListen");
 const noBodySymbol = Symbol("noBody");
 const tlsSymbol = Symbol("tls");
 const kAbortController = Symbol.for("kAbortController");
@@ -365,6 +364,7 @@ const kOutHeaders = Symbol("kOutHeaders");
 const kNeedDrain = Symbol("kNeedDrain");
 const kFinishesWithoutLastWrite = Symbol("kFinishesWithoutLastWrite");
 const kFailHeldWrites = Symbol("kFailHeldWrites");
+const kError = Symbol("kError");
 const kErrored = Symbol("errored");
 const kHighWaterMark = Symbol("kHighWaterMark");
 const kSocket = Symbol("kSocket");
@@ -421,7 +421,16 @@ declare global {
       /** The HTTP side of the connection, while the native listener parses it. */
       [kHandle]?: NodeHTTPServerSocket;
       [kCloseCallback]?: (this: HttpSocket) => void;
+      [kUpgradeStream]?: HttpUpgradeStream;
       $resumeUnlessFlowing?(asksWhetherReadable: boolean): void;
+    }
+
+    // The members that symbols of this module name are declared here and not in node/_http_server.ts. Every program reads both
+    // declarations, but not every one loads this module: there, a symbol that another file takes from it is `any`.
+    interface Socket {
+      [kHandle]: NodeHTTPServerSocket | undefined;
+      [kCloseCallback]: ((this: HttpSocket) => void) | undefined;
+      [kUpgradeStream]?: HttpUpgradeStream;
     }
 
     /** A stream that a program passes to a response in place of a connection. It may not be a `Duplex`. */
@@ -472,6 +481,8 @@ declare global {
       [kHandle]?: NodeHTTPResponse | null;
       /** Only `ServerResponse.prototype` has it, until the message fails what it holds. */
       [kFinishesWithoutLastWrite]?: boolean;
+      /** What a `ClientRequest` was destroyed with. */
+      [kError]?: Error | null;
       /** Whether the message held anything. */
       [kFailHeldWrites](error?: Error): boolean;
     }
@@ -493,16 +504,6 @@ declare global {
       [kHighWaterMark]: number | undefined;
       [kUniqueHeaders]: Set<string> | null;
       [kIncomingMessage]: IncomingMessageConstructor | undefined;
-      [kRealListen](
-        tls: HttpServerTLSOptions | null,
-        port: number | string | undefined,
-        host: string | undefined,
-        socketPath: string | undefined,
-        reusePort: boolean,
-        ipv6Only: boolean,
-        fd?: number,
-        wildcard?: string,
-      ): void;
       [kLeaveHttp](socket: HttpServerSocket, request: IncomingMessage): void;
     }
 
@@ -677,6 +678,20 @@ function loadAllOfNodeHttp() {
 
 const nop = () => {};
 
+// For a value that is already on its way out, where nobody expects a throw. A space is what RFC 9110 5.5 puts in their place.
+function replaceInvalidHeaderChars(text: string, lenient: boolean, isUTF8: boolean): string {
+  let result = "";
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    let isValid: boolean;
+    if (char > "\xff") isValid = isUTF8;
+    else if (lenient) isValid = char !== "\0" && char !== "\n" && char !== "\r";
+    else isValid = char === "\t" || (char >= " " && char !== "\x7f");
+    result += isValid ? char : " ";
+  }
+  return result;
+}
+
 export {
   METHODS,
   RE_CONN_CLOSE,
@@ -699,6 +714,7 @@ export {
   kChunkedLength,
   kCloseCallback,
   kCorked,
+  kError,
   kErrored,
   kFailHeldWrites,
   kFinishesWithoutLastWrite,
@@ -715,7 +731,6 @@ export {
   kPendingCallbacks,
   kPerRequestCheckServerIdentity,
   kProxyConfig,
-  kRealListen,
   kRejectNonStandardBodyWrites,
   kReqShouldKeepAlive,
   kSkipPendingData,
@@ -730,6 +745,7 @@ export {
   parseProxyConfigFromEnv,
   parseProxyUrl,
   redactInvalidProxyUrl,
+  replaceInvalidHeaderChars,
   requestRoad,
   responseRoad,
   serverSymbol,

@@ -2,21 +2,26 @@
 
 use bun_jsc::{
     AbortSignalRef, BuiltinName, CommonString, JSGlobalObject, JSValue, JsError, JsResult,
-    WrapperGuard,
 };
 
 use crate::webcore::response::HeadersRef;
 use crate::webcore::{AbortSignal, FetchHeaders, Request};
 
-/// `init` wins over `input`, which is at most one of `request` and `object`. A URL is neither.
+#[derive(Clone, Copy)]
+pub(crate) enum Input<'a> {
+    /// A Request that nothing has tampered with. Its fields are read, not its getters.
+    Request(&'a Request),
+    /// Any other object. It's read like `init`.
+    Object(JSValue),
+}
+
+/// `init` wins over `input`.
 #[derive(Clone, Copy)]
 pub(crate) struct InitSources<'a> {
     /// `init`, if it's an object.
     pub(crate) init: Option<JSValue>,
-    /// `input`, if it's a Request that nothing has tampered with. Its fields are read, not its getters.
-    pub(crate) request: Option<&'a Request>,
-    /// `input`, if it's any other object. It's read like `init`.
-    pub(crate) object: Option<JSValue>,
+    /// `input`, unless it's a URL.
+    pub(crate) input: Option<Input<'a>>,
 }
 
 impl<'a> InitSources<'a> {
@@ -32,13 +37,14 @@ impl<'a> InitSources<'a> {
         {
             return Ok(Some(value));
         }
-        if let Some(request) = self.request {
-            return from_request(request);
+        match self.input {
+            Some(Input::Request(request)) => from_request(request),
+            Some(Input::Object(object)) => from_js(object),
+            None => Ok(None),
         }
-        self.object.map_or(Ok(None), from_js)
     }
 
-    /// [`Self::member`] for one that `request` doesn't decide.
+    /// [`Self::member`] for one that [`Input::Request`] doesn't decide.
     #[inline]
     pub(crate) fn object_member<T>(
         &self,
@@ -64,8 +70,8 @@ impl<'a> InitSources<'a> {
 
 /// `true`, `false` or a number, which is how Bun's on/off options are written.
 pub(crate) fn flag(value: JSValue) -> Option<bool> {
-    if value.is_boolean() {
-        Some(value.as_boolean())
+    if let Some(boolean) = value.get_boolean() {
+        Some(boolean)
     } else if value.is_number() {
         Some(value.to_int32() != 0)
     } else {
@@ -92,20 +98,20 @@ pub(crate) fn signal_member(
 }
 
 /// A `headers` member that has fields.
-pub(crate) enum HeadersInit<'a> {
-    /// The caller's own `Headers`.
-    Borrowed(WrapperGuard<'a, FetchHeaders>),
+pub(crate) enum HeadersInit {
+    /// The list of the caller's own `Headers`.
+    Shared(HeadersRef),
     /// Made from a record or a sequence of pairs.
     Created(HeadersRef),
 }
 
-impl<'a> HeadersInit<'a> {
+impl HeadersInit {
     /// Returns `None` if `value` has no fields.
-    pub(crate) fn from_js(global: &JSGlobalObject, value: &'a JSValue) -> JsResult<Option<Self>> {
-        let Some(headers) = FetchHeaders::cast_as_init(value) else {
-            return Ok(HeadersRef::create_from_js(global, *value)?.map(Self::Created));
+    pub(crate) fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Option<Self>> {
+        let Some(headers) = HeadersRef::cast_as_init(global, value) else {
+            return Ok(HeadersRef::create_from_js(global, value)?.map(Self::Created));
         };
-        Ok((!headers.is_empty()).then_some(Self::Borrowed(headers)))
+        Ok((!headers.is_empty()).then_some(Self::Shared(headers)))
     }
 
     /// A list of its own for a `RequestInit` or `ResponseInit` `headers` member. Returns `None` if it's empty.
@@ -113,17 +119,15 @@ impl<'a> HeadersInit<'a> {
         global: &JSGlobalObject,
         value: JSValue,
     ) -> JsResult<Option<HeadersRef>> {
-        match HeadersInit::from_js(global, &value)? {
-            Some(HeadersInit::Created(headers)) => Ok(Some(headers)),
-            Some(borrowed) => borrowed.get().clone_this(global),
-            None => Ok(None),
-        }
+        Ok(Self::from_js(global, value)?.map(|init| match init {
+            Self::Shared(headers) => headers.clone_this(),
+            Self::Created(headers) => headers,
+        }))
     }
 
     pub(crate) fn get(&self) -> &FetchHeaders {
         match self {
-            Self::Borrowed(headers) => headers,
-            Self::Created(headers) => headers,
+            Self::Shared(headers) | Self::Created(headers) => headers,
         }
     }
 }

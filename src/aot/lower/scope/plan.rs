@@ -10,15 +10,22 @@ use bun_sema::bind::{BindingStability, CodeUnit, Decl, ScopeId, SymbolId};
 use bun_sema::hir::{ExprId, FnId};
 use bun_sema::import_sites::{ImportSiteKind, JsxImport};
 use bun_sema::program::FileId;
+use bun_sema::util::find_by_key;
 
 pub(in crate::lower) use self::loop_updates::is_let_declaration;
-use super::analysis::{ArgumentsObjects, ScopeAnalysis, SlotKey, find_by_key, sort_unique};
+use super::analysis::{ArgumentsObjects, ScopeAnalysis, SlotKey, sort_unique};
 use super::lexical_owners::compute_lexical_owners;
 use super::walk::{EvalUse, ScopeWalk, walk_file};
 use super::{BindingForm, BindingRef, Placement, ScopeInput, ScopeSlot, WalkedFunctionId};
 use crate::ir::VariableKey;
 use crate::lower::captures::{CaptureInput, CapturePlan, CapturedBinding, compute_captures};
 use crate::modules::{ImportBinding, ModuleGraph, ModuleKind, ModuleRef, SiteAnswer};
+
+struct Instances {
+    /// Scopes that each instance of the file enters once.
+    is_entered_once: Vec<bool>,
+    imports: Vec<SymbolId>,
+}
 
 struct Context<'x, 's> {
     input: &'x ScopeInput<'x, 's>,
@@ -27,12 +34,9 @@ struct Context<'x, 's> {
     scope_functions: Vec<Option<WalkedFunctionId>>,
     module_bodies: Vec<WalkedFunctionId>,
     is_module_level_scope: Vec<bool>,
-    /// Scopes that each instance of the file enters once; none in a file without instances.
-    is_entered_once_per_instance: Vec<bool>,
     loop_updates: Vec<(ScopeId, ExprId)>,
     holders_without_value: Vec<SymbolId>,
-    has_instances: bool,
-    instance_imports: Vec<SymbolId>,
+    instances: Option<Instances>,
 }
 
 /// Whether code of `file` that reads `binding`, which a statement imports from `named`, reads it through the instance of
@@ -72,9 +76,6 @@ fn is_read_through_instance(
 
 fn find_instance_imports(input: &ScopeInput<'_, '_>) -> Vec<SymbolId> {
     let (modules, file) = (input.modules, input.file);
-    if !modules.has_instances(file) {
-        return Vec::new();
-    }
     let imports = modules.import_bindings(file).iter();
     let imports = imports.filter(|&&(symbol, binding)| {
         let site = match *input.bound.symbol(symbol).decls {
@@ -155,12 +156,13 @@ impl<'x, 's> Context<'x, 's> {
             file_scope: bound.scope_of_declaration(input.hir, Decl::File),
             scope_functions: Vec::with_capacity(count),
             is_module_level_scope: Vec::with_capacity(count),
-            is_entered_once_per_instance: Vec::new(),
             loop_updates: loop_updates::collect_loop_updates(input.hir, bound, walk),
             module_bodies: find_module_bodies(walk),
             holders_without_value: collect_holders_without_value(input),
-            has_instances: input.modules.has_instances(input.file),
-            instance_imports: find_instance_imports(input),
+            instances: input.modules.has_instances(input.file).then(|| Instances {
+                is_entered_once: Vec::new(),
+                imports: find_instance_imports(input),
+            }),
         };
         let has_module_variables = match input.modules.kind(input.file) {
             ModuleKind::SourceText if input.modules.may_be_reevaluated(input.file) => false,
@@ -202,8 +204,8 @@ impl<'x, 's> Context<'x, 's> {
             context
                 .is_module_level_scope
                 .push(is_at_module_level && !is_repeated);
-            if context.has_instances {
-                let scopes = &mut context.is_entered_once_per_instance;
+            if let Some(instances) = &mut context.instances {
+                let scopes = &mut instances.is_entered_once;
                 let is_parent_entered_once = parent.is_none_or(|parent| scopes[parent]);
                 scopes.push(is_parent_entered_once && is_entered_once);
             }
@@ -229,7 +231,7 @@ impl<'x, 's> Context<'x, 's> {
 
     #[inline]
     fn is_entered_once_per_instance(&self, scope: ScopeId) -> bool {
-        self.has_instances && self.is_entered_once_per_instance[scope.idx()]
+        (self.instances.as_ref()).is_some_and(|it| it.is_entered_once[scope.idx()])
     }
 
     #[inline]
@@ -274,15 +276,13 @@ impl<'x, 's> Context<'x, 's> {
     }
 
     fn find_instance_field(&self, symbol: SymbolId) -> Option<u32> {
-        if !self.has_instances {
-            return None;
-        }
+        self.instances.as_ref()?;
         let layout = self.input.modules.instance_layout(self.input.file)?;
         layout.field_of_export(symbol)
     }
 
     fn is_read_through_instance(&self, import: SymbolId) -> bool {
-        self.has_instances && self.instance_imports.binary_search(&import).is_ok()
+        (self.instances.as_ref()).is_some_and(|it| it.imports.binary_search(&import).is_ok())
     }
 
     #[inline]

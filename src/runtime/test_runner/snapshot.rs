@@ -747,6 +747,7 @@ impl Snapshots {
             .push(value);
     }
 
+    /// An error is about one file. The next call goes on with the others.
     #[optimize(size)]
     pub(crate) fn write_inline_snapshots(&mut self) -> Result<bool, Error> {
         let success = core::cell::Cell::new(true);
@@ -755,13 +756,14 @@ impl Snapshots {
         // The arena is reset() inside the loop, bulk-freeing per-iteration scratch.
         let mut arena = bun_alloc::Arena::new();
 
-        for InlineSnapshotsOfFile { path: test_file_path, snapshots: ils_info } in self.inline_snapshots_to_write.values_mut() {
+        while let Some(entry) = self.inline_snapshots_to_write.pop() {
+            let InlineSnapshotsOfFile { path: test_file_path, snapshots: mut ils_info } = entry.value;
             arena.reset();
 
             let log = ReportedLog { log: bun_ast::Log::init(), success: &success };
 
             // 1. sort ils_info by row, col
-            index_sort::sort_slice_by(ils_info, |a, b| {
+            index_sort::sort_slice_by(&mut ils_info, |a, b| {
                 if InlineSnapshotToWrite::less_than_fn(a, b) {
                     core::cmp::Ordering::Less
                 } else if InlineSnapshotToWrite::less_than_fn(b, a) {

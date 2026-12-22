@@ -1406,6 +1406,35 @@ describe.concurrent.each([[[]], [["--parallel=2"]]])("bun test %j fails if it ca
   });
 });
 
+test.concurrent("a file that no longer parses costs no other file its inline snapshots", async () => {
+  const good = `test("t", () => expect(1).toMatchInlineSnapshot());`;
+  const bad = `test("t", () => {
+    expect(1).toMatchInlineSnapshot();
+    const text = require("fs").readFileSync(__filename, "utf8");
+    require("fs").writeFileSync(__filename, text.replace("Snapshot()", 'Snapshot("'));
+  });`;
+  using dir = tempDir("test-inline-after-error", {
+    "a.test.js": good,
+    "b.test.js": bad,
+    "c.test.js": good,
+    "d.test.js": bad,
+    "e.test.js": good,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test"],
+    env: { ...bunEnv, CI: "false" },
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr.match(/Failed to update inline snapshots/g)).toHaveLength(2);
+  expect([..."ace"].map(name => readFileSync(path.join(String(dir), name + ".test.js"), "utf8"))).toEqual(
+    Array(3).fill(good.replace("Snapshot()", "Snapshot(`1`)")),
+  );
+  expect(exitCode).toBe(1);
+});
+
 test.concurrent.each([[[]], [["--parallel=2"]]])(
   "bun test %j reports from where it started after process.chdir()",
   async flags => {

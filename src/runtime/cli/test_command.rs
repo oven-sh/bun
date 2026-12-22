@@ -2280,11 +2280,15 @@ impl CommandLineReporter {
 
     #[optimize(size)]
     pub(crate) fn write_inline_snapshots(&self) {
-        let is_written = (self.jest.with_snapshots(Snapshots::write_inline_snapshots))
-            .unwrap_or_else(|err| {
-                Output::err(err, "Failed to update inline snapshots", ());
-                false
-            });
+        let is_written = loop {
+            match self.jest.with_snapshots(Snapshots::write_inline_snapshots) {
+                Ok(is_written) => break is_written,
+                Err(err) => {
+                    Output::err(err, "Failed to update inline snapshots", ());
+                    self.failed_to_write.set(true);
+                }
+            }
+        };
         if !is_written {
             self.failed_to_write.set(true);
         }

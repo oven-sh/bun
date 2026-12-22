@@ -85,6 +85,26 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
     await agrees(directory);
   });
 
+  test("nothing is proved of an import that syncBuiltinESMExports sets again", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `import { syncBuiltinESMExports } from "node:module";
+        import path, { basename } from "node:path";
+        function count() {
+          let texts = 0;
+          for (let n = 0; n < 1e5; n++) if (typeof basename("/a/b") === "string") texts++;
+          return texts;
+        }
+        console.log(count());
+        path.basename = () => 1;
+        syncBuiltinESMExports();
+        console.log(count());`,
+    });
+    await build(directory, ...SEALED, "--record", `${directory}/profile`);
+    await agrees(directory);
+    await build(directory, ...SEALED, "--profile", `${directory}/profile`);
+    await agrees(directory);
+  });
+
   test("modules run in Bun's order from any root, around cycles and after a failure", async () => {
     let seed = 7;
     const below = (n: number) => (seed = (seed * 48271) % 2147483647) % n;

@@ -148,6 +148,8 @@ function runImporter(name) {
   const f = ($runtimeOnly(), waitingImporters[name]);
   if (f) (f(), $push(importers, f), (waitingImporters[name] = undefined));
 }
+/** The solver takes the result of "imported" for the original member. */
+const lastSynced = (module, key) => imported(module, key);
 function syncExports() {
   for (const id in IS_IMPORTED) {
     const module = knownModule(id) ?? knownModule(`node:${id}`);

@@ -79,7 +79,7 @@ export const likelyValues = (system: string, hasSloppyCode: boolean, sealed?: bo
   // What emit.ts computes in line.
   ..."abs ceil clz32 floor fround imul max min pow round sqrt trunc".split(" ").map(name => "Math." + name),
   "isFinite",
-  ...(system ? [...KEPT_GLOBALS, "namespaceOf", "addImporter", "runImporter"] : []),
+  ...(system ? [...KEPT_GLOBALS, "namespaceOf", "addImporter", "runImporter", "lastSynced"] : []),
   ...(hasSloppyCode ? ["addCallee", "deleteQuietly", "sloppyThis", "storeQuietlyFor"] : []),
   ...(sealed ? [...SEALED_VALUES, "sealBuiltins"] : []),
   ...(system.match(/\$prelude\.\w+|\bMath\.[a-z]\w+|\bArrayBuffer\.isView/g) ?? []).map(code =>
@@ -1124,8 +1124,12 @@ export class PartLowering extends OpenLowering {
   /** Whether it is for an import that may differ from the present member: a lazy one, or a bound method of `process`. */
   #isImport({ arguments: [name] }: Node) {
     const { isLazy, parent } = this.fn.node;
-    if (isLazy || (parent && syncedImport(parent))) return true;
+    if (isLazy || this.#isImporter) return true;
     return parent?.callee?.name === "__later" && /^(node:)?process$/.test(name.value);
+  }
+  get #isImporter() {
+    const { parent } = this.fn.node;
+    return !!parent && !!syncedImport(parent);
   }
   #addImporter(n: Node) {
     const { v } = syncedImport(n).left;
@@ -1152,7 +1156,7 @@ export class PartLowering extends OpenLowering {
     if (n.object?.callee?.name === "__module" && this.#isImport(n.object))
       return n.property.name === "__namespace"
         ? this.helper("namespaceOf", this.expr(n.object.arguments[0]))
-        : this.helper("imported", this.expr(n.object), this.key(n));
+        : this.helper(this.#isImporter ? "lastSynced" : "imported", this.expr(n.object), this.key(n));
     const expected = expectedName(n, this.#constantIn);
     if (expected) {
       const areAsExpected = ([first, ...rest]: typeof expected.variables): Reg => {

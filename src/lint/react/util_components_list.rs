@@ -448,6 +448,7 @@ impl<'a> ComponentList<'a> {
     }
 
     /// The first of `node` and its ancestors that's currently a component.
+    #[inline]
     pub(crate) fn enclosing(&mut self, node: Node<'a>) -> Option<ComponentId> {
         let (list, by_id) = (&self.list, &self.by_id);
         ComponentList::get_in(list, by_id, node).or_else(|| {

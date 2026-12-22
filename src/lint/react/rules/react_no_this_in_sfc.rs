@@ -97,7 +97,7 @@ impl Rule for NoThisInSfc {
                 break true;
             }
             // Without a config, a function with a `this` of its own ends the search.
-            if has_own_this(func) && cx.language().has_no_foreign_config() {
+            if cx.language().has_no_foreign_config() && has_own_this(func) {
                 break false;
             }
             current = func.enclosing();

@@ -180,6 +180,15 @@ describe.skipIf(!hasTier)("found by the tests of Bun", () => {
       ...flags,
     );
     agrees(
+      "a replaced member of a built-in module that reads this",
+      {
+        "main.cjs": `require("path").join = function (...parts) { return parts.join(this.sep); };
+          require("./app.mjs");`,
+        "app.mjs": `import * as path from "path"; console.log(path.join("a", "b"));`,
+      },
+      ...flags,
+    );
+    agrees(
       "a built-in module that is changed once it has been imported",
       {
         "main.mjs": `import "node:path";

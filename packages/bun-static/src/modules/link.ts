@@ -252,7 +252,7 @@ class ModuleLinker {
     for (let key; found.candidates[0]?.isNamespace && (key = memberOf(n)) !== undefined; n = n.parent) {
       const { file: of } = found.candidates[0];
       if (found.candidates.length > 1 || key === "__esModule") break;
-      if (of.format === "host" && !this.#isReplaced(of, key)) break;
+      if (of.format === "host" && (!this.#isReplaced(of, key) || (isCalled(n.parent) && this.#needsThis(of)))) break;
       const member = this.#names.resolve(of, key);
       const mayUseThis = (b: Binding) =>
         /\bthis\b/.test(b.v?.value && !b.v.reassigned ? b.file.textOf(b.v.value) : b.file.text);
@@ -768,6 +768,13 @@ class ModuleLinker {
   }
   #isReplaced(host: File, key: string) {
     return this.#replaced.get(hostName(host))?.has(key);
+  }
+  /** Whether a replacement may do more with `this` than to pass it on. */
+  #needsThis(host: File) {
+    const isOfHost = ({ kind, target }: Request) => kind === "require" && hostName(target) === hostName(host);
+    return this.#files.some(
+      file => file.isOwn && file.requests.some(isOfHost) && /(?<!\.(call|apply)\()\bthis\b/.test(file.text),
+    );
   }
   /** Such members are read when the first file that imports their module is linked, and not at the start. */
   #copyReplaced(host: File) {

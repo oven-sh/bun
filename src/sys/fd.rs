@@ -42,7 +42,6 @@ pub trait FdExt: Copy + Sized {
     /// Use fd API to implement `node:fs` close: EBADF must surface to the caller.
     /// Consider fd the raw close method.
     fn close_allowing_standard_io(self, return_address: Option<usize>) -> Option<sys::Error>;
-    fn make_path_u8(self, subpath: &[u8]) -> sys::Maybe<()>;
     fn delete_tree(self, subpath: &[u8]) -> sys::Maybe<()>;
 }
 
@@ -190,11 +189,6 @@ impl FdExt for Fd {
             let _ = return_address;
         }
         result
-    }
-
-    fn make_path_u8(self, subpath: &[u8]) -> sys::Maybe<()> {
-        // Port of `bun.makePath` — `mkdirat` walking up parents on ENOENT.
-        sys::mkdir_recursive_at(self, subpath)
     }
 
     fn delete_tree(self, subpath: &[u8]) -> sys::Maybe<()> {

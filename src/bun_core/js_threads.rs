@@ -6,8 +6,11 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
+/// Relaxed: set from the command line, before any thread that reads it is started.
 static REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Relaxed: set by the command, before any thread that reads it is started.
 static REFUSED: AtomicBool = AtomicBool::new(false);
+/// Loads are relaxed: it is set before any VM exists, so whoever has a VM or work from one sees it.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static BLOCKING: OnceLock<BlockingHooks> = OnceLock::new();
 

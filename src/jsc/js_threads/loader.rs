@@ -18,6 +18,7 @@ pub(crate) struct SharedLoaderSettings {
     /// `None` in an executable without a resolver.
     options: Option<Guarded<Options>>,
     /// A thread has version 0 until it loads something.
+    /// Changed under `extensions_lock`, which a reader takes if it differs. That lock orders the rest.
     version: AtomicU32,
     /// `require.extensions`
     extensions: Guarded<Arc<[Extension]>>,

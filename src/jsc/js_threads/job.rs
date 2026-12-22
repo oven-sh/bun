@@ -80,6 +80,7 @@ impl Thread {
 /// A Thread that ends with its function ends no job here. So an entry can be that of one that is gone.
 type Shard = Guarded<Option<Latest<Thread, Arc<Guarded<Ids>>, 32>>>;
 
+/// Relaxed: only a Thread that has called `remember` has to see it set.
 static IS_USED: AtomicBool = AtomicBool::new(false);
 static SHARDS: [Shard; 64] = [const { Guarded::new(None) }; 64];
 
@@ -140,7 +141,6 @@ pub(crate) fn did_end() {
         }
     }
 
-    // A thread that has used it sees that.
     if IS_USED.load(Ordering::Relaxed) {
         forget_all();
     }

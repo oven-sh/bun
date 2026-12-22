@@ -133,6 +133,7 @@ impl InboxState {
 #[cfg(not(windows))]
 struct Permit;
 
+/// Relaxed: a count that guards no memory.
 #[cfg(not(windows))]
 static PERMITS_TAKEN: AtomicUsize = AtomicUsize::new(0);
 

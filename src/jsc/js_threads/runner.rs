@@ -102,6 +102,7 @@ pub struct Group {
     pub(crate) settings: SharedSettings,
     pub(super) loader: SharedLoaderSettings,
     /// The thread whose turn it is to run the `exit` listeners and to choose the exit code.
+    /// Acquired like a lock, but relaxed to find its own id or to take over, where nothing was released.
     exiting: AtomicU64,
     /// The exit code for the main thread's fatal error, or zero.
     failure_of_root: AtomicU8,
@@ -112,11 +113,16 @@ pub struct Group {
     /// The exit code of `bun test` so far, only while it waits for Threads between tests.
     failure_of_test_run: AtomicU8,
     time_that_tests_waited: Guarded<Duration>,
+    /// Released before the threads are terminated, so that they see it and the exit code when they unwind.
     is_exit_requested: AtomicBool,
+    /// Released before the root terminates its threads. A thread that waits for it polls.
     is_root_exiting: AtomicBool,
     errors_for_test_runner: Guarded<Vec<SharedError>>,
+    /// Relaxed: only the root uses it.
     is_reporting_for_thread: AtomicBool,
+    /// Relaxed: only the root uses it.
     extra_ticks_of_root: AtomicU8,
+    /// Relaxed: only the root uses it.
     has_failed_with_realm: AtomicBool,
     /// The waits of dormant Threads that have something unref'd, which can still wake them.
     unrefd_waits_begun: AtomicU64,
@@ -648,9 +654,11 @@ fn exit_worker(vm: &VirtualMachine, worker: &crate::web_worker::WebWorker) {
 
 const NO_THREAD: u64 = u64::MAX;
 
+/// Keeps a program without threads out of `JSC::DeferredErrors`, whose locks order the errors themselves.
 static HAS_ANY_ERROR_BEEN_PUT_OFF: AtomicBool = AtomicBool::new(false);
 
 /// For `bun test`. It has ended after the warning of an error.
+/// It publishes nothing else, and is set before the Worker's parent hears of its exit.
 static HAS_WORKER_DROPPED_ERROR: AtomicBool = AtomicBool::new(false);
 
 fn wait_until(patience: Duration, is_done: &dyn Fn() -> bool) -> bool {
@@ -1007,6 +1015,7 @@ pub fn state_of_event_loop(vm: &VirtualMachine) -> u64 {
     debug_assert!(!bun_ast::ast_memory_allocator::has_node_arena());
     let event_loop = vm.event_loop();
     let (polls, refs) = (vm.uws_loop().poll_count(), vm.uws_loop().active_count());
+    // Relaxed: a thread sees its own changes to `concurrent_ref`, and others wake the loop after theirs.
     let tasks = event_loop.queued_task_count()
         + event_loop.immediate_task_count()
         + usize::from(event_loop.has_yield_tasks())
@@ -1275,6 +1284,7 @@ const MOST_EXTRA_TICKS: u8 = 16;
 
 #[cold]
 fn may_take_extra_tick(taken: u8) -> bool {
+    /// Relaxed: the swap only picks the thread that warns.
     static HAS_WARNED: AtomicBool = AtomicBool::new(false);
 
     if taken >= MOST_EXTRA_TICKS && !HAS_WARNED.swap(true, Ordering::Relaxed) {
@@ -1529,6 +1539,7 @@ fn while_reporting_for_thread(root: &VirtualMachine, report: &dyn Fn()) {
 }
 
 /// Its main thread blocks at the prompt, and outlives its errors.
+/// Relaxed, like `isBunTest`: set before any script runs.
 pub static IS_REPL: AtomicBool = AtomicBool::new(false);
 
 /// As `unhandled_rejection_owned` and `uncaught_exception` would find.

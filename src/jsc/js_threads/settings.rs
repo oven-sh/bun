@@ -10,6 +10,7 @@ use crate::virtual_machine::VirtualMachine;
 use crate::{JSValue, strong};
 
 pub(crate) struct SharedSettings {
+    /// Changed under the lock of `current`, which a reader takes if it differs. That lock orders the rest.
     version: AtomicU32,
     current: Guarded<Settings>,
     overridden_main_lock: SharedStateLock,

@@ -397,6 +397,7 @@ pub struct VirtualMachine {
     /// For `Group::failure_of_root`, since the first Thread can start later.
     pub(crate) code_of_fatal_error: Cell<u8>,
     /// Between two `Thread`s. Whoever posts a task clears it and has the event loop run.
+    /// `SeqCst` fences order it with the task queue. `will_run_tasks` relies on the swap in `pop_batch` instead.
     pub(crate) is_idle_js_thread: core::sync::atomic::AtomicBool,
     pub(crate) inbox: Cell<Option<&'static crate::js_threads::seats::Inbox>>,
     pub(crate) owners: crate::js_threads::owners::Owners,

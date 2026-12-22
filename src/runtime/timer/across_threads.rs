@@ -24,9 +24,12 @@ pub(super) enum Request {
 
 /// The part of a `Timeout` or an `Immediate` that any thread may use.
 pub(super) struct SharedState {
+    /// Relaxed: it guards no memory.
     is_destroyed: AtomicBool,
     /// The last of `ref()` and `unref()`.
+    /// Relaxed: another thread's store reaches the owner through the `CatchUp` request that follows it.
     refd: AtomicBool,
+    /// Changed with `AcqRel`. What a relaxed load misses, the owner finds in the task that follows the request.
     requests: AtomicU8,
 }
 
@@ -105,6 +108,7 @@ impl SharedState {
 
 /// The threads of a realm use those of its root.
 pub(super) struct TimerIds {
+    /// Relaxed: the blocks only have to differ.
     next_block: AtomicU64,
     /// The timers whose id script has read. One that is dropped removes itself.
     pub(super) timers: Guarded<ArrayHashMap<u64, NamedTimer>>,

@@ -25,12 +25,14 @@ use crate::{
 #[derive(Default)]
 pub(super) struct State {
     /// The JS object has its final `reason`.
+    /// Released after `reason` is stored, for readers that acquire it without the lock.
     is_published: AtomicBool,
     /// Only for the owner: as far as it knows, another thread follows it.
     is_followed_elsewhere: Cell<bool>,
     /// A thread that was told `aborted === false` by a signal that is not its own remembers this until its job ends (`job`). If it adds its
     /// first listener after the abort, it could not know of that, so it gets the event. 0 until there is one. Changed without the
     /// lock: only a thread that has seen it relies on it.
+    /// Relaxed: it is only a key, and publishes nothing.
     id: AtomicU64,
     stand_ins: Cell<Option<Box<StandIns>>>,
 }
@@ -178,6 +180,7 @@ impl State {
 
     #[cold]
     fn create_id(&self) -> u64 {
+        /// Relaxed: the ids only have to differ.
         static LAST: AtomicU64 = AtomicU64::new(0);
         let new = LAST.fetch_add(1, Ordering::Relaxed) + 1;
         (self.id)

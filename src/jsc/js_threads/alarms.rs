@@ -16,6 +16,7 @@ use crate::virtual_machine::VirtualMachine;
 use crate::webcore::AbortCatchUpTask;
 
 /// The timer has the only strong reference, and only its VM upgrades this.
+/// Relaxed: the pointer never changes.
 pub(crate) type WeakTimeout = Weak<AtomicPtr<AbortSignalTimeout>>;
 
 struct Alarm {

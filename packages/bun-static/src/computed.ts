@@ -4,8 +4,8 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync }
 import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, normalize, resolve } from "node:path";
-import { exportsOf, homeOf, metaOf, packageOf, virtualPath } from "./loader";
 import { GIVEN_DEFINES, GIVEN_LOADERS } from "./bunfig";
+import { exportsOf, homeOf, metaOf, packageOf, virtualPath } from "./loader";
 import { reach, resolveName } from "./modules/graph";
 import { mentions, statementsOf } from "./parse";
 import { boundNames, children, type Node } from "./scope";

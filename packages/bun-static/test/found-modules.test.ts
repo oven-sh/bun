@@ -49,6 +49,112 @@ const [OPEN, PARTS] = [
 ];
 const ATTEMPT = "function attempt(f) { try { console.log(f()); } catch (error) { console.log(error.name); } }";
 
+describe.skipIf(!hasTier)("found by the tests of Bun", () => {
+  for (const flags of [[], PARTS, ["--sealed"]])
+    agrees(
+      "syncBuiltinESMExports",
+      {
+        "main.mjs": `import fs, { existsSync } from "node:fs";
+          import * as namespace from "node:fs";
+          import { cwd } from "node:process";
+          import { syncBuiltinESMExports } from "node:module";
+          const show = () => console.log(existsSync("/"), namespace.existsSync("/"), cwd() === "replaced");
+          const original = fs.existsSync;
+          fs.existsSync = process.cwd = () => "replaced";
+          show(), syncBuiltinESMExports(), show();
+          fs.existsSync = original;
+          show(), syncBuiltinESMExports(), show();`,
+      },
+      ...flags,
+    );
+  for (const flags of [[], ["--sealed"]])
+    agrees(
+      "an import that is first read behind a store, or on a full stack",
+      {
+        "main.mjs": `import { syncBuiltinESMExports as sync } from "node:module";
+        import { accessSync } from "node:fs";
+        import path, { join, normalize, relative } from "node:path";
+        import vm, { isContext } from "node:vm";
+        const replace = (o, key) => (o[key] = replace);
+        replace(path, "join"), replace(path, "relative"), replace(vm, "isContext");
+        console.log(join === replace, isContext === replace);
+        sync();
+        replace(path, "normalize");
+        console.log(join === replace, relative === replace, normalize === replace);
+        const fill = () => { try { return fill(); } catch { return typeof accessSync; } };
+        console.log(fill(), typeof accessSync);`,
+      },
+      ...flags,
+    );
+  for (const flags of [[], PARTS]) {
+    agrees(
+      "typeof module beside an import",
+      {
+        "main.js": `import { sep } from "node:path";
+          if (typeof module === "object" && module.exports) module.exports = { sep };
+          console.log(typeof module, typeof exports, sep);`,
+      },
+      ...flags,
+    );
+    agrees(
+      "import source",
+      {
+        "main.mjs": `import source empty from "./empty.wasm";
+          import source inline from "data:application/wasm;base64,AGFzbQEAAAA=";
+          console.log(empty instanceof WebAssembly.Module, inline instanceof WebAssembly.Module);
+          console.log(empty === (await import.source("./empty.wasm")));
+          await import.source(process.cwd() + "/missing.wasm").catch(error => console.log(error.code));`,
+        "empty.wasm": "\0asm\x01\0\0\0",
+      },
+      ...flags,
+    );
+  }
+  agrees("the build runs no getter of an error", {
+    "main.mjs": `class Invalid extends Error { issues = []; get message() { return (this.text ??= this.issues.join()); } }
+      const kept = new Invalid(), db = { prepare: key => new Proxy({}, {})[key] };
+      kept.issues.push(process.argv.length);
+      console.log(kept.message, db.prepare("x"), kept[process.argv[7]], kept.stack.split("\\n")[0]);`,
+  });
+  agrees("typeof module beside what is no import", {
+    "main.cjs": `console.log(Object.keys(require("./typed.ts")), Object.keys(require("./quoted.ts")));`,
+    "typed.ts": `import { Stats } from "node:fs";
+      class A { @(() => {}) m(stats: Stats) {} }
+      if (typeof module !== "undefined") module.exports = { A };`,
+    "quoted.ts": `class A { @(() => {}) m() {} }
+      const text = \`
+      import x from "y";\`;
+      if (typeof module === "object") module.exports = { A, text };`,
+  });
+  agrees(
+    "a variable named __later",
+    { "main.mjs": "(__later => console.log(__later.push(1)))([process.pid]);" },
+    ...PARTS,
+  );
+  agrees("XML that is empty or is not UTF-8", {
+    "main.cjs": `import("./empty.xml").then(async empty => console.log(JSON.stringify([empty.default, (await import("./latin.xml")).default])));`,
+    "empty.xml": "",
+    "latin.xml": Buffer.from('<?xml version="1.0" encoding="ISO-8859-1"?><a>\xe9</a>', "latin1") as never,
+  });
+  agrees("names are resolved from other directories", {
+    "main.cjs": `${ATTEMPT}
+      const { createRequire } = require("node:module"), { relative } = require("node:path");
+      require("./other.cjs");
+      const directory = [process.cwd(), "elsewhere"].join("/"), there = createRequire(directory + "/index.js");
+      attempt(() => there("./data"));
+      attempt(() => relative(".", there.resolve("./data")));
+      attempt(() => relative(".", there.resolve("found")));
+      attempt(() => relative(".", require.resolve("./data", { paths: [directory] })));
+      attempt(() => require.resolve("found", { paths: directory }));
+      attempt(() => require.resolve("node:missing"));
+      attempt(() => require.resolve("./other.cjs", { paths: null }).endsWith("other.cjs"));
+      require.cache["./missing.cjs"] = { exports: 1 };
+      attempt(() => require("./missing.cjs"));`,
+    "other.cjs": "",
+    "elsewhere/data.json": "[1]",
+    "elsewhere/node_modules/found/index.js": "",
+  });
+});
+
 describe.skipIf(!hasTier)("found in modules and scopes", () => {
   let finalizers = "if (n === 99) throw 0;";
   for (let depth = 0; depth < 30; depth++)

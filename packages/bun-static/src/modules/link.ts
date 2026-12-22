@@ -1,5 +1,6 @@
 // Makes one script of a graph, which does what Bun's loader would. runtime/loader.js is the part of that which is left to run time.
 
+import { isBuiltin } from "node:module";
 import { basename, dirname, join, relative } from "node:path";
 import {
   asksForRelatives,
@@ -122,6 +123,9 @@ function featuresOf(graph: Graph) {
     importsAnything: imports.some(n => !isNarrow(n.source)),
   };
 }
+
+/** Also true of the packages that it replaces. */
+const isOfBun = (name: string) => isBuiltin(name) || !!process.getBuiltinModule(name);
 
 class ModuleLinker {
   #out = new Output();
@@ -331,12 +335,12 @@ class ModuleLinker {
     if (kind === "resolve")
       return target.isBroken
         ? target.text
-        : target.format === "host" && name[0] === "/"
+        : target.format === "host" && !isOfBun(name)
           ? `import.meta.require.resolve(${quote(name)})`
           : quote(target.path);
     if (target.format === "host") {
       const loaded = `${/^[./]/.test(name) || file.innerNames.has("__module") || file.variables.has("__module") ? "import.meta.require" : "__module"}(${quote(name)})`;
-      return CACHE && file.isOwn && !name.includes(":")
+      return CACHE && file.isOwn && !/^\.|:/.test(name)
         ? `(__strangers.get(${quote(name)})?.exports ?? ${loaded})`
         : loaded;
     }

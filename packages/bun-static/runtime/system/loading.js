@@ -128,6 +128,10 @@ function requireFor(referrer, real) {
   return Object.setPrototypeOf(load, above);
 }
 $provideLazily("node:module.builtinModules", () => [...BUILTINS]);
+$provide("node:module.syncBuiltinESMExports", function syncBuiltinESMExports() {
+  $prelude.syncExports();
+  if ($prelude.engineLeads()) $inEngine("node:module.syncBuiltinESMExports")();
+});
 $provide("node:module.isBuiltin", function isBuiltin(name) {
   return typeof name === "string" && $sys.moduleIsBuiltin(name);
 });

@@ -699,10 +699,14 @@ function __find(name, from, kind) {
     for (const ending of __endings) if (__names.has(base + ending)) return __names.get(base + ending);
   if (path.endsWith("js")) return __names.get(path.slice(0, -2) + "ts");
 }
-var __isMissing = name => !READS_DISK && (name.startsWith("./") || name.startsWith("../"));
+var __isOnDisk = path => !path.startsWith("/$bunfs/");
+var __isMissing = (name, from) =>
+  !READS_DISK && !__elsewhere.has(from) && (name.startsWith("./") || name.startsWith("../"));
 var __require = import.meta.require;
-/** The engine's `require` for each place on the disk that `createRequire` was given. */
+/** The places on the disk that `createRequire` was given. */
 var __elsewhere = new Map();
+/** The engine's `require` for one of them. Making it starts the engine. */
+var __requireAt = from => (__elsewhere.get(from).require ??= __module("module").createRequire(from));
 function __findForm(name, from, kind, type = "") {
   const n = __find(name, from, kind);
   // What is asked for as data never runs.
@@ -732,10 +736,11 @@ function __loadName(name, parent, options) {
   if (PLUGINS && key) return __require(key);
   if (__requirers.has(n)) return __loadForm(n, parent);
   if (HOOKS && (name === "module" || name === "node:module")) return __Module;
-  if (CACHE && __strangers.has(name)) return __strangers.get(name).exports;
-  if (__isMissing(name)) throw __notFound(name, from, false);
-  const other = READS_DISK && name[0] !== "/" && __elsewhere.get(from);
-  const exports = READS_DISK && other ? other(name, options) : options ? __require(name, options) : __require(name);
+  if (CACHE && name[0] !== "." && __strangers.has(name)) return __strangers.get(name).exports;
+  if (__isMissing(name, from)) throw __notFound(name, from, false);
+  const mayBeThere = name[0] !== "/" && (READS_DISK || name[0] === "." || name.endsWith(".json"));
+  const other = mayBeThere && __elsewhere.has(from) && __requireAt(from);
+  const exports = other ? other(name, options) : options ? __require(name, options) : __require(name);
   if (CACHE && (name[0] === "/" || name[0] === "."))
     __noteLoaded(other ? other.resolve(name) : __require.resolve(name));
   return exports;
@@ -749,24 +754,31 @@ function __noteLoaded(path) {
 /** The files that the program only asks the path of. */
 var __resolved = new Map();
 function __resolveName(name, from, options) {
-  if (typeof name !== "string") return __require.resolve(name);
+  const paths = options?.paths ?? undefined;
+  if (
+    typeof name !== "string" ||
+    !(paths === undefined || (Array.isArray(paths) && paths.every(path => typeof path === "string")))
+  )
+    return __require.resolve(name, options);
   const answer = PLUGINS && __resolvedByPlugins(name, from, 2);
   if (PLUGINS && answer !== name && (name = answer)[0] !== ".") return name;
-  for (const base of options?.paths?.map(path => path + "/") ?? [from]) {
+  for (const base of paths?.map(path => path + "/") ?? [from]) {
     const n = __find(name, base, "require");
     if (n !== undefined) return __modules[n].path;
   }
-  const path = !options?.paths && __resolved.get(name[0] === "." ? __pathOf(name, from) : name);
+  const path = !paths && __resolved.get(name[0] === "." ? __pathOf(name, from) : name);
   if (path) return path;
-  if (__isMissing(name)) throw __notFound(name, from, false);
-  if (READS_DISK && __elsewhere.has(from)) return __elsewhere.get(from).resolve(name, options);
+  if (__isMissing(name, from) && !paths?.some(__isOnDisk)) throw __notFound(name, from, false);
+  if (__elsewhere.has(from)) return __requireAt(from).resolve(name, options);
   return __require.resolve(name, options);
 }
 function __loaderOf(module) {
   const load = (name, options = undefined) =>
     HOOKS ? __Module.prototype.require.call(module, name, options) : __loadName(name, module, options);
   load.resolve = (name, options) =>
-    HOOKS ? __Module._resolveFilename(name, module, false, options) : __resolveName(name, module.filename, options);
+    HOOKS
+      ? __Module._resolveFilename(name, module, false, options ?? {})
+      : __resolveName(name, module.filename, options);
   if (LOOKS_AT_REQUIRE) {
     load.resolve.paths = name => (name[0] === "." ? [module.path] : __require.resolve.paths(name) && module.paths);
     Object.setPrototypeOf(load, __aboveLoaders);
@@ -789,7 +801,7 @@ function __createLoader(url) {
   const path = String(url);
   if (path[0] !== "/" && !path.startsWith("file:")) return __module("module").createRequire(url);
   const from = __pathOf(path.endsWith("/") ? path + "noop.js" : path, "");
-  if (READS_DISK && !from.startsWith("/$bunfs/")) __elsewhere.set(from, __module("module").createRequire(from));
+  if (__isOnDisk(from)) __elsewhere.set(from, { require: undefined });
   return new __Module(from).require;
 }
 function __importName(from, gated, name, options) {
@@ -803,7 +815,7 @@ function __importName(from, gated, name, options) {
   const key = PLUGINS && __keyOfPlugins(name, n);
   if (PLUGINS && key) return import(key, options);
   if (__namespaces.has(n)) return __importForm(n, gated);
-  return __isMissing(name) ? Promise.reject(__notFound(name, from, true)) : import(name, options);
+  return __isMissing(name, from) ? Promise.reject(__notFound(name, from, true)) : import(name, options);
 }
 function __resolveURL(name, from) {
   const path = name[0] === "." ? __pathOf(name, from) : __modules[__find(name, from, "import")]?.path;

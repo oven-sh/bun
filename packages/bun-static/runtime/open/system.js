@@ -129,7 +129,13 @@ function namespaceOf(name) {
 }
 /** Each sets the variable of a named import. */
 const importers = [];
-const addImporter = f => ($runtimeOnly(), $push(importers, f), void f());
+/** Those whose variable has not been read, by its name. */
+const waitingImporters = Object.create(null);
+const addImporter = (name, f) => ($runtimeOnly(), void (waitingImporters[name] = f));
+function runImporter(name) {
+  const f = ($runtimeOnly(), waitingImporters[name]);
+  if (f) (f(), $push(importers, f), (waitingImporters[name] = undefined));
+}
 function syncExports() {
   for (const id in IS_IMPORTED) {
     const module = knownModule(id) ?? knownModule(`node:${id}`);
@@ -138,7 +144,8 @@ function syncExports() {
     const namespace = NAMESPACES[id];
     if (namespace)
       for (const key of $c_dyn_keys(objectOnly(namespace), WITH_NAMES))
-        if (key !== "default" && $c_dyn_flags(objectOnly(namespace), key) < ACCESSOR)
+        // The `wrapper` of node:module is a new object each time.
+        if (key !== "default" && key !== "wrapper" && $c_dyn_flags(objectOnly(namespace), key) < ACCESSOR)
           $c_dyn_put(objectOnly(namespace), key, imported(module, key), READ_ONLY | PERMANENT);
   }
   for (let n = 0; n < importers.length; n++) $call(importers[n], undefined);

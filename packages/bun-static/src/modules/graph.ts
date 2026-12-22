@@ -98,7 +98,10 @@ export class Graph {
     if (loader !== "code") {
       if (!Object.hasOwn(PARSERS, loader)) throw new NeedsBundler();
       try {
-        return Object.assign(file, { value: PARSERS[loader](await Bun.file(path).text()) });
+        const data = Bun.file(path);
+        if (!data.size && /^(json5|yaml|xml)$/.test(loader)) return Object.assign(file, { value: {} });
+        // XML says itself how it is encoded.
+        return Object.assign(file, { value: PARSERS[loader](await (loader === "xml" ? data.bytes() : data.text())) });
       } catch (error: any) {
         return file.breakWith(`new SyntaxError(${JSON.stringify(error.message)})`);
       }

@@ -136,11 +136,47 @@ function plainMember(o, key, depth, fallback) {
   }
   return fallback;
 }
-function defaultStack(o, sites) {
-  const { name = "Error", message = "" } = o;
-  let text = headerOf(`${name}`, `${message}`);
-  for (let n = 0; n < sites.length; n++) text += `\n    at ${sites[n]}`;
+const nameForHeader = ({ name = "Error" }) => `${name}`;
+const messageForHeader = ({ message = "" }) => `${message}`;
+const wholeHeader = o => headerOf(nameForHeader(o), messageForHeader(o));
+/** A hook is called even if the name throws. */
+function headerForHook(o) {
+  let name = "";
+  try {
+    name = nameForHeader(o);
+  } catch (thrown) {
+    try {
+      if ($is(thrown, "object")) return `<error: ${wholeHeader(thrown)}>`;
+    } catch {}
+    return "<error>";
+  }
+  return headerOf(name, messageForHeader(o));
+}
+function withSites(text, sites) {
+  for (let n = 0, { length } = sites; n < length; n++) text += `\n    at ${sites[n]}`;
   return text;
+}
+// The realm of the build lacks these two.
+if (__inParts || __mentions.hooksTraces) {
+  const { ErrorPrepareStackTrace, appendStackTrace } = {
+    ErrorPrepareStackTrace(o, sites) {
+      if (Object(o) !== o) throwTypeError("Error.prepareStackTrace requires the first argument be an object");
+      return withSites(wholeHeader(o), Array.isArray(sites) ? sites : []);
+    },
+    appendStackTrace(source, destination) {
+      $runtimeOnly();
+      if (!isRealError(source) || !isRealError(destination))
+        return void forward(appendStackTrace, undefined, source, destination);
+      if (source === destination || !lacksStack(destination)) return;
+      const stack = captureStack(destination);
+      if (typeof stack === "string") $c_dyn_put(destination, "stack", stack + framesOf(source, 0), UNLISTED);
+      source.$$frames = null;
+    },
+  };
+  const define = (key, value) => Object.defineProperty(Error, key, { value, writable: true, configurable: true });
+  define("appendStackTrace", appendStackTrace);
+  // That realm takes it for a hook, and would run the getters of the program's errors. In parts, it has none of them.
+  if (__inParts) define("prepareStackTrace", ErrorPrepareStackTrace);
 }
 function placeError(o) {
   "use shared";
@@ -171,7 +207,7 @@ function captureStack(o) {
     try {
       isPreparing = true;
       const sites = callSitesOf(o);
-      $c_dyn_put(o, "stack", defaultStack(o, sites), UNLISTED);
+      $c_dyn_put(o, "stack", withSites(headerForHook(o), sites), UNLISTED);
       $c_dyn_put(o, "stack", $call(prepare, Error, o, sites) ?? undefined, UNLISTED);
     } finally {
       isPreparing = false;

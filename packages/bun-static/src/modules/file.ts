@@ -112,9 +112,23 @@ export const compilerOptionsFor = (path: string): Record<string, unknown> =>
 export const assignsFields = (path: string, text: string) =>
   !/\.[cm]?jsx?$/.test(path) && compilerOptionsFor(path).useDefineForClassFields === false && /\bclass\b/.test(text);
 
-/** For the bundler, a direct `eval` makes a file CommonJS. */
+/** Other than those of types, and those that the transpiler adds. */
+function hasImports(path: string, text: string) {
+  const isTyped = !/\.[cm]?jsx?$/.test(path);
+  const transpiler = new Bun.Transpiler({ loader: isTyped ? loaderOf(path) : "jsx", trimUnusedImports: isTyped });
+  try {
+    const imports = transpiler.scanImports(transpiler.transformSync(text));
+    return imports.some(({ kind, path }) => kind === "import-statement" && text.includes(path));
+  } catch {
+    return false;
+  }
+}
+/** For the bundler, a direct `eval` makes a file CommonJS. So does a test for `module` beside an import. */
 export const isMistakenForScript = (path: string, text: string) =>
-  /\.m?[jt]sx?$/.test(path) && /\beval\(/.test(text) && !/\b(module|exports?|import|require|use strict)\b/.test(text);
+  (/\.m?[jt]sx?$/.test(path) &&
+    /\beval\(/.test(text) &&
+    !/\b(module|exports?|import|require|use strict)\b/.test(text)) ||
+  (/\btypeof (module|exports)\b/.test(text) && /^[ \t]*import /m.test(text) && hasImports(path, text));
 /** For an ES module that the transpiler cannot finish. */
 async function bundleAlone(path: string, text: string) {
   const { success, outputs, metafile } = await Bun.build({
@@ -143,6 +157,9 @@ async function bundleAlone(path: string, text: string) {
 /** The transpiler does not know where the file is, so it could not find the macro. */
 const IMPORTS_MACRO =
   /\b(with|assert)["']?([\s:]|\/\*([^*]|\*(?!\/))*\*\/|\/\/.*[\r\n])*\{[^{}]*\btype["']?\s*:\s*["']macro["']|\bfrom\s*["']macro:/;
+
+/** As Bun prints `import source`, with its variable and its path, and `import.source()`. */
+export const SOURCE_PHASE = /import(?<![\w$.]import)(?: source ([^\s,]+) from ("[^"]+")[^;\n]*|\.source(?=\())/g;
 
 export interface Request {
   name: string;
@@ -283,6 +300,7 @@ export class File {
     let origins: Origins, isModule: boolean;
     try {
       origins = await this.#transpile(original);
+      if (hasInCode(origins.text, SOURCE_PHASE)) throw new NeedsBundler();
       this.text = reveal(withoutInjected(origins.text));
       isModule = this.#scan();
     } catch (error: any) {
@@ -304,6 +322,7 @@ export class File {
     if (
       isModule &&
       !this.exports.size &&
+      !this.identifiers.some(id => /^(module|exports)$/.test(id.name) && id.parent.operator === "typeof") &&
       this.identifiers.some(
         id => !id.v && id.name === "module" && id.parent.property?.name === "exports" && !this.imports.has("module"),
       )
@@ -461,7 +480,7 @@ export function loaderFor(path: string, type?: string) {
     LOADERS[name] ?? (type || /^(json[5c]?|toml|yaml|text|xml|md|markdown|css|html|sh)$/.test(name) ? name : "file")
   );
 }
-export const PARSERS: Record<string, (text: string) => unknown> = {
+export const PARSERS: Record<string, (text: any) => unknown> = {
   json: JSON.parse,
   jsonc: text => Bun.JSONC.parse(text.trim() || "{}"),
   json5: text => Bun.JSON5.parse(text),

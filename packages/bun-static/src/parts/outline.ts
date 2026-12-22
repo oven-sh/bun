@@ -22,7 +22,15 @@ export type TopLevel = { at: number; isConst: boolean; isLexical: boolean; onlyI
   | { kind: "lazy"; id: number; after?: Progress; takes?: "exports" | "member" | "state" }
   /** The bundler's wrapper of one. Its number is 0 if running it does nothing. */
   | { kind: "module"; number: number; imports: number; hasCode: boolean }
-  | { kind: "variable"; isChecked: boolean; isUndeclared?: boolean; initial?: number; isAssigned?: boolean }
+  /** "isUnread" is for a `syncedImport` that waits for its first use. */
+  | {
+      kind: "variable";
+      isChecked: boolean;
+      isUndeclared?: boolean;
+      initial?: number;
+      isAssigned?: boolean;
+      isUnread?: boolean;
+    }
 );
 /** What becomes of a declarator or a statement that does not run when the program starts. */
 export const TREATMENTS = ["dropped", "function", "module", "lazy"] as const;
@@ -132,8 +140,12 @@ export function outliner(system?: SystemLibrary) {
     ofFile.push(variables.get(name)!);
   }
   const lazyAt = (start: number) => ({ kind: "lazy", id: idAt(start, INITIALIZER) }) as const;
+  const keepsImports = (module: string) =>
+    system?.modules.includes(module.replace(/^(node:)?/, "node:")) && !isOfPrelude(module);
+  const synced: [name: string, module: string, member: string][] = [];
   const listeners = {
     declare,
+    synced: (...what: (typeof synced)[0]) => void synced.push(what),
     run: () => void (hasRun = true),
     hook: (member: string) => void hooks.add(member),
     operation(member: string) {
@@ -182,11 +194,10 @@ export function outliner(system?: SystemLibrary) {
     import(name: string, start: number, spelling: string, module: string, member: string, declarator: number) {
       if (!declarator) imported.add(name);
       hopes.set(name, () => {
-        const keepsImports = system?.modules.includes(module.replace(/^(node:)?/, "node:")) && !isOfPrelude(module);
-        if (member && assignedMembers.has(member) && !keepsImports) return;
+        if (member && assignedMembers.has(member) && !keepsImports(module)) return;
         if (declarator) treatments.set(declarator, "dropped");
         treatments.set(start, imports.has(spelling) ? "dropped" : "lazy");
-        if (!imports.has(spelling) && member && !keepsImports) found.members.push([module, member]);
+        if (!imports.has(spelling) && member && !keepsImports(module)) found.members.push([module, member]);
         const takes = mayChange(module, member) ? "state" : "member";
         return { ...lazyAt(imports.getOrInsert(spelling, start)), takes };
       });
@@ -260,6 +271,11 @@ export function outliner(system?: SystemLibrary) {
   }
   function finish() {
     settleModules();
+    for (const [name, module, member] of synced) {
+      if (assignedMembers.has(member) && !keepsImports(module)) continue;
+      if (!keepsImports(module)) found.members.push([module, member]);
+      Object.assign(variables.get(name)!, { isUnread: true });
+    }
     for (const name of assigned) {
       const top = variables.get(name);
       if (top?.kind === "variable" && !top.isConst) top.isAssigned = true;

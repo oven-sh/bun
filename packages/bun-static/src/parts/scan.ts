@@ -12,6 +12,7 @@ import {
   isFunction,
   isHoistedClass,
   startsSloppyEntry,
+  syncedImport,
   UNDECLARED,
   type Node,
 } from "../scope";
@@ -351,6 +352,8 @@ export function scan(source: string, from: number, to: number, impostors: string
     const later = call.callee?.name === "__later" && call.arguments[0].body.body[0]?.expression;
     const before = previous?.declarations?.at(-1);
     if (later) tell("bare", later.left.name, false);
+    const { left, right } = (call && syncedImport(call)) || {};
+    if (left) tell("synced", left.name, right.object.arguments[0].value, right.property.name);
     if (s.type === "FunctionDeclaration") tell("function", s.id.name, calleeOf(s), claimant.claimOf(s));
     else if (s.declarations?.[0].id.name === UNDECLARED)
       for (const { id } of s.declarations) (declare(id.name, "var", id), tell("undeclared", id.name));

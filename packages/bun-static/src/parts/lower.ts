@@ -24,6 +24,7 @@ import {
   needsCell,
   says,
   symbolOfMethod,
+  syncedImport,
   type Fn,
   type Node,
   type PrivateName,
@@ -78,7 +79,7 @@ export const likelyValues = (system: string, hasSloppyCode: boolean, sealed?: bo
   // What emit.ts computes in line.
   ..."abs ceil clz32 floor fround imul max min pow round sqrt trunc".split(" ").map(name => "Math." + name),
   "isFinite",
-  ...(system ? [...KEPT_GLOBALS, "namespaceOf"] : []),
+  ...(system ? [...KEPT_GLOBALS, "namespaceOf", "addImporter", "runImporter"] : []),
   ...(hasSloppyCode ? ["addCallee", "deleteQuietly", "sloppyThis", "storeQuietlyFor"] : []),
   ...(sealed ? [...SEALED_VALUES, "sealBuiltins"] : []),
   ...(system.match(/\$prelude\.\w+|\bMath\.[a-z]\w+|\bArrayBuffer\.isView/g) ?? []).map(code =>
@@ -513,6 +514,10 @@ export class PartLowering extends OpenLowering {
       return this.if(this.#isHole(value), absent, () => value);
     }
     if (top?.isChecked ?? this.#isChecked(v)) this.if(this.#isHole(value), () => this.#uninitialized(id));
+    if (top?.isUnread && !id.written) {
+      const first = () => (this.helper("runImporter", this.const(v.name)), this.emit("load", [at[0]], at[1]));
+      return this.if(this.is(value, "undefined"), first, () => value);
+    }
     return value;
   }
   override write(id: Node, value: Reg): unknown {
@@ -1104,10 +1109,18 @@ export class PartLowering extends OpenLowering {
   /** Whether it is for an import that may differ from the present member: a lazy one, or a bound method of `process`. */
   #isImport({ arguments: [name] }: Node) {
     const { isLazy, parent } = this.fn.node;
-    return isLazy || (parent?.callee?.name === "__later" && /^(node:)?process$/.test(name.value));
+    if (isLazy || (parent && syncedImport(parent))) return true;
+    return parent?.callee?.name === "__later" && /^(node:)?process$/.test(name.value);
+  }
+  #addImporter(n: Node) {
+    const { v } = syncedImport(n).left;
+    const top = this.#topLevel(v);
+    const result = this.helper("addImporter", this.const(v.name), this.expr(n.arguments[0]));
+    return top?.kind === "variable" && top.isUnread ? result : this.helper("runImporter", this.const(v.name));
   }
   override evaluate(n: Node): Reg {
     if (n.type === "ImportExpression" && this.importsMembers(n)) return this.helper("__module", this.expr(n.source));
+    if (syncedImport(n)) return this.#addImporter(n);
     if (this.#unlisted && n.object?.v === this.#unlisted.v) return this.#readUnlisted(n);
     // As a minifier writes `true`, `false` and `undefined`.
     if (typeof n.argument?.value === "number" && (n.operator === "!" || n.operator === "void"))

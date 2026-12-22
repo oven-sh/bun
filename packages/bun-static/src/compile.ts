@@ -17,7 +17,7 @@ import {
 } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { OPTIONS } from "../runtime/system/options.build";
-import { adopt, EMBEDDED, flatten, withNamespaces, workerName, type Bundle } from "./bundle";
+import { adopt, EMBEDDED, flatten, syncsExports, withNamespaces, workerName, type Bundle } from "./bundle";
 import { asksForThread } from "./computed";
 import { hasMuchDynamicCode, mostlyComputes, Trips } from "./computes";
 import { product } from "./dist";
@@ -298,7 +298,7 @@ function reasonForSystem(source: string, plan: Plan) {
 }
 /** The plan of a program that is better off open, although it may then start the engine. */
 function planIfComputing({ source, origins }: Bundle, signatures: string, options: CompileOptions, made: Made) {
-  if (source.length > MAX_COMPUTING_SOURCE || options.noFunctionSource) return;
+  if (source.length > MAX_COMPUTING_SOURCE || options.noFunctionSource || syncsExports(source)) return;
   const flat = captureScopesForEval(withCompiledModules(source), origins);
   const mayNeedLibraryOften = mayNeedItOften(source, wholeLibrary(options), made);
   delete made.snapshot;

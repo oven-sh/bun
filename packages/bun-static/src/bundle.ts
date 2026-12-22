@@ -34,6 +34,7 @@ import {
   loaderOf,
   MODE,
   NeedsBundler,
+  SOURCE_PHASE,
   transpile,
   withoutInjected,
   withoutWrapper,
@@ -368,6 +369,27 @@ class Revealer {
   }
 }
 
+const SOURCE_HELPERS = `
+function __moduleSource(path) {
+  const fs = process.getBuiltinModule("node:fs"), file = "${EMBEDDED}" + path.slice(2);
+  const isData = path.startsWith("data:application/wasm;base64,");
+  if (!isData && !(path.startsWith("./") && fs.existsSync(file)))
+    throw Object.assign(new Error("Cannot load '" + path + "': it isn't in this executable."), { code: "ERR_MODULE_NOT_FOUND" });
+  return ((__moduleSource.made ??= {})[path] ??= new WebAssembly.Module(isData ? Buffer.from(path.split(",")[1], "base64") : fs.readFileSync(file)));
+}
+async function __laterSource(path) {
+  return __moduleSource(\`\${path}\`);
+}
+`;
+/** The parser does not know these imports, for which the bundler has embedded the files. */
+function withoutSourcePhase(source: string) {
+  const edits = Array.from(findInCode(source, SOURCE_PHASE), ({ 0: found, 1: name, 2: path, index }): Edit => [
+    index,
+    index + found.length,
+    name ? `var ${name} = __moduleSource(${path})` : "__laterSource",
+  ]);
+  return edits.length ? applyEdits(source, edits) + SOURCE_HELPERS : source;
+}
 const helpersOf = (source: string) => source.slice(0, Math.max(source.search(/\n\/\/ (?!@bun)/), 0));
 /** The bundler has other helpers for a file that is required in a `try`, and `emulateLoader` has one for all. The source map stays true. */
 function withOneWrapper(source: string) {
@@ -478,7 +500,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
     throw: false,
   });
   if (success) {
-    const source = withOneWrapper((await outputs[0].text()).replace(/\n\/\/# debugId=\w+\n$/, ""));
+    const source = withoutSourcePhase(withOneWrapper((await outputs[0].text()).replace(/\n\/\/# debugId=\w+\n$/, "")));
     const learned = () => lessons.wrapped.size + lessons.helpers.size + +lessons.hasDevelopment;
     const [inputs, before] = [Object.entries(metafile!.inputs), learned()];
     const helpers = helpersOf(source);
@@ -954,7 +976,7 @@ export async function adopt(entry: string, options: FlattenOptions, known?: numb
     else if (s.type === "ImportDeclaration") imports.push(...variablesFor(s, true, () => false));
     blank(s.start, s.declaration?.start ?? s.end);
   }
-  const head = withNamespaces(imports.join("")) + (LOADS_STREAMS.test(imports.join("")) ? IMPORTS_STREAMS : "");
+  const head = withNamespaces(imports.join(""), source) + (LOADS_STREAMS.test(imports.join("")) ? IMPORTS_STREAMS : "");
   useNames(new Map());
   return {
     source: [head, ...pieces, source.slice(at)].join(""),
@@ -974,11 +996,25 @@ function readsReplaced(source: string, namespace: string, module: string) {
     .flatMap(([, a, b]) => source.matchAll(RegExp(`${RegExp.escape(a ?? b)}(\\.\\w+) = `, "g")))
     .some(([, member]) => source.includes(namespace + member));
 }
-/** With the system library, `import * as` of a built-in module gives a real namespace. */
-export const withNamespaces = (source: string) =>
-  source.replace(/^(const|let) .*\/\*namespace\*\/;/, imports =>
+const CALLS_SYNC =
+  /\bsyncBuiltinESMExports\d*(\)?(\?\.)?\(| as |: [\w$]+[^{}]*\} = )|module"\)\.syncBuiltinESMExports\b/;
+export const syncsExports = (source: string) => source.includes("syncBuiltinESMExports") && CALLS_SYNC.test(source);
+/** What `variablesFor` gives, with the name and the value of a named import. */
+const DECLARED_IMPORT =
+  /(?:const |let [\w$]+;__later\(\(\)=>\{)([\w$]+)=(__module\("[^"]+"\)\.(?!__namespace)[\w$]+)(?:\}\))?;|const [^ =]+=__module\([^;]*;/gy;
+/**
+ * With the system library, `import * as` of a built-in module gives a real namespace.
+ * In a program that calls `syncBuiltinESMExports`, named imports become variables that it sets again.
+ */
+export function withNamespaces(source: string, program = source) {
+  source = source.replace(/^(const|let) .*\/\*namespace\*\/;/, imports =>
     imports.replace(/=[^;_]*(__module\("[^"]+"\))\)?\/\*namespace\*\//g, "=$1.__namespace"),
   );
+  if (!syncsExports(program)) return source;
+  return source.replace(DECLARED_IMPORT, (all, name, value) =>
+    name ? `let ${name};__later.andOnSync(()=>{${name}=${value}});` : all,
+  );
+}
 
 /** Imports come first, so reading one of these during the build would leave the whole program to run time. */
 function isHostData(module: string, member: string) {

@@ -700,3 +700,10 @@ function sinkFunctions(scope: Scope) {
   for (const s of statements) if (!isFunction(s)) for (const f of needs.get(s) ?? []) place(f, s.start);
   for (const f of declared) place(f, scope.node.end + 1);
 }
+
+/** The assignment in a call that `withNamespaces` has made of an import. */
+export const syncedImport = ({ callee, arguments: args }: Node) =>
+  callee?.object?.name === "__later" &&
+  !callee.object.v &&
+  callee.property.name === "andOnSync" &&
+  args[0].body.body[0].expression;

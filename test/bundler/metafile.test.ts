@@ -922,7 +922,9 @@ describe.concurrent("metafile outputs", () => {
         "a.js": `import "./a.css"; console.log(require.resolve("./bundled.cjs"), require.resolve("external"));`,
         "bundled.cjs": `module.exports = 1;`,
         "a.css": `@import "./copied.copy"; @import "./b.css" print;`,
-        "b.css": `@import "./copied.copy" screen;`,
+        "b.css": `@import "./copied.copy" screen; @import "./c.css" screen;`,
+        // The rule that wraps this one for the second set of conditions is in a base64 URL.
+        "c.css": `@import "./copied.copy" supports(selector(${Array(100).fill("#a")}));`,
         "copied.copy": `a { top: 0 }`,
       },
       ...["a.js", "--external=external", "--format=cjs", "--loader=.copy:copy"],

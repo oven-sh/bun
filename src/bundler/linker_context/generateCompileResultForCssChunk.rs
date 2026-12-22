@@ -12,7 +12,6 @@ use crate::bun_css::css_rules::{PreviousRule, import, layer};
 use crate::bun_css::{BundlerStyleSheet, ImportInfo, PrintErr, Printer, PrinterOptions, Targets};
 
 use super::find_duplicate_css_rules::{PrintedCss, PrintedRule, RemovableRules};
-use crate::bun_fs::Path;
 use crate::chunk::{CssImportOrder, CssImportOrderKind, ImportConditionsRef};
 use crate::linker_context_mod::LinkerContext;
 use crate::options::SourceMapOption;
@@ -94,8 +93,8 @@ pub(crate) fn generate_compile_result_for_css_chunk(
         CssImportOrderKind::ExternalPath(path) => {
             let options = printer_options(c.options.minify_whitespace);
             let mut printer = new_printer(c, arena, &mut allocating_writer, &options, None);
-            // The path of a copied file is a placeholder here, also inside a `data:` URL that wraps the rule.
-            let is_external = !strings::contains(path.pretty, c.unique_key_prefix);
+            // A copied file has a placeholder for its path. `nest_external_imports` keeps it in `text`.
+            let is_external = !path.text.starts_with(c.unique_key_prefix);
             if lists_external_imports && is_external {
                 printer.external_imports = Some(&mut external_imports);
             }
@@ -307,7 +306,8 @@ pub(crate) fn nest_external_imports<'a>(
                 b"text/css",
                 strings::trim(&code, b" \n\r\t"),
             );
-            *path = Path::init(arena.alloc_slice_copy(&encoded));
+            // `text` stays the path that the import has. The encoded text can hide that it is a placeholder.
+            path.pretty = arena.alloc_slice_copy(&encoded);
         }
     }
 }

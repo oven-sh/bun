@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect } from "bun:test";
-import { rmSync } from "node:fs";
 import { isWindows } from "harness";
+import { rmSync } from "node:fs";
 import { itBundled } from "./expectBundled";
 
 const nestedFunctions = /* js */ `

@@ -2360,6 +2360,28 @@ export const third: never = o.b;
     expect(exitCode).toBe(1);
   });
 
+  test("doesn't slow down on a chain of re-exports whose files import a CommonJS module", async () => {
+    const length = 300;
+    const names = Array.from({ length: isDebug || isASAN ? 20 : 100 }, (_, i) => `a${i}`);
+    async function measure(exportKeyword: string) {
+      const files: Record<string, string> = {
+        "other.d.ts": `declare const other: 1;\n${exportKeyword} other;\n`,
+        "0.d.ts": names.map(name => `export const ${name}: 1;\n`).join(""),
+        "a.ts": `import { a0 } from "./${length}";\nexport const probe: never = a0;\n`,
+      };
+      for (let i = 1; i <= length; i++) {
+        files[`${i}.d.ts`] = `import "./other";\nexport { ${names} } from "./${i - 1}";`;
+      }
+      using dir = project(files);
+      const command = [bunExe(), "check", "--threads=1", "--lib=es5"];
+      const measured = await measureCommand(String(dir), command, longLimit, env, 1);
+      expect(measured.stdout.trim()).toBe("a.ts(2,14): error TS2322: Type '1' is not assignable to type 'never'.");
+      return measured;
+    }
+    const [esm, commonjs] = [await measure("export default"), await measure("export =")];
+    expect(workRatio(commonjs, esm)).toBeLessThan(3);
+  });
+
   // This used to be quadratic: over 60 s for these 60,000 `paths` in a release build.
   test("doesn't slow down on a tsconfig.json with 60,000 `paths` keys", async () => {
     const n = isDebug || isASAN ? 10_000 : 60_000;

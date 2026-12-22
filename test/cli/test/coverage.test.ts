@@ -1860,10 +1860,12 @@ test("an import() gives the same text of a CommonJS file as a require()", async 
     stdout: "pipe",
     stderr: "pipe",
   });
-  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-  expect(stderr).toContain(`${Object.keys(files).length} pass`);
-  expect(stderr).toContain(" 0 fail");
-  expect(exitCode).toBe(0);
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: expect.stringContaining("bun test"),
+    stderr: expect.stringContaining(`${Object.keys(files).length} pass\n 0 fail`),
+    exitCode: 0,
+  });
 });
 
 describe.concurrent("coverage of a CommonJS file that is loaded in several ways", () => {

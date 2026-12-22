@@ -170,10 +170,14 @@ throw new Error("execv failed");
       timeout: 45_000,
       killSignal: "SIGKILL",
     });
-    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-    expect(stderr).toContain("EPERM");
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     for (const line of printed) expect(stderr).toContain(line);
-    expect({ exitCode, signalCode: proc.signalCode }).toEqual({ exitCode: 1, signalCode: null });
+    expect({ stdout, stderr, exitCode, signalCode: proc.signalCode }).toEqual({
+      stdout: expect.stringContaining("bun test"),
+      stderr: expect.stringContaining("EPERM"),
+      exitCode: 1,
+      signalCode: null,
+    });
   },
   60_000,
 );

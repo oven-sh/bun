@@ -5915,8 +5915,9 @@ class ClientHttp2Session extends Http2Session {
           ? {
               host,
               port: String(port),
-              ALPNProtocols: ["h2"],
               ...options,
+              // Like Node, whatever list the caller gives.
+              ALPNProtocols: ["h2"],
             }
           : {
               host,

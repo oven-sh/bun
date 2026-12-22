@@ -151,7 +151,7 @@ test.each([
   {
     answer: "no answer",
     frames: [],
-    events: ["end", "end(): ERR_STREAM_DESTROYED", "finish", "finished(): ERR_STREAM_PREMATURE_CLOSE", "close"],
+    events: ["end(): ERR_STREAM_DESTROYED", "finish", "finished(): ERR_STREAM_PREMATURE_CLOSE", "close"],
   },
   {
     answer: "an answer that waits for 'finish' to be read",
@@ -162,7 +162,6 @@ test.each([
       "finish",
       "finished(): ERR_STREAM_PREMATURE_CLOSE",
       "data hi",
-      "end",
       "close",
     ],
   },
@@ -179,9 +178,15 @@ test.each([
   finished(request, error => seen.push(`finished(): ${(error as NodeJS.ErrnoException)?.code}`));
   request.end(Buffer.alloc(300_000), (error?: NodeJS.ErrnoException) => seen.push(`end(): ${error?.code}`));
   await new Promise(resolve => request.once("close", resolve));
-  // The callback of a write that was cut off comes after 'close'.
+  // Nothing comes after 'close'.
   await new Promise(resolve => setImmediate(() => setImmediate(resolve)));
-  expect(seen.toSorted()).toEqual(events.toSorted());
+  expect(seen.filter(event => event !== "end")).toEqual(events);
+  // How fast the socket takes the upload decides whether 'end' comes before 'finish'. It's always behind the last byte and before 'close'.
+  expect(seen.filter(event => /^(data |end$|close$)/.test(event))).toEqual([
+    ...events.filter(event => event.startsWith("data ")),
+    "end",
+    "close",
+  ]);
 });
 
 test.each([

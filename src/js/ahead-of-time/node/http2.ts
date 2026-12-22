@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 36cefe9e9915161d2111f89bf1cc7d5c7449d3c14dea34f018d6d3bd121f4fed.
+// Written against that file with the SHA-256 ce936d229a1c6d409ff9fdfefedade22820fc0ae4dd2281e3e36ac97648d2e9e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -6039,8 +6039,9 @@ class ClientHttp2Session extends Http2Session {
           ? {
               host,
               port: String(port),
-              ALPNProtocols: ["h2"],
               ...options,
+              // Like Node, whatever list the caller gives.
+              ALPNProtocols: ["h2"],
             }
           : {
               host,

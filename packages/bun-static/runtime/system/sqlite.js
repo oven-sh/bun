@@ -98,6 +98,7 @@ const RESULT_OF_CALL = { id: CURRENT_CALL };
 const BUILTIN_TESTS = `isArrayBufferView isAnyArrayBuffer isDate isMap isSet isWeakMap isWeakSet isPromise isRegExp
   isNativeError isStringObject isNumberObject isBooleanObject isGeneratorObject isMapIterator isSetIterator
   isModuleNamespaceObject`.split(/\s+/);
+const ITERATORS = ["Array Iterator", "String Iterator", "RegExp String Iterator", "Iterator Helper"];
 /** The prototypes of objects that have passed all of those. */
 const ordinary = new WeakSet();
 let lastOrdinary = Object.prototype;
@@ -113,6 +114,8 @@ function holdsNamedParameters(x) {
   const types = require("node:util/types");
   if (typeof x === "function" || BUILTIN_TESTS.some(name => types[name](x))) return false;
   if ($prelude.isNative(x) && prototype && Symbol.toStringTag in prototype) return false;
+  if (prototype && ITERATORS.includes(Object.getOwnPropertyDescriptor(prototype, Symbol.toStringTag)?.value))
+    return false;
   if (prototype) ordinary.add(prototype);
   return true;
 }

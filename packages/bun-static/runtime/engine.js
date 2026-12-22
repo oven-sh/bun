@@ -1031,10 +1031,13 @@ function bridge(roots, units, open) {
     for (const key of keys)
       if (typeof o?.[key] === "function" && !isProxy(o[key])) (GIVERS.add(o[key]), SPECIAL.add(o[key]));
   }
-  /** These take any wrapper at that position for an object of named parameters. */
-  const BINDERS = new Map();
-  const holdsNoParameters = o =>
-    isWrapper(o) && !Array.isArray(o) && !/^(Object|Arguments|WeakRef)$/.test(request(Op.KIND, o));
+  /** The methods of statements, which need none of the tests in "call". */
+  const BINDERS = new Set();
+  /** Only then does bun:sqlite take a wrapper for an object of named parameters. */
+  function isOrdinary(o) {
+    const kind = request(Op.KIND, o);
+    return kind === "Object" || kind === "Arguments" || kind === "WeakRef" || kind === "Array";
+  }
   /** Bun.gc, once there are statements. An unfinished one keeps its transaction until its handle has gone too. */
   let finisher;
   let knowsStatements = false;
@@ -1046,9 +1049,8 @@ function bridge(roots, units, open) {
     knowsStatements = true;
     const sample = new module.Database();
     for (const query of ["select 1", "select ?"]) addGivers(sample.query(query), "all", "get", "values");
-    const { all, get, values, raw, run, iterate } = sample.query("select ?");
-    for (const f of [all, get, values, raw, run, iterate, sample.run])
-      if (typeof f === "function") (BINDERS.set(f, +(f === sample.run)), SPECIAL.add(f));
+    const { raw, run, iterate } = sample.query("select ?");
+    for (const f of [raw, run, iterate, sample.run]) BINDERS.add(f);
     if (typeof Bun.gc === "function") SPECIAL.add((finisher = Bun.gc));
     sample.close();
   }
@@ -1310,12 +1312,9 @@ function bridge(roots, units, open) {
   let consoleIndent = 0;
   const OPERATIONS = {
     call(f, self, ...args) {
-      const at = knowsStatements ? BINDERS.get(f) : undefined;
-      // The error is the same for all of them.
-      if (at !== undefined && holdsNoParameters(args[at])) args[at] = new Map();
       if (GIVERS.has(f)) return give(f, Reflect.apply(f, self, args));
       if (finisher && f === finisher && args[0]) (beforeCollection(), (fullLimit = 0), relieve(false));
-      return at === undefined ? call(f, self, ...args) : Reflect.apply(f, self, args);
+      return knowsStatements && BINDERS.has(f) ? Reflect.apply(f, self, args) : call(f, self, ...args);
     },
     read: callWithCopies,
     indentConsole(_, __, depth) {
@@ -1856,7 +1855,7 @@ function bridge(roots, units, open) {
   if (!isTracing) [traps.apply, traps.applySlowly] = [binding.apply, traps.apply];
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow, pace,
-    likenessOf, optionOf, reclaim, giveBack, update, expectRealms, identify, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
+    likenessOf, optionOf, isOrdinary, reclaim, giveBack, update, expectRealms, identify, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
     SERIALIZERS, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
   if (open) binding.watchSources();
   if (open && units.length) binding.expectCode(false);

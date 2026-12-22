@@ -38,6 +38,7 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     ["itself", "open"],
     ["delegates", "closed"],
     ["statements", "open"],
+    ["statements", "parts"],
     ["unfinished", "closed"],
     ["unfinished", "open"],
     ["json", "closed"],

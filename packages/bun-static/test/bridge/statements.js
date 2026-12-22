@@ -19,6 +19,10 @@ function bind(value) {
   console.log(attempt(() => db.run("select ?", value)));
   console.log(attempt(() => db.run("select 1", value)));
   console.log(attempt(() => db.query("select ?, ? as w").get(value, 2)));
+  console.log(attempt(() => statement.get.call(statement, value)));
+  console.log(attempt(() => statement.all.apply(statement, [value])));
+  console.log(attempt(() => db.transaction(statement.get.bind(statement))(value)));
+  console.log(attempt(() => db.prepare("select $a as v", value).get()));
 }
 class Parameters {
   $a = 2;
@@ -34,4 +38,5 @@ bind(new WeakMap());
 bind(() => 6);
 bind(new Error("7"));
 bind((function* () {})());
+bind([9].values());
 bind(Object.assign(new WeakRef(Table), { $a: 8 }));

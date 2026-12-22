@@ -12,6 +12,9 @@ extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue);
 // A property of such an object that is not one of Object.prototype, or else empty. May throw.
 extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject*, JSC::EncodedJSValue key, JSC::EncodedJSValue receiver);
 
+// Whether such an object would have an ordinary type in the engine, unlike a Map, an iterator or a function. May throw.
+extern "C" bool Bun__StaticTier__isOrdinary(JSC::JSObject*);
+
 // Has to come before another realm is made, or a script is run that may be stopped. May throw.
 extern "C" void Bun__StaticTier__expectRealms(bool hasTimeout = false);
 

@@ -187,6 +187,7 @@ static thread_local bool awaitsEngine;
 // Only the thread that has the bridge has this.
 static thread_local JSC::JSValue (*likenessOf)(JSC::JSObject*);
 static JSC::JSValue (*optionOf)(JSC::JSObject*, JSC::JSValue, JSC::JSValue);
+static bool (*isOrdinary)(JSC::JSObject*);
 // Only an open program has this.
 static void (*noteSource)(StringView);
 
@@ -506,6 +507,11 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject* wrapper,
     return JSC::JSValue::encode(optionOf(wrapper, JSC::JSValue::decode(key), JSC::JSValue::decode(receiver)));
 }
 
+extern "C" bool Bun__StaticTier__isOrdinary(JSC::JSObject* wrapper)
+{
+    return isOrdinary(wrapper);
+}
+
 extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue value)
 {
     return likenessOf && OF_RUNTIME(has_likeness)(JSC::asObject(JSC::JSValue::decode(value)));
@@ -705,6 +711,7 @@ extern "C" const char* Bun__StaticTier__newOrderFile() { return nullptr; }
 extern "C" JSC::JSObject* Bun__StaticTier__takeExchange(JSC::JSGlobalObject*) { return nullptr; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__likenessOf(JSC::JSGlobalObject*, JSC::EncodedJSValue value) { return value; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject*, JSC::EncodedJSValue, JSC::EncodedJSValue) { return {}; }
+extern "C" bool Bun__StaticTier__isOrdinary(JSC::JSObject*) { return true; }
 extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue) { return false; }
 extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue) { return false; }
 extern "C" void Bun__StaticTier__expectRealms(bool) {}

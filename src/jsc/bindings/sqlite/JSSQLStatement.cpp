@@ -954,9 +954,18 @@ struct SQLiteBinder {
             RETURN_IF_EXCEPTION(scope, false);
         }
 
+        bool isNamed = first.isObject() && holdsNamedParameters(asObject(first));
+        // A Map of the static tier is a proxy too.
+        if (isNamed && asObject(first)->type() == ProxyObjectType && Bun__StaticTier__isWrapper(JSValue::encode(first))) [[unlikely]] {
+            isNamed = Bun__StaticTier__isOrdinary(asObject(first));
+            RETURN_IF_EXCEPTION(scope, false);
+            if (!checkStillAlive())
+                return false;
+        }
+
         if (auto* list = values ? dynamicDowncast<JSC::JSArray>(first) : nullptr) {
             values = list;
-        } else if (first.isObject() && holdsNamedParameters(asObject(first))) {
+        } else if (isNamed) {
             named = asObject(first);
         } else if (!values) {
             throwException(globalObject, scope, createTypeError(globalObject, "Expected object or array"_s));

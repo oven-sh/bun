@@ -291,7 +291,7 @@ function fail(errno, reply) {
   throw errorOf(errno, reply);
 }
 const abortError = signal => $makeAbortError(undefined, { cause: signal.reason });
-/** By file: how many changes threads are making. Later ones follow them there, or they would nearly always overtake. */
+/** By file: how many changes threads are making. Later ones and reads of the content follow them there, or they would nearly always overtake. */
 const changing = new Map();
 const CHANGES = /^(write|append|f(data)?sync|f?truncate|close|rename|unlink)/;
 /** Who gets the first reply of the calls that have been made without a thread since the loop last came round. */
@@ -309,7 +309,7 @@ function request(name, call, callback) {
   // A thread would hardly get there before what a FileSink has kept.
   $flushFileSinks?.();
   const { use, file, other, a, b, c, d } = call;
-  const follows = changing.size && changing.has(file) && CHANGES.test(name);
+  const follows = changing.size && changing.has(file) && (CHANGES.test(name) || /^read(File|Part)/.test(name));
   const reply = !follows && $sys.fileTry(firstCallback ? use : use | FIRST, name, file, other, a, b, c, d);
   if (reply) return deliver(callback, reply);
   const changes = CHANGES.test(name) && changing.getOrInsert(file, { count: 0 });

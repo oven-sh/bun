@@ -379,6 +379,10 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         for (const encoding of ["utf8", "latin1", "hex", "base64"])
           if ((await fs.promises.readFile("file", encoding)) !== fs.readFileSync("file", encoding)) console.log(encoding);
         console.log(await Bun.file("file").slice(0, 3).text(), (await Bun.file("file").slice(3).text()).length);
+        for (let n = 0; n < ${without === "inference" ? 20 : 0}; n++) {
+          const [, where] = await Promise.all([fs.promises.appendFile("file", ""), place("file")]);
+          if (where !== "thread") console.log("ahead of a change");
+        }
         await shell("sync file; dd if=file iflag=nocache count=0 status=none");
         console.log("evicted", await place("file"), await lastPlace("file"));
         await shell("touch -a -d @1 file");

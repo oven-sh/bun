@@ -184,24 +184,9 @@ static String internalModuleSource(uint32_t id)
     return WTF::String::fromUTF8(contents.value());
 }
 #else
-extern "C" bool Bun__unpackModuleText(const char* frame, size_t frameLength, Latin1Character* text, size_t length);
-
-// See src/trim/packed_texts.rs.
-static String unpackModuleText(const char* packed)
-{
-    uint32_t lengths[2];
-    memcpy(lengths, packed, sizeof lengths);
-    std::span<Latin1Character> characters;
-    auto text = String::createUninitialized(lengths[0], characters);
-    RELEASE_ASSERT(Bun__unpackModuleText(packed + sizeof lengths, lengths[1], characters.data(), characters.size()));
-    return text;
-}
-
 static String internalModuleSource(uint32_t id)
 {
     const auto& m = internalModuleRecord(id);
-    if (!m.codeLength && m.codeOffset) [[unlikely]]
-        return unpackModuleText(bun_internal_modules_data + m.codeOffset);
     return internalModuleString(m.codeOffset, m.codeLength);
 }
 #endif
@@ -212,7 +197,7 @@ static NEVER_INLINE JSC::JSValue generateInternalModuleFromText(JSC::JSGlobalObj
 {
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     const auto& m = internalModuleRecord(id);
-    if (!m.codeLength && !m.codeOffset) [[unlikely]] {
+    if (!m.codeLength) [[unlikely]] {
         throwModuleTextRemovedError(globalObject, id);
         RELEASE_AND_RETURN(throwScope, {});
     }

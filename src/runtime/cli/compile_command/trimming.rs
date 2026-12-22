@@ -234,24 +234,3 @@ fn decide_without_plan(
         without_tools,
     }
 }
-
-/// For InternalModuleRegistry.cpp, in an executable that has what src/trim/packed_texts.rs writes.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__unpackModuleText(
-    frame: *const u8,
-    frame_length: usize,
-    text: *mut u8,
-    length: usize,
-) -> bool {
-    // SAFETY: the frame is part of the executable, and the text is a new string of that length.
-    let (frame, text) = unsafe {
-        text.write_bytes(0, length);
-        (
-            core::slice::from_raw_parts(frame, frame_length),
-            core::slice::from_raw_parts_mut(text, length),
-        )
-    };
-    let mut out = bun_zstd::Output::slice(text);
-    let mut spare = bun_zstd::SpareTables::default();
-    bun_zstd::decompress_with(&mut spare, frame, &mut out, None).is_ok() && out.room() == 0
-}

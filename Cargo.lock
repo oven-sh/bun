@@ -2188,7 +2188,6 @@ dependencies = [
  "bun_sema_standalone",
  "bun_sort",
  "bun_trim",
- "bun_zstd",
  "strum",
  "thiserror",
 ]

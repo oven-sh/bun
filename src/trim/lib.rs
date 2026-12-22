@@ -8,7 +8,6 @@ mod error;
 mod icu_data;
 mod locales;
 mod model;
-mod packed_texts;
 mod plan;
 mod settings;
 mod summary;

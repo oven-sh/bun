@@ -26,7 +26,7 @@ const packageWithSecrets = (name: string, head: string, here: string) => ({
 });
 /** The first file is the entry, and one with an arrow is a link. The flags follow the files. */
 const PROGRAMS: Record<string, [Record<string, string>, ...string[]]> = {
-  "built-in modules that run from their compressed texts": [
+  "built-in modules that run from their texts": [
     {
       "main.mjs": `import { Worker } from "worker_threads";
         const names = JSON.stringify(["punycode", "http2", "dgram"].slice(process.argv.length - 2));

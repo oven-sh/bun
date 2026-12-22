@@ -878,7 +878,7 @@ function getWindowsCargoTestStep(platform: Platform): CommandStep {
 }
 
 const staticTierFiles =
-  /^packages\/bun-static\/(?!.*\.md$)|static_tier|static-tier-sources|BunStatic|^src\/(runtime\/.*\/static_|trim\/packed_texts\.rs|aot\/compile\/inputs\.rs)/;
+  /^packages\/bun-static\/(?!.*\.md$)|static_tier|static-tier-sources|BunStatic|^src\/(runtime\/.*\/static_|aot\/compile\/inputs\.rs)/;
 /** What the tier reads as text, and the engine that has its back end. */
 const staticTierInputs =
   /^src\/(js\/(?!ahead-of-time\/|.*\.md$)|bundler\/|runtime\.js$|jsc\/(bindings\/ErrorCode\.|webcore\/FetchHeaders\.bind\.))|^scripts\/build\/deps\/webkit\.sha256$/;

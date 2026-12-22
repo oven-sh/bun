@@ -574,14 +574,13 @@ function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions:
 }
 
 /** Runs `bun compile` for an executable that is going to have an image. */
-export function compileWithRuntime(args: string[], cwd?: string, isChecked = false, runsTexts = false) {
+export function compileWithRuntime(args: string[], cwd?: string, isChecked = false) {
   // Both tiers have to see the same environment, and the static one reads neither file.
   const flags = ["--no-script", "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig", "--env=disable"];
   for (const name of Object.keys(OF_ENVIRONMENT)) flags.push(`--define=${name}=${name}`);
   const kept = {
     BUN_STATIC_KEEPS_RUNTIME: "1",
     BUN_STATIC_KEEPS_CHECKS: isChecked ? "1" : undefined,
-    BUN_STATIC_RUNS_TEXTS: runsTexts ? "1" : undefined,
   };
   return runBun(["compile", ...flags, ...args], undefined, cwd, TARGET, kept);
 }
@@ -788,8 +787,6 @@ async function buildEngine(
     ...(given.allowCodeFromDisk ? ["--aot-allow-code-from-disk"] : []),
     ...ordering,
   ];
-  // These may run built-in modules from their texts, which takes a millisecond more if those are compressed.
-  const runsTexts = !!hasOtherCode || given.allowCodeFromDisk || /\beval["']?: ?(true|!0)/.test(bundle.source);
   const build = (...naming: string[]) =>
     compileWithRuntime(
       [
@@ -805,11 +802,10 @@ async function buildEngine(
       ],
       given.noFunctionSource ? dirname(home) : undefined,
       given.check,
-      runsTexts,
     );
   progress("starts on the engine");
   const hasFiles = hasOtherCode || namesFiles || files.size || roots.size || forks.size || libraries.length;
-  const copied = !hasFiles && !runsTexts && !options.length && !given.check && copyEngine(file, script, bridge);
+  const copied = !hasFiles && !options.length && !given.check && copyEngine(file, script, bridge);
   if (copied) return (await copied, progress("has copied the engine"), false);
   async function buildWithUsualNames() {
     write(script, `// @ts-nocheck\n${assets}${program}`);

@@ -14,7 +14,6 @@ test.each([
   ["src/jsc/bindings/static_tier/layout.h", true],
   ["src/runtime/dns_jsc/static_dns.rs", true],
   ["src/runtime/node/static_h2.rs", true],
-  ["src/trim/packed_texts.rs", true],
   ["packages/bun-static/README.md", false],
   ["src/hpack/static_table.rs", false],
   ["src/runtime/server/StaticRoute.rs", false],

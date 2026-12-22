@@ -1100,7 +1100,10 @@ pub(crate) mod command {
             }
         }
 
-        call_removable!(Tools, Abort, super::static_tier::run_command);
+        // Not behind a guard of `Tools`, which would then keep the tier.
+        if super::static_tier::has_flag() {
+            call_removable!(StaticCommand, Abort, super::static_tier::run_command);
+        }
         let tag = call_removable!(Tools, Abort, which);
 
         // NOTE: an earlier shim used to scan all of `argv` here for

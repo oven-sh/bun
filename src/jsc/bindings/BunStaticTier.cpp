@@ -632,11 +632,11 @@ extern "C" void Bun__StaticTier__runCommand(int argc, char** argv, void (*initia
     if (!strcmp(argv[0], "--describe"))
         REMOVABLE(describe)(IF_CHECKED(addressInRuntime<checkedFunctions>)());
     else if (!strcmp(argv[0], "--rename") && argc == 6)
-        _exit(!JSC::callRemovable<Bun::Feature::Tools, JSC::RemovedFeatureStub::Abort, StaticEngines::renameEntry>(argv[1], argv[2], argv[3], argv[4], argv[5]));
+        _exit(!JSC::callRemovable<Bun::Feature::StaticCommand, JSC::RemovedFeatureStub::Abort, StaticEngines::renameEntry>(argv[1], argv[2], argv[3], argv[4], argv[5]));
     else if (!strcmp(argv[0], "--solve") && argc == 2)
-        JSC::callRemovable<Bun::Feature::Tools, JSC::RemovedFeatureStub::Abort, StaticSolver::solve>(argv[1]);
+        JSC::callRemovable<Bun::Feature::StaticCommand, JSC::RemovedFeatureStub::Abort, StaticSolver::solve>(argv[1]);
     else if (!strcmp(argv[0], "--optimize"))
-        JSC::callRemovable<Bun::Feature::Tools, JSC::RemovedFeatureStub::Abort, StaticOptimizer::optimize>(std::string_view(readInput()));
+        JSC::callRemovable<Bun::Feature::StaticCommand, JSC::RemovedFeatureStub::Abort, StaticOptimizer::optimize>(std::string_view(readInput()));
     else if (!strcmp(argv[0], "--assemble")) {
         bool links = argc < 2 || strcmp(argv[1], "--unlinked");
         // With that, the caller says that it can read them.

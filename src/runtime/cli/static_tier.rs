@@ -91,7 +91,13 @@ pub(crate) fn working_directory() -> Option<Vec<u8>> {
     (!path.is_null()).then(|| unsafe { CStr::from_ptr(path) }.to_bytes().to_vec())
 }
 
-/// `bun --static-tier (--describe | --assemble | <image> [arguments])`. Returns for any other command line.
+pub(crate) fn has_flag() -> bool {
+    bun_core::argv()
+        .get(1 + bun_core::bun_options_argc())
+        .is_some_and(|it| it.as_bytes() == b"--static-tier")
+}
+
+/// `bun --static-tier (--describe | --assemble | <image> [arguments])`. The caller has seen the flag.
 pub(crate) fn run_command() {
     extern "C" fn initialize_engine() {
         bun_jsc::initialize(bun_jsc::InitializeOptions {
@@ -101,12 +107,6 @@ pub(crate) fn run_command() {
     }
     let at = 1 + bun_core::bun_options_argc();
     let argv = bun_core::argv();
-    if argv
-        .get(at)
-        .is_none_or(|it| it.as_bytes() != b"--static-tier")
-    {
-        return;
-    }
     let rest: Vec<*const c_char> = (argv.to_vec()[at + 1..].iter())
         .map(|it| it.as_ptr().cast())
         .collect();

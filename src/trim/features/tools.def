@@ -48,7 +48,10 @@ feature Upgrade "bun upgrade"
   entered-from command-line
   minimum 30000
 
-feature StaticTier "bun --static-tier, and the runtime of a program that packages/bun-static has compiled"
+feature StaticCommand "bun --static-tier"
+  entered-from command-line
+
+feature StaticTier "the runtime of a program that packages/bun-static has compiled"
   entered-from command-line
 
 feature StaticChecks "the runtime of a program that packages/bun-static has compiled with --check"

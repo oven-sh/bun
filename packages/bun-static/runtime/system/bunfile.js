@@ -191,6 +191,8 @@ class Range {
   }
 }
 
+/** For fileTry. Bun reads the pieces of a stream on the loop too. */
+const EVEN_IN_SERVERS = 64;
 const closer = fd => () => $sys.fileCall("close", fd);
 /** The pieces of a regular file, from a descriptor that it closes. */
 function piecesOfFile(fd, size, at, limit) {
@@ -207,7 +209,9 @@ function piecesOfFile(fd, size, at, limit) {
   function pull(callback) {
     const wanted = Math.min(Math.max(size - at, 4096), CHUNK, limit);
     const bytes = (undelivered = $sys.roomFor(wanted) ?? Buffer.allocUnsafe(wanted));
-    reading = binding.read(fd, bytes, 0, bytes.length, at).then(
+    const call = OPERATIONS.read(fd, bytes, 0, bytes.length, at);
+    call.use |= EVEN_IN_SERVERS;
+    reading = new Promise((resolve, reject) => start("read", call, resolve, reject, "read")).then(
       count => {
         undelivered = undefined;
         if (!guard.release) return callback(null);

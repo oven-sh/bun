@@ -356,6 +356,18 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     expect(await run([output])).toMatchObject({ stdout: "false\n", stderr: "", exitCode: 0 });
   });
 
+  testOfThreads("a server streams a Bun.file on the loop, as in Bun", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `${READS_ON_LOOP}
+        using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+        console.log(await readsOnLoop(() => Array.fromAsync(Bun.file("file").stream())));`,
+    });
+    const output = `${directory}/main`;
+    await build(`${output}.mjs`, output);
+    for (const cmd of [[bunExe(), `${output}.mjs`], [output]])
+      expect(await run(cmd)).toMatchObject({ stdout: "true\n", stderr: "", exitCode: 0 });
+  });
+
   test.skipIf(totalmem() < 12 * 2 ** 30)("huge.js", async () => {
     using directory = tempDir("bun-static-storage", {});
     const [source, output] = [join(PROGRAMS, "huge.js"), `${directory}/main`];

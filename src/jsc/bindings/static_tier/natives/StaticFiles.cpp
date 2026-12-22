@@ -193,10 +193,10 @@ static struct InlineTime {
         return getrusage(RUSAGE_THREAD, &usage) ? 0 : usage.ru_nvcsw;
     }
     // A burst lasts until the loop delivers the reply to its first call.
-    bool begin(bool isFirst)
+    bool begin(bool isFirst, bool evenInServers = false)
     {
         // Even a local disk can stall, and all the clients of a server would wait for that one call.
-        if (Loop::isServing())
+        if (!evenInServers && Loop::isServing())
             return false;
         began = MonotonicTime::now();
         if (isFirst)
@@ -230,20 +230,20 @@ static struct InlineTime {
 // If so, fileIsDone has to follow the call.
 static bool fileIsAtHand(Argument path, bool isFirst) { return inlineTime.begin(isFirst) && !mayWait(path, Name, true); }
 static void fileIsDone() { inlineTime.end(); }
-// As in files.js. It comes with the use.
-constexpr int First = 32;
+// As in files.js and bunfile.js. They come with the use.
+constexpr int First = 32, EvenInServers = 64;
 // Takes the use in front of the arguments of fileJob, and returns nothing if that has to be given to a thread.
 static Value fileTry(Arguments given)
 {
     RELEASE_ASSERT(given.size() > 4);
-    int use = given[0].as<int>() & ~First;
+    int use = given[0].as<int>() & ~(First | EvenInServers);
     prepare(given[2]);
     auto name = given[1].text;
     int flags = name == "readFile"_s || name == "open"_s || name == "writeFile"_s || name == "appendFile"_s ? given[4].as<int>() : 0;
     bool onlyReads = name == "stat"_s || name == "lstat"_s || name == "access"_s || name == "readdir"_s || name == "readlink"_s
         || ((name == "readFile"_s || name == "open"_s) && !(flags & O_CREAT));
     bool frees = flags & O_TRUNC || name == "unlink"_s || name == "rm"_s || name == "writeBlob"_s || name.endsWith("truncate"_s);
-    if (!inlineTime.begin(given[0].as<int>() & First))
+    if (!inlineTime.begin(given[0].as<int>() & First, given[0].as<int>() & EvenInServers))
         return {};
     // This can wait for the disk too, so its time counts either way.
     bool needsThread = mayWait(given[2], use | (frees ? Freeing : 0) | (name == "close"_s ? Closing : 0), onlyReads)

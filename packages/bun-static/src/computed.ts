@@ -433,7 +433,7 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
     /\b__(dir|file)name\b|(?<!Promise)\.(resolve|filename)\b|\b(module|parent|main)\)?\.(id|path)\b/.test(source);
   const resolved = new Set(uses.map(use => use.kind === "resolve" && fileOf(use.wanted)));
   const resolvesNames = /\b__(dir|file)name\b|[rR]equire\w*\.resolve\b/.test(source);
-  function keysOf(name: string, file: string, wanted: string, isDriver: boolean) {
+  function keysOf(kind: Kind, name: string, file: string, wanted: string, isDriver: boolean) {
     if (imported.has(name)) return [name, virtualPath(file, entry)];
     if (isDriver && !resolvesNames) return [name];
     // Data that may have been found from the working directory, or that the program may write, is its input.
@@ -441,7 +441,7 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
     const knowsRealPaths =
       hasRealPaths && (!DATA.test(file) || (!writes && (wanted.startsWith(BESIDE + "/") || resolved.has(file))));
     const names = [name, name.replace(/\.\w+$/, ""), name.replace(/\/index\.\w+$/, "")].filter(
-      other => fileOf(other) === file,
+      other => other === name || (kind === "require" ? resolveName(other, path, true) : fileOf(other)) === file,
     );
     const bases = knowsRealPaths ? [virtual, real] : [virtual];
     const keys =
@@ -475,7 +475,7 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
         if (reads && kind !== "resolve" && wanted[0] === "." && wanted.includes("*"))
           embed(file, DATA.test(file) && (hasMeta || !COMMENTED.test(file)));
         const value = JSON.stringify(kind === "worker" ? addWorker(file) : kind === "resolve" ? file : name);
-        const labels = keysOf(name, file, wanted, given.has(name)).map(key => `case ${JSON.stringify(key)}:`);
+        const labels = keysOf(kind, name, file, wanted, given.has(name)).map(key => `case ${JSON.stringify(key)}:`);
         // What is asked for as data never runs.
         if (type && !isBuiltin(file) && !file.endsWith(".json"))
           labels.push(`if (![undefined, "js", "jsx", "ts", "tsx"].includes(${type})) break;`);

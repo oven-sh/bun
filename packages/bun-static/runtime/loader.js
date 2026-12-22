@@ -682,6 +682,8 @@ var __namespaces = new Map();
 /** Data that is read from the disk under its full path. */
 var __inputs = [];
 var __endings = ["", ".tsx", ".jsx", ".mts", ".ts", ".mjs", ".js", ".cts", ".cjs", ".json"];
+var __endingsOfRequire = ["", ".tsx", ".ts", ".jsx", ".cts", ".cjs", ".js", ".mjs", ".mts", ".json"];
+var __endingsInPackages = ["", ".jsx", ".cjs", ".js", ".mjs", ".mts", ".tsx", ".ts", ".cts", ".json"];
 function __pathOf(name, from) {
   if (name.startsWith("file:")) name = decodeURI(name.slice(5));
   else if (name[0] === ".") name = __directoryOf(from) + "/" + name;
@@ -695,8 +697,11 @@ function __find(name, from, kind) {
   if (name[0] !== "." && __inputs.includes(path)) return;
   const known = __names.get(`${kind} ${from} ${name}`) ?? __names.get(`${kind} ${name}`);
   if (known !== undefined || path[0] !== "/") return known;
+  let endings = __endings;
+  if (kind === "require")
+    endings = name[0] === "." && path.includes("/node_modules/") ? __endingsInPackages : __endingsOfRequire;
   for (const base of [path, path.split("?")[0], __names.has(`main ${path}`) ? path : path + "/index"])
-    for (const ending of __endings) if (__names.has(base + ending)) return __names.get(base + ending);
+    for (const ending of endings) if (__names.has(base + ending)) return __names.get(base + ending);
   if (path.endsWith("js")) return __names.get(path.slice(0, -2) + "ts");
 }
 var __isOnDisk = path => !path.startsWith("/$bunfs/");

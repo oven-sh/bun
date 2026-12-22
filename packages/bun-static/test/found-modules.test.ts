@@ -87,6 +87,25 @@ describe.skipIf(!hasTier)("found by the corpus of AOT", () => {
     });
 });
 
+describe.skipIf(!hasTier)("a computed name without an extension", () => {
+  const files = (directory: string) => ({
+    [`${directory}/load.js`]: `exports.required = name => require("./forms/" + name);
+      exports.imported = name => import("./forms/" + name);`,
+    ...Object.fromEntries(
+      ["a.js", "a.mjs", "b.js", "b.cjs", "c/index.js", "c/index.mjs", "d.mjs"].map(name => [
+        `${directory}/forms/${name}`,
+        `${name.endsWith(".mjs") ? "export const " : "exports."}file = "${name}";`,
+      ]),
+    ),
+  });
+  const main = (from: string) => `import load from "${from}/load.js";
+    for (const name of ["a", "b", "c", "d"]) console.log(load.required(name).file, (await load.imported(name)).file);`;
+  for (const flags of [[], PARTS]) {
+    agrees("in the program", { "main.mjs": main("./own"), ...files("own") }, ...flags);
+    agrees("in a package", { "main.mjs": main("dual"), ...files("node_modules/dual") }, ...flags);
+  }
+});
+
 describe.skipIf(!hasTier)("found by the tests of Bun", () => {
   for (const flags of [[], PARTS, ["--sealed"]])
     agrees(

@@ -2982,6 +2982,30 @@ test("the snapshots of a file are kept if a later file ends the process", async 
   expect(exitCode).toBe(3);
 });
 
+test("--bail -u writes inline snapshots, and keeps the snapshots of tests that have not run", async () => {
+  const snap =
+    "// Bun Snapshot v1, https://bun.sh/docs/test/snapshots\n\nexports[`a 1`] = `1`;\n\nexports[`c 1`] = `1`;\n";
+  using dir = tempDir("test-snapshot-then-bail", {
+    "a.test.js": `
+      test("a", () => { expect(1).toMatchSnapshot(); expect(2).toMatchInlineSnapshot(); });
+      test("b", () => { throw 1; });
+      test("c", () => expect(1).toMatchSnapshot());
+    `,
+    "__snapshots__/a.test.js.snap": snap,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--bail", "-u"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  const exitCode = await proc.exited;
+  expect(readFileSync(join(String(dir), "a.test.js"), "utf8")).toContain("toMatchInlineSnapshot(`2`)");
+  expect(readFileSync(join(String(dir), "__snapshots__", "a.test.js.snap"), "utf8")).toBe(snap);
+  expect(exitCode).toBe(1);
+});
+
 // Windows cannot create directories as deep as its path buffer is long.
 test.skipIf(isWindows)("snapshot file path longer than PATH_MAX fails the test instead of crashing", async () => {
   using dir = tempDir("snapshot-long-path", {});

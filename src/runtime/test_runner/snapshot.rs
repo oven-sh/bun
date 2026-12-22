@@ -226,7 +226,14 @@ fn replace_contents(file: &bun_sys::File, old: &[u8], new: &[u8]) -> bun_sys::Re
 
 #[optimize(size)]
 fn replace_file(path: &[u8], new: &[u8]) -> bun_sys::Result<()> {
-    let file = bun_sys::File::make_open(path, bun_sys::O::RDWR | bun_sys::O::CREAT, 0o644)?;
+    let flags = bun_sys::O::RDWR | bun_sys::O::CREAT;
+    if let Ok(file) = bun_sys::File::make_open(path, flags | bun_sys::O::EXCL, 0o644) {
+        // The next run would take what is left for the snapshot.
+        return file.write_all(new).inspect_err(|_| {
+            let _ = bun_sys::unlink(&Path::from(path));
+        });
+    }
+    let file = bun_sys::File::openat(bun_sys::Fd::cwd(), path, flags, 0o644)?;
     replace_contents(&file, &file.read_to_end()?, new)
 }
 

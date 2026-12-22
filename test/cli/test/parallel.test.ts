@@ -1294,8 +1294,13 @@ describe.concurrent.each([[[]], [["--parallel=2"]]])("bun test %j fails if it ca
     const { left, exitCode } = await run(
       {
         "a.test.js": `import { expect, test } from "vitest"; import large from "./large.js";
-          test("a", () => expect(async () => expect(large).toMatchFileSnapshot("a.txt")).rejects.toThrow("EFBIG"));`,
+          test("a", async () => {
+            for (const name of ["a.txt", "empty.txt", "new.txt"])
+              await expect(async () => expect(large).toMatchFileSnapshot(name)).rejects.toThrow("EFBIG");
+            expect(["empty.txt", "new.txt"].map(require("fs").existsSync)).toEqual([true, false]);
+          });`,
         "a.txt": "old",
+        "empty.txt": "",
         ...tooLarge(),
       },
       ["-u"],
@@ -1305,7 +1310,8 @@ describe.concurrent.each([[[]], [["--parallel=2"]]])("bun test %j fails if it ca
     expect(exitCode).toBe(0);
   });
 
-  test.each(["report", "missing/"])("the JUnit report to %s", async outfile => {
+  // Windows drops the slash.
+  test.each(isWindows ? ["report"] : ["report", "missing/"])("the JUnit report to %s", async outfile => {
     const { stderr, exitCode } = await run(takesThePlace, ["--reporter=junit", "--reporter-outfile=" + outfile]);
     expect(stderr).toContain("Failed to write JUnit report to " + outfile);
     expect(exitCode).toBe(1);
@@ -1327,15 +1333,15 @@ describe.concurrent.each([[[]], [["--parallel=2"]]])("bun test %j fails if it ca
   });
 });
 
-test.concurrent.each([[[]], [["--parallel=1", "--no-isolate"]]])(
+test.concurrent.each([[[]], [["--parallel=2"]]])(
   "bun test %j reports from where it started after process.chdir()",
   async flags => {
     using dir = tempDir("test-chdir", {
-      "a.test.js": `import "./lib.js"; test("a", () => process.chdir("sub"));`,
-      "b.test.js": `test("b", () => { throw new Error("b"); });`,
+      "a.test.js": `import "./lib.js"; test("a", () => process.chdir(__dirname + "/sub"));`,
+      "b.test.js": `test("b", () => { process.chdir(__dirname + "/sub"); throw new Error("b"); });`,
       "lib.js": "export {};",
       "ignored.js": "export {};",
-      "c.test.js": `import "./ignored.js"; test("c", () => {});`,
+      "c.test.js": `import "./ignored.js"; test("c", () => process.chdir(__dirname + "/sub"));`,
       "bunfig.toml": `[test]\ncoverageSkipTestFiles = true\ncoveragePathIgnorePatterns = ["ignored.js"]`,
       "sub": {},
     });

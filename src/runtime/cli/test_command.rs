@@ -2223,6 +2223,8 @@ impl CommandLineReporter {
             if self.jest.bail == 1 { "" } else { "s" }
         );
         Output::flush();
+        // Not the .snap file of the running file: with `-u` it lacks the tests that have not run.
+        self.write_inline_snapshots();
         self.write_junit_report_if_needed();
         self.write_timings_if_needed();
 

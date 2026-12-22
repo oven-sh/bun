@@ -188,7 +188,9 @@ test("reads text", async () => {
 `;
 
 // mock.module() asks the loader for the module to patch. For a compiled file that has run, the loader has the text alone: the mock goes over the compiled file.
-test.concurrent("mock.module() of the file in a later test file", async () => {
+test.concurrent("mocks of the file in later test files", async () => {
+  const text = `(await import(process.cwd() + "/shared.ts", { with: { type: "text" } })).default.includes("alpha")`;
+  const three = `alpha(), (await import("./shared")).alpha(), require("./shared").alpha()`;
   const { plain, compiled } = await both(
     {
       "mock.ts": mock.text,
@@ -198,20 +200,48 @@ test.concurrent("mock.module() of the file in a later test file", async () => {
       "2.test.ts": `import { mock, test } from "bun:test";
 import { alpha } from "./shared";
 mock.module("./shared", () => ({ alpha: () => "mocked" }));
-test("mocks the module", async () => {
-  console.log("SAID 2", alpha(), (await import("./shared")).alpha(), require("./shared").alpha());
-});
+test("mock.module() beside the import", async () => console.log("SAID 2", ${three}));
 `,
       "3.test.ts": `import { test } from "bun:test";
 import * as all from "./shared";
-test("after the mock", () => console.log("SAID 3", Object.keys(all).join(), all.alpha()));
+test("after the mock, and the text again", async () => console.log("SAID 3", Object.keys(all).join(), all.alpha(), ${text}));
+`,
+      "4.test.ts": `import { test, vi } from "bun:test";
+import { alpha } from "./shared";
+vi.mock("./shared", () => ({ alpha: () => "mocked by vi" }));
+test("vi.mock()", async () => console.log("SAID 4", ${three}));
+`,
+      "5.test.ts": `import { mock, test } from "bun:test";
+import { alpha } from "./shared";
+test("the text, then mock.module() twice inside a test", async () => {
+  console.log("SAID 5", ${text});
+  mock.module("./shared", () => ({ alpha: () => "first" }));
+  console.log("SAID 5 first:", ${three});
+  mock.module("./shared", () => ({ alpha: () => "second" }));
+  console.log("SAID 5 second:", ${three});
+});
+`,
+      "6.test.ts": `import { test } from "bun:test";
+import * as all from "./shared";
+test("after the mocks", () => console.log("SAID 6", Object.keys(all).join(), all.alpha()));
 `,
     },
     withPreloads("mock.ts", "uses.ts"),
   );
-  // Plain bun does not patch the binding of the statement while the loader has the file under two types. Without "1.test.ts" it does, and prints what the compiled run prints.
-  expect(plain).toEqual({ said: ["SAID 1 true", "SAID 2 real mocked mocked", "SAID 3 alpha real"], exitCode: 0 });
-  expect(compiled).toEqual({ said: ["SAID 1 true", "SAID 2 mocked mocked mocked", "SAID 3 alpha real"], exitCode: 0 });
+  // The first word after the number is the binding of the import statement. While the loader has the file under two types, plain bun does not patch it,
+  // so it stays "real". Without the imports as text plain bun patches it too, and prints what the compiled run prints.
+  const lines = (binding: (mocked: string) => string) => [
+    "SAID 1 true",
+    `SAID 2 ${binding("mocked")} mocked mocked`,
+    "SAID 3 alpha real true",
+    "SAID 4 mocked by vi mocked by vi mocked by vi",
+    "SAID 5 true",
+    `SAID 5 first: ${binding("first")} first first`,
+    `SAID 5 second: ${binding("second")} second second`,
+    "SAID 6 alpha real",
+  ];
+  expect(plain).toEqual({ said: lines(() => "real"), exitCode: 0 });
+  expect(compiled).toEqual({ said: lines(mocked => mocked), exitCode: 0 });
 });
 
 test.concurrent(

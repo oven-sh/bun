@@ -14,11 +14,15 @@ class Terminal {
   #watch;
   #callbacks;
   #unsent = [];
+  #owesDrain = false;
   #mode = Buffer.alloc($sys.terminalStateSize());
   constructor(options = undefined) {
     const { cols, rows, name = "", data, exit, drain } = options ?? {};
     const isUsual =
-      $isObject(options) && Object.keys(options).every(key => KEYS.includes(key)) && /^[ -~]{0,128}$/.test(name);
+      $isObject(options) &&
+      Object.keys(options).every(key => KEYS.includes(key)) &&
+      typeof name === "string" &&
+      /^[ -~]{0,128}$/.test(name);
     const ends = isUsual && $sys.openTerminal(sizeOr(cols, 80), sizeOr(rows, 24));
     if (!ends) return constructInEngine(Terminal, new.target, [options], "Bun.Terminal");
     [this.#master, this.#slave, this.#callbacks] = [...ends, { data, exit, drain }];
@@ -28,7 +32,7 @@ class Terminal {
     if (typeof this.#callbacks[name] === "function") this.#callbacks[name].call(this, this, ...args);
   }
   #onEvents(events) {
-    if (events & WRITABLE && this.#flush()) return this.#tell("drain");
+    if (events & WRITABLE && this.#flush()) ((this.#owesDrain = false), this.#tell("drain"));
     const bytes = this.closed ? EAGAIN : $sys.readSome(this.#master);
     if (bytes !== EAGAIN) bytes.length ? this.#tell("data", bytes) : this.#close(+(bytes < 0));
   }
@@ -78,7 +82,9 @@ class Terminal {
     if (data == null) throw new Error("write() requires data argument");
     if (typeof data !== "string" && !viewOf(data)) throw new Error("write() argument must be a string or ArrayBuffer");
     const bytes = joinBytes([data]);
-    if (bytes.length && this.#unsent.push(bytes) === 1) this.#flush();
+    if (!bytes.length || this.#unsent.push(bytes) > 1 || !this.#flush()) return bytes.length;
+    // Bun keeps less than a page until the next turn, so "drain" follows that too.
+    if ((this.#owesDrain ||= bytes.length < 4096)) this.#watch.want(READABLE | WRITABLE);
     return bytes.length;
   }
   static {
@@ -89,13 +95,18 @@ class Terminal {
           return $sys.terminalFlags(this.#master, n, -1);
         },
         set(flags) {
-          $sys.terminalFlags(this.#master, n, Math.max(Math.min(flags, 2 ** 32 - 1), 0));
+          $sys.terminalFlags(this.#master, n, (flags = +flags) < 2 ** 32 ? Math.max(flags, 0) : 2 ** 32 - 1);
         },
         configurable: true,
       });
-    hide(this.prototype, Symbol.asyncDispose, async function () {
+    const dispose = async function () {
       ((this.#callbacks = {}), this.close());
-    });
+    };
+    hide(
+      this.prototype,
+      Symbol.asyncDispose,
+      Object.defineProperty(dispose, "name", { value: "[Symbol.asyncDispose]" }),
+    );
   }
 }
 $provide(

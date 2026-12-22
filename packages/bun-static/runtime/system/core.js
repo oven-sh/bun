@@ -16,7 +16,7 @@ $provideLazily("node:util/types", () => require("node:util").types);
 $provideLazily("node:util.promisify", () => {
   const { promisify: ours } = require("internal/promisify");
   const promisify = f =>
-    ($prelude.comesFromHost(f) && ![setTimeout, setImmediate].includes(f)
+    ($prelude.comesFromHost(f) && ![setTimeout, setImmediate, setInterval].includes(f)
       ? $prelude.original("node:util.promisify")
       : ours)(f);
   return Object.assign(promisify, ours);

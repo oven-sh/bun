@@ -27,6 +27,8 @@ log(await until("\n"), await drained.promise);
 const misuses = [() => terminal.write(1), () => terminal.resize(1, 0), () => Bun.spawn(["true"], { terminal }).exited];
 for (const f of [...misuses, () => terminal.close(), ...misuses]) log(await attempt(f), terminal.closed);
 new Bun.Terminal({}).unref();
+const short = await new Promise(drain => new Bun.Terminal({ drain }).write("short"));
+log(((short.inputFlags = NaN), short.inputFlags), short[Symbol.asyncDispose].name, short.close());
 
 const [out, err] = [resolve("out"), resolve("err")];
 writeFileSync(out, "0123456789");

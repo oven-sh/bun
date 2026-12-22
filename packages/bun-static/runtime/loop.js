@@ -257,6 +257,8 @@ const newTimerNumber = () => (timerCount = timerCount < freshNumbers ? (timerCou
 class Timer {
   constructor(run, delay, repeats) {
     "use shared";
+    if (__open && (typeof run !== "function" || typeof delay !== "number"))
+      throw new CodedTypeError("Illegal constructor", "ERR_ILLEGAL_CONSTRUCTOR");
     this.$$isCopied = true;
     this.$$number = newTimerNumber();
     this.$$callback = run;
@@ -402,19 +404,30 @@ function startInOwnContext(timer) {
 /** An interval starts again before its callback. */
 const hasRestarted = timer =>
   timerHas(timer, TimerIs.FIRING) && timerHas(timer, TimerIs.REPEATING) && timerHas(timer, TimerIs.WAITING);
+/** The last "_idleStart" that was read, with its fraction. Next.js copies it to the timeouts that must fire right behind that one. */
+let exactStart = 0;
+function moveStart(timer, start) {
+  const delay = timer.$$delay;
+  let due = (start === Math.floor(exactStart) ? (exactStart += 1e-5) : $max(start, -delay)) + delay;
+  // Those that are overdue wait for the next turn, in their order, or this one might never end.
+  if (due <= dueUntil) due = dueUntil + 1e-5 + 0.5 / (1 + dueUntil - due);
+  if (timer.$$place >= 0) return void ((timer.$$due = due), noteNewDue(timer));
+  timer.$$stop(false);
+  timer.$$delay = $min($max(Math.ceil(due - $c_sys_clock(1)), 1), 2 ** 31 - 1);
+  startInOwnContext(timer);
+  beforeNewDelay(timer);
+  timer.$$delay = delay;
+  markTimer(timer, TimerIs.EXACT, false);
+}
 class Timeout extends Timer {
   get _idleStart() {
-    return Math.floor(this.$$due - this.$$delay);
+    exactStart = this.$$due - this.$$delay;
+    return this.$$givenDue === this.$$due ? this.$$givenStart : Math.floor(exactStart);
   }
   set _idleStart(start) {
-    if (!timerHas(this, TimerIs.WAITING) || !Number.isFinite(start) || isHeirOfTimer(this)) return;
-    const delay = this.$$delay;
-    this.$$stop(false);
-    this.$$delay = $max(Math.ceil(start + delay - $c_sys_clock(1)), 1);
-    startInOwnContext(this);
-    beforeNewDelay(this);
-    this.$$delay = delay;
-    markTimer(this, TimerIs.EXACT, false);
+    if (isHeirOfTimer(this)) return;
+    if (timerHas(this, TimerIs.WAITING) && Number.isFinite(start)) moveStart(this, $min(+start, 2 ** 42));
+    [this.$$givenStart, this.$$givenDue] = [start, this.$$due];
   }
   get _idleTimeout() {
     return timerHas(this, TimerIs.LAST) ? -1 : this.$$delay;
@@ -449,7 +462,10 @@ class Timeout extends Timer {
   }
   refresh() {
     if (isHeirOfTimer(this)) return this;
-    if (timerHas(this, TimerIs.LAST | TimerIs.FIRING) && (timerHas(this, TimerIs.LAST) || hasRestarted(this)))
+    if (
+      timerHas(this, TimerIs.LAST | TimerIs.FIRING) &&
+      (timerHas(this, TimerIs.LAST) || (hasRestarted(this) && this.$$givenDue !== this.$$due))
+    )
       return (markTimer(this, TimerIs.REFRESHED, true), this);
     // A watchdog is refreshed far more often than it is due, so the engine only hears of it then.
     if (
@@ -468,7 +484,14 @@ class Timeout extends Timer {
   }
 }
 class Immediate extends Timer {}
-for (const C of [Timeout, Immediate]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name });
+for (const C of [Timeout, Immediate]) {
+  for (const key of __inParts ? [Symbol.dispose, Symbol.toPrimitive] : []) {
+    const member = Object.getOwnPropertyDescriptor(Timer.prototype, key);
+    Object.defineProperty(member.value, "name", { value: "" });
+    Object.defineProperty(C.prototype, key, member);
+  }
+  Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name });
+}
 
 function newTimer(run, delay, repeats) {
   "use shared";
@@ -500,7 +523,7 @@ const startFakeTimer = (name, ...args) => (engineLeads ? engine("fakeTimer", nam
 function clearTimer(clear, x, isImmediate) {
   if (x == null) return;
   if ($is(x, "host")) return void forward(clear, undefined, x);
-  const timer = typeof x === "number" || typeof x === "string" ? numberedTimers.get(+x) : x;
+  const timer = typeof x === "number" || (typeof x === "string" && `${+x}` === x) ? numberedTimers.get(+x) : x;
   if (timer instanceof Timer && timer.$$delay < 0 === isImmediate) timer.$$cancel();
 }
 function later(delay, value) {

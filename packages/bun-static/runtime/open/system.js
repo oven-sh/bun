@@ -395,11 +395,13 @@ function runTopLevel() {
     rejectModule(undefined, error);
   }
 }
+/** Behind an immediate that throws, the ticks and the jobs wait for the next one. */
+let hasThrown = false;
 function runReporting(job) {
   try {
     ((runningJob = job), job());
   } catch (error) {
-    report(error);
+    (report(error), (hasThrown = true));
   }
   runningJob = undefined;
   $c_dyn_enter(undefined);
@@ -636,8 +638,10 @@ function runImmediates() {
   // It has been told of them all.
   if (engineLeads) return;
   ((hasKeys = false), (runsImmediates = true));
-  for (dueImmediates = immediates.length; dueImmediates > 0 && !engineLeads; finishTurn(true))
-    (dueImmediates--, $shift(immediates).$$fire());
+  for (dueImmediates = immediates.length; dueImmediates > 0 && !engineLeads;) {
+    (dueImmediates--, (hasThrown = false), $shift(immediates).$$fire());
+    if (!hasThrown || !dueImmediates) finishTurn(true);
+  }
   runsImmediates = false;
 }
 function finishEvent() {
@@ -777,8 +781,10 @@ function drainJobs() {
   do {
     while (isBusy() && !engineLeads) if (runTimers()) (rest(), finishTurn());
     if (!engineLeads) SYSTEM_HOOKS.takeSignals?.();
-    if (!engineLeads && !isBusy() && !endAsFailed)
-      ((hasBeenIdle = true), runReporting(() => SYSTEM_HOOKS.drained?.()), finishTurn());
+    if (engineLeads || isBusy() || endAsFailed) continue;
+    // These are not referenced, and have missed their turn.
+    while (immediates.length) $shift(immediates).$$stop(true);
+    ((hasBeenIdle = true), runReporting(() => SYSTEM_HOOKS.drained?.()), finishTurn());
   } while (isBusy() && !engineLeads);
   if (!engineLeads && topLevels > 0 && !endAsFailed)
     (SYSTEM_HOOKS.uncork?.(), reportUnsettled(!!SYSTEM_HOOKS.isQuiet?.()));
@@ -833,8 +839,9 @@ function runImmediatesForEngine(isNewRun, isAlive) {
     const isHeld = timerHas(timer, TimerIs.MOVED) ? engine("askTimer", timer.$$number) : timerHas(timer, TimerIs.HELD);
     // The engine's copy is further back in its queue.
     if (timerHas(timer, TimerIs.MOVED)) engine("stopTimer", timer.$$number);
+    hasThrown = false;
     isHeld || (isHeld === false && isAlive) ? timer.$$fire() : timer.$$stop(true);
-    if (!goesOnAlone()) return;
+    if (!(hasThrown && dueImmediates) && !goesOnAlone()) return;
     if (openTaskBegan >= 0) noteEndOfTask();
   }
 }

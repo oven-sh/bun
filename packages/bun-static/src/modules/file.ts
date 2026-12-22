@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, extname, relative, resolve } from "node:path";
 import { GIVEN_DEFINES, GIVEN_LOADERS } from "../bunfig";
 import { MACROS } from "../home";
-import { isInModulePackage, nearest, returns } from "../loader";
+import { hasThis, isInModulePackage, nearest, returns } from "../loader";
 import { Origins } from "../origins";
 import { Checked, statementsOf } from "../parse";
 import {
@@ -321,6 +321,7 @@ export class File {
     const isMarked =
       uses("exports", "module") ||
       this.returns ||
+      (!isModule && !this.metas.length && this.body.some(hasThis)) ||
       hasInCode(this.text, WITH) ||
       (seemsScript && !/\.m[jt]s$/.test(this.path) && !isInModulePackage(this.path));
     this.isUnmarked = !isMarked && !isModule && /\.c[jt]s$/.test(this.path);

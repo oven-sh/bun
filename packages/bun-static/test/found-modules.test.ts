@@ -156,6 +156,17 @@ describe.skipIf(!hasTier)("found by the tests of Bun", () => {
 });
 
 describe.skipIf(!hasTier)("found in modules and scopes", () => {
+  agrees(
+    "this makes a script of a file that is linked",
+    {
+      "main.mjs": 'import "./a.js"; import "./b.js"; console.log(require("old"), require("./a.js"));',
+      "a.js": "(function (root) { root.a = 1; })(this);",
+      "b.js": "console.log(new (class { self = typeof this })().self, (function () { return typeof this; })());",
+      "node_modules/old/index.js": "(function () { this.old = 2; }).call(this);",
+    },
+    "--without",
+    "bundler",
+  );
   let finalizers = "if (n === 99) throw 0;";
   for (let depth = 0; depth < 30; depth++)
     finalizers = `for (const k of [1, 2]) { try { if (n === ${depth}) return [n]; if (n % 2) break; } finally { steps++; ${finalizers} } break; }`;

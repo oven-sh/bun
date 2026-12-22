@@ -21,6 +21,7 @@ import {
   COMMON_JS_ENTRY,
   emulateLoader,
   exportsOf,
+  hasThis,
   homeOf,
   isInModulePackage,
   LINK,
@@ -669,8 +670,6 @@ const hasArguments = (n: Node): boolean =>
 /** Bun runs such a file as it stands, as a module. */
 const MARKED = /^(#!.*\n)?\/\/ @bun\b(?!.*@bun-cjs)/;
 /** In CommonJS, that is `exports`. */
-const hasThis = (n: Node): boolean =>
-  n.type === "ThisExpression" || (!/^(Function|ClassBody)/.test(n.type) && children(n).some(hasThis));
 const OF_MODULE = /^(import|export)(?![\w$(])|\bimport\.meta\b/gm;
 /** A `with` makes a file CommonJS for Bun, but not for the bundler. */
 function isScriptByWith(path: string) {

@@ -110,6 +110,8 @@ export const variablesIn = (n: Node): Node[] =>
   n.kind === "var" ? [n] : isFunction(n) || isClass(n) ? [] : children(n).flatMap(variablesIn);
 export const returns = (n: Node): boolean =>
   n.type === "ReturnStatement" || n.meta?.name === "new" || (!isFunction(n) && children(n).some(returns));
+export const hasThis = (n: Node): boolean =>
+  n.type === "ThisExpression" || (!/^(Function|ClassBody)/.test(n.type) && children(n).some(hasThis));
 
 const throws = (n: Node): boolean =>
   n.type === "ThrowStatement" || (/(?<!Expression)Statement$|Case$|Clause$/.test(n.type) && children(n).some(throws));

@@ -243,7 +243,56 @@ describe.skipIf(!hasTier)("found by the tests of Bun", () => {
       },
       ...flags,
     );
+    agrees(
+      "import source below its use",
+      {
+        "main.mjs": `console.log(typeof empty, require("./required.mjs").default, (await import("./later.mjs")).default);
+          import source empty from "./empty.wasm";`,
+        "required.mjs": `export default typeof empty; import source empty from "./empty.wasm";`,
+        "later.mjs": `export default typeof empty; import source empty from "./empty.wasm";`,
+        "empty.wasm": "\0asm\x01\0\0\0",
+      },
+      ...flags,
+    );
+    agrees(
+      "import source by the path of an imported file",
+      {
+        "main.mjs": `import path from "./an empty.wasm";
+          import source empty from "./an empty.wasm";
+          const { process, Buffer, WebAssembly } = globalThis;
+          console.log(empty instanceof WebAssembly.Module, typeof process, typeof Buffer);
+          for (const name of [path, { toString: () => path }, Bun.pathToFileURL(path)])
+            console.log(empty === (await import.source(name)));`,
+        "an empty.wasm": "\0asm\x01\0\0\0",
+      },
+      ...flags,
+    );
   }
+  test.concurrent.each([
+    "`./ops/${name}.wasm`",
+    `"./ops/" + name + ".wasm"`,
+    `new URL("./ops/empty.wasm", import.meta.url)`,
+  ])(
+    "import source of %s finds an asset",
+    async path => {
+      using directory = tempDir("static-found", {
+        "main.mjs": `const name = process.argv[2]; console.log((await import.source(${path})) instanceof WebAssembly.Module);`,
+        "ops/empty.wasm": "\0asm\x01\0\0\0",
+      });
+      const cwd = String(directory);
+      const build = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "program"];
+      expect(await spawn(cwd, ...build, "--asset", "ops")).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(await spawn(cwd, ...(isASAN ? ["setarch", "-R"] : []), "./program", "empty")).toEqual({
+        stdout: "true\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+    600_000,
+  );
+  agrees("import source of a computed path that is missing", {
+    "main.mjs": `console.log(await import.source("./ops/" + process.argv[2]).catch(() => "fallback"));`,
+  });
   agrees("the build runs no getter of an error", {
     "main.mjs": `class Invalid extends Error { issues = []; get message() { return (this.text ??= this.issues.join()); } }
       const kept = new Invalid(), db = { prepare: key => new Proxy({}, {})[key] };

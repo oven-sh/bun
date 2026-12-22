@@ -121,7 +121,7 @@ bun cli.ts app.ts -o app --profile app.profile
 - The members of the namespace of a built-in module are accessors until they are read.
 - A named import of a built-in accessor is read at its first use, so it sees a store through a computed key. `syncBuiltinESMExports` needs the system library, and a call that spells it.
 - Outside of parts, `Error.prepareStackTrace` is undefined until the program sets it. A hook that static code sets is not called for the engine's errors, such as those of `node:vm`. `markAsUncloneable` may miss an array, a `Map`, a `Set` or a `Date`.
-- `import source` takes a file that is in the executable, or a `data:` URL in base64.
+- `import source` takes a file that is in the executable, or a `data:` URL in base64. A computed path has to be that of an imported file or of an `--asset`, and a relative one starts at the entry's directory. In a cycle, its binding is undefined until its module runs.
 - A replaced `RegExp.prototype.test` or `exec` may get the same object from each evaluation of a literal. What inherits from a frozen pattern can get its own `lastIndex`.
 - The system library and `with` call a replaced iterator of arrays, and `with` a replaced `call`.
 - `delete globalThis.Map` has no effect. With `--without system`, the namespace of `path` lacks a key.

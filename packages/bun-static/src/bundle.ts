@@ -440,14 +440,16 @@ class Revealer {
 
 const SOURCE_HELPERS = `
 function __moduleSource(path) {
-  const fs = process.getBuiltinModule("node:fs"), file = "${EMBEDDED}" + path.slice(2);
+  const fs = __module("node:fs"), file = "${EMBEDDED}" + path.slice(2);
   const isData = path.startsWith("data:application/wasm;base64,");
   if (!isData && !(path.startsWith("./") && fs.existsSync(file)))
     throw Object.assign(new Error("Cannot load '" + path + "': it isn't in this executable."), { code: "ERR_MODULE_NOT_FOUND" });
-  return ((__moduleSource.made ??= {})[path] ??= new WebAssembly.Module(isData ? Buffer.from(path.split(",")[1], "base64") : fs.readFileSync(file)));
+  return ((__moduleSource.made ??= {})[path] ??= new globalThis.WebAssembly.Module(isData ? globalThis.Buffer.from(path.split(",")[1], "base64") : fs.readFileSync(file)));
 }
 async function __laterSource(path) {
-  return __moduleSource(\`\${path}\`);
+  const name = \`\${path}\`;
+  const file = name.startsWith("file:///") ? decodeURIComponent(name.slice(7)) : name;
+  return __moduleSource(file.startsWith("${EMBEDDED}") ? "./" + file.slice(${EMBEDDED.length}) : file);
 }
 `;
 /** The parser does not know these imports, for which the bundler has embedded the files. */
@@ -751,6 +753,7 @@ async function transpileAlone(entry: string, open: boolean) {
     (/\.c[jt]s$/.test(entry) || !isInModulePackage(entry) || hasInCode(alone, WITH));
   const isMarked = MARKED.test(text);
   const needsBundler =
+    (alone.includes("import.source(") && hasInCode(alone, SOURCE_PHASE)) ||
     loader === "tsx" ||
     WRAPPED.test(text) ||
     isUnfinished(alone) ||

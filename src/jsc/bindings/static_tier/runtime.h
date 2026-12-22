@@ -497,7 +497,11 @@ static f64 sys_clock(B monotonic) {
 static f64 sys_random(void) {
   NO_ROOT u64 seed;
   while (!seed)
-    if (syscall(SYS_getrandom, &seed, 8, 0) < 0 && errno != EINTR) die("unsupported: a kernel without getrandom");
+    if (syscall(SYS_getrandom, &seed, 8, 0) < 0 && errno != EINTR) {
+      int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+      if (fd < 0 || syscall(SYS_read, fd, &seed, 8) != 8) die("unsupported: a system without getrandom or /dev/urandom");
+      close(fd);
+    }
   seed ^= seed >> 12, seed ^= seed << 25, seed ^= seed >> 27;
   return (seed * 0x2545f4914f6cdd1d >> 11) * 0x1p-53;
 }

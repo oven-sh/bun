@@ -308,12 +308,14 @@ static int reserveAddresses()
 // Returns why it cannot be mapped, or null.
 static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
 {
+    if (getpagesize() > MAX_SYSTEM_PAGE)
+        return "the page size of this kernel is too large";
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return strerror(errno);
     Program header;
     bool isValid = pread(fd, &header, sizeof header, offset + HEADER_OFFSET) == sizeof header && header.interface == INTERFACE
-        && header.data_size <= WIDE_UNITS - IMAGE && header.code_size <= CARDS - CODE && getpagesize() <= MAX_SYSTEM_PAGE
+        && header.data_size <= WIDE_UNITS - IMAGE && header.code_size <= CARDS - CODE
         && header.heap_size <= HEAP_END - HEAP && offset + header.heap_offset + header.heap_size <= lseek(fd, 0, SEEK_END)
         && offset + SEGMENT + header.data_size + header.code_size + header.notes_size + header.prebuilt_size <= lseek(fd, 0, SEEK_END);
     int refusal = isValid ? reserveAddresses() : ENOEXEC;

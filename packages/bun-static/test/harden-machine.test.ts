@@ -151,6 +151,37 @@ describe.concurrent.skipIf(!described.includes("INTERFACE"))("mitigations", () =
       expect(await probe("./main")).toBe(expected);
     });
 
+  test.skipIf(isASAN || !Bun.which("cc"))("a kernel without getrandom, and one with large pages", async () => {
+    using cwd = tempDir("bun-static-kernels", {
+      "main.js": `console.log(Math.random());`,
+      "old.c": `
+        #include <errno.h>
+        #include <linux/filter.h>
+        #include <linux/seccomp.h>
+        #include <sys/prctl.h>
+        #include <sys/syscall.h>
+        #include <unistd.h>
+        __attribute__((constructor)) static void start(void) {
+          struct sock_filter filter[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getrandom, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+          };
+          struct sock_fprog program = { 4, filter };
+          if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program)) _exit(9);
+        }`,
+      "large.c": `int getpagesize(void) { return 65536; }`,
+    });
+    for (const name of ["old", "large"]) await run(cwd, ["cc", "-shared", "-fPIC", `${name}.c`, "-o", `${name}.so`]);
+    await build(cwd, "main.js");
+    const draw = () => run(cwd, ["./main"], { LD_PRELOAD: "./old.so" });
+    expect(await draw()).not.toBe(await draw());
+    expect(await run(cwd, ["sh", "-c", "LD_PRELOAD=./large.so ./main 2>&1; echo $?"])).toBe(
+      "fatal: cannot map the static program: the page size of this kernel is too large\n70\n",
+    );
+  });
+
   test("the latest match of the declarations outlasts the build", async () => {
     using cwd = tempDir("bun-static-machine", {
       "main.mjs": `

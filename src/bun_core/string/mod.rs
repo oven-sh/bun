@@ -286,8 +286,7 @@ impl String {
             Some(atom)
         }
     }
-    /// Atomized strings are interned in a thread-local table; falls back to a
-    /// regular WTF copy if atomization fails. Cannot be used cross-thread.
+    /// An atom is an entry of the one atom table of the process; falls back to a regular WTF copy when `bytes` cannot be made an atom. The rules for handing the result to another thread are under "Cross-thread string hazards" in `src/CLAUDE.md`.
     pub fn create_atom_if_possible(bytes: &[u8]) -> Self {
         if bytes.is_empty() {
             return Self::EMPTY;
@@ -555,8 +554,8 @@ impl String {
         copy
     }
     /// Make a WTF-backed impl safe to hand to any number of threads/VMs:
-    /// isolated if it was an atom/symbol/substring, pre-hashed, and never
-    /// atomized in place; hand it out with `clone()`. An addon's external string has to be copied first.
+    /// isolated if it was an atom/symbol/substring, and pre-hashed; hand it
+    /// out with `clone()`. An addon's external string has to be copied first.
     pub fn make_thread_shareable(&mut self) {
         if self.tag == Tag::WTFStringImpl {
             BunString__makeThreadShareable(self)
@@ -575,8 +574,8 @@ impl String {
     pub(crate) fn is_thread_isolated(&self) -> bool {
         self.tag != Tag::WTFStringImpl || self.as_wtf().is_thread_isolated()
     }
-    /// What [`make_thread_shareable`] yields: isolated, pre-hashed and never
-    /// atomized in place, so any number of threads may hold it.
+    /// What [`make_thread_shareable`] yields: isolated and pre-hashed, so any
+    /// number of threads may hold it.
     #[inline]
     pub(crate) fn is_thread_shareable(&self) -> bool {
         self.tag != Tag::WTFStringImpl || self.as_wtf().is_thread_shareable()
@@ -1020,8 +1019,8 @@ impl Default for String {
 // SAFETY: `String` is a tag + raw ptr to a `WTF::StringImpl` (or a borrowed
 // `EncodedSlice` slice / static / dead sentinel). All non-WTF tags are trivially
 // `Send + Sync` (no interior mutability, no refcount). A `WTF::StringImpl`'s
-// refcount is atomic; the hazards are per-thread atom tables and the lazily
-// computed hash/flags (see "Cross-thread string hazards" in `src/CLAUDE.md`).
+// count and flags are one atomic word; the rules are under "Cross-thread string
+// hazards" in `src/CLAUDE.md`.
 //
 // We keep the blanket impls to match the C++ `BunString`
 // FFI contract (the type must round-trip by value through `extern "C"` and sit

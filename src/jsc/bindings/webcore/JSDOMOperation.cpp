@@ -20,7 +20,7 @@ JSC::JSObject* createNotEnoughArgumentsErrorBun(JSC::JSGlobalObject* globalObjec
     if (error) [[likely]] {
         auto& vm = JSC::getVM(globalObject);
         const auto& names = WebCore::builtinNames(vm);
-        error->putDirect(vm, names.codePublicName(), JSC::jsString(vm, WTF::String("ERR_MISSING_ARGS"_s)), 0);
+        error->putDirect(vm, names.codePublicName(), JSC::jsString(vm, WTF::String("ERR_MISSING_ARGS"_s).releaseImpl()), 0);
     }
 
     return error;
@@ -34,7 +34,7 @@ void throwNodeRangeError(JSGlobalObject* lexicalGlobalObject, ThrowScope& scope,
     if (error) [[likely]] {
         auto& vm = getVM(lexicalGlobalObject);
         auto& builtinNames = Bun::builtinNames(vm);
-        error->putDirect(vm, builtinNames.codePublicName(), jsString(vm, String("ERR_OUT_OF_RANGE"_s)));
+        error->putDirect(vm, builtinNames.codePublicName(), jsString(vm, String("ERR_OUT_OF_RANGE"_s).releaseImpl()));
         scope.throwException(lexicalGlobalObject, error);
     }
 }

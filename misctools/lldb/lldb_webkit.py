@@ -479,10 +479,10 @@ class WTFStringImplProvider:
         return self.valobj.GetChildMemberWithName('m_length').GetValueAsUnsigned(0)
 
     def get_data8(self):
-        return self.valobj.GetChildAtIndex(2).GetChildMemberWithName('m_data8')
+        return self.valobj.GetChildAtIndex(1).GetChildMemberWithName('m_data8')
 
     def get_data16(self):
-        return self.valobj.GetChildAtIndex(2).GetChildMemberWithName('m_data16')
+        return self.valobj.GetChildAtIndex(1).GetChildMemberWithName('m_data16')
 
     def to_string(self):
         error = lldb.SBError()
@@ -496,8 +496,9 @@ class WTFStringImplProvider:
 
     def is_8bit(self):
         # FIXME: find a way to access WTF::StringImpl::s_hashFlag8BitBuffer
-        return bool(self.valobj.GetChildMemberWithName('m_hashAndFlags').GetValueAsUnsigned(0) \
-            & 1 << 2)
+        error = lldb.SBError()
+        state = self.valobj.GetChildMemberWithName('m_state').GetData().GetUnsignedInt64(error, 0)
+        return bool(not error.Fail() and (state & (1 << 2)))
 
     def is_initialized(self):
         return self.valobj.GetValueAsUnsigned() != 0
@@ -868,7 +869,7 @@ class WTFURLProvider:
         self.valobj = valobj
 
     def to_string(self):
-        return WTFStringProvider(self.valobj.GetChildMemberWithName('m_string'), dict).to_string()
+        return WTFStringImplProvider(self.valobj.GetChildMemberWithName('m_string').GetChildMemberWithName('m_ptr'), dict).to_string()
 
 
 class StdOptionalWrapper:

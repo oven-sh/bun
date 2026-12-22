@@ -738,7 +738,7 @@ void Napi::executePendingNapiModule(Zig::GlobalObject* globalObject, const napi_
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     if (!mod.nm_register_func) {
-        JSValue errorInstance = createError(globalObject, makeString("Module has no declared entry point."_s));
+        JSValue errorInstance = createError(globalObject, makeString("Module has no declared entry point."_s).impl());
         JSC::throwException(globalObject, scope, errorInstance);
         return;
     }
@@ -763,13 +763,13 @@ void Napi::executePendingNapiModule(Zig::GlobalObject* globalObject, const napi_
     RETURN_IF_EXCEPTION(scope, void());
 
     if (resultValue.isEmpty()) {
-        JSValue errorInstance = createError(globalObject, makeString("Node-API module \""_s, keyStr, "\" returned an error"_s));
+        JSValue errorInstance = createError(globalObject, makeString("Node-API module \""_s, keyStr, "\" returned an error"_s).impl());
         JSC::throwException(globalObject, scope, errorInstance);
         return;
     }
 
     if (!resultValue.isObject()) {
-        JSValue errorInstance = createError(globalObject, makeString("Expected Node-API module \""_s, keyStr, "\" to return an exports object"_s));
+        JSValue errorInstance = createError(globalObject, makeString("Expected Node-API module \""_s, keyStr, "\" to return an exports object"_s).impl());
         JSC::throwException(globalObject, scope, errorInstance);
         return;
     }
@@ -1015,9 +1015,9 @@ static JSC::ErrorInstance* createErrorWithCode(JSC::VM& vm, JSC::JSGlobalObject*
     ASSERT(!message.isNull());
 
     // we don't call JSC::createError() as it asserts the message is not an empty string ""
-    auto* error = JSC::ErrorInstance::create(vm, globalObject->errorStructure(type), message, JSValue(), nullptr, RuntimeType::TypeNothing, type);
+    auto* error = JSC::ErrorInstance::create(vm, globalObject->errorStructure(type), message.impl(), JSValue(), nullptr, RuntimeType::TypeNothing, type);
     if (!code.isNull()) {
-        error->putDirect(vm, WebCore::builtinNames(vm).codePublicName(), JSC::jsString(vm, code), 0);
+        error->putDirect(vm, WebCore::builtinNames(vm).codePublicName(), JSC::jsString(vm, code.impl()), 0);
     }
 
     return error;
@@ -1077,7 +1077,7 @@ static napi_status createErrorWithNapiValues(napi_env env, napi_value code, napi
     auto wtf_code = js_code.isEmpty() ? WTF::String() : js_code.getString(globalObject);
     if (scope.exception() != preExisting) [[unlikely]]
         return napi_set_last_error(env, napi_pending_exception);
-    auto wtf_message = js_message.getString(globalObject);
+    WTF::String wtf_message = js_message.getString(globalObject);
     if (scope.exception() != preExisting) [[unlikely]]
         return napi_set_last_error(env, napi_pending_exception);
 
@@ -1405,7 +1405,7 @@ extern "C" napi_status node_api_symbol_for(napi_env env,
     }
 
     auto description = WTF::String::fromUTF8({ utf8description, length == NAPI_AUTO_LENGTH ? strlen(utf8description) : length });
-    *result = toNapi(JSC::Symbol::create(vm, vm.symbolRegistry().symbolForKey(description)), globalObject);
+    *result = toNapi(JSC::Symbol::create(vm, WTF::SymbolRegistry::symbolForKey(*description.impl())), globalObject);
 
     NAPI_RETURN_SUCCESS(env);
 }
@@ -1480,7 +1480,7 @@ static napi_status createExternalString(napi_env env, Char* str, size_t length, 
         env->doFinalizer(finalize_callback, str, hint);
     });
 
-    JSString* out = JSC::jsString(JSC::getVM(globalObject), WTF::String(WTF::move(impl)));
+    JSString* out = JSC::jsString(JSC::getVM(globalObject), WTF::String(WTF::move(impl)).releaseImpl());
     ensureStillAliveHere(out);
     *result = toNapi(out, globalObject);
     ensureStillAliveHere(out);
@@ -2016,7 +2016,7 @@ static JSArray* collectInheritedPropertyKeys(JSGlobalObject* globalObject, JSObj
             ASSERT(!identifier.isPrivateName());
             key = Symbol::create(vm, static_cast<SymbolImpl&>(*identifier.impl()));
         } else {
-            key = jsOwnedString(vm, identifier.string());
+            key = jsOwnedString(vm, identifier.string().impl());
         }
         keys->putDirectIndex(globalObject, i, key);
         RETURN_IF_EXCEPTION(scope, nullptr);
@@ -2134,7 +2134,7 @@ extern "C" napi_status napi_get_all_property_names(
                 continue;
             auto keyStr = asString(key)->value(globalObject);
             NAPI_RETURN_IF_EXCEPTION(env);
-            if (auto* impl = keyStr->impl()) {
+            if (auto* impl = keyStr->get()) {
                 if (auto index = parseIndex(*impl)) {
                     exportKeys->putDirectIndex(globalObject, i, jsNumber(*index));
                     NAPI_RETURN_IF_EXCEPTION(env);
@@ -3186,6 +3186,11 @@ extern "C" napi_status napi_new_instance(napi_env env, napi_value constructor,
     args.fill(vm, argc, [&](JSValue* buffer) {
         gcSafeMemcpy<JSValue>(buffer, reinterpret_cast<const JSValue*>(argv), sizeof(JSValue) * argc);
     });
+    if (args.hasOverflowed()) [[unlikely]] {
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        JSC::throwOutOfMemoryError(globalObject, scope);
+        return napi_set_last_error(env, napi_pending_exception);
+    }
 
     auto value = construct(globalObject, constructorValue, constructData, args);
     NAPI_RETURN_IF_EXCEPTION(env);
@@ -3254,6 +3259,11 @@ extern "C" napi_status napi_call_function(napi_env env, napi_value recv,
     args.fill(vm, argc, [&](JSValue* buffer) {
         gcSafeMemcpy<JSValue>(buffer, reinterpret_cast<const JSValue*>(argv), sizeof(JSValue) * argc);
     });
+    if (args.hasOverflowed()) [[unlikely]] {
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        JSC::throwOutOfMemoryError(globalObject, scope);
+        return napi_set_last_error(env, napi_pending_exception);
+    }
 
     JSValue thisValue = toJS(recv);
     if (thisValue.isEmpty()) {

@@ -38,7 +38,7 @@ const JSC::ClassInfo JSKeyObjectConstructor::s_info = { "KeyObject"_s, &Base::s_
 void JSKeyObjectConstructor::finishCreation(VM& vm, JSGlobalObject* globalObject, JSObject* prototype)
 {
     Base::finishCreation(vm, 2, "KeyObject"_s);
-    putDirect(vm, vm.propertyNames->prototype, prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
+    putDirect(vm, JSC::Identifiers::prototypeAtom(), prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
     Bun::reifyStaticPropertyTable(vm, JSKeyObjectConstructor::info(), JSKeyObjectConstructorTableValues, *this);
 }
 
@@ -99,9 +99,9 @@ JSC_DEFINE_HOST_FUNCTION(jsKeyObjectConstructor_from, (JSGlobalObject * lexicalG
         if (!globalObject->hasWarnedNonExtractableCryptoKeyDeprecation) {
             globalObject->hasWarnedNonExtractableCryptoKeyDeprecation = true;
             Process::emitWarning(globalObject,
-                jsString(vm, makeString("Passing a non-extractable CryptoKey to KeyObject.from() is deprecated."_s)),
-                jsString(vm, makeString("DeprecationWarning"_s)),
-                jsString(vm, makeString("DEP0204"_s)),
+                jsString(vm, makeString("Passing a non-extractable CryptoKey to KeyObject.from() is deprecated."_s).releaseImpl()),
+                jsString(vm, makeString("DeprecationWarning"_s).releaseImpl()),
+                jsString(vm, makeString("DEP0204"_s).releaseImpl()),
                 jsUndefined());
             RETURN_IF_EXCEPTION(scope, {});
         }

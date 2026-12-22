@@ -309,7 +309,7 @@ UnderlyingSinkDict convertUnderlyingSinkDict(JSGlobalObject* globalObject, JSVal
     RETURN_IF_EXCEPTION(scope, result);
 
     // `type` is `any`: presence alone is recorded (the constructor's RangeError).
-    JSValue type = sinkObject->get(globalObject, vm.propertyNames->type);
+    JSValue type = sinkObject->get(globalObject, JSC::Identifiers::typeAtom());
     RETURN_IF_EXCEPTION(scope, result);
     result.hasType = !type.isUndefined();
 
@@ -371,7 +371,7 @@ QueuingStrategyDict convertQueuingStrategyDict(JSGlobalObject* globalObject, JSV
         result.highWaterMark = value;
     }
 
-    result.size = getCallbackMember(vm, globalObject, strategyObject, vm.propertyNames->size, "The queuing strategy's 'size' property must be a function"_s);
+    result.size = getCallbackMember(vm, globalObject, strategyObject, JSC::Identifiers::sizeAtom(), "The queuing strategy's 'size' property must be a function"_s);
     RETURN_IF_EXCEPTION(scope, result);
     return result;
 }
@@ -597,7 +597,7 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamsByteLengthQueuingStrategySize, (JSGlobalObj
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    RELEASE_AND_RETURN(scope, JSValue::encode(callFrame->argument(0).get(globalObject, vm.propertyNames->byteLength)));
+    RELEASE_AND_RETURN(scope, JSValue::encode(callFrame->argument(0).get(globalObject, JSC::Identifiers::byteLengthAtom())));
 }
 
 // The per-realm CountQueuingStrategy `size` function: always 1.

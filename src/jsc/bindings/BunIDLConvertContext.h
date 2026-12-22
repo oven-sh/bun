@@ -171,7 +171,7 @@ struct IDLConversionContextBase : Detail::IDLConversionContextMarker {
         JSC::ThrowScope& scope,
         String&& message) const
     {
-        JSC::throwTypeError(&global, scope, std::forward<String>(message));
+        JSC::throwTypeError(&global, scope, message.impl());
     }
 
     template<typename String>
@@ -180,7 +180,7 @@ struct IDLConversionContextBase : Detail::IDLConversionContextMarker {
         JSC::ThrowScope& scope,
         String&& message) const
     {
-        JSC::throwRangeError(&global, scope, std::forward<String>(message));
+        JSC::throwRangeError(&global, scope, message.impl());
     }
 
     using ElementContext = Derived;

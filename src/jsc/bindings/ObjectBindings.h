@@ -75,11 +75,11 @@ ALWAYS_INLINE std::pair<JSC::JSValue, JSC::JSValue> getIteratorResult(JSC::JSGlo
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSC::JSValue done = result->get(globalObject, vm.propertyNames->done);
+    JSC::JSValue done = result->get(globalObject, JSC::Identifiers::doneAtom());
     RETURN_IF_EXCEPTION(scope, {});
     if (doneValue == IteratorDoneValue::Skip && done.toBoolean(globalObject))
         return { done, JSC::jsUndefined() };
-    JSC::JSValue value = result->get(globalObject, vm.propertyNames->value);
+    JSC::JSValue value = result->get(globalObject, JSC::Identifiers::valueAtom());
     RETURN_IF_EXCEPTION(scope, {});
     return { done, value };
 }

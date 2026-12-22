@@ -41,7 +41,9 @@ public:
     {
         CryptoAlgorithmEcKeyParams result;
         result.identifier = identifier;
-        result.namedCurve = namedCurve.isolatedCopy();
+        // A copy of the characters, which String::isolatedCopy() does not make: a script's string
+        // can be an addon's external string, which its own thread has to free.
+        result.namedCurve = StringView(namedCurve).toString();
 
         return result;
     }

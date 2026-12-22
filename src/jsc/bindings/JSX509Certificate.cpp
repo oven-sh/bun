@@ -121,7 +121,7 @@ JSX509CertificateConstructor* JSX509CertificateConstructor::create(VM& vm, JSGlo
 void JSX509CertificateConstructor::finishCreation(VM& vm, JSGlobalObject* globalObject, JSObject* prototype)
 {
     Base::finishCreation(vm, 1, "X509Certificate"_s, PropertyAdditionMode::WithStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
 }
 static JSValue createX509Certificate(JSC::VM& vm, JSGlobalObject* globalObject, Structure* structure, JSValue arg)
 {
@@ -334,7 +334,7 @@ static JSObject* GetX509NameObject(JSGlobalObject* globalObject, const X509* cer
             continue;
 
         ncrypto::DataPointer free_value_str(value_str, value_str_size);
-        JSValue jsvalue = jsString(vm, String::fromUTF8(std::span(reinterpret_cast<const char*>(value_str), value_str_size)));
+        JSValue jsvalue = jsString(vm, String::fromUTF8(std::span(reinterpret_cast<const char*>(value_str), value_str_size)).releaseImpl());
         RETURN_IF_EXCEPTION(scope, nullptr);
 
         // Check if this key already exists
@@ -379,7 +379,7 @@ JSValue JSX509Certificate::computeSubject(ncrypto::X509View view, JSGlobalObject
         auto bio = view.getSubject();
         if (!bio)
             return jsUndefined();
-        return jsString(vm, toWTFString(bio));
+        return jsString(vm, toWTFString(bio).releaseImpl());
     }
 
     // For legacy mode, convert to object format
@@ -404,7 +404,7 @@ JSValue JSX509Certificate::computeIssuer(ncrypto::X509View view, JSGlobalObject*
         auto bio = view.getIssuer();
         if (!bio)
             return jsUndefined();
-        return jsString(vm, toWTFString(bio));
+        return jsString(vm, toWTFString(bio).releaseImpl());
     }
 
     RELEASE_AND_RETURN(scope, GetX509NameObject<X509_get_issuer_name>(globalObject, view.get()));
@@ -421,7 +421,7 @@ JSString* JSX509Certificate::computeValidFrom(ncrypto::X509View view, JSGlobalOb
         return nullptr;
     }
 
-    return jsString(vm, toWTFString(bio));
+    return jsString(vm, toWTFString(bio).releaseImpl());
 }
 
 JSString* JSX509Certificate::computeValidTo(ncrypto::X509View view, JSGlobalObject* globalObject)
@@ -435,7 +435,7 @@ JSString* JSX509Certificate::computeValidTo(ncrypto::X509View view, JSGlobalObje
         return nullptr;
     }
 
-    return jsString(vm, toWTFString(bio));
+    return jsString(vm, toWTFString(bio).releaseImpl());
 }
 
 JSString* JSX509Certificate::computeSerialNumber(ncrypto::X509View view, JSGlobalObject* globalObject)
@@ -449,7 +449,7 @@ JSString* JSX509Certificate::computeSerialNumber(ncrypto::X509View view, JSGloba
         return nullptr;
     }
 
-    return jsString(vm, toUppercaseASCIIWTFString(std::span(static_cast<const char*>(serial.get()), serial.size())));
+    return jsString(vm, toUppercaseASCIIWTFString(std::span(static_cast<const char*>(serial.get()), serial.size())).releaseImpl());
 }
 
 JSString* JSX509Certificate::computeFingerprint(ncrypto::X509View view, JSGlobalObject* globalObject)
@@ -463,7 +463,7 @@ JSString* JSX509Certificate::computeFingerprint(ncrypto::X509View view, JSGlobal
         return nullptr;
     }
 
-    return jsString(vm, fingerprint.value());
+    return jsString(vm, fingerprint.value().impl());
 }
 
 JSString* JSX509Certificate::computeFingerprint256(ncrypto::X509View view, JSGlobalObject* globalObject)
@@ -477,7 +477,7 @@ JSString* JSX509Certificate::computeFingerprint256(ncrypto::X509View view, JSGlo
         return nullptr;
     }
 
-    return jsString(vm, fingerprint.value());
+    return jsString(vm, fingerprint.value().impl());
 }
 
 JSString* JSX509Certificate::computeFingerprint512(ncrypto::X509View view, JSGlobalObject* globalObject)
@@ -491,7 +491,7 @@ JSString* JSX509Certificate::computeFingerprint512(ncrypto::X509View view, JSGlo
         return nullptr;
     }
 
-    return jsString(vm, fingerprint.value());
+    return jsString(vm, fingerprint.value().impl());
 }
 
 JSUint8Array* JSX509Certificate::computeRaw(ncrypto::X509View view, JSGlobalObject* globalObject)
@@ -796,7 +796,7 @@ __attribute__((minsize)) JSC::JSObject* JSX509Certificate::toLegacyObject(ncrypt
                 // Convert modulus to string
                 auto bio = ncrypto::BIOPointer::New(n);
                 if (bio) {
-                    Bun::putDirectNamed(vm, object, "modulus"_s, jsString(vm, toUppercaseASCIIWTFString(bio)));
+                    Bun::putDirectNamed(vm, object, "modulus"_s, jsString(vm, toUppercaseASCIIWTFString(bio).releaseImpl()));
                     RETURN_IF_EXCEPTION(scope, nullptr);
                 }
 
@@ -809,7 +809,7 @@ __attribute__((minsize)) JSC::JSObject* JSX509Certificate::toLegacyObject(ncrypt
                     auto bio_e = ncrypto::BIOPointer::NewMem();
                     if (bio_e) {
                         BIO_printf(bio_e.get(), "0x%" PRIx64, static_cast<uint64_t>(*exponent_word));
-                        Bun::putDirectNamed(vm, object, "exponent"_s, jsString(vm, toWTFString(bio_e)));
+                        Bun::putDirectNamed(vm, object, "exponent"_s, jsString(vm, toWTFString(bio_e).releaseImpl()));
                         RETURN_IF_EXCEPTION(scope, nullptr);
                     }
                 }
@@ -863,13 +863,13 @@ __attribute__((minsize)) JSC::JSObject* JSX509Certificate::toLegacyObject(ncrypt
                     if (nid != 0) {
                         const char* sn = OBJ_nid2sn(nid);
                         if (sn) {
-                            Bun::putDirectNamed(vm, object, "asn1Curve"_s, jsString(vm, String::fromUTF8(sn)));
+                            Bun::putDirectNamed(vm, object, "asn1Curve"_s, jsString(vm, String::fromUTF8(sn).releaseImpl()));
                             RETURN_IF_EXCEPTION(scope, nullptr);
                         }
 
                         const char* nist = EC_curve_nid2nist(nid);
                         if (nist) {
-                            Bun::putDirectNamed(vm, object, "nistCurve"_s, jsString(vm, String::fromUTF8(nist)));
+                            Bun::putDirectNamed(vm, object, "nistCurve"_s, jsString(vm, String::fromUTF8(nist).releaseImpl()));
                             RETURN_IF_EXCEPTION(scope, nullptr);
                         }
                     }
@@ -1006,7 +1006,7 @@ JSC::JSObject* JSX509Certificate::toLegacyObject(JSGlobalObject* globalObject)
                 // Convert modulus to string
                 auto bio = ncrypto::BIOPointer::New(n);
                 if (bio) {
-                    Bun::putDirectNamed(vm, object, "modulus"_s, jsString(vm, toUppercaseASCIIWTFString(bio)));
+                    Bun::putDirectNamed(vm, object, "modulus"_s, jsString(vm, toUppercaseASCIIWTFString(bio).releaseImpl()));
                     RETURN_IF_EXCEPTION(scope, nullptr);
                 }
 
@@ -1019,7 +1019,7 @@ JSC::JSObject* JSX509Certificate::toLegacyObject(JSGlobalObject* globalObject)
                     auto bio_e = ncrypto::BIOPointer::NewMem();
                     if (bio_e) {
                         BIO_printf(bio_e.get(), "0x%" PRIx64, static_cast<uint64_t>(*exponent_word));
-                        Bun::putDirectNamed(vm, object, "exponent"_s, jsString(vm, toWTFString(bio_e)));
+                        Bun::putDirectNamed(vm, object, "exponent"_s, jsString(vm, toWTFString(bio_e).releaseImpl()));
                         RETURN_IF_EXCEPTION(scope, nullptr);
                     }
                 }
@@ -1073,13 +1073,13 @@ JSC::JSObject* JSX509Certificate::toLegacyObject(JSGlobalObject* globalObject)
                     if (nid != 0) {
                         const char* sn = OBJ_nid2sn(nid);
                         if (sn) {
-                            Bun::putDirectNamed(vm, object, "asn1Curve"_s, jsString(vm, String::fromUTF8(sn)));
+                            Bun::putDirectNamed(vm, object, "asn1Curve"_s, jsString(vm, String::fromUTF8(sn).releaseImpl()));
                             RETURN_IF_EXCEPTION(scope, nullptr);
                         }
 
                         const char* nist = EC_curve_nid2nist(nid);
                         if (nist) {
-                            Bun::putDirectNamed(vm, object, "nistCurve"_s, jsString(vm, String::fromUTF8(nist)));
+                            Bun::putDirectNamed(vm, object, "nistCurve"_s, jsString(vm, String::fromUTF8(nist).releaseImpl()));
                             RETURN_IF_EXCEPTION(scope, nullptr);
                         }
                     }
@@ -1199,7 +1199,7 @@ JSValue JSX509Certificate::computeInfoAccess(ncrypto::X509View view, JSGlobalObj
             continue;
         }
         // A value that had to be escaped was printed as a JSON string.
-        JSValue jsValue = value.startsWith('"') ? JSONParseWithException(globalObject, value) : jsString(vm, value);
+        JSValue jsValue = value.startsWith('"') ? JSONParseWithException(globalObject, value) : jsString(vm, value.impl());
         RETURN_IF_EXCEPTION(scope, {});
         JSValue existingValue = object->getIfPropertyExists(globalObject, identifier);
         RETURN_IF_EXCEPTION(scope, {});
@@ -1234,7 +1234,7 @@ JSString* JSX509Certificate::computeSubjectAltName(ncrypto::X509View view, JSGlo
         return nullptr;
     }
 
-    return jsString(vm, toWTFString(bio));
+    return jsString(vm, toWTFString(bio).releaseImpl());
 }
 
 JSValue JSX509Certificate::getKeyUsage(ncrypto::X509View view, JSGlobalObject* globalObject)
@@ -1259,7 +1259,7 @@ JSValue JSX509Certificate::getKeyUsage(ncrypto::X509View view, JSGlobalObject* g
     int j = 0;
     for (int i = 0; i < count; i++) {
         if (OBJ_obj2txt(buf, sizeof(buf), sk_ASN1_OBJECT_value(keyUsage.get(), i), 1) >= 0) {
-            array->putDirectIndex(globalObject, j++, jsString(vm, String::fromUTF8(buf)));
+            array->putDirectIndex(globalObject, j++, jsString(vm, String::fromUTF8(buf).releaseImpl()));
             RETURN_IF_EXCEPTION(scope, {});
         }
     }

@@ -24,9 +24,9 @@ use bun_removable_features::{Feature, FeatureSet};
 pub use self::records::{Position, builtin_of, feature_of, position_of};
 pub use self::shared::{
     EngineModuleId, ExecutableIdentity, RegExpLiteralCreation, RejectedOptionWord, StoredStrings,
-    StoredStringsForm, TargetImageForm, classify_regexp_literal, describe_difference_of_runtime,
+    StoredStringsForm, classify_regexp_literal, describe_difference_of_runtime,
     describe_regexp_construction_error, describe_regexp_syntax_error, has_compiler,
-    image_alignment, read_stored_strings, relocate_image,
+    image_alignment, read_stored_strings,
 };
 #[cfg(test)]
 use self::tests::{
@@ -44,8 +44,8 @@ pub use crate::ir::generated::{
     WorkerStartRecord, WorkerURLStartRecord,
 };
 use crate::ir::generated::{
-    AdmittedCode, CompileAction, CompileOptions, ExcludedCode, ImageForm, OutputOptions,
-    ReferenceWidth, ReportSet, ResultSection,
+    AdmittedCode, CompileAction, CompileOptions, ExcludedCode, OutputOptions, ReferenceWidth,
+    ReportSet, ResultSection,
 };
 use crate::ir::ids::{Id, ModuleId};
 use crate::report::{ModuleSource, SourceTexts, engine_reports_for};
@@ -55,7 +55,6 @@ use crate::statistics::LimitValues;
 pub struct EngineRequest<'a> {
     pub options: &'a AotOptions,
     pub identity: ExecutableIdentity,
-    pub image_form: Option<TargetImageForm>,
     pub thread_count: NonZeroUsize,
     pub lists_inlined_strings: bool,
 }
@@ -110,13 +109,6 @@ fn reports_of(options: &AotOptions) -> ReportSet {
 fn fill_record(record: &mut CompileOptions, request: &EngineRequest<'_>) {
     let options = request.options;
     record.executable_identity = request.identity.0;
-    match request.image_form {
-        Some(TargetImageForm::Absolute) => record.target.image_form = ImageForm::Absolute,
-        Some(TargetImageForm::PositionIndependent) => {
-            record.target.image_form = ImageForm::PositionIndependent;
-        }
-        None => {}
-    }
     record.target.reference_width = match options.heap {
         HeapSize::Standard => ReferenceWidth::Narrow,
         HeapSize::Huge => ReferenceWidth::Wide,

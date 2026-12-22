@@ -39,9 +39,9 @@ JSC_DEFINE_HOST_FUNCTION(jsErrname, (JSGlobalObject * globalObject, JSC::CallFra
             process->m_warnedErrname = true;
             auto scope = DECLARE_THROW_SCOPE(vm);
             Process::emitWarning(globalObject,
-                JSC::jsString(vm, WTF::String("Directly calling process.binding('uv').errname(<val>) is being deprecated. Please make sure to use util.getSystemErrorName() instead."_s)),
-                JSC::jsString(vm, WTF::String("DeprecationWarning"_s)),
-                JSC::jsString(vm, WTF::String("DEP0119"_s)),
+                JSC::jsString(vm, WTF::String("Directly calling process.binding('uv').errname(<val>) is being deprecated. Please make sure to use util.getSystemErrorName() instead."_s).releaseImpl()),
+                JSC::jsString(vm, WTF::String("DeprecationWarning"_s).releaseImpl()),
+                JSC::jsString(vm, WTF::String("DEP0119"_s).releaseImpl()),
                 JSC::jsUndefined());
             RETURN_IF_EXCEPTION(scope, {});
         }
@@ -53,17 +53,17 @@ JSC_DEFINE_HOST_FUNCTION(jsErrname, (JSGlobalObject * globalObject, JSC::CallFra
     // However, we should ensure this function never throws
     // That's why we do not call toPrimitive here or throw on invalid input.
     if (!arg0.isInt32AsAnyInt()) [[unlikely]] {
-        return JSValue::encode(jsString(vm, String("Unknown system error"_s)));
+        return JSValue::encode(jsString(vm, String("Unknown system error"_s).releaseImpl()));
     }
 
     auto err = arg0.asInt32AsAnyInt();
     for (auto& entry : uvErrnoEntries) {
         if (err == entry.value)
-            return JSValue::encode(JSC::jsString(vm, String(entry.name)));
+            return JSValue::encode(JSC::jsString(vm, String(entry.name).releaseImpl()));
     }
 
     // node: `Unknown system error ${err}` (no colon), matching util.getSystemErrorName.
-    return JSValue::encode(jsString(vm, makeString("Unknown system error "_s, err)));
+    return JSValue::encode(jsString(vm, makeString("Unknown system error "_s, err).releaseImpl()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsGetErrorMap, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
@@ -75,9 +75,9 @@ JSC_DEFINE_HOST_FUNCTION(jsGetErrorMap, (JSGlobalObject * globalObject, JSC::Cal
     for (auto& entry : uvErrnoEntries) {
         auto arr = JSC::constructEmptyArray(globalObject, static_cast<JSC::ArrayAllocationProfile*>(nullptr), 2);
         RETURN_IF_EXCEPTION(scope, {});
-        arr->putDirectIndex(globalObject, 0, JSC::jsString(vm, String(entry.name)));
+        arr->putDirectIndex(globalObject, 0, JSC::jsString(vm, String(entry.name).releaseImpl()));
         RETURN_IF_EXCEPTION(scope, {});
-        arr->putDirectIndex(globalObject, 1, JSC::jsString(vm, String(entry.description)));
+        arr->putDirectIndex(globalObject, 1, JSC::jsString(vm, String(entry.description).releaseImpl()));
         RETURN_IF_EXCEPTION(scope, {});
         JSC__JSMap__set(map, globalObject, JSValue::encode(JSC::jsNumber(entry.value)), JSValue::encode(arr));
         RETURN_IF_EXCEPTION(scope, {});

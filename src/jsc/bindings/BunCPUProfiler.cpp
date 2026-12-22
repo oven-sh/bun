@@ -129,10 +129,10 @@ static WTF::String formatLocation(const WTF::String& url, int lineNumber)
 
     // Extract path from file:// URL using WTF::URL
     WTF::String path = url;
-    WTF::URL parsedUrl { url };
+    WTF::URL parsedUrl { url.impl() };
     if (parsedUrl.isValid() && parsedUrl.protocolIsFile()) {
         // fileSystemPath() returns null if the percent-decoded path isn't valid UTF-8.
-        if (auto decoded = parsedUrl.fileSystemPath(); !decoded.isNull())
+        if (WTF::String decoded = parsedUrl.fileSystemPath(); !decoded.isNull())
             path = WTF::move(decoded);
     }
 
@@ -567,9 +567,9 @@ void stopCPUProfiler(JSC::VM& vm, WTF::String* outJSON, WTF::String* outText)
             nodeObj->setInteger("id"_s, node.id);
 
             auto callFrame = JSON::Object::create();
-            callFrame->setString("functionName"_s, node.functionName);
-            callFrame->setString("scriptId"_s, WTF::String::number(node.scriptId));
-            callFrame->setString("url"_s, node.url);
+            callFrame->setString("functionName"_s, node.functionName.impl());
+            callFrame->setString("scriptId"_s, WTF::String::number(node.scriptId).releaseImpl());
+            callFrame->setString("url"_s, node.url.impl());
             callFrame->setInteger("lineNumber"_s, node.lineNumber);
             callFrame->setInteger("columnNumber"_s, node.columnNumber);
 

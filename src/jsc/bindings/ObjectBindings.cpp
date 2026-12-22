@@ -215,7 +215,7 @@ extern "C" EncodedJSValue JSC__JSObject__getFromFresh(JSObject* object, JSGlobal
 extern "C" void JSC__JSObject__putUnderRegisteredSymbol(JSObject* object, JSGlobalObject* globalObject, const EncodedSlice& key, EncodedJSValue value)
 {
     VM& vm = globalObject->vm();
-    auto symbol = vm.symbolRegistry().symbolForKey(Zig::toStringView(key).toStringWithoutCopying());
+    auto symbol = WTF::SymbolRegistry::symbolForKey(*Zig::toStringView(key).toStringWithoutCopying().impl());
     object->putDirect(vm, Identifier::fromUid(vm, symbol.ptr()), JSValue::decode(value));
 }
 
@@ -258,11 +258,11 @@ extern "C" EncodedJSValue JSC__JSObject__ownConstructor(JSObject* object, JSGlob
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     PropertySlot slot(object, PropertySlot::InternalMethodType::GetOwnProperty);
-    bool found = object->methodTable()->getOwnPropertySlot(object, globalObject, vm.propertyNames->constructor, slot);
+    bool found = object->methodTable()->getOwnPropertySlot(object, globalObject, JSC::Identifiers::constructorAtom(), slot);
     RETURN_IF_EXCEPTION(scope, {});
     if (!found)
         return {};
-    RELEASE_AND_RETURN(scope, JSValue::encode(slot.getValue(globalObject, vm.propertyNames->constructor)));
+    RELEASE_AND_RETURN(scope, JSValue::encode(slot.getValue(globalObject, JSC::Identifiers::constructorAtom())));
 }
 
 extern "C" EncodedJSValue JSC__JSObject__prototype(JSObject* object, JSGlobalObject* globalObject)
@@ -283,7 +283,7 @@ extern "C" EncodedJSValue JSC__JSObject__iteratorMethod(JSObject* object, JSGlob
 extern "C" void JSC__JSObject__putToStringTag(JSObject* object, JSGlobalObject* globalObject, JSString* tag, bool isWritable)
 {
     VM& vm = globalObject->vm();
-    object->putDirect(vm, vm.propertyNames->toStringTagSymbol, tag, PropertyAttribute::DontEnum | (isWritable ? PropertyAttribute::None : PropertyAttribute::ReadOnly));
+    object->putDirect(vm, JSC::Identifiers::toStringTagSymbol(), tag, PropertyAttribute::DontEnum | (isWritable ? PropertyAttribute::None : PropertyAttribute::ReadOnly));
 }
 
 extern "C" void JSC__JSObject__putUnderNewSymbol(JSObject* object, JSGlobalObject* globalObject, const EncodedSlice& description, EncodedJSValue value)
@@ -297,8 +297,8 @@ extern "C" void JSC__JSObject__putConstructor(JSObject* prototype, JSGlobalObjec
 {
     VM& vm = globalObject->vm();
     auto* constructor = JSFunction::create(vm, globalObject, 0, Zig::toStringView(name).toString(), call, ImplementationVisibility::Public);
-    constructor->putDirect(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
-    prototype->putDirect(vm, vm.propertyNames->constructor, constructor, PropertyAttribute::DontEnum | 0);
+    constructor->putDirect(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    prototype->putDirect(vm, JSC::Identifiers::constructorAtom(), constructor, PropertyAttribute::DontEnum | 0);
 }
 
 extern "C" void JSC__JSObject__putHiddenGetter(JSObject* object, JSGlobalObject* globalObject, const EncodedSlice& name, NativeFunction getter)
@@ -527,7 +527,7 @@ extern "C" StringImpl* JSC__Identifier__create(JSGlobalObject* globalObject, con
 
 extern "C" JSString* JSC__JSString__createAtom(JSGlobalObject* globalObject, const EncodedSlice& text)
 {
-    return jsString(globalObject->vm(), toIdentifier(globalObject->vm(), text, NameIs::Rare).string());
+    return jsString(globalObject->vm(), toIdentifier(globalObject->vm(), text, NameIs::Rare).releaseImpl());
 }
 
 extern "C" bool JSC__JSObject__putDirectByIdentifier(JSObject* object, JSGlobalObject* globalObject, const Identifier& name, EncodedJSValue value)

@@ -85,9 +85,9 @@ static void maybeEmitEnvNonstringDeprecation(JSGlobalObject* globalObject, JSC::
 
     VM& vm = globalObject->vm();
     Bun::Process::emitWarning(globalObject,
-        jsString(vm, String("Assigning any value other than a string, number, or boolean to a process.env property is deprecated. Please make sure to convert the value to a string before setting process.env with it."_s)),
-        jsString(vm, String("DeprecationWarning"_s)),
-        jsString(vm, String("DEP0104"_s)),
+        jsString(vm, String("Assigning any value other than a string, number, or boolean to a process.env property is deprecated. Please make sure to convert the value to a string before setting process.env with it."_s).releaseImpl()),
+        jsString(vm, String("DeprecationWarning"_s).releaseImpl()),
+        jsString(vm, String("DEP0104"_s).releaseImpl()),
         jsUndefined());
     RETURN_IF_EXCEPTION(scope, );
 }
@@ -353,7 +353,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsTimeZoneEnvironmentVariableGetter, (JSGlobalObject * 
         return JSValue::encode(jsUndefined());
     }
 
-    return JSValue::encode(jsString(vm, Zig::toStringCopy(value)));
+    return JSValue::encode(jsString(vm, Zig::toStringCopy(value).impl()));
 }
 
 // The setters of the three accessors keep the written value under a private name.
@@ -443,7 +443,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsNodeTLSRejectUnauthorizedGetter, (JSGlobalObject * gl
         return JSValue::encode(jsUndefined());
     }
 
-    return JSValue::encode(jsString(vm, Zig::toStringCopy(value)));
+    return JSValue::encode(jsString(vm, Zig::toStringCopy(value).impl()));
 }
 
 JSC_DEFINE_CUSTOM_SETTER(jsNodeTLSRejectUnauthorizedSetter, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, PropertyName propertyName))
@@ -491,7 +491,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsBunConfigVerboseFetchGetter, (JSGlobalObject * global
         return JSValue::encode(jsUndefined());
     }
 
-    return JSValue::encode(jsString(vm, Zig::toStringCopy(value)));
+    return JSValue::encode(jsString(vm, Zig::toStringCopy(value).impl()));
 }
 
 JSC_DEFINE_CUSTOM_SETTER(jsBunConfigVerboseFetchSetter, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, PropertyName propertyName))
@@ -618,7 +618,7 @@ static ALWAYS_INLINE void syncWindowsEnv(SharedEnvStore* store, const String& ke
 // With `env: SHARE_ENV` the worker shares one live environment with the thread
 // that spawned it. JS objects can't cross VMs, so each thread gets its own
 // `process.env` object that is a thin write-through view over the tree's
-// SharedEnvStore (lock-guarded, strings isolatedCopy()'d both ways).
+// SharedEnvStore (lock-guarded, strings copied both ways).
 //
 // Only the JS-visible `process.env` is shared; Bun's Zig-side env map (Bun.env,
 // fetch proxy resolution) is still snapshotted per worker.
@@ -712,7 +712,7 @@ bool JSSharedEnvMap::getOwnPropertySlot(JSObject* object, JSGlobalObject* global
         return Base::getOwnPropertySlot(object, globalObject, propertyName, slot);
     }
 
-    slot.setValue(object, 0, JSC::jsString(vm, value));
+    slot.setValue(object, 0, JSC::jsString(vm, value.impl()));
     return true;
 }
 
@@ -895,7 +895,7 @@ bool JSSharedEnvMap::defineOwnProperty(JSObject* object, JSGlobalObject* globalO
                     syncWindowsEnv(store, String(uid), nullptr);
                     store->remove(String(uid));
                     // An env var name can be an array index.
-                    object->putDirectMayBeIndex(globalObject, propertyName, jsString(vm, existing));
+                    object->putDirectMayBeIndex(globalObject, propertyName, jsString(vm, existing.impl()));
                     RETURN_IF_EXCEPTION(scope, false);
                 }
             }
@@ -1072,9 +1072,9 @@ extern "C" void Bun__ProcessEnv__createFrom(JSGlobalObject* lexicalGlobalObject,
         if (env->getDirect(vm, name))
             continue;
 #if OS(WINDOWS)
-        env->putDirectMayBeIndex(globalObject, name, jsString(vm, String(value)));
+        env->putDirectMayBeIndex(globalObject, name, jsString(vm, value));
 #else
-        env->putInitialValue(globalObject, name, jsString(vm, String(value)));
+        env->putInitialValue(globalObject, name, jsString(vm, value));
 #endif
         // A name that is an index is defined as an element, which throws only when there is no memory.
         if (scope.exception()) [[unlikely]]
@@ -1117,7 +1117,7 @@ JSObject* createEnvironmentVariablesMap(Zig::GlobalObject* globalObject)
     auto valueAt = [&](size_t index) {
         EncodedSlice value = { nullptr, 0 };
         Bun__getEnvValueAt(globalObject, index, &value);
-        return jsString(vm, Zig::toStringCopy(value));
+        return jsString(vm, Zig::toStringCopy(value).impl());
     };
     auto putValue = [&](const Identifier& name, JSValue value) {
 #if OS(WINDOWS)
@@ -1138,7 +1138,7 @@ JSObject* createEnvironmentVariablesMap(Zig::GlobalObject* globalObject)
         auto name = String::fromUTF8ReplacingInvalidSequences(Bun__getEnvKeyAt(globalObject, i).span());
 #if OS(WINDOWS)
         // Avoid [[Set]], which can run an indexed setter on Object.prototype that changes the env table.
-        keyArray->putDirectIndex(globalObject, (unsigned)i, jsString(vm, name));
+        keyArray->putDirectIndex(globalObject, (unsigned)i, jsString(vm, name.impl()));
         RETURN_IF_EXCEPTION(scope, nullptr);
 #endif
         if (name == TZ) {
@@ -1198,7 +1198,7 @@ JSObject* createEnvironmentVariablesMap(Zig::GlobalObject* globalObject)
     args.append(JSC::JSFunction::create(vm, globalObject, 2, "coerceForWrite"_s, jsProcessEnvCoerceForWrite, ImplementationVisibility::Private));
     args.append(JSC::JSFunction::create(vm, globalObject, 1, "resetForDelete"_s, jsProcessEnvResetForDelete, ImplementationVisibility::Private));
     // Handed over so that windowsEnv reads no member of `Symbol` or `Bun`: an object lists a member that was read in front of those that were not.
-    args.append(JSC::Symbol::create(vm, vm.symbolRegistry().symbolForKey("nodejs.util.inspect.custom"_s)));
+    args.append(JSC::Symbol::create(vm, WTF::SymbolRegistry::symbolForKey(*"nodejs.util.inspect.custom"_si)));
     JSC::CallData callData = JSC::getCallData(getSourceEvent);
     JSValue result = JSC::profiledCall(globalObject, JSC::ProfilingReason::API, getSourceEvent, callData, globalObject->globalThis(), args);
     RETURN_IF_EXCEPTION(scope, nullptr);

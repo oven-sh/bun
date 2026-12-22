@@ -18,7 +18,7 @@ static WTF::String makeNotImplementedError(const ASCIILiteral name)
             auto& vm = JSC::getVM(lexicalGlobalObject);                                                                        \
             auto throwScope = DECLARE_THROW_SCOPE(vm);                                                                         \
             auto message = makeNotImplementedError(#str##_s);                                                                  \
-            throwScope.throwException(lexicalGlobalObject, createError(lexicalGlobalObject, message));                         \
+            throwScope.throwException(lexicalGlobalObject, createError(lexicalGlobalObject, message.impl()));                  \
             return {};                                                                                                         \
         }                                                                                                                      \
     }

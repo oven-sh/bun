@@ -46,14 +46,14 @@ MaybeLocal<String> String::NewFromUtf8(Isolate* isolate, char const* data, NewSt
     }
     switch (type) {
     case NewStringType::kNormal:
-        jsString = JSC::jsString(vm, string);
+        jsString = JSC::jsString(vm, string.impl());
         break;
 
     case NewStringType::kInternalized:
         // don't create AtomString directly from the characters, as that gives an empty string
         // instead of replacing invalid UTF-8 sequences
         WTF::AtomString atom_string(string);
-        jsString = JSC::jsString(vm, atom_string);
+        jsString = JSC::jsString(vm, atom_string.impl());
         break;
     }
     return MaybeLocal<String>(isolate->currentHandleScope()->createLocal<String>(vm, jsString));
@@ -87,12 +87,12 @@ MaybeLocal<String> String::NewFromOneByte(Isolate* isolate, const uint8_t* data,
     switch (type) {
     case NewStringType::kNormal: {
         WTF::String string(span);
-        jsString = JSC::jsString(vm, string);
+        jsString = JSC::jsString(vm, string.impl());
         break;
     }
     case NewStringType::kInternalized: {
         WTF::AtomString atom_string(span);
-        jsString = JSC::jsString(vm, atom_string);
+        jsString = JSC::jsString(vm, atom_string.impl());
         break;
     }
     }
@@ -112,7 +112,7 @@ bool String::IsOneByte() const
         return true;
     }
     auto impl = jsString->tryGetValue();
-    return impl->is8Bit();
+    return is8Bit(impl);
 }
 
 bool String::ContainsOnlyOneByte() const
@@ -122,7 +122,7 @@ bool String::ContainsOnlyOneByte() const
         return true;
     }
     auto impl = jsString->tryGetValue();
-    return impl->containsOnlyLatin1();
+    return containsOnlyLatin1(impl);
 }
 
 bool String::IsExternal() const
@@ -132,7 +132,7 @@ bool String::IsExternal() const
         return false;
     }
     auto impl = jsString->tryGetValue();
-    return !impl->isNull() && impl->impl()->isExternal();
+    return impl->get() && impl->get()->isExternal();
 }
 
 bool String::IsExternalTwoByte() const
@@ -142,7 +142,7 @@ bool String::IsExternalTwoByte() const
         return false;
     }
     auto impl = jsString->tryGetValue();
-    return !impl->isNull() && impl->impl()->isExternal() && !impl->is8Bit();
+    return impl->get() && impl->get()->isExternal() && !impl->get()->is8Bit();
 }
 
 bool String::IsExternalOneByte() const
@@ -152,7 +152,7 @@ bool String::IsExternalOneByte() const
         return false;
     }
     auto impl = jsString->tryGetValue();
-    return !impl->isNull() && impl->impl()->isExternal() && impl->is8Bit();
+    return impl->get() && impl->get()->isExternal() && impl->get()->is8Bit();
 }
 
 int String::WriteUtf8(Isolate* isolate, char* buffer, int length, int* nchars_ref, int options) const

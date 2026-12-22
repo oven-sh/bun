@@ -35,7 +35,7 @@ namespace {
 
 void throwError(JSGlobalObject* globalObject, ThrowScope& scope, const String& message)
 {
-    throwException(globalObject, scope, createError(globalObject, message));
+    throwException(globalObject, scope, createError(globalObject, message.impl()));
 }
 
 // `${JSON.stringify(value, null, 2)}`
@@ -59,7 +59,7 @@ JSString* toStringOrDescription(JSGlobalObject* globalObject, JSValue value)
         throwOutOfMemoryError(globalObject, scope);
         return nullptr;
     }
-    return jsString(vm, *description);
+    return jsString(vm, description->impl());
 }
 
 // Appends to the message for src/lint/js_plugin/reports.rs, which documents the layout. Every target of Bun is little-endian.
@@ -184,7 +184,7 @@ JSValue interpolate(JSGlobalObject* globalObject, const LintReportState& names, 
     }
 
     // Keeps the characters alive while getters and `toString` run.
-    String text = string->value(globalObject);
+    String text { string->value(globalObject)->get() };
     RETURN_IF_EXCEPTION(scope, {});
     size_t open = text.find("{{"_s);
     if (open == notFound)
@@ -228,7 +228,7 @@ JSValue interpolate(JSGlobalObject* globalObject, const LintReportState& names, 
         throwOutOfMemoryError(globalObject, scope);
         return {};
     }
-    return jsString(vm, result.toString());
+    return jsString(vm, result.toString().impl());
 }
 
 // A fix that has passed ESLint's `assertValidFix`.
@@ -287,7 +287,7 @@ Fix cloneFix(JSGlobalObject* globalObject, const LintReportState& names, JSValue
     RETURN_IF_EXCEPTION(scope, {});
     Fix result { true, edit.start, edit.end, {} };
     if (text.isString()) [[likely]] {
-        result.text = asString(text)->value(globalObject);
+        result.text = asString(text)->value(globalObject)->get();
         RETURN_IF_EXCEPTION(scope, {});
     }
     return result;
@@ -298,14 +298,14 @@ __attribute__((minsize)) void collect(JSGlobalObject* globalObject, JSObject* it
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue method = iterable->get(globalObject, vm.propertyNames->iteratorSymbol);
+    JSValue method = iterable->get(globalObject, JSC::Identifiers::iteratorSymbol());
     RETURN_IF_EXCEPTION(scope, );
     if (!method.isUndefinedOrNull()) {
         scope.release();
         forEachInIterable(*globalObject, iterable, method, [&](VM&, JSGlobalObject&, JSValue item) { items.append(item); });
         return;
     }
-    JSValue lengthValue = iterable->get(globalObject, vm.propertyNames->length);
+    JSValue lengthValue = iterable->get(globalObject, JSC::Identifiers::lengthAtom());
     RETURN_IF_EXCEPTION(scope, );
     uint64_t length = lengthValue.toLength(globalObject);
     RETURN_IF_EXCEPTION(scope, );
@@ -329,7 +329,7 @@ __attribute__((minsize)) Fix mergeFixes(JSGlobalObject* globalObject, LintHost* 
 
     MarkedArgumentBuffer fixes;
     collect(globalObject, iterable, fixes);
-    RETURN_IF_EXCEPTION(scope, {});
+    RETURN_IF_EXCEPTION(scope, (fixes.overflowCheckNotNeeded(), Fix {}));
     if (fixes.hasOverflowed()) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
         return {};
@@ -430,7 +430,7 @@ Fix normalizeFixes(JSGlobalObject* globalObject, LintHost* host, JSValue owner, 
     }
     // What the fixer makes isn't iterable, as long as nobody has made every object so.
     if (asObject(fix)->structure() != state.fixStructure.get() || !state.isObjectPrototypePlain(globalObject)) {
-        bool isIterable = asObject(fix)->hasProperty(globalObject, vm.propertyNames->iteratorSymbol);
+        bool isIterable = asObject(fix)->hasProperty(globalObject, JSC::Identifiers::iteratorSymbol());
         RETURN_IF_EXCEPTION(scope, {});
         if (isIterable)
             RELEASE_AND_RETURN(scope, mergeFixes(globalObject, host, asObject(fix)));
@@ -516,7 +516,7 @@ JSValue messageOf(JSGlobalObject* globalObject, Descriptor& descriptor, JSValue 
     RETURN_IF_EXCEPTION(scope, {});
     String json = stringify(globalObject, messages);
     RETURN_IF_EXCEPTION(scope, {});
-    throwTypeError(globalObject, scope, makeString("context.report() called with a messageId of '"_s, id, "' which is not present in the 'messages' config: "_s, json));
+    throwTypeError(globalObject, scope, makeString("context.report() called with a messageId of '"_s, id, "' which is not present in the 'messages' config: "_s, json).impl());
     return {};
 }
 
@@ -542,12 +542,12 @@ __attribute__((minsize)) void validateSuggestion(JSGlobalObject* globalObject, c
             String id = messageId.toWTFString(globalObject);
             RETURN_IF_EXCEPTION(scope, );
             if (!hasMessages) {
-                throwTypeError(globalObject, scope, makeString("context.report() called with a suggest option with a messageId '"_s, id, "', but no messages were present in the rule metadata."_s));
+                throwTypeError(globalObject, scope, makeString("context.report() called with a suggest option with a messageId '"_s, id, "', but no messages were present in the rule metadata."_s).impl());
                 return;
             }
             String json = stringify(globalObject, messages);
             RETURN_IF_EXCEPTION(scope, );
-            throwTypeError(globalObject, scope, makeString("context.report() called with a suggest option with a messageId '"_s, id, "' which is not present in the 'messages' config: "_s, json));
+            throwTypeError(globalObject, scope, makeString("context.report() called with a suggest option with a messageId '"_s, id, "' which is not present in the 'messages' config: "_s, json).impl());
             return;
         }
         JSValue desc = suggestion.get(globalObject, names.desc);
@@ -569,7 +569,7 @@ __attribute__((minsize)) void validateSuggestion(JSGlobalObject* globalObject, c
     if (!fix.isCallable()) {
         String json = stringify(globalObject, suggestion);
         RETURN_IF_EXCEPTION(scope, );
-        throwTypeError(globalObject, scope, makeString("context.report() called with a suggest option without a fix function. See: "_s, json));
+        throwTypeError(globalObject, scope, makeString("context.report() called with a suggest option without a fix function. See: "_s, json).impl());
         return;
     }
     kept.append(suggestion);
@@ -603,19 +603,19 @@ __attribute__((minsize)) NEVER_INLINE Mapped mapSuggestions(JSGlobalObject* glob
     MarkedArgumentBuffer suggested;
     // `suggest.forEach(..)`, which skips holes.
     JSObject* list = asObject(suggest);
-    JSValue lengthValue = list->get(globalObject, globalObject->vm().propertyNames->length);
+    JSValue lengthValue = list->get(globalObject, JSC::Identifiers::lengthAtom());
     RETURN_IF_EXCEPTION(scope, {});
     uint64_t length = lengthValue.toLength(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     for (uint64_t i = 0; i < length; ++i) {
         bool exists = list->hasProperty(globalObject, i);
-        RETURN_IF_EXCEPTION(scope, {});
+        RETURN_IF_EXCEPTION(scope, (suggested.overflowCheckNotNeeded(), Mapped {}));
         if (!exists)
             continue;
         JSValue suggestion = list->get(globalObject, i);
-        RETURN_IF_EXCEPTION(scope, {});
+        RETURN_IF_EXCEPTION(scope, (suggested.overflowCheckNotNeeded(), Mapped {}));
         validateSuggestion(globalObject, state, suggestion, messages, suggested);
-        RETURN_IF_EXCEPTION(scope, {});
+        RETURN_IF_EXCEPTION(scope, (suggested.overflowCheckNotNeeded(), Mapped {}));
     }
     if (suggested.hasOverflowed()) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
@@ -690,7 +690,7 @@ double offsetForOxlint(JSGlobalObject* globalObject, LintHost* host, JSValue pos
             return 0;
         if (!column && line == lines + 1)
             return length;
-        throwRangeError(globalObject, scope, makeString("Line number out of range (line "_s, line, " requested). Line numbers should be 1-based, and less than or equal to number of lines in file ("_s, lines, ")."_s));
+        throwRangeError(globalObject, scope, makeString("Line number out of range (line "_s, line, " requested). Line numbers should be 1-based, and less than or equal to number of lines in file ("_s, lines, ")."_s).impl());
         return {};
     }
     int64_t offset = starts[static_cast<size_t>(line - 1)] + column;
@@ -781,7 +781,7 @@ bool LintReportState::checkObjectPrototype(JSGlobalObject* globalObject, LintHos
         if (structure->get(vm, name) != invalidOffset)
             return false;
     }
-    if (structure->get(vm, vm.propertyNames->iteratorSymbol) != invalidOffset)
+    if (structure->get(vm, JSC::Identifiers::iteratorSymbol()) != invalidOffset)
         return false;
     plainObjectPrototype.set(vm, host, structure);
     return true;
@@ -1165,12 +1165,12 @@ __attribute__((minsize)) void createFixerClass(JSGlobalObject* globalObject, Lin
     JSObject* prototype = constructEmptyObject(globalObject);
     JSFunction* constructor = JSFunction::create(vm, globalObject, 1, "RuleFixer"_s, callRuleFixer, ImplementationVisibility::Public, NoIntrinsic, constructRuleFixer);
     // `length` and `name` come first. A function makes them when they're first asked for.
-    constructor->get(globalObject, vm.propertyNames->length);
+    constructor->get(globalObject, JSC::Identifiers::lengthAtom());
     RETURN_IF_EXCEPTION(scope, );
-    constructor->get(globalObject, vm.propertyNames->name);
+    constructor->get(globalObject, JSC::Identifiers::nameAtom());
     RETURN_IF_EXCEPTION(scope, );
-    constructor->putDirect(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
-    prototype->putDirect(vm, vm.propertyNames->constructor, constructor, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    constructor->putDirect(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    prototype->putDirect(vm, JSC::Identifiers::constructorAtom(), constructor, static_cast<unsigned>(PropertyAttribute::DontEnum));
     auto add = [&](ASCIILiteral name, unsigned length, NativeFunction function) {
         JSFunction* method = JSFunction::create(vm, globalObject, length, name, function, ImplementationVisibility::Public);
         prototype->putDirect(vm, Identifier::fromString(vm, name), method, static_cast<unsigned>(PropertyAttribute::DontEnum));
@@ -1229,11 +1229,11 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsLintReporter, __attribute__((minsize)
     JSBoundFunction* report = JSBoundFunction::create(vm, globalObject, state.target.get(), rule, ArgList(), 0, nullptr, makeSource("report"_s, SourceOrigin(), SourceTaintedOrigin::Untainted));
     RETURN_IF_EXCEPTION(scope, {});
     // Its name would be "bound report". Both properties are made when they're first asked for, `length` first.
-    report->get(globalObject, vm.propertyNames->length);
+    report->get(globalObject, JSC::Identifiers::lengthAtom());
     RETURN_IF_EXCEPTION(scope, {});
-    report->get(globalObject, vm.propertyNames->name);
+    report->get(globalObject, JSC::Identifiers::nameAtom());
     RETURN_IF_EXCEPTION(scope, {});
-    report->putDirect(vm, vm.propertyNames->name, state.reportName.get(), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
+    report->putDirect(vm, JSC::Identifiers::nameAtom(), state.reportName.get(), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
     rule->putDirectOffset(vm, 2, report);
     return JSValue::encode(rule);
 }

@@ -21,7 +21,7 @@ extern "C" void JSC__JSObject__addErrorInfo(JSObject* object, JSGlobalObject* gl
 
 extern "C" ErrorInstance* JSC__ErrorInstance__createFromParts(JSGlobalObject* globalObject, ErrorType type, JSString* message, uint32_t line, uint32_t column, JSString* sourceURL, JSString* stack)
 {
-    auto valueOf = [](JSString* stringOrNull) { return stringOrNull ? stringOrNull->tryGetValue().data : String(); };
+    auto valueOf = [](JSString* stringOrNull) { return stringOrNull ? RefPtr<StringImpl> { stringOrNull->tryGetValue() } : nullptr; };
     return ErrorInstance::create(globalObject, valueOf(message), type, { line, column }, valueOf(sourceURL), valueOf(stack));
 }
 

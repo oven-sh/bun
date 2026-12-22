@@ -106,7 +106,7 @@ extern "C" int32_t ReadableStreamTag__tagged(Zig::GlobalObject* globalObject, JS
 
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (!isNonHostAsyncGeneratorFunction(object)) {
-        JSValue iteratorMethod = object->getIfPropertyExists(globalObject, vm.propertyNames->asyncIteratorSymbol);
+        JSValue iteratorMethod = object->getIfPropertyExists(globalObject, JSC::Identifiers::asyncIteratorSymbol());
         RETURN_IF_EXCEPTION(scope, -1);
         if (!iteratorMethod || !iteratorMethod.isCallable())
             return -1;

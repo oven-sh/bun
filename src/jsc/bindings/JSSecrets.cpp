@@ -141,7 +141,7 @@ struct SecretsJobOptions {
             JSValue serviceValue = getIfPropertyExistsPrototypePollutionMitigation(globalObject, options, Identifier::fromString(vm, "service"_s));
             RETURN_IF_EXCEPTION(scope, false);
 
-            JSValue nameValue = getIfPropertyExistsPrototypePollutionMitigation(globalObject, options, vm.propertyNames->name);
+            JSValue nameValue = getIfPropertyExistsPrototypePollutionMitigation(globalObject, options, JSC::Identifiers::nameAtom());
             RETURN_IF_EXCEPTION(scope, false);
 
             if (!serviceValue.isString() || !nameValue.isString()) {
@@ -150,7 +150,7 @@ struct SecretsJobOptions {
             }
 
             if (operation == SET) {
-                JSValue passwordValue = getIfPropertyExistsPrototypePollutionMitigation(globalObject, options, vm.propertyNames->value);
+                JSValue passwordValue = getIfPropertyExistsPrototypePollutionMitigation(globalObject, options, JSC::Identifiers::valueAtom());
                 RETURN_IF_EXCEPTION(scope, false);
 
                 if (passwordValue.isString()) {
@@ -320,7 +320,7 @@ void Bun__SecretsJobOptions__runFromJS(SecretsJobOptions* opts, JSGlobalObject* 
         case SecretsJobOptions::GET:
             if (opts->resultPassword.has_value()) {
                 auto resultPassword = WTF::move(opts->resultPassword.value());
-                result = jsString(vm, String::fromUTF8(resultPassword.span()));
+                result = jsString(vm, String::fromUTF8(resultPassword.span()).releaseImpl());
                 memsetSpan(resultPassword.mutableSpan(), 0);
             } else {
                 result = jsNull();
@@ -411,15 +411,15 @@ JSObject* createSecretsObject(VM& vm, JSGlobalObject* globalObject)
 {
     JSObject* object = constructEmptyObject(globalObject);
 
-    object->putDirect(vm, vm.propertyNames->get,
+    object->putDirect(vm, JSC::Identifiers::getAtom(),
         JSFunction::create(vm, globalObject, 1, "get"_s, secretsGet, ImplementationVisibility::Public),
         PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
 
-    object->putDirect(vm, vm.propertyNames->set,
+    object->putDirect(vm, JSC::Identifiers::setAtom(),
         JSFunction::create(vm, globalObject, 2, "set"_s, secretsSet, ImplementationVisibility::Public),
         PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
 
-    object->putDirect(vm, vm.propertyNames->deleteKeyword,
+    object->putDirect(vm, JSC::Identifiers::deleteAtom(),
         JSFunction::create(vm, globalObject, 1, "delete"_s, secretsDelete, ImplementationVisibility::Public),
         PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
 

@@ -164,7 +164,7 @@ BUN_DEFINE_HOST_FUNCTION(jsBufferTranscode,
     auto parseEncodingArgument = [&](JSValue value) -> TranscodeEncoding {
         if (value.isUndefinedOrNull())
             return TranscodeEncoding::Utf8;
-        auto string = value.toWTFString(globalObject);
+        String string = value.toWTFString(globalObject);
         if (string.isEmpty())
             return TranscodeEncoding::Utf8;
         return parseTranscodeEncoding(string);
@@ -278,8 +278,8 @@ BUN_DEFINE_HOST_FUNCTION(jsBufferTranscode,
     }
 
     if (errorCode != 0) {
-        auto* error = JSC::createError(globalObject, makeString("Unable to transcode Buffer ["_s, errorName, "]"_s));
-        Bun::putDirectNamed(vm, error, "code"_s, JSC::jsString(vm, String(errorName)));
+        auto* error = JSC::createError(globalObject, makeString("Unable to transcode Buffer ["_s, errorName, "]"_s).impl());
+        Bun::putDirectNamed(vm, error, "code"_s, JSC::jsString(vm, String(errorName).releaseImpl()));
         Bun::putDirectNamed(vm, error, "errno"_s, JSC::jsNumber(errorCode));
         throwException(globalObject, scope, error);
         return {};

@@ -225,7 +225,7 @@ static JSC::JSString* escapeHTMLString(JSC::JSGlobalObject* globalObject, JSC::J
     }
 
     ASSERT(static_cast<size_t>(dst - out.data()) == outLength);
-    return JSC::jsString(vm, WTF::String(impl.releaseNonNull()));
+    return JSC::jsString(vm, impl.releaseNonNull());
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionBunEscapeHTML, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))

@@ -488,20 +488,18 @@ non-transferring path UAFs at GC.
 
 ### Cross-thread string hazards
 
-`StringImpl` refcounts are atomic; two things are per-thread: using a string as
-a property key (`Identifier::fromString`) atomizes a non-atom impl _in place_
-into the current thread's atom table, and the last `deref()` of an atom removes
-it from the _current_ thread's table (`RELEASE_ASSERT(wasRemoved)`). The lazily
-computed hash/flags word is updated atomically only while the impl has more than
-one reference (`StringImpl::setMutableFlags()`). Rules:
+`StringImpl`'s reference count and its hash and flags are one atomic word, and
+the process has one atom table: using a string as a property key
+(`Identifier::fromString`) atomizes a non-atom impl _in place_ into it, and the
+last `deref()` of an atom removes it from there, on whichever thread. Rules:
 
 - Handing a value to one other thread (work pool, HTTP thread):
   `String::thread_isolated_copy()`, `ThreadIsolated<T>`, or own bytes
   (`Box<[u8]>`, `clone_utf8` on arrival).
 - Letting several VMs reach one impl (process-global registry, one
   `BroadcastChannel` message with many receivers): `String::make_thread_shareable()`
-  (C++ `Bun::makeThreadShareable`) once — pre-hashed, never atomized in place, so each
-  receiver's atom table takes its own copy — then hand out plain `clone()`s.
+  (C++ `Bun::makeThreadShareable`) once — a copy if it was an atom, a symbol or a
+  substring, and pre-hashed — then hand out plain `clone()`s.
   Static strings already qualify.
 
 Worked examples: `ObjectURLRegistry`, `StandaloneModuleGraph::File`, the

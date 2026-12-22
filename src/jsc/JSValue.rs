@@ -214,8 +214,8 @@ impl JSValue {
     }
     #[inline]
     pub fn is_cell(self) -> bool {
-        // NotCellMask = NumberTag | OtherTag (0xfffe_0000_0000_0000 | 0x2).
-        const NOT_CELL_MASK: usize = 0xfffe_0000_0000_0002;
+        // NotCellMask = NumberTag | OtherTag | 0x1 (0xfffe_0000_0000_0000 | 0x2 | 0x1).
+        const NOT_CELL_MASK: usize = 0xfffe_0000_0000_0003;
         !self.is_empty() && (self.0 & NOT_CELL_MASK) == 0
     }
     /// False for a cell the last completed GC found dead but the sweeper has not destroyed yet.

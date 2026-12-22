@@ -208,7 +208,7 @@ __attribute__((minsize)) static void stubEnv(Zig::GlobalObject* globalObject, JS
     RETURN_IF_EXCEPTION(scope, );
     if (!value.isUndefined()) {
         if (name == "DEV"_s || name == "PROD"_s || name == "SSR"_s) {
-            value = value.toBoolean(globalObject) ? jsString(vm, String("1"_s)) : jsEmptyString(vm);
+            value = value.toBoolean(globalObject) ? jsString(vm, String("1"_s).releaseImpl()) : jsEmptyString(vm);
         } else {
             value = value.toString(globalObject);
             RETURN_IF_EXCEPTION(scope, );
@@ -218,14 +218,14 @@ __attribute__((minsize)) static void stubEnv(Zig::GlobalObject* globalObject, JS
     JSObject* env = processEnv(globalObject);
     RETURN_IF_EXCEPTION(scope, );
     JSMap* originals = ensureMap(vm, globalObject, globalObject->mockModule.stubbedEnvs);
-    JSValue nameString = jsString(vm, name);
+    JSValue nameString = jsString(vm, name.impl());
 #if OS(WINDOWS)
     String upperName = name.convertToUppercaseWithoutLocale();
     if (upperName.isNull()) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
         return;
     }
-    JSValue key = jsString(vm, upperName);
+    JSValue key = jsString(vm, upperName.impl());
 #else
     JSValue key = nameString;
 #endif
@@ -289,7 +289,7 @@ static JSPromise* pendingDynamicImport(Zig::GlobalObject* globalObject)
             continue;
         }
         // Vitest only waits for modules, and a factory isn't one.
-        if (!pending && !(value.isString() && isModuleMockWaitingForFactory(globalObject, asString(value)->tryGetValue())))
+        if (!pending && !(value.isString() && isModuleMockWaitingForFactory(globalObject, asString(value)->tryGetValue()->get())))
             pending = promise;
     }
     return pending;
@@ -306,7 +306,7 @@ void didStartDynamicImport(Zig::GlobalObject* globalObject, JSPromise* import, c
         pendingDynamicImport(globalObject);
         RETURN_IF_EXCEPTION(scope, );
     }
-    RELEASE_AND_RETURN(scope, JSC__JSMap__set(imports, globalObject, JSValue::encode(import), JSValue::encode(key.isNull() ? jsUndefined() : jsString(vm, key))));
+    RELEASE_AND_RETURN(scope, JSC__JSMap__set(imports, globalObject, JSValue::encode(import), JSValue::encode(key.isNull() ? jsUndefined() : jsString(vm, key.impl()))));
 }
 
 JSC_DECLARE_HOST_FUNCTION(jsViFulfillUnlessImporting);

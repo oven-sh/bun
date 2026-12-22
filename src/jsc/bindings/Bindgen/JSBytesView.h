@@ -108,7 +108,7 @@ public:
     {
         auto& vm = JSC::getVM(&globalObject);
         auto scope = DECLARE_THROW_SCOPE(vm);
-        m_string = string->value(&globalObject);
+        m_string = string->value(&globalObject)->get();
         RETURN_IF_EXCEPTION(scope, false);
         return true;
     }

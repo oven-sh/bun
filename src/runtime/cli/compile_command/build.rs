@@ -1,6 +1,6 @@
 use bun_aot::engine::{
-    EngineModuleId, ExecutableIdentity, TargetImageForm, describe_difference_of_runtime,
-    has_compiler, image_alignment, used_features,
+    EngineModuleId, ExecutableIdentity, describe_difference_of_runtime, has_compiler,
+    image_alignment, used_features,
 };
 use bun_aot::statistics::{log_part_outside_stages, log_time_outside_stages};
 use bun_ast::Loader;
@@ -441,7 +441,6 @@ pub(super) fn corrupted_program() -> CompileFailure {
 #[derive(Copy, Clone)]
 struct Target {
     identity: ExecutableIdentity,
-    image_form: Option<TargetImageForm>,
     left_out: LeftOutOfBuild,
 }
 
@@ -460,7 +459,6 @@ fn check_request(request: &CompileRequest<'_, '_>) -> Result<Target, CompileFail
     find_process_identity()
         .map(|identity| Target {
             identity: ExecutableIdentity(identity),
-            image_form: None,
             left_out: LeftOutOfBuild(Bun__AOT__whatThisBuildLeavesOut()),
         })
         .map_err(CompileFailure::NoIdentity)
@@ -483,17 +481,6 @@ unsafe extern "C" {
     /// The header of the section with the modules, which nothing writes.
     safe static bun_internal_modules_header: BuiltinModulesHeader;
     safe fn Bun__AOT__whatThisBuildLeavesOut() -> u32;
-}
-
-const OFFSET_OF_IMAGE_FORM_IN_DESCRIPTION: usize = 26;
-
-fn image_form_of(template: &Template) -> Option<TargetImageForm> {
-    let engine = template.description.record(RuntimeDescription::ENGINE)?;
-    match engine.get(OFFSET_OF_IMAGE_FORM_IN_DESCRIPTION)? {
-        0 => Some(TargetImageForm::Absolute),
-        1 => Some(TargetImageForm::PositionIndependent),
-        _ => None,
-    }
 }
 
 fn left_out_of(template: &Template) -> LeftOutOfBuild {
@@ -525,7 +512,6 @@ fn check_template(path: &[u8]) -> Result<Target, CompileFailure> {
         }),
         None => Ok(Target {
             identity: ExecutableIdentity(template.identity),
-            image_form: image_form_of(&template),
             left_out: left_out_of(&template),
         }),
     }
@@ -610,7 +596,6 @@ fn build_program(
         assets: request.executable.assets,
         options: &options,
         executable_identity: target.identity,
-        image_form: target.image_form,
         module_prefix,
         outfile: outfile.as_deref(),
         replaced_file: replaced_file.as_deref(),

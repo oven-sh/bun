@@ -167,7 +167,7 @@ JSC::EncodedJSValue V::validateArray(JSC::ThrowScope& scope, JSC::JSGlobalObject
     bool isArray = JSC::isArray(globalObject, value);
     RETURN_IF_EXCEPTION(scope, {});
     if (!isArray) {
-        auto nameString = name.toWTFString(globalObject);
+        WTF::String nameString = name.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         return Bun::ERR::INVALID_ARG_INSTANCE(scope, globalObject, nameString, "Array"_s, value);
     }

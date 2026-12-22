@@ -59,7 +59,7 @@ BUN_DEFINE_HOST_FUNCTION(Bun__highwayStringsForTesting, (JSC::JSGlobalObject * g
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    auto op = callFrame->argument(0).toWTFString(globalObject);
+    WTF::String op = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
     auto* view = dynamicDowncast<JSC::JSArrayBufferView>(callFrame->argument(1));

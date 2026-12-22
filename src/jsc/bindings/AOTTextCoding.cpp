@@ -202,7 +202,7 @@ static JSC::JSString* tryCreateString(JSC::VM& vm, std::span<const CharacterType
     if (!impl) [[unlikely]]
         return nullptr;
     memcpy(copy.data(), characters.data(), characters.size_bytes());
-    return JSC::jsString(vm, String(impl.releaseNonNull()));
+    return JSC::jsString(vm, impl.releaseNonNull());
 }
 
 static bool hasLeadByteAboveLatin1(std::span<const uint8_t> bytes)
@@ -243,7 +243,7 @@ static JSC::JSString* tryDecodeUTF8(JSC::VM& vm, std::span<const uint8_t> bytes,
         if (!impl) [[unlikely]]
             return nullptr;
         StringImpl::copyCharacters(narrow, decoded);
-        return JSC::jsString(vm, String(impl.releaseNonNull()));
+        return JSC::jsString(vm, impl.releaseNonNull());
     }
     auto* characters = reinterpret_cast<const char*>(bytes.data());
     if (!simdutf::validate_utf8(characters, bytes.size()))
@@ -256,7 +256,7 @@ static JSC::JSString* tryDecodeUTF8(JSC::VM& vm, std::span<const uint8_t> bytes,
             return nullptr;
         size_t written = simdutf::convert_valid_utf8_to_latin1(characters, bytes.size(), reinterpret_cast<char*>(narrow.data()));
         RELEASE_ASSERT(written == narrow.size());
-        return JSC::jsString(vm, String(impl.releaseNonNull()));
+        return JSC::jsString(vm, impl.releaseNonNull());
     }
     std::span<char16_t> units;
     RefPtr<StringImpl> impl = StringImpl::tryCreateUninitialized(length, units);
@@ -264,7 +264,7 @@ static JSC::JSString* tryDecodeUTF8(JSC::VM& vm, std::span<const uint8_t> bytes,
         return nullptr;
     size_t written = simdutf::convert_valid_utf8_to_utf16le(characters, bytes.size(), units.data());
     RELEASE_ASSERT(written == units.size());
-    return JSC::jsString(vm, String(impl.releaseNonNull()));
+    return JSC::jsString(vm, impl.releaseNonNull());
 }
 
 } // namespace Bun

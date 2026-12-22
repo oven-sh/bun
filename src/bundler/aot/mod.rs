@@ -20,7 +20,7 @@ pub mod testing;
 use crate::bundle_v2::{BundleV2, FileMap, JSBundlerPlugin, dispatch};
 use crate::{OutputFile, Transpiler};
 use bun_aot::BuildFailed;
-use bun_aot::engine::{EngineResult, ExecutableIdentity, TargetImageForm};
+use bun_aot::engine::{EngineResult, ExecutableIdentity};
 use bun_aot::module_list::ModuleList;
 use bun_aot::report::SourceTexts;
 use bun_aot::statistics::{Stage, Statistics};
@@ -54,7 +54,6 @@ pub struct AotBuildRequest<'r, 'a> {
     pub assets: &'r [Box<[u8]>],
     pub options: &'r AotOptions,
     pub executable_identity: ExecutableIdentity,
-    pub image_form: Option<TargetImageForm>,
     pub module_prefix: &'r [u8],
     /// The absolute path of the executable that the build writes.
     pub outfile: Option<&'r [u8]>,
@@ -153,7 +152,6 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         assets,
         options: aot,
         executable_identity,
-        image_form,
         module_prefix,
         outfile,
         replaced_file,
@@ -180,7 +178,6 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         assets,
         aot,
         executable_identity,
-        image_form,
         module_prefix,
         typescript_libs,
         file_map,

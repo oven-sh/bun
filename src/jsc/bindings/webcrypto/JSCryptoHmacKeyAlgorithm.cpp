@@ -45,13 +45,13 @@ JSC::JSObject* convertDictionaryToJS(JSC::JSGlobalObject& lexicalGlobalObject, J
 
     auto nameValue = toJS<IDLDOMString>(lexicalGlobalObject, throwScope, dictionary.name);
     RETURN_IF_EXCEPTION(throwScope, {});
-    result->putDirect(vm, vm.propertyNames->name, nameValue);
+    result->putDirect(vm, JSC::Identifiers::nameAtom(), nameValue);
     auto hashValue = toJS<IDLDictionary<CryptoKeyAlgorithm>>(lexicalGlobalObject, globalObject, throwScope, dictionary.hash);
     RETURN_IF_EXCEPTION(throwScope, {});
     Bun::putDirectNamed(vm, result, "hash"_s, hashValue);
     auto lengthValue = toJS<IDLUnsignedLong>(lexicalGlobalObject, throwScope, dictionary.length);
     RETURN_IF_EXCEPTION(throwScope, {});
-    result->putDirect(vm, vm.propertyNames->length, lengthValue);
+    result->putDirect(vm, JSC::Identifiers::lengthAtom(), lengthValue);
     return result;
 }
 

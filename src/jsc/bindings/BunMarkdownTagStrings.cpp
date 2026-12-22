@@ -39,7 +39,7 @@ void MarkdownTagStrings::initialize()
             auto& self = defaultGlobalObject(init.owner)->markdownTagStrings();
             size_t i = &init.property - self.m_strings;
             ASSERT(i < std::size(self.m_strings));
-            init.set(jsOwnedString(init.vm, tagLiterals[i]));
+            init.set(jsOwnedString(init.vm, String { tagLiterals[i] }.impl()));
         });
     }
 }

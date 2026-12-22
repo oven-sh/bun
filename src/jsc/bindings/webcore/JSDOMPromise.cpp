@@ -48,7 +48,7 @@ auto DOMPromise::whenPromiseIsSettled(JSDOMGlobalObject* globalObject, JSC::JSOb
     });
 
     auto scope = DECLARE_THROW_SCOPE(vm);
-    const JSC::Identifier& privateName = vm.propertyNames->builtinNames().thenPrivateName();
+    const JSC::Identifier& privateName = JSC::Identifiers::thenPrivateName();
     auto thenFunction = promise->get(&lexicalGlobalObject, privateName);
 
     EXCEPTION_ASSERT(!scope.exception() || vm.hasPendingTerminationException());

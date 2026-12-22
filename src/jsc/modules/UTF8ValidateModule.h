@@ -11,7 +11,7 @@ generateNativeModule_UTF8Validate(JSC::JSGlobalObject* globalObject,
 {
     auto& vm = JSC::getVM(globalObject);
 
-    exportNames.append(vm.propertyNames->defaultKeyword);
+    exportNames.append(JSC::Identifiers::defaultAtom());
     exportValues.append(JSC::JSFunction::create(
         vm, globalObject, 1, "utf8Validate"_s, jsBufferConstructorFunction_isUtf8,
         ImplementationVisibility::Public, NoIntrinsic));

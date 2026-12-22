@@ -167,7 +167,7 @@ static JSC::EncodedJSValue closedLibraryFunction(JSC::JSGlobalObject* globalObje
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* function = uncheckedDowncast<JSFFIFunction>(callFrame->jsCallee());
-    return JSC::throwVMTypeError(globalObject, scope, makeString("bun:ffi: cannot call '"_s, function->name(vm), "' because its library was closed"_s));
+    return JSC::throwVMTypeError(globalObject, scope, makeString("bun:ffi: cannot call '"_s, function->name(vm), "' because its library was closed"_s).impl());
 }
 
 void JSFFIFunction::close()

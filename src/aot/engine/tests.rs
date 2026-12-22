@@ -47,7 +47,6 @@ fn request_for(options: &AotOptions, thread_count: NonZeroUsize) -> EngineReques
     EngineRequest {
         options,
         identity: IDENTITY,
-        image_form: None,
         thread_count,
         lists_inlined_strings: false,
     }
@@ -292,22 +291,6 @@ fn engine_defaults_are_preserved() {
         record.checks = defaults.checks;
     });
     assert_eq!(record, expected);
-}
-
-#[test]
-fn image_form_of_the_target_replaces_the_default() {
-    let options = AotOptions::default();
-    let mut request = request_for(&options, THREAD_COUNT);
-    let mut record: CompileOptions = zeroed();
-    record.target.image_form = ImageForm::PositionIndependent;
-    fill_record(&mut record, &request);
-    assert_eq!(record.target.image_form, ImageForm::PositionIndependent);
-    request.image_form = Some(TargetImageForm::Absolute);
-    fill_record(&mut record, &request);
-    assert_eq!(record.target.image_form, ImageForm::Absolute);
-    request.image_form = Some(TargetImageForm::PositionIndependent);
-    fill_record(&mut record, &request);
-    assert_eq!(record.target.image_form, ImageForm::PositionIndependent);
 }
 
 #[test]

@@ -110,7 +110,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionJITTierOf, (JSGlobalObject * globalObject, Ca
     CodeBlock* codeBlock = executable ? executable->codeBlockForCall() : nullptr;
     if (!codeBlock)
         return JSValue::encode(jsUndefined());
-    return JSValue::encode(jsNontrivialString(vm, String(JITCode::typeName(codeBlock->jitType()))));
+    return JSValue::encode(jsNontrivialString(vm, JITCode::typeName(codeBlock->jitType())));
 }
 
 JSC::JSValue createJSCTestingHelpers(Zig::GlobalObject* globalObject)

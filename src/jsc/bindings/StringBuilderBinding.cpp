@@ -75,7 +75,7 @@ extern "C" JSC::EncodedJSValue StringBuilder__toString(WTF::StringBuilder* build
     }
 
     auto str = builder->toString();
-    return JSC::JSValue::encode(JSC::jsString(vm, str));
+    return JSC::JSValue::encode(JSC::jsString(vm, str.impl()));
 }
 
 extern "C" void StringBuilder__ensureUnusedCapacity(WTF::StringBuilder* builder, size_t additional)

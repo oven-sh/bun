@@ -53,7 +53,7 @@ void Function::finishCreation(VM& vm, FunctionTemplate* functionTemplate)
     WTF::String name = "Function"_s;
     if (JSC::JSString* className = functionTemplate->className()) {
         auto resolved = className->tryGetValue();
-        if (const WTF::String& value = resolved; !value.isNull())
+        if (WTF::StringImpl* value = resolved->get())
             name = value;
     }
     Base::finishCreation(vm, 0, name);

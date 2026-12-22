@@ -213,7 +213,7 @@ static JSValue invokeMethod(JSC::VM& vm, JSGlobalObject* globalObject, JSObject*
     JSValue method = object->get(globalObject, name);
     RETURN_IF_EXCEPTION(scope, {});
     if (!method.isCallable()) [[unlikely]] {
-        throwTypeError(globalObject, scope, makeString(name.string(), " is not a function"_s));
+        throwTypeError(globalObject, scope, makeString(name.string(), " is not a function"_s).impl());
         return {};
     }
     RELEASE_AND_RETURN(scope, call(globalObject, method, getCallData(method), object, args));
@@ -1060,7 +1060,7 @@ static void rsisContinueWithMany(JSC::VM& vm, JSGlobalObject* globalObject, JSRe
     if (auto* valuesArray = dynamicDowncast<JSArray>(values)) {
         length = valuesArray->length();
     } else if (values) {
-        JSValue lengthValue = values->get(globalObject, vm.propertyNames->length);
+        JSValue lengthValue = values->get(globalObject, JSC::Identifiers::lengthAtom());
         RETURN_IF_EXCEPTION(scope, );
         length = lengthValue.toUInt32(globalObject);
         RETURN_IF_EXCEPTION(scope, );

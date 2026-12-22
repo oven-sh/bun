@@ -133,9 +133,9 @@ Function* FunctionTemplate::makeFunction(JSC::VM& vm, Zig::GlobalObject* globalO
     JSC::JSObject* protoObj = JSC::constructEmptyObject(globalObject);
     if (auto* protoTemplate = m_prototypeTemplate.get())
         applyTemplateProperties(globalObject, protoObj, protoTemplate->properties(), protoTemplate->accessors());
-    f->putDirect(vm, vm.propertyNames->prototype, protoObj,
+    f->putDirect(vm, JSC::Identifiers::prototypeAtom(), protoObj,
         JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
-    protoObj->putDirect(vm, vm.propertyNames->constructor, f, static_cast<unsigned>(JSC::PropertyAttribute::DontEnum));
+    protoObj->putDirect(vm, JSC::Identifiers::constructorAtom(), f, static_cast<unsigned>(JSC::PropertyAttribute::DontEnum));
 
     m_cachedFunction.set(vm, this, f);
     return f;
@@ -164,7 +164,7 @@ JSC::EncodedJSValue FunctionTemplate::functionConstruct(JSC::JSGlobalObject* glo
     JSC::JSObject* receiver = instanceTemplate->newInstance();
     RETURN_IF_EXCEPTION(scope, {});
 
-    JSC::JSValue prototype = callee->get(globalObject, vm.propertyNames->prototype);
+    JSC::JSValue prototype = callee->get(globalObject, JSC::Identifiers::prototypeAtom());
     RETURN_IF_EXCEPTION(scope, {});
     if (prototype.isObject()) {
         receiver->setPrototypeDirect(vm, prototype);

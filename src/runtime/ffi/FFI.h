@@ -81,7 +81,7 @@ BUN_FFI_IMPORT extern struct NapiEnv Bun__thisFFIModuleNapiEnv;
 #define TagValueTrue             (OtherTag | BoolTag | true)
 #define TagValueUndefined        (OtherTag | UndefinedTag)
 #define TagValueNull             (OtherTag)
-#define NotCellMask  (int64_t)(NumberTag | OtherTag)
+#define NotCellMask  (int64_t)(NumberTag | OtherTag | 0x1)
 
 #define MAX_INT32 2147483648
 #define MAX_INT52 9007199254740991

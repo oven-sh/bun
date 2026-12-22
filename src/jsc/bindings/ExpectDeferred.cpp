@@ -46,10 +46,10 @@ extern "C" void ExpectDeferred__setCauseIfNone(JSGlobalObject* globalObject, Enc
     auto* object = JSValue::decode(error).getObject();
     if (!object)
         return;
-    JSValue existing = object->get(globalObject, vm.propertyNames->cause);
+    JSValue existing = object->get(globalObject, JSC::Identifiers::causeAtom());
     if (!scope.exception() && existing.isUndefinedOrNull()) {
         PutPropertySlot slot(object);
-        object->methodTable()->put(object, globalObject, vm.propertyNames->cause, JSValue::decode(cause), slot);
+        object->methodTable()->put(object, globalObject, JSC::Identifiers::causeAtom(), JSValue::decode(cause), slot);
     }
     if (scope.exception())
         (void)scope.tryClearException();

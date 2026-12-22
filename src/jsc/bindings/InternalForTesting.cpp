@@ -135,7 +135,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_aotBuiltinMismatches, (JSC::JSGlobalObject *
     if (!JSC::AOT::BuiltinBindings::hasHost())
         Bun__AOT__registerHostBindings();
     for (auto& mismatch : JSC::AOT::BuiltinTable::singleton().mismatches(globalObject)) {
-        result->push(globalObject, jsString(vm, mismatch));
+        result->push(globalObject, jsString(vm, mismatch.impl()));
         RETURN_IF_EXCEPTION(scope, {});
     }
 #endif
@@ -199,7 +199,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_aotBuiltinValue, (JSC::JSGlobalObject * glob
     auto scope = DECLARE_THROW_SCOPE(vm);
     uint32_t index = callFrame->argument(0).toUInt32(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    auto part = callFrame->argument(1).toWTFString(globalObject);
+    String part = callFrame->argument(1).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
     auto& table = BuiltinTable::singleton();
@@ -263,7 +263,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_aotNameClass, (JSC::JSGlobalObject * globalO
     RETURN_IF_EXCEPTION(scope, {});
     auto utf8 = makeUTF8CString(text);
     auto nameClass = JSC::AOT::Typed::classifyName(byteCast<uint8_t>(utf8.span()));
-    return JSValue::encode(jsNontrivialString(vm, String(JSC::AOT::Typed::nameOf(nameClass))));
+    return JSValue::encode(jsNontrivialString(vm, String(JSC::AOT::Typed::nameOf(nameClass)).releaseImpl()));
 }
 
 // False where the allocator has no domains.
@@ -338,7 +338,7 @@ static const void* addressOfPart(JSC::JSGlobalObject* globalObject, JSC::CallFra
         if (value.isString()) {
             auto string = asString(value)->value(globalObject);
             RETURN_IF_EXCEPTION(scope, {});
-            auto* impl = string->impl();
+            auto* impl = string->get();
             if (impl && part == "string"_s)
                 address = impl;
             else if (impl)
@@ -473,7 +473,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_domainsOfAllocators, (JSC::JSGlobalObject * 
     WTF::Vector<Latin1Character> latin1;
     latin1.fill(0xE9, 4000);
     Bindgen::JSStringUTF8View view;
-    bool isConverted = view.initialize(*globalObject, jsString(vm, WTF::String(latin1.span())));
+    bool isConverted = view.initialize(*globalObject, jsString(vm, WTF::String(latin1.span()).releaseImpl()));
     RETURN_IF_EXCEPTION(scope, {});
     if (isConverted)
         put("utf8OfArgument"_s, jsNumber(WTF::mallocDomainOf(view.bytes().data())));

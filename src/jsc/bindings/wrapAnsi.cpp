@@ -791,7 +791,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionBunWrapAnsi, (JSC::JSGlobalObject * globalObj
         return {};
     }
 
-    return JSC::JSValue::encode(JSC::jsString(vm, WTF::move(*result)));
+    return JSC::JSValue::encode(JSC::jsString(vm, result->releaseImpl()));
 }
 
 } // namespace Bun

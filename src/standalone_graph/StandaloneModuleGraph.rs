@@ -1087,7 +1087,7 @@ impl File {
                         encoding: ByteEncoding::Latin1,
                     } => {
                         if self.source_hash != 0 {
-                            // Already thread-shareable: hash known, never atomized.
+                            // Already thread-shareable: hash known.
                             return BunString::create_static_external_latin1_with_hash(
                                 contents.as_bytes(),
                                 self.source_hash,

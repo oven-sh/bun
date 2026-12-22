@@ -12,7 +12,7 @@
 use core::alloc::Layout;
 use core::mem::{MaybeUninit, size_of};
 use core::ptr::{NonNull, addr_of_mut};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::io::{BorrowedBuf, BorrowedCursor, Write};
 
@@ -582,14 +582,13 @@ pub fn page_size() -> usize {
 
 /// Port of `WTFStringImplStruct` — must match WebKit's `WTF::StringImpl` layout.
 ///
-/// `m_ref_count` and `m_hash_and_flags` are interior-mutable: Rust, C++ and other threads write them behind a `&Self`.
+/// `m_state` is interior-mutable: Rust, C++ and other threads write it behind a `&Self`.
 #[repr(C)]
 pub struct WTFStringImplStruct {
-    /// `std::atomic<uint32_t> m_refCount` (StringImpl.h:162).
-    pub(crate) m_ref_count: AtomicU32,
-    pub(crate) m_length: u32,
+    /// `Atomic<uint64_t> m_state`: the hash and flags in its low 32 bits, the reference count in its high 32.
+    pub(crate) m_state: AtomicU64,
     pub m_ptr: WTFStringImplPtr,
-    pub(crate) m_hash_and_flags: core::cell::Cell<u32>,
+    pub(crate) m_length: u32,
 }
 
 #[repr(C)]
@@ -613,14 +612,26 @@ impl WTFStringImplStruct {
     pub(crate) const S_REF_COUNT_FLAG_IS_STATIC_STRING: u32 = 0x1;
     /// This allows us to ref / deref without disturbing the static string flag.
     pub(crate) const S_REF_COUNT_INCREMENT: u32 = 0x2;
+    /// One reference, where `m_state` counts them: `s_refCountIncrementBits`.
+    const S_REF_COUNT_INCREMENT_BITS: u64 = (Self::S_REF_COUNT_INCREMENT as u64) << 32;
 
+    /// `State::hashAndFlags`: the low half of `m_state`.
+    #[inline(always)]
+    fn hash_and_flags(&self) -> u32 {
+        self.m_state.load(Ordering::Relaxed) as u32
+    }
+    /// `State::refCount` of a value of `m_state`: its high half, the count and the static flag.
+    #[inline(always)]
+    const fn ref_count_half(state: u64) -> u32 {
+        (state >> 32) as u32
+    }
     #[inline]
     pub fn length(&self) -> u32 {
         self.m_length
     }
     #[inline]
     pub fn is_8bit(&self) -> bool {
-        (self.m_hash_and_flags.get() & Self::S_HASH_FLAG_8BIT_BUFFER) != 0
+        (self.hash_and_flags() & Self::S_HASH_FLAG_8BIT_BUFFER) != 0
     }
     #[inline]
     pub fn byte_length(&self) -> usize {
@@ -636,29 +647,21 @@ impl WTFStringImplStruct {
     }
     #[inline]
     pub fn ref_count(&self) -> u32 {
-        self.m_ref_count.load(Ordering::Relaxed) / Self::S_REF_COUNT_INCREMENT
+        Self::ref_count_half(self.m_state.load(Ordering::Relaxed)) / Self::S_REF_COUNT_INCREMENT
     }
-    #[inline(always)]
-    fn is_static(&self) -> bool {
-        let count = self.m_ref_count.load(Ordering::Relaxed);
-        count & Self::S_REF_COUNT_FLAG_IS_STATIC_STRING != 0
-    }
-    /// Inline port of `WTF::StringImpl::ref()` (StringImpl.h:1181).
+    /// Inline port of `WTF::StringImpl::ref()`.
     ///
     /// Cross-language LTO does not inline the `Bun__WTFStringImpl__ref` C++
     /// shim into Rust callers (2151 out-of-line `callq` sites in the release
     /// binary), so the one-instruction body is reimplemented here.
     /// `Relaxed` matches WebKit's
-    /// `m_refCount.fetch_add(s_refCountIncrement, std::memory_order_relaxed)`.
-    /// A static string can be in read-only memory, so its count is never written.
+    /// `m_state.exchangeAdd<MemoryOrder::Relaxed>(s_refCountIncrementBits)`.
     #[inline]
     pub fn r#ref(&self) {
-        if self.is_static() {
-            return;
-        }
-        let old = self
-            .m_ref_count
-            .fetch_add(Self::S_REF_COUNT_INCREMENT, Ordering::Relaxed);
+        let old = Self::ref_count_half(
+            self.m_state
+                .fetch_add(Self::S_REF_COUNT_INCREMENT_BITS, Ordering::Relaxed),
+        );
         debug_assert!(old > 0); // hasAtLeastOneRef — also true for static (flag bit set)
         debug_assert!(
             old.wrapping_add(Self::S_REF_COUNT_INCREMENT) / Self::S_REF_COUNT_INCREMENT
@@ -666,29 +669,25 @@ impl WTFStringImplStruct {
                 || old & Self::S_REF_COUNT_FLAG_IS_STATIC_STRING != 0
         );
     }
-    /// Inline port of `WTF::StringImpl::deref()` (StringImpl.h:1193).
+    /// Inline port of `WTF::StringImpl::deref()`.
     ///
-    /// Hot path is at most one `lock xadd`; only the last-ref branch crosses FFI
-    /// to `StringImpl::destroy`. `Release` matches WebKit's `fetch_sub(s_refCountIncrement, std::memory_order_release)`, which `setMutableFlags()` and `destroy()` acquire.
+    /// Hot path is one `lock xadd`; only the last-ref branch crosses FFI
+    /// to `StringImpl::destroy`. `Release` matches WebKit's `m_state.exchangeSub<MemoryOrder::Release>(s_refCountIncrementBits)`, which `hasOneRef()` and `~StringImpl()` acquire.
+    /// A static string never reaches `destroy`: the static flag makes its count odd, and one reference is `S_REF_COUNT_INCREMENT`.
     #[inline]
     pub fn deref(&self) {
-        let count = self.m_ref_count.load(Ordering::Relaxed);
-        if count & Self::S_REF_COUNT_FLAG_IS_STATIC_STRING != 0 {
+        // The only reference is subtracted too: the atom table of the process holds none, and takes one with `tryRef()` on any thread until the count is zero.
+        let old = Self::ref_count_half(
+            self.m_state
+                .fetch_sub(Self::S_REF_COUNT_INCREMENT_BITS, Ordering::Release),
+        );
+        debug_assert!(old > 0); // hasAtLeastOneRef
+        if old != Self::S_REF_COUNT_INCREMENT {
             return;
-        }
-        // Nobody can add a reference while this is the only one.
-        if count != Self::S_REF_COUNT_INCREMENT {
-            let old = self
-                .m_ref_count
-                .fetch_sub(Self::S_REF_COUNT_INCREMENT, Ordering::Release);
-            debug_assert!(old > 0); // hasAtLeastOneRef
-            if old != Self::S_REF_COUNT_INCREMENT {
-                return;
-            }
         }
         // Last reference dropped — hand the impl to C++ for
         // destruction (handles substring/symbol/external buffer ownership).
-        // SAFETY: we held the sole ref; `self` is not touched again after this call.
+        // SAFETY: the count is zero, and nothing raises it again; `self` is not touched again after this call.
         unsafe { Bun__WTFStringImpl__destroy(self) };
     }
     /// Borrow `len` raw bytes from `m_ptr`. The `latin1` arm of the `repr(C)`
@@ -726,11 +725,11 @@ impl WTFStringImplStruct {
     }
     #[inline]
     pub fn is_atom(&self) -> bool {
-        (self.m_hash_and_flags.get() & Self::S_HASH_FLAG_STRING_KIND_IS_ATOM) != 0
+        (self.hash_and_flags() & Self::S_HASH_FLAG_STRING_KIND_IS_ATOM) != 0
     }
     #[inline]
     pub fn is_symbol(&self) -> bool {
-        (self.m_hash_and_flags.get() & Self::S_HASH_FLAG_STRING_KIND_IS_SYMBOL) != 0
+        (self.hash_and_flags() & Self::S_HASH_FLAG_STRING_KIND_IS_SYMBOL) != 0
     }
     #[inline]
     pub fn is_thread_isolated(&self) -> bool {
@@ -759,7 +758,7 @@ impl WTFStringImplStruct {
 unsafe extern "C" {
     // `&WTFStringImplStruct` is ABI-identical to the C++ `StringImpl*` (thin
     // non-null pointer to a `#[repr(C)]` struct). C++-side mutation lands in
-    // `m_ref_count` / `m_hash_and_flags`, both interior-mutable, so writes through
+    // `m_state`, which is interior-mutable, so writes through
     // a `&`-derived pointer are sound. The type encodes the only validity
     // precondition, so `safe fn` discharges the link-time proof.
     // `ref`/`deref` are inlined in Rust above; only the cold last-ref

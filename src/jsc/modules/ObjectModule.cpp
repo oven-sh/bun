@@ -75,11 +75,11 @@ static JSC::JSSourceCode* createObjectModuleSourceCodeForJSON(JSC::VM& vm, JSC::
         object->getPropertyNames(globalObject, properties, DontEnumPropertiesMode::Exclude);
         RETURN_IF_EXCEPTION(scope, nullptr);
 
-        exportNames.append(vm.propertyNames->defaultKeyword);
+        exportNames.append(JSC::Identifiers::defaultAtom());
         exportValues.append(object);
 
         for (auto& entry : properties.releaseData()->propertyNameVector()) {
-            if (entry == vm.propertyNames->defaultKeyword) {
+            if (entry == JSC::Identifiers::defaultAtom()) {
                 continue;
             }
 
@@ -102,10 +102,9 @@ JSC::JSSourceCode* createJSValueModuleSourceCode(JSC::VM& vm, JSC::JSValue value
 JSC::JSSourceCode* createJSValueExportDefaultObjectSourceCode(JSC::VM& vm, JSC::JSValue value, const WTF::String& moduleKey)
 {
     return createSyntheticSourceCode(vm, value, [](JSC::JSValue source, JSC::JSGlobalObject* globalObject, Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues) -> JSC::JSObject* {
-        auto& vm = JSC::getVM(globalObject);
-        exportNames.append(vm.propertyNames->defaultKeyword);
+        exportNames.append(JSC::Identifiers::defaultAtom());
         exportValues.append(source);
-        exportNames.append(vm.propertyNames->__esModule);
+        exportNames.append(JSC::Identifiers::__esModuleAtom());
         exportValues.append(jsBoolean(true));
         return nullptr; }, moduleKey);
 }
@@ -113,7 +112,7 @@ JSC::JSSourceCode* createJSValueExportDefaultObjectSourceCode(JSC::VM& vm, JSC::
 JSC::JSSourceCode* createJSValueExportDefaultOnlySourceCode(GlobalObject* globalObject, JSC::JSValue value, WTF::String&& sourceURL)
 {
     return createSyntheticSourceCode(globalObject->vm(), value, [](JSC::JSValue source, JSC::JSGlobalObject* globalObject, Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues) -> JSC::JSObject* {
-        exportNames.append(JSC::getVM(globalObject).propertyNames->defaultKeyword);
+        exportNames.append(JSC::Identifiers::defaultAtom());
         exportValues.append(source);
         return nullptr; }, sourceURL);
 }

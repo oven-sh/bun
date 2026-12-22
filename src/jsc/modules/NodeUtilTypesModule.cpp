@@ -424,6 +424,10 @@ static bool mapSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBuff
             gcBuffer.append(value);
             entryCount++;
         }
+        if (gcBuffer.hasOverflowed()) [[unlikely]] {
+            JSC::throwOutOfMemoryError(globalObject, scope);
+            return false;
+        }
         usedIndices.fill(false, entryCount);
         return true;
     };
@@ -475,6 +479,10 @@ static bool mapSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBuff
                 RETURN_IF_EXCEPTION(scope, false);
                 if (equal) {
                     usedIdentityKeys.append(expectedKey);
+                    if (usedIdentityKeys.hasOverflowed()) [[unlikely]] {
+                        JSC::throwOutOfMemoryError(globalObject, scope);
+                        return false;
+                    }
                     if (identityIndex != SIZE_MAX)
                         usedIndices[identityIndex] = true;
                     consumed = true;
@@ -534,6 +542,10 @@ static bool setSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBuff
             gcBuffer.append(item);
             itemCount++;
         }
+        if (gcBuffer.hasOverflowed()) [[unlikely]] {
+            JSC::throwOutOfMemoryError(globalObject, scope);
+            return false;
+        }
     }
     WTF::Vector<bool, 8> usedIndices;
     usedIndices.fill(false, itemCount);
@@ -570,8 +582,8 @@ static bool errorSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBu
     JSC::JSObject* expectedObject = expected.getObject();
 
     const JSC::Identifier keys[3] = {
-        vm.propertyNames->message,
-        vm.propertyNames->name,
+        JSC::Identifiers::messageAtom(),
+        JSC::Identifiers::nameAtom(),
         JSC::Identifier::fromString(vm, "errors"_s),
     };
     for (const auto& key : keys) {
@@ -579,7 +591,7 @@ static bool errorSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBu
         RETURN_IF_EXCEPTION(scope, false);
         if (expectedValue.isUndefined())
             continue;
-        if (key == vm.propertyNames->message && expectedValue.isString()) {
+        if (key == JSC::Identifiers::messageAtom() && expectedValue.isString()) {
             auto* str = JSC::asString(expectedValue);
             if (!str->length())
                 continue;
@@ -916,14 +928,14 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsError,
         // https://github.com/nodejs/node/blob/cf8c6994e0f764af02da4fa70bc5962142181bf3/doc/api/util.md#L2923
         // util.isError is deprecated and removed in node 23
         PropertySlot slot(object, PropertySlot::InternalMethodType::VMInquiry, &vm);
-        bool has = object->getPropertySlot(globalObject, vm.propertyNames->toStringTagSymbol, slot);
+        bool has = object->getPropertySlot(globalObject, JSC::Identifiers::toStringTagSymbol(), slot);
         scope.assertNoException();
         slot.disallowVMEntry.reset();
         if (has) {
             if (slot.isValue()) {
-                JSValue value = slot.getValue(globalObject, vm.propertyNames->toStringTagSymbol);
+                JSValue value = slot.getValue(globalObject, JSC::Identifiers::toStringTagSymbol());
                 if (value.isString()) {
-                    String tag = asString(value)->value(globalObject);
+                    String tag { asString(value)->value(globalObject)->get() };
                     RETURN_IF_EXCEPTION(scope, {});
                     if (tag == "Error"_s)
                         return JSValue::encode(jsBoolean(true));

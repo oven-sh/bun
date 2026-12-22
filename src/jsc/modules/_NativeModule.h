@@ -128,7 +128,7 @@
   };                                                                           \
   exportNames.reserveCapacity(numberOfExportNames + 1);                        \
   exportValues.ensureCapacity(numberOfExportNames + 1);                        \
-  exportNames.append(vm.propertyNames->defaultKeyword);                        \
+  exportNames.append(JSC::Identifiers::defaultAtom());                         \
   exportValues.append(defaultObject);                                          \
   while (0) {                                                                  \
   }
@@ -171,11 +171,11 @@ inline JSC::JSValue bindInheritedMethod(JSC::JSGlobalObject *globalObject,
                                         JSC::JSObject *method) {
   auto &vm = JSC::getVM(globalObject);
   auto scope = DECLARE_THROW_SCOPE(vm);
-  JSC::JSValue length = method->get(globalObject, vm.propertyNames->length);
+  JSC::JSValue length = method->get(globalObject, JSC::Identifiers::lengthAtom());
   RETURN_IF_EXCEPTION(scope, {});
   RELEASE_AND_RETURN(scope, JSC::JSBoundFunction::create(
       vm, globalObject, method, object, JSC::ArgList(), length.isNumber() ? length.asNumber() : 0,
-      JSC::jsString(vm, name.string()),
+      JSC::jsString(vm, name.string().impl()),
       JSC::makeSource(name.string(), JSC::SourceOrigin(), JSC::SourceTaintedOrigin::Untainted)));
 }
 
@@ -199,11 +199,11 @@ inline JSC::JSObject *exportObjectProperties(
   exportNames.reserveCapacity(propertyNames.size() + 1);
   exportValues.ensureCapacity(propertyNames.size() + 1);
 
-  exportNames.append(vm.propertyNames->defaultKeyword);
+  exportNames.append(JSC::Identifiers::defaultAtom());
   exportValues.append(object);
 
   for (const auto &propertyName : propertyNames) {
-    if (propertyName == vm.propertyNames->defaultKeyword) [[unlikely]]
+    if (propertyName == JSC::Identifiers::defaultAtom()) [[unlikely]]
       continue;
     JSC::JSValue value = object->getDirect(vm, propertyName);
     bool deferred;

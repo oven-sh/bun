@@ -49,17 +49,17 @@ template<> struct JSConverter<IDLDOMString> {
 
     static JSC::JSValue convert(JSC::JSGlobalObject& lexicalGlobalObject, const String& value)
     {
-        return JSC::jsStringWithCache(JSC::getVM(&lexicalGlobalObject), value);
+        return JSC::jsStringWithCache(JSC::getVM(&lexicalGlobalObject), value.impl());
     }
 
     static JSC::JSValue convert(JSC::JSGlobalObject& lexicalGlobalObject, const UncachedString& value)
     {
-        return JSC::jsString(JSC::getVM(&lexicalGlobalObject), value.string);
+        return JSC::jsString(JSC::getVM(&lexicalGlobalObject), value.string.impl());
     }
 
     static JSC::JSValue convert(JSC::JSGlobalObject& lexicalGlobalObject, const OwnedString& value)
     {
-        return JSC::jsOwnedString(JSC::getVM(&lexicalGlobalObject), value.string);
+        return JSC::jsOwnedString(JSC::getVM(&lexicalGlobalObject), value.string.impl());
     }
 
     static JSC::JSValue convert(JSC::JSGlobalObject& lexicalGlobalObject, const URL& value)
@@ -85,17 +85,17 @@ template<> struct JSConverter<IDLUSVString> {
 
     static JSC::JSValue convert(JSC::JSGlobalObject& lexicalGlobalObject, const String& value)
     {
-        return JSC::jsStringWithCache(JSC::getVM(&lexicalGlobalObject), value);
+        return JSC::jsStringWithCache(JSC::getVM(&lexicalGlobalObject), value.impl());
     }
 
     static JSC::JSValue convert(JSC::JSGlobalObject& lexicalGlobalObject, const UncachedString& value)
     {
-        return JSC::jsString(JSC::getVM(&lexicalGlobalObject), value.string);
+        return JSC::jsString(JSC::getVM(&lexicalGlobalObject), value.string.impl());
     }
 
     static JSC::JSValue convert(JSC::JSGlobalObject& lexicalGlobalObject, const OwnedString& value)
     {
-        return JSC::jsOwnedString(JSC::getVM(&lexicalGlobalObject), value.string);
+        return JSC::jsOwnedString(JSC::getVM(&lexicalGlobalObject), value.string.impl());
     }
 
     static JSC::JSValue convert(JSC::JSGlobalObject& lexicalGlobalObject, const URL& value)

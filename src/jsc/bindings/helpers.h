@@ -219,7 +219,7 @@ static void appendToBuilder(EncodedSlice str, WTF::StringBuilder& builder)
 
 static JSC::JSString* toJSStringGC(EncodedSlice str, JSC::JSGlobalObject* global)
 {
-    return JSC::jsString(global->vm(), toStringCopy(str));
+    return JSC::jsString(global->vm(), toStringCopy(str).impl());
 }
 
 static const EncodedSlice EncodedSliceEmpty = EncodedSlice { (unsigned char*)"", 0 };
@@ -288,7 +288,7 @@ static const WTF::String toStringStatic(EncodedSlice str)
 static const JSC::Identifier toIdentifier(EncodedSlice str, JSC::JSGlobalObject* global)
 {
     if (str.len == 0 || str.ptr == nullptr) {
-        return global->vm().propertyNames->emptyIdentifier;
+        return JSC::Identifiers::emptyIdentifier();
     }
     WTF::String wtfstr = Zig::isTaggedExternalPtr(str.ptr) ? toString(str) : Zig::toStringCopy(str);
     JSC::Identifier id = JSC::Identifier::fromString(global->vm(), wtfstr);

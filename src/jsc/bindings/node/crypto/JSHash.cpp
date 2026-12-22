@@ -350,7 +350,7 @@ JSC_DEFINE_HOST_FUNCTION(jsOneShotDigest, (JSC::JSGlobalObject * lexicalGlobalOb
         if (message.isNull()) {
             throwOutOfMemoryError(lexicalGlobalObject, scope);
         } else {
-            throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, message));
+            throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, message.impl()));
         }
         return {};
     };

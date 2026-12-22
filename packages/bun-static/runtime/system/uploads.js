@@ -51,7 +51,7 @@ class Load {
   size;
   /** Closes the file if a response that comes early is dropped. */
   #guard;
-  /** The "target" and "identity" of a file that is not kept open while it waits. */
+  /** The "target" and "identity" of a file that is not kept open while it waits, and the "cwd" of a relative path. */
   origin;
   /** Empty after an upgrade. */
   framing = "chunked";
@@ -88,7 +88,9 @@ class Load {
     return own;
   }
   reopen() {
-    if (this.origin && !this.#guard && identityOf(this.#open(this.origin.target)) !== this.origin.identity)
+    if (!this.origin || this.#guard) return;
+    const { target, cwd, identity } = this.origin;
+    if (identityOf(this.#open(cwd && cwd !== process.cwd() ? `${cwd}/${target}` : target)) !== identity)
       throw codedTypeError("ESTALE", "The file was replaced before it was uploaded");
   }
   close() {
@@ -123,7 +125,9 @@ class Load {
       range.narrow(from, (this.size = Math.max((range.sizeOnDisk() ?? size) - from, 0)), true);
       if (usesPosition) $sys.fileSkip(own, this.size);
       // Only for plain HTTP does Bun take a descriptor for each request.
-      if (!isPlain && hasTooManyFiles()) ((this.origin = { target: fd, identity: identityOf(own) }), this.close());
+      if (isPlain || !hasTooManyFiles()) return;
+      const cwd = typeof fd === "string" && fd[0] !== "/" && process.cwd();
+      ((this.origin = { target: fd, cwd, identity: identityOf(own) }), this.close());
     }
   }
   constructor(body, compresses, isPlain, isRefused) {

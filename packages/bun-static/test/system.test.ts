@@ -45,7 +45,10 @@ test.concurrent.skipIf(!hasTier)("more files can wait to be uploaded than there 
       for (const [url, proxy] of [[secure], [plain, plain]]) {
         for (const name of "ab") fs.writeFileSync(name, Buffer.alloc(11e5, name));
         const many = length => Promise.all(Array.from({ length }, (_, n) => outcome(post(url + (n % 50 ? "" : "moved"), proxy))));
-        console.log(...new Set(await many(720)));
+        const [waiting, directory] = [many(720), process.cwd()];
+        process.chdir("/");
+        console.log(...new Set(await waiting));
+        process.chdir(directory);
         const replaced = many(100);
         fs.renameSync("b", "a");
         console.log((await replaced).every(text => text === "1100000 97" || text === "ESTALE"), (await replaced)[0]);

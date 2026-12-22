@@ -112,8 +112,12 @@ function isChore(list: Node, body: Node) {
 }
 function repeatsWork(n: Node) {
   if (isLoop(n)) return n.type !== "ForOfStatement" || !(n.await || isChore(n.right, n.body));
+  // An iterator needs no loop of its own, since a spread or a `for await` has one.
+  if (n.delegate || (n.key?.name === "next" && n.value && isFunction(n.value))) return true;
   const name = n.callee ? nameOfMember(n) : "";
+  if (name === "call") return REPEATS.test(nameOfMember(n.callee.object));
   if (name === "from") return n.callee.object.name !== "Buffer";
+  if (name === "fromAsync") return n.arguments.length > 1;
   return REPEATS.test(name) && !isChore(n.callee.object, n.arguments[0]?.body);
 }
 const workIn = (n: Node) => [...reachedFrom([n], children)].filter(repeatsWork);

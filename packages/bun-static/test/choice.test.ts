@@ -189,6 +189,7 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
       ["with a loop", serving("0", "for (const word of process.argv.slice(n)) if (word === request.url) return;")],
       ["a list", serving("text", `let text = ""; for (let k = 0; k < n; k++) text += "<li>" + k;`)],
       ["with an asynchronous handler", answering("body")],
+      ["the number of the next page", answering("{ next: body.page + 1 }")],
       ["records that it looks up", RECORDS + answering("records.find(record => record.id === +body.id)")],
       ["and deletes old entries", sweeping("") + serving("seen.size")],
       ["after a loop over constants", SETTINGS + serving("n")],
@@ -312,6 +313,13 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
         RECORDS + answering("records.some(record => record.id === body.id)"),
       "arithmetic on records": RECORDS + answering("records.filter(record => record.id * n > 2)"),
       "a table": `const table = Array.from({ length: 9 }, (_, k) => k * k); ${answering("table[n]")}`,
+      "a borrowed method": answering("[].reduce.call(String(body.text), (sum, c) => sum * 31 + c.charCodeAt(0), 0)"),
+      "what an iterator computes": `const squares = k => ({
+        [Symbol.iterator]: () => ({ next: () => ({ done: --k < 0, value: k * k }) }),
+      }); ${answering("[...squares(+body.id)]")}`,
+      "a generator that recurs": `function* down(k) { yield k; if (k > 0) yield* down(k - 1); }
+        ${answering("[...down(+body.id)]")}`,
+      "an asynchronous table": answering("await Array.fromAsync({ length: n }, (_, k) => k * k)"),
       "entries that a timer changes": sweeping("entry.at *= n;") + answering("seen.size"),
       "what only the engine has": answering("new Bun.Transpiler().transformSync(body.code)"),
     }).map(([what, source]): [string, string, string[]] => [`that answers with ${what}`, source, []]),

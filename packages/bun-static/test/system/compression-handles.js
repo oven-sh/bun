@@ -86,3 +86,8 @@ for (const [f, bytes, options] of [
   };
   log(Bun.zstdDecompressSync(Bun.zstdCompressSync(input, options)).length);
 }
+
+for (const length of [2, 99]) {
+  const bytes = Object.defineProperty(Buffer.from("abcdef"), "length", { value: length });
+  log(`${zlib.gunzipSync(zlib.createGzip()._processChunk(bytes, zlib.constants.Z_FINISH))}`);
+}

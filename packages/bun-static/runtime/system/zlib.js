@@ -26,8 +26,9 @@ function checkedBytes(name, view, from, count, isForLater) {
     if (!buffer.byteLength) bytes = NOTHING;
     else if (!(view instanceof Uint8Array)) bytes = new Uint8Array(buffer, view.byteOffset, view.byteLength);
   }
-  if (from + count > bytes.length)
-    throw badRange(`${name}_off + ${name}_len (${from + count}) exceeds ${name}put buffer length (${bytes.length})`);
+  const length = $prelude.tellsItsLength(bytes) ? bytes.length : bytes.byteLength;
+  if (from + count > length)
+    throw badRange(`${name}_off + ${name}_len (${from + count}) exceeds ${name}put buffer length (${length})`);
   return bytes;
 }
 function resizableError(name) {

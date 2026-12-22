@@ -51,14 +51,13 @@ async function check(files: Record<string, string>, args: string[] = []) {
   return { lines, exitCode };
 }
 
-// A debug build that was just linked is read from the disk by the first process, and starts twenty processes together
-// too slowly for the five seconds that a test has by default. So a hook with the limit of a process starts the first
-// one, and the tests start one at a time.
+// The first process of a debug build that was just linked reads it from the disk, which once took longer than the five
+// seconds that a test has by default. So a hook with the limit of a process starts that one.
 beforeAll(async () => {
   await check({ "tsconfig.json": tsconfig(), "a.ts": `export {};\n` });
 }, longLimit);
 
-describe("bun check", () => {
+describe.concurrent("bun check", () => {
   // `getTypeReferenceType`: an alias that `resolveSymbol` does not follow, because it is also a value or has exports
   // beside it, takes no type arguments. For `export =`, TypeScript 6 follows the alias to the class, as TypeScript 7
   // does in a type reference (microsoft/typescript-go#4038): this is what the version that `bun check` follows prints.

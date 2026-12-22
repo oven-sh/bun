@@ -156,14 +156,6 @@ pub(crate) fn delete(
     )
 }
 
-fn encode_query_value(value: &[u8]) -> Vec<u8> {
-    let mut buffer = vec![0u8; value.len() * 3];
-    let encoded = encode_uri_component::<true>(value, &mut buffer);
-    let len = encoded.expect("a byte takes at most three").len();
-    buffer.truncate(len);
-    buffer
-}
-
 #[inline(never)]
 pub(crate) fn list_objects(
     this: &S3Credentials,
@@ -177,7 +169,7 @@ pub(crate) fn list_objects(
     let _ = search_params.append_slice(b"?"); // OOM/capacity: fire-and-forget
 
     if let Some(continuation_token) = list_options.continuation_token.as_ref().map(|s| s.slice()) {
-        let encoded = &encode_query_value(continuation_token);
+        let encoded = &encode_uri_component::<true>(continuation_token, &mut []);
         search_params.push_fmt(format_args!(
             "continuation-token={}",
             bstr::BStr::new(encoded)
@@ -185,7 +177,7 @@ pub(crate) fn list_objects(
     }
 
     if let Some(delimiter) = list_options.delimiter.as_ref().map(|s| s.slice()) {
-        let encoded = &encode_query_value(delimiter);
+        let encoded = &encode_uri_component::<true>(delimiter, &mut []);
 
         if list_options.continuation_token.is_some() {
             search_params.push_fmt(format_args!("&delimiter={}", bstr::BStr::new(encoded)));
@@ -228,12 +220,12 @@ pub(crate) fn list_objects(
     }
 
     if let Some(prefix) = list_options.prefix.as_ref().map(|s| s.slice()) {
-        let encoded = &encode_query_value(prefix);
+        let encoded = &encode_uri_component::<true>(prefix, &mut []);
         search_params.push_fmt(format_args!("&prefix={}", bstr::BStr::new(encoded)));
     }
 
     if let Some(start_after) = list_options.start_after.as_ref().map(|s| s.slice()) {
-        let encoded = &encode_query_value(start_after);
+        let encoded = &encode_uri_component::<true>(start_after, &mut []);
         search_params.push_fmt(format_args!("&start-after={}", bstr::BStr::new(encoded)));
     }
 

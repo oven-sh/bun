@@ -17,7 +17,8 @@ export const URLPatternInit = b.dictionary(
 
 export const URLPatternInput = b.union({ init: URLPatternInit, string: b.string.wellFormed });
 
-export const URLPatternBaseURL = b.union({ string: b.string.wellFormed, undefined: b.undefined, null: b.null });
+// As in Node, a number is refused. Anything else, such as a URL, is converted as Web IDL says.
+export const URLPatternBaseURL = b.union({ undefined: b.undefined, number: b.f64, string: b.string.usv });
 
 export const URLPatternOptions = b.dictionary({ ignoreCase: b.bool.loose.default(false) }, { webIDL: true });
 

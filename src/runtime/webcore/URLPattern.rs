@@ -120,11 +120,17 @@ fn is_ipv6_hostname_pattern(hostname: EncodedSlice<'_>) -> bool {
             || hostname.starts_with_ascii(br"\["))
 }
 
-fn base_url_string(base_url: URLPatternBaseURL) -> Option<String> {
+fn base_url_string<'a>(
+    heap: &JsHeap<'a>,
+    base_url: URLPatternBaseURL,
+) -> Result<'a, Option<String>> {
     match base_url {
-        URLPatternBaseURL::String(url) => Some(url),
-        URLPatternBaseURL::Undefined => None,
-        URLPatternBaseURL::Null => Some(String::static_("null")),
+        URLPatternBaseURL::String(url) => Ok(Some(url)),
+        URLPatternBaseURL::Undefined => Ok(None),
+        URLPatternBaseURL::Number(_) => Err(heap.error_with_code(
+            ErrorCode::INVALID_ARG_TYPE,
+            format_args!("baseURL must be a string"),
+        )),
     }
 }
 
@@ -213,7 +219,7 @@ impl URLPattern {
         options: &URLPatternOptions,
     ) -> Result<'a, JsWrapper<'a, Self>> {
         let base_url =
-            Some(base_url_string(base_url).unwrap_or_else(|| String::static_("undefined")));
+            Some(base_url_string(heap, base_url)?.unwrap_or_else(|| String::static_("undefined")));
         Self::create(heap, structure, &Inputs { input, base_url }, options)
     }
 
@@ -385,7 +391,7 @@ impl URLPattern {
         input: Option<URLPatternInput>,
         base_url: URLPatternBaseURL,
     ) -> Result<'a, bool> {
-        let base_url = base_url_string(base_url);
+        let base_url = base_url_string(heap, base_url)?;
         let inputs = Inputs { input, base_url };
         let (mut storage, mut texts) = (None, None);
         inputs.parse_url(heap, &mut storage, &mut texts)?;
@@ -403,7 +409,7 @@ impl URLPattern {
         input: Option<URLPatternInput>,
         base_url: URLPatternBaseURL,
     ) -> Result<'a, Option<URLPatternResult<'a>>> {
-        let base_url = base_url_string(base_url);
+        let base_url = base_url_string(heap, base_url)?;
         let inputs = Inputs { input, base_url };
         let (mut storage, mut texts) = (None, None);
         inputs.parse_url(heap, &mut storage, &mut texts)?;

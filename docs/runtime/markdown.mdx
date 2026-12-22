@@ -59,16 +59,16 @@ All available options:
 | `tasklists`            | `true`  | GFM task lists (`- [x] item`)                               |
 | `autolinks`            | `false` | Enable autolinks — see [Autolinks](#autolinks)              |
 | `headings`             | `false` | Heading IDs and autolinks — see [Heading IDs](#heading-ids) |
-| `hardSoftBreaks`       | `false` | Treat soft line breaks as hard breaks                       |
+| `hardSoftBreaks`       | `false` | Not implemented yet                                         |
 | `wikiLinks`            | `false` | Enable `[[wiki links]]`                                     |
-| `underline`            | `false` | `__text__` renders as `<u>` instead of `<strong>`           |
-| `latexMath`            | `false` | Enable `$inline$` and `$$display$$` math                    |
-| `collapseWhitespace`   | `false` | Collapse whitespace in text                                 |
+| `underline`            | `false` | Not implemented yet                                         |
+| `latexMath`            | `false` | Not implemented yet                                         |
+| `collapseWhitespace`   | `false` | Not implemented yet                                         |
 | `permissiveAtxHeaders` | `false` | ATX headers without space after `#`                         |
 | `noIndentedCodeBlocks` | `false` | Disable indented code blocks                                |
 | `noHtmlBlocks`         | `false` | Disable HTML blocks                                         |
 | `noHtmlSpans`          | `false` | Disable inline HTML                                         |
-| `tagFilter`            | `false` | GFM tag filter for disallowed HTML tags                     |
+| `tagFilter`            | `false` | GFM tag filter. It is not a sanitizer                       |
 
 #### Autolinks
 
@@ -97,6 +97,8 @@ Bun.markdown.html("## Hello World", { headings: true });
 Bun.markdown.html("## Hello World", { headings: { ids: true } });
 // '<h2 id="hello-world">Hello World</h2>\n'
 ```
+
+`autolink` needs `ids: true`.
 
 ---
 
@@ -268,6 +270,10 @@ const result = Bun.markdown.render(
 );
 ```
 
+`tagFilter` and `headings.autolink` only apply to `Bun.markdown.html()`.
+
+`render()` escapes nothing. If you build HTML from untrusted input, run the result through a sanitizer.
+
 ---
 
 ## `Bun.markdown.react()`
@@ -371,7 +377,7 @@ function Markdown({ text }: { text: string }) {
 
 ### Parser options
 
-Pass any of the [parser options](#options) as the third argument:
+Pass any of the [parser options](#options), except `tagFilter` and `headings.autolink`, as the third argument:
 
 ```tsx
 const el = Bun.markdown.react("## Hello World", undefined, {

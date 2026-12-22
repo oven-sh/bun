@@ -1623,15 +1623,15 @@ declare module "bun" {
       strikethrough?: boolean;
       /** Enable GFM task lists (`- [x] item`). Default: `true`. */
       tasklists?: boolean;
-      /** Treat soft line breaks as hard line breaks. Default: `false`. */
+      /** Not implemented yet. Has no effect. */
       hardSoftBreaks?: boolean;
       /** Enable wiki-style links (`[[target]]` or `[[target|label]]`). Default: `false`. */
       wikiLinks?: boolean;
-      /** Enable underline syntax (`__text__` renders as `<u>` instead of `<strong>`). Default: `false`. */
+      /** Not implemented yet. Has no effect. */
       underline?: boolean;
-      /** Enable LaTeX math (`$inline$` and `$$display$$`). Default: `false`. */
+      /** Not implemented yet. Has no effect. */
       latexMath?: boolean;
-      /** Collapse whitespace in text content. Default: `false`. */
+      /** Not implemented yet. Has no effect. */
       collapseWhitespace?: boolean;
       /** Allow ATX headers without a space after `#`. Default: `false`. */
       permissiveAtxHeaders?: boolean;
@@ -1643,7 +1643,7 @@ declare module "bun" {
       noHtmlSpans?: boolean;
       /**
        * Enable the GFM tag filter, which replaces `<` with `&lt;` for disallowed
-       * HTML tags (e.g. `<script>`, `<style>`, `<iframe>`). Default: `false`.
+       * HTML tags (e.g. `<script>`, `<style>`, `<iframe>`). It is not a sanitizer. Default: `false`.
        */
       tagFilter?: boolean;
       /**
@@ -1662,6 +1662,7 @@ declare module "bun" {
       /**
        * Configure heading IDs and autolink headings. Pass `true` to enable both
        * heading IDs and autolink headings, or an object to configure individually.
+       * `autolink` needs `ids: true`.
        *
        * @example
        * ```ts
@@ -1672,6 +1673,15 @@ declare module "bun" {
        * ```
        */
       headings?: boolean | { ids?: boolean; autolink?: boolean };
+    }
+
+    /**
+     * Options for `render()` and `react()`. `tagFilter` and heading autolinks
+     * change the HTML that `html()` writes, so they only apply there.
+     */
+    interface ParserOptions extends Omit<Options, "tagFilter" | "headings"> {
+      /** Generate heading IDs. Pass `true` or `{ ids: true }`. Default: `false`. */
+      headings?: boolean | { ids?: boolean };
     }
 
     /** A component that accepts props `P`: a function, class, or HTML tag name. */
@@ -1827,6 +1837,8 @@ declare module "bun" {
      *
      * Return `null` or `undefined` to omit the element from the output.
      * If no callback is registered for an element, its children pass through unchanged.
+     *
+     * `render()` escapes nothing. If you build HTML from untrusted input, run the result through a sanitizer.
      */
     interface RenderCallbacks {
       /** Heading (level 1–6). `id` is set when `headings: { ids: true }` is enabled. */
@@ -1874,7 +1886,7 @@ declare module "bun" {
     }
 
     /** Options for `react()` — parser options and element symbol configuration. */
-    interface ReactOptions extends Options {
+    interface ReactOptions extends ParserOptions {
       /**
        * Which `$$typeof` symbol to use on the generated elements.
        * - `19` (default): `Symbol.for('react.transitional.element')`
@@ -1947,8 +1959,8 @@ declare module "bun" {
      * Render markdown to an ANSI-colored terminal string.
      *
      * Supports headings, lists, tables, inline styles, syntax-highlighted
-     * code blocks, links, images, and blockquotes. By default, enables all
-     * GFM extensions plus wikilinks, underline, and LaTeX math.
+     * code blocks, links, images, and blockquotes. Enables tables, strikethrough,
+     * task lists, autolinks, and wikilinks.
      *
      * @param input The markdown string or buffer to render
      * @param theme Optional theme overrides
@@ -2021,7 +2033,7 @@ declare module "bun" {
     export function render(
       input: string | NodeJS.TypedArray | DataView<ArrayBufferLike> | ArrayBufferLike,
       callbacks?: RenderCallbacks,
-      options?: Options,
+      options?: ParserOptions,
     ): string;
 
     /**

@@ -1,6 +1,7 @@
 //! `a + b`, `a && b`. Prettier's `printBinaryishExpression`.
 
 use super::flow::is_match_expression_case;
+use crate::js::parentheses::type_arguments::Follows;
 use crate::js::utils::typecast::{
     comments_of_expression, has_comments, has_leading_own_line_comment, is_cast_target,
     is_cast_target_that_hides_its_kind, is_chain_expression_without_comments,
@@ -58,7 +59,9 @@ impl<'a> BinaryLikeExpression<'a> {
     /// Returns the left side if it's printed as part of the same chain: the `a + b` in `a + b + c`.
     fn can_flatten(&self, f: &Formatter<'a>) -> Option<BinaryLikeExpression<'a>> {
         BinaryLikeExpression::new(self.left).filter(|left| {
-            should_flatten(self.operator, left.operator) && !is_cast_target(left.expr, f)
+            should_flatten(self.operator, left.operator)
+                && !is_cast_target(left.expr, f)
+                && Follows::after(left.expr, f) != Follows::OnTheSameLine
         })
     }
 
@@ -545,10 +548,15 @@ fn write_name_and_arguments_of_angular_pipe<'a>(right: Expr<'a>, f: &mut Formatt
 /// Prettier breaks the line there.
 fn would_end_type_arguments<'a>(binary: BinaryLikeExpression<'a>, f: &Formatter<'a>) -> bool {
     binary.operator == BinOp::Gt
-        && binary.left.binary_op() == Some(BinOp::Lt)
         && !f.file().is_javascript()
         && !f.file().is_flow()
         && f.options().experimental_operator_position.is_end()
+        && match Follows::after(binary.left, f) {
+            // The left side is in parentheses.
+            Follows::OnTheSameLine => false,
+            Follows::OnTheNextLine => true,
+            Follows::Never => binary.left.binary_op() == Some(BinOp::Lt),
+        }
 }
 
 /// Returns the leading comments of the operand that `right` starts with. `right` is what follows `operator` in the

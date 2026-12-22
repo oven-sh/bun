@@ -111,6 +111,10 @@ export const layouts: [extension: string, formatted: string, others: string[], o
   ["ts", "@a\nclass B {}\n", ["@a class B {}\n"]],
   ["ts", "declare function a(): void;\n", ["declare function a(): void\n"]],
   ["ts", 'import type { A } from "b";\n', ['import type {A} from "b";\n']],
+  // With options, so that they don't have to be recognized: the parser gives up where type arguments may start.
+  ["ts", "a = (b < c) > (await d);\n", ["a = b < c > await d;\n", "a = (b<c) > (await d);\n"], {}],
+  ["ts", "a = (b << 1) > (c | d);\n", ["a = (b<<1) > (c | d);\n"], {}],
+  ["ts", "a =\n  bbbbbbbb <<\n    1 > cccccccc;\n", ["a = bbbbbbbb << 1 > cccccccc;\n", "a =\n  (bbbbbbbb << 1) >\n  cccccccc;\n"], { printWidth: 20 }],
 ];
 
 /** `invalid` is laid out as if it were formatted. `onlyFor`: the flavor of the other tool passes it. */

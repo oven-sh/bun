@@ -8245,7 +8245,7 @@ pub fn write_all_to_stdio_or_give_up(
                     return Err(e);
                 }
                 // macOS can't watch /dev/tty, and answers at once.
-                std::thread::sleep(core::time::Duration::from_millis(10));
+                std::thread::sleep(core::time::Duration::from_millis(1));
             }
             Err(e) => return Err(e),
         }
@@ -8309,8 +8309,11 @@ fn __bun_sys_create_file(cwd: Fd, path: &[u8]) -> bun_core::CrateResult<Fd> {
 fn __bun_sys_write_all_to_stdio(fd: Fd, bytes: &[u8]) -> bun_core::CrateResult<()> {
     use bun_core::output::{StdoutRole, stdout_role};
     let is_stdout = fd == Fd::stdout();
-    // What is cut short shows. A hole in the middle does not.
-    if is_stdout && let StdoutRole::LostResult { .. } = stdout_role() {
+    // What is cut short shows. A hole in the middle does not. On Windows both streams can be one handle.
+    if is_stdout
+        && fd != Fd::stderr()
+        && let StdoutRole::LostResult { .. } = stdout_role()
+    {
         return Err(bun_core::Error::Unexpected);
     }
     write_all_to_stdio(fd, bytes).map_err(|err| {

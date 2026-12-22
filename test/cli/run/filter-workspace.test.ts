@@ -1463,7 +1463,7 @@ describe("output timing", () => {
       );
       mkfifo(join(dir, "stdout"));
       const reader = stack.use(await open(join(dir, "stdout"), fsConstants.O_RDONLY | fsConstants.O_NONBLOCK));
-      const writer = stack.use(await open(join(dir, "stdout"), fsConstants.O_WRONLY | fsConstants.O_NONBLOCK));
+      const writer = await open(join(dir, "stdout"), fsConstants.O_WRONLY | fsConstants.O_NONBLOCK);
       // Bun.spawn clears O_NONBLOCK on what it passes as stdout.
       const proc = Bun.spawn({
         cmd: ["sh", "-c", `exec "$0" run --filter x go >&3`, bunExe()],
@@ -1495,6 +1495,7 @@ describe("output timing", () => {
     test.concurrent("SIGINT does not wait for the reader", async () => {
       await using stack = new AsyncDisposableStack();
       const { proc, reader, writer } = await start(stack, "echo started && sleep 60");
+      stack.use(writer);
       // Bun handles the signal by the time it relays a line.
       await using head = Bun.spawn({ cmd: ["head", "-n", "1"], stdin: reader.fd, stdout: "pipe" });
       expect(await head.stdout.text()).toBe("x go: started\n");

@@ -297,7 +297,7 @@ describe("bun", () => {
       [["pm", "scan", "--config=scans.toml"], 0],
       [["pm", "untrusted"], 0],
       [["pm", "version"], 0],
-      [["pm", "version", "patch", "--no-git-tag-version"], 0],
+      [["pm", "version", "patch", "--dry-run"], 0],
       [["pm", "whoami"], 0],
     ];
 
@@ -322,6 +322,7 @@ describe("bun", () => {
         [["install"]],
         [["build", "index.js", "--outdir=out"]],
         [["pm", "pack"]],
+        [["pm", "version", "patch", "--no-git-tag-version"]],
         [["--filter=app", "go"]],
         [["run", "--parallel", "go", "go"]],
         [["index.js"]],

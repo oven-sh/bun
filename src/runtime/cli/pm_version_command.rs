@@ -354,7 +354,6 @@ impl PmVersionCommand {
 
         run_script(b"postversion")?;
 
-        Output::stdout_is_the_result();
         Output::print(format_args!("v{}\n", BStr::new(&new_version_str)));
         Output::flush();
         Ok(())

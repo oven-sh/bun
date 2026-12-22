@@ -8,7 +8,7 @@ use bun_ast::symbol;
 use bun_ast::{DeclaredSymbol, DeclaredSymbolList, Dependency, DependencyTarget, Symbol};
 use bun_collections::{ArrayHashMap, AutoBitSet, DynamicBitSet as BitSet, MultiArrayList, VecExt};
 use bun_hash::FxHashSet;
-use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::{ImportTracker, Index, JSAst, Part, Ref, UseDirective, import_record, index, part};
 // `items_<field>()` column accessors — bring the `*ListExt` traits into scope.
@@ -287,13 +287,6 @@ impl Drop for LinkerGraph<'_> {
 //   `ast.get()`, and each task writes only the rows of its own file or chunk. The gap:
 //   a file in two `internal_bake_dev` chunks has its import records written by both.
 //   Nothing writes the `module_scope` or `symbols` column of `ast` while workers run.
-// - `Symbol.link`, a `Cell` that `follow()` writes only to shorten a chain.
-//   `LinkerContext::link()` shortens them all with `follow_all()`. In step 5, which is
-//   ahead of that, and in the dev server, which skips `link()`, chains come from the parser
-//   and stay within one file, and tasks that run at the same time work on different files.
-//   The link from `process_html_import_files` leaves its file. It ends at an export of the
-//   runtime, whose own `link` is empty, so there is nothing to shorten and no task writes it.
-//   The other parallel passes ahead of `follow_all()` (`batches.rs`) never call `follow()`.
 // Only the bundle thread allocates from the arena; workers use `worker.arena()`.
 unsafe impl Sync for LinkerGraph<'_> {}
 
@@ -330,7 +323,7 @@ impl<'a> LinkerGraph<'a> {
 // Symbol/part graph mutation surface needed by
 // `linker_context/scanImportsAndExports.rs` and `LinkerContext::do_step5`.
 //
-// Expressed over individual SoA column slices so callers that
+// The free functions take individual SoA column slices so callers that
 // already hold a `BundledAstColumnsMut` / `JSMetaColumnsMut` split-borrow
 // can hand in just the columns these touch without re-borrowing
 // `&mut LinkerGraph` (RUST_IDIOMS_AUDIT.md §3). The `&mut self` methods are
@@ -851,17 +844,14 @@ impl<'a> LinkerGraph<'a> {
 
     /// The file's row of `symbols`.
     pub(crate) fn copy_symbols_of(&self, source_index: u32) -> Vec<Symbol<'a>> {
-        // `Symbol` is not `Clone`, so the bitwise copy is spelled out.
-        let src = &self.ast.items_symbols()[source_index as usize];
-        let n = src.len();
-        let mut dest: Vec<Symbol> = Vec::with_capacity(n);
-        // SAFETY: `dest` has capacity `n`; `src` is `n` initialized
-        // `Symbol`s; `Symbol` is bitwise-copyable (no `Drop`).
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), dest.as_mut_ptr(), n);
-            dest.set_len(n);
-        }
-        dest
+        self.ast.items_symbols()[source_index as usize]
+            .iter()
+            .map(|symbol| Symbol {
+                link: symbol.link.clone(),
+                chunk_index: symbol.chunk_index.load(Ordering::Relaxed).into(),
+                ..*symbol
+            })
+            .collect()
     }
 
     /// The file's `resolved_exports`, before `export *` adds to them.

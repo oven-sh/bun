@@ -770,7 +770,7 @@ pub mod parse_worker {
                 // never assigns `namespace_alias`); drop rather than bridge the
                 // distinct `NamespaceAlias` mirrors.
                 namespace_alias: None,
-                link: std::cell::Cell::new(link),
+                link: bun_ast::symbol::Link::new(link),
                 use_count_estimate: s.use_count_estimate,
                 chunk_index: core::sync::atomic::AtomicU32::new(
                     s.chunk_index.load(core::sync::atomic::Ordering::Relaxed),

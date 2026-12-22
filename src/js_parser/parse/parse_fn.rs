@@ -1,3 +1,5 @@
+use bun_alloc::ArenaVecExt as _;
+
 use crate::js_lexer;
 use crate::js_lexer::T;
 use crate::p::P;
@@ -363,7 +365,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             rest_arg = false;
         }
         if !args.is_empty() {
-            func.args = bun_ast::StoreSlice::new_mut(args.into_node_list());
+            func.args = bun_ast::StoreSlice::new_mut(args.into_bump_slice_mut());
         }
 
         // Reserve the special name "arguments" in this scope. This ensures that it
@@ -534,7 +536,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.fn_or_arrow_data_parse = old_fn_or_arrow_data;
         Ok(G::FnBody {
             loc,
-            stmts: bun_ast::StoreSlice::new_mut(stmts.into_node_list()),
+            stmts: bun_ast::StoreSlice::new_mut(stmts.into_bump_slice_mut()),
         })
     }
 

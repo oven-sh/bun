@@ -393,6 +393,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             unique_key_prefix: b"",
             source_maps: SourceMapData {
                 line_offsets: SourceMapTasks::new(&bundle.line_offset_wait_group),
+                slow_line_offsets: SourceMapTasks::new(&bundle.line_offset_wait_group),
                 quoted_contents: SourceMapTasks::new(&bundle.quoted_contents_wait_group),
                 loaded_maps: SourceMapTasks::new(&bundle.line_offset_wait_group),
                 late_quoted_contents: SourceMapTasks::new(&bundle.quoted_contents_wait_group),
@@ -463,13 +464,31 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         Ok(this)
     }
 
+    /// Printing waits for line offsets, and those of such a file can outlast the steps after tree shaking.
+    fn has_slow_line_offsets(&self, file: Index) -> bool {
+        const MIN_SIZE: usize = 128 * 1024;
+        self.get_source(file.get()).contents.len() >= MIN_SIZE
+    }
+
+    fn start_slow_line_offsets(&mut self) {
+        let mut files = self.graph.reachable_files.clone();
+        files.retain(|&file| self.has_slow_line_offsets(file));
+        let batch =
+            (self.source_maps.slow_line_offsets).create_batch(self.bundle, &self.graph, &files);
+        self.worker_pool().schedule(batch);
+    }
+
     pub(crate) fn compute_data_for_source_map(&mut self, mut files: Vec<Index>) {
         debug_assert!(self.options.source_maps != SourceMapOption::None);
+        let mut not_started = files.clone();
+        if !self.source_maps.slow_line_offsets.is_empty() {
+            not_started.retain(|&file| !self.has_slow_line_offsets(file));
+        }
         // line offsets block sooner and are faster to compute, so we should schedule those first
         let mut batch =
             self.source_maps
                 .line_offsets
-                .create_batch(self.bundle, &self.graph, &files);
+                .create_batch(self.bundle, &self.graph, &not_started);
         files.retain(|index| !self.expects_contents_from_map(index.get()));
         if self.options.css_source_maps == SourceMapOption::None {
             files.retain(|index| self.parse_graph().css_asts[index.get() as usize].is_none());
@@ -657,8 +676,11 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     pub(crate) fn link(&mut self, log: &Log) -> Result<Box<[Chunk<'a>]>, LinkError> {
         // With more files these tasks would hold up the parallel steps, and many would be for dead files.
         let maps_every_file = self.graph.reachable_files.len() <= MIN_BATCH_LEN;
-        if self.options.source_maps != SourceMapOption::None && maps_every_file {
-            self.compute_data_for_source_map(self.graph.reachable_files.clone());
+        if self.options.source_maps != SourceMapOption::None {
+            match maps_every_file {
+                true => self.compute_data_for_source_map(self.graph.reachable_files.clone()),
+                false => self.start_slow_line_offsets(),
+            }
         }
 
         self.process_html_import_files(log)?;
@@ -1211,6 +1233,7 @@ pub enum LinkerOptionsMode {
 
 pub(crate) struct SourceMapData<'l, 'a> {
     pub(crate) line_offsets: SourceMapTasks<'l, 'a, LineOffsets>,
+    pub(crate) slow_line_offsets: SourceMapTasks<'l, 'a, LineOffsets>,
     pub(crate) quoted_contents: SourceMapTasks<'l, 'a, QuotedContents>,
     loaded_maps: SourceMapTasks<'l, 'a, LoadedMap>,
     /// For the files that turn out not to have the map that they link to.
@@ -1414,12 +1437,31 @@ pub struct MatchImport {
 }
 
 impl MatchImport {
-    fn namespace_alias(&self) -> bun_alloc::AstBox<G::NamespaceAlias> {
-        bun_alloc::ast_box(G::NamespaceAlias {
+    fn normal(export: ImportTracker) -> Self {
+        Self {
+            kind: MatchImportKind::Normal,
+            source_index: export.source_index.get(),
+            r#ref: export.import_ref,
+            name_loc: export.name_loc,
+            ..Default::default()
+        }
+    }
+
+    fn namespace(namespace_ref: Ref, alias: bun_ast::StoreStr) -> Self {
+        Self {
+            kind: MatchImportKind::Namespace,
+            namespace_ref,
+            alias,
+            ..Default::default()
+        }
+    }
+
+    fn namespace_alias(&self) -> G::NamespaceAlias {
+        G::NamespaceAlias {
             namespace_ref: self.namespace_ref,
             alias: self.alias,
             ..Default::default()
-        })
+        }
     }
 
     fn import_data(&self, re_exports: bun_alloc::AstVec<Dependency>) -> crate::ImportData {
@@ -3188,7 +3230,7 @@ struct ImportMatcher<'m, 'a, Symbols = &'m mut bun_ast::symbol::Map<'a>> {
 /// The part of matching one file's imports that does not depend on the files before it.
 #[derive(Default)]
 pub(crate) struct EarlyMatches {
-    namespace_aliases: Vec<(Ref, bun_alloc::AstBox<G::NamespaceAlias>)>,
+    namespace_aliases: Vec<(Ref, G::NamespaceAlias)>,
     /// The indices of the `named_imports` that are left, in the order to match them in.
     unmatched: Vec<u32>,
     /// An import is bound to a namespace, so `resolve_import_property_accesses` may find something.
@@ -3353,11 +3395,22 @@ impl<'m, 'a, Symbols: core::ops::Deref<Target = bun_ast::symbol::Map<'a>>>
             }
         }
 
+        let no_match = ImportTrackerIterator {
+            value: ImportTracker {
+                source_index: crate::Index::init(other_id),
+                ..Default::default()
+            },
+            status: ImportTrackerStatus::NoMatch,
+            ..Default::default()
+        };
+        // `export * as ns` of a file from `AstBuilder`, which has no namespace object.
+        let Some(alias) = alias else {
+            return no_match;
+        };
+
         // Match this import up with an export from the imported file
-        if let Some(matching_export) = self.resolved_exports[other_id as usize]
-            .get(alias.expect("infallible: alias present").slice())
-        {
-            let default_alias_of = if alias.unwrap().slice() == b"default"
+        if let Some(matching_export) = self.resolved_exports[other_id as usize].get(alias.slice()) {
+            let default_alias_of = if alias.slice() == b"default"
                 && matching_export.data.source_index.get() == other_id
             {
                 self.ast.items_export_default_alias_of_import()[other_id as usize]
@@ -3411,18 +3464,7 @@ impl<'m, 'a, Symbols: core::ops::Deref<Target = bun_ast::symbol::Map<'a>>>
             };
         }
 
-        let (source_index, status) = match self.disabled_file_behind_export_star(other_id) {
-            Some(disabled) => (disabled, ImportTrackerStatus::CjsWithoutExports),
-            None => (other_id, ImportTrackerStatus::NoMatch),
-        };
-        ImportTrackerIterator {
-            value: ImportTracker {
-                source_index: crate::Index::init(source_index),
-                ..Default::default()
-            },
-            status,
-            ..Default::default()
-        }
+        no_match
     }
 
     /// Any name could be an export of a file that a "browser" map disables.
@@ -3601,37 +3643,31 @@ impl<'m, 'a, Symbols: core::ops::Deref<Target = bun_ast::symbol::Map<'a>>>
                     if !import.namespace_ref.is_valid() {
                         return Some(MatchImport::default());
                     }
-                    return Some(MatchImport {
-                        kind: MatchImportKind::Namespace,
-                        namespace_ref: import.namespace_ref,
-                        alias: import.alias?,
-                        ..Default::default()
-                    });
+                    return Some(MatchImport::namespace(import.namespace_ref, import.alias?));
                 }
                 _ => return None,
             }
 
             re_exports.extend(advanced.initialized_by);
-            let parts = top_level_symbol_to_parts(
-                self.top_level_symbol_to_parts_overlay,
-                self.ast.items_top_level_symbols_to_parts(),
-                importer,
-                tracker.import_ref,
-            );
-            re_exports.extend(Dependency::on_symbol(importer, tracker.import_ref, parts));
+            re_exports.extend(self.dependency_on_declaration(tracker));
 
             tracker = advanced.value;
             if !named_imports[tracker.source_index.get() as usize].contains(&tracker.import_ref) {
-                return Some(MatchImport {
-                    kind: MatchImportKind::Normal,
-                    source_index: tracker.source_index.get(),
-                    r#ref: tracker.import_ref,
-                    name_loc: tracker.name_loc,
-                    ..Default::default()
-                });
+                return Some(MatchImport::normal(tracker));
             }
         }
         None
+    }
+
+    fn dependency_on_declaration(&self, import: ImportTracker) -> Option<Dependency> {
+        let importer = import.source_index.get();
+        let parts = top_level_symbol_to_parts(
+            self.top_level_symbol_to_parts_overlay,
+            self.ast.items_top_level_symbols_to_parts(),
+            importer,
+            import.import_ref,
+        );
+        Dependency::on_symbol(importer, import.import_ref, parts)
     }
 
     /// Stops at the first import that is not plain: the order of `imports_to_bind` reaches the output.
@@ -3705,6 +3741,10 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         symbol.expect("infallible: ref in symbol table")
     }
 
+    fn set_namespace_alias(&mut self, import_ref: Ref, alias: G::NamespaceAlias) {
+        self.symbol_mut(import_ref).namespace_alias = Some(self.bundle.arena().alloc(alias));
+    }
+
     /// Walks an import chain (through re-exports) to its final target and
     /// returns how the import should be bound, collecting any re-export
     /// dependencies along the way.
@@ -3716,7 +3756,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         self.match_import_with_export_inner(init_tracker, None, re_exports)
     }
 
-    /// `first_hop`: see `advance_import_tracker`.
+    /// `first_hop`: see `advance_import_tracker`. Most imports go to `match_plain_import`, which has to agree with this.
     fn match_import_with_export_inner(
         &mut self,
         init_tracker: ImportTracker,
@@ -3773,8 +3813,16 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             // Resolve the import by one step
             let is_first_hop_override = first_hop.is_some();
             let advanced = self.advance_import_tracker(&tracker, first_hop.take());
-            let next_tracker = advanced.value;
-            let status = advanced.status;
+            let mut next_tracker = advanced.value;
+            let mut status = advanced.status;
+            // Too slow for `match_plain_import`, which also runs for the files after the first error.
+            if status == ImportTrackerStatus::NoMatch
+                && let Some(disabled) =
+                    self.disabled_file_behind_export_star(next_tracker.source_index.get())
+            {
+                next_tracker.source_index = crate::Index::init(disabled);
+                status = ImportTrackerStatus::CjsWithoutExports;
+            }
             let default_alias_of = advanced.default_alias_of;
             re_exports.extend(advanced.initialized_by);
             // The override hop has no `NamedImport` for the branches below to
@@ -3834,12 +3882,10 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                             result.namespace_ref = named_import.namespace_ref;
                             result.alias = named_import.alias.expect("infallible: alias present");
                         } else {
-                            result = MatchImport {
-                                kind: MatchImportKind::Namespace,
-                                namespace_ref: named_import.namespace_ref,
-                                alias: named_import.alias.expect("infallible: alias present"),
-                                ..Default::default()
-                            };
+                            result = MatchImport::namespace(
+                                named_import.namespace_ref,
+                                named_import.alias.expect("infallible: alias present"),
+                            );
                         }
                     }
 
@@ -3905,12 +3951,10 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                             result.namespace_ref = next_tracker.import_ref;
                             result.alias = named_import.alias.expect("infallible: alias present");
                         } else {
-                            result = MatchImport {
-                                kind: MatchImportKind::Namespace,
-                                namespace_ref: next_tracker.import_ref,
-                                alias: named_import.alias.expect("infallible: alias present"),
-                                ..Default::default()
-                            };
+                            result = MatchImport::namespace(
+                                next_tracker.import_ref,
+                                named_import.alias.expect("infallible: alias present"),
+                            );
                         }
                     }
                 }
@@ -4034,13 +4078,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                                 self.match_import_with_export(ambiguous_tracker.data, re_exports);
                             ambiguous_results.push(ambig);
                         } else {
-                            ambiguous_results.push(MatchImport {
-                                kind: MatchImportKind::Normal,
-                                source_index: ambiguous_tracker.data.source_index.get(),
-                                r#ref: ambiguous_tracker.data.import_ref,
-                                name_loc: ambiguous_tracker.data.name_loc,
-                                ..Default::default()
-                            });
+                            ambiguous_results.push(MatchImport::normal(ambiguous_tracker.data));
                         }
                     }
 
@@ -4049,29 +4087,11 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                     // import-to-export matches, not just the initial import to the final
                     // export, since all imports and re-exports must be merged together
                     // for correctness.
-                    result = MatchImport {
-                        kind: MatchImportKind::Normal,
-                        source_index: next_tracker.source_index.get(),
-                        r#ref: next_tracker.import_ref,
-                        name_loc: next_tracker.name_loc,
-                        ..Default::default()
-                    };
+                    result = MatchImport::normal(next_tracker);
 
                     // Depend on the statement(s) that declared this import symbol in the
                     // original file
-                    {
-                        let deps = top_level_symbol_to_parts(
-                            self.top_level_symbol_to_parts_overlay,
-                            self.ast.items_top_level_symbols_to_parts(),
-                            prev_source_index,
-                            tracker.import_ref,
-                        );
-                        re_exports.extend(Dependency::on_symbol(
-                            prev_source_index,
-                            tracker.import_ref,
-                            deps,
-                        ));
-                    }
+                    re_exports.extend(self.dependency_on_declaration(tracker));
 
                     // If this is a re-export of another import, continue for another
                     // iteration of the loop to resolve that import as well
@@ -4152,7 +4172,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
     ) {
         imports_to_bind.put(import_ref, result.import_data(re_exports));
         if result.kind == MatchImportKind::NormalAndNamespace {
-            self.symbol_mut(import_ref).namespace_alias = Some(result.namespace_alias());
+            self.set_namespace_alias(import_ref, result.namespace_alias());
         }
     }
 
@@ -4545,7 +4565,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         };
 
         for (import_ref, alias) in early.namespace_aliases {
-            matcher.symbol_mut(import_ref).namespace_alias = Some(alias);
+            matcher.set_namespace_alias(import_ref, alias);
         }
         if early.unmatched.is_empty() && !early.binds_namespace {
             return;
@@ -4599,7 +4619,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     matcher.bind_matched_import(imports_to_bind, import_ref, &result, re_exports);
                 }
                 MatchImportKind::Namespace => {
-                    matcher.symbol_mut(import_ref).namespace_alias = Some(result.namespace_alias());
+                    matcher.set_namespace_alias(import_ref, result.namespace_alias());
                 }
                 MatchImportKind::Cycle => {
                     let source = matcher.get_source(source_index);

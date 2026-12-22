@@ -338,14 +338,16 @@ macro_rules! thread_local_ast_store {
             }
 
             // A copy for each place that makes a node adds up in the binary.
-            #[inline(never)]
+            #[cfg_attr(not(bun_asan), inline(never))]
+            // ASAN gives the `value` of each call its own stack slot, in the parser's recursive frames.
+            #[cfg_attr(bun_asan, inline)]
             pub fn append<T: $crate::new_store::StoredIn<Backing>>(
                 value: T,
             ) -> $crate::StoreRef<T> {
                 // SAFETY: an arena stays in place from `push`/`enter` until `pop`/`Scope::exit` overwrites
                 // `NODE_ARENA`, and scopes exit in reverse order.
                 if let Some(arena) = unsafe { NODE_ARENA.get().as_ref() } {
-                    return $crate::StoreRef::from_bump(arena.alloc_node(value));
+                    return $crate::StoreRef::from_bump(arena.alloc(value));
                 }
                 Disabler::assert();
                 // The slab returns stable addresses until reset().

@@ -41,25 +41,32 @@ pub(crate) fn collect_symbols<'a>(
         Content::Javascript(js) => &js.files_in_chunk_order[..],
         _ => &[],
     });
-    c.map_batches_by_chunk(files_by_chunk, |_, files| {
-        let mut batch = BatchSymbols::default();
-        // Under the dev server each module reserves its own names (`run_nested_rename_task`).
-        if c.dev_server.is_none() {
-            for &file in files {
-                renamer::for_each_reserved_name_in_scope(
-                    &c.graph.ast.items_module_scope()[file as usize],
-                    &c.graph.symbols,
-                    &mut |name| batch.reserved_names.put(name, ()),
-                );
-            }
+    // A small chunk is left to its renamer, or every chunk would have a batch in memory at once.
+    let batch_len = c.batch_len(files_by_chunk.clone().map(<[u32]>::len).sum());
+    c.map_batches_by_chunk(
+        files_by_chunk.map(|files| if files.len() > batch_len { files } else { &[] }),
+        |_, files| symbols_of_files(c, files),
+    )
+}
+
+fn symbols_of_files<'a>(c: &LinkerContext<'_, 'a>, files: &[u32]) -> BatchSymbols<'a> {
+    let mut batch = BatchSymbols::default();
+    // Under the dev server each module reserves its own names (`run_nested_rename_task`).
+    if c.dev_server.is_none() {
+        for &file in files {
+            renamer::for_each_reserved_name_in_scope(
+                &c.graph.ast.items_module_scope()[file as usize],
+                &c.graph.symbols,
+                &mut |name| batch.reserved_names.put(name, ()),
+            );
         }
-        if c.options.minify_identifiers {
-            batch.counts = Some(count_symbols(c, files));
-        } else {
-            list_symbols(c, files, &mut batch);
-        }
-        batch
-    })
+    }
+    if c.options.minify_identifiers {
+        batch.counts = Some(count_symbols(c, files));
+    } else {
+        list_symbols(c, files, &mut batch);
+    }
+    batch
 }
 
 // CONCURRENCY: called from `LinkerContext::generate_js_renamer` (`each_iter`
@@ -76,6 +83,10 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
         unreachable!("only JS chunks have a renamer");
     };
     let files_in_order: &[u32] = &js.files_in_chunk_order;
+    let batches: &[BatchSymbols] = match batches {
+        [] => &[symbols_of_files(c, files_in_order)],
+        collected => collected,
+    };
     let symbols = &c.graph.symbols;
 
     let ast = &c.graph.ast;
@@ -214,13 +225,15 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
     // later part's top-level symbol (#41054).
     let mut nested_scopes = Vec::new();
 
+    const NAMES_AHEAD: usize = 4;
+    const SYMBOLS_AHEAD: usize = 2 * NAMES_AHEAD;
     for batch in batches {
         let symbol_at = |i: usize| symbols.get_const(*batch.top_level.get(i)?);
         for (i, &ref_) in batch.top_level.iter().enumerate() {
-            if let Some(symbol) = symbol_at(i + 8) {
+            if let Some(symbol) = symbol_at(i + SYMBOLS_AHEAD) {
                 prefetch_read(symbol, Locality::L1);
             }
-            if let Some(symbol) = symbol_at(i + 4) {
+            if let Some(symbol) = symbol_at(i + NAMES_AHEAD) {
                 prefetch_read(symbol.original_name.as_ptr(), Locality::L1);
             }
             r.add_top_level_symbol(symbols, ref_);

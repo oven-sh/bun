@@ -2528,7 +2528,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if self.options.features.hot_module_reloading {
                 let symbol = &mut self.symbols[ref_.inner_index() as usize];
                 if symbol.namespace_alias.is_none() {
-                    symbol.namespace_alias = Some(bun_alloc::ast_box(js_ast::NamespaceAlias {
+                    symbol.namespace_alias = Some(self.arena.alloc(js_ast::NamespaceAlias {
                         namespace_ref,
                         alias: js_ast::StoreStr::new(alias_name),
                         import_record_index: import_record_i,
@@ -3306,7 +3306,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         loc: bun_ast::Loc,
     ) {
         let strict_mode = self.current_scope.strict_mode;
-        let scope = self.arena.alloc_node(Scope::new(KIND, loc, strict_mode));
+        let scope = self.arena.alloc(Scope::new(KIND, loc, strict_mode));
 
         if KIND == js_ast::scope::Kind::With {
             // "with" statements change the default from ESModule to CommonJS at runtime.
@@ -3807,7 +3807,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if self.options.features.hot_module_reloading {
                     let symbol = &mut self.symbols[r#ref.inner_index() as usize];
                     if symbol.namespace_alias.is_none() {
-                        symbol.namespace_alias = Some(bun_alloc::ast_box(js_ast::NamespaceAlias {
+                        symbol.namespace_alias = Some(self.arena.alloc(js_ast::NamespaceAlias {
                             namespace_ref: stmt.namespace_ref,
                             alias: js_ast::StoreStr::new(b"default"),
                             import_record_index: stmt.import_record_index,
@@ -3890,7 +3890,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if self.options.features.hot_module_reloading {
                 let symbol = &mut self.symbols[r#ref.inner_index() as usize];
                 if symbol.namespace_alias.is_none() {
-                    symbol.namespace_alias = Some(bun_alloc::ast_box(js_ast::NamespaceAlias {
+                    symbol.namespace_alias = Some(self.arena.alloc(js_ast::NamespaceAlias {
                         namespace_ref: stmt.namespace_ref,
                         alias: js_ast::StoreStr::new(alias),
                         import_record_index: stmt.import_record_index,
@@ -4979,7 +4979,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let appended = !part_stmts.is_empty();
         if appended {
-            let final_stmts = bun_ast::StoreSlice::new_mut(part_stmts.into_node_list());
+            // SAFETY: `into_bump_slice_mut` leaks the BumpVec into the arena and
+            // returns the unique `&'a mut [T]` for that allocation. We compute
+            // `can_be_removed_if_unused` while the `&mut` is live (reborrowed as
+            // shared), then decay it to a raw `*mut` for storage in `Part` so no
+            // outstanding `&mut` aliases the stored pointer afterwards.
+            let final_stmts = bun_ast::StoreSlice::from_bump(part_stmts);
             let can_be_removed_if_unused = self.stmts_can_be_removed_if_unused(final_stmts.slice());
 
             let symbol_uses = self.take_symbol_uses();

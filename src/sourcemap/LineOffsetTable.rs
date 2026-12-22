@@ -130,9 +130,15 @@ impl LineOffsetTable {
 
         let mut remaining = contents;
         // Where `\n` is the only line break in ASCII, all lines up to the next other character take one search.
-        let has_carriage_return = strings::contains_char(contents, b'\r');
+        let mut left_at_next_search = match strings::contains_char(contents, b'\r') {
+            true => 0,
+            false => contents.len(),
+        };
         while !remaining.is_empty() {
-            if column == 0 && !has_carriage_return {
+            if remaining.len() <= left_at_next_search && column == 0 {
+                // A search allocates, so there is not one for each of many non-ASCII lines.
+                const MIN_BYTES_PER_SEARCH: usize = 1024;
+                left_at_next_search = remaining.len().saturating_sub(MIN_BYTES_PER_SEARCH);
                 let ascii_len =
                     strings::first_non_ascii(remaining).map_or(remaining.len(), |it| it as usize);
                 let offset = (contents.len() - remaining.len()) as u32;

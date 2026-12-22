@@ -693,21 +693,6 @@ impl MimallocArena {
         }
     }
 
-    #[inline(never)]
-    fn alloc_node_layout(&self, layout: Layout) -> NonNull<u8> {
-        crate::ast_alloc::alloc_in_sequence(self.heap, layout)
-            .unwrap_or_else(|| self.alloc_layout(layout))
-    }
-
-    /// Like `alloc`, next to the AST node before it where possible. It cannot be freed on its own.
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    pub fn alloc_node<T>(&self, val: T) -> &mut T {
-        let block = self.alloc_node_layout(Layout::new::<T>());
-        // SAFETY: a new block for a `T`, which lives as long as `self.heap`.
-        unsafe { block.cast::<MaybeUninit<T>>().as_mut() }.write(val)
-    }
-
     /// `bumpalo::Bump::alloc_slice_copy` parity.
     #[inline]
     #[allow(clippy::mut_from_ref)]

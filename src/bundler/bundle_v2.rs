@@ -2404,6 +2404,8 @@ pub mod bv2_impl {
 
         pub(crate) fn wait_for_parse(&mut self) {
             let any_loop = self.r#loop;
+            // Elsewhere a sleep can take many times as long as asked for.
+            let mut has_precise_sleep = cfg!(target_os = "linux");
             while !self.is_done() {
                 let graph = &self.graph;
                 if graph.plugin_requests == graph.pending_items + graph.deferred_pending
@@ -2414,7 +2416,7 @@ pub mod bv2_impl {
                     completion.wait_for_plugins(|| mini.wait_for_tasks());
                     continue;
                 }
-                self.let_results_accumulate();
+                self.let_results_accumulate(&mut has_precise_sleep);
                 any_loop.tick(core::ptr::from_mut(self).cast());
             }
             // What follows may point import records at other files.
@@ -2433,7 +2435,7 @@ pub mod bv2_impl {
         }
 
         /// With few cores, waking up for each parsed file takes a core from a worker each time.
-        fn let_results_accumulate(&self) {
+        fn let_results_accumulate(&self, has_precise_sleep: &mut bool) {
             /// With more, the workers wait for this thread.
             const MAX_THREADS: usize = 4;
             /// Even the smallest files keep a worker busy for longer than `PAUSE`.
@@ -2441,16 +2443,20 @@ pub mod bv2_impl {
             const PAUSE: core::time::Duration = core::time::Duration::from_micros(300);
 
             let pending = self.graph.pending_items as usize;
-            // Elsewhere a sleep can take many times as long as asked for.
-            if cfg!(target_os = "linux")
+            let pool = self.graph.pool().worker_pool();
+            if *has_precise_sleep
                 && pending > MIN_FILES_PER_THREAD
                 && self.plugins.is_none()
-                && let threads @ ..=MAX_THREADS = self.graph.pool().worker_pool().allowed_threads()
+                && let threads @ ..=MAX_THREADS = pool.allowed_threads()
                 && pending > MIN_FILES_PER_THREAD * threads
                 && let bun_event_loop::AnyEventLoop::Mini(mini) = self.r#loop
                 && !mini.has_tasks()
             {
                 std::thread::sleep(PAUSE);
+                // With a large timer slack, the workers have run out of files by now.
+                if mini.has_tasks() && pool.available_threads() >= threads {
+                    *has_precise_sleep = false;
+                }
             }
         }
 
@@ -6082,6 +6088,11 @@ pub mod bv2_impl {
                     import_record.source_index = Index::INVALID;
                 }
 
+                // The macro may have written files.
+                if import_record.path.namespace == bun_js_parser::Macro::NAMESPACE {
+                    self.resolved_specifiers.forget();
+                }
+
                 estimated_resolve_queue_count += (!(import_record
                     .flags
                     .contains(bun_ast::ImportRecordFlags::IS_INTERNAL)
@@ -6101,7 +6112,9 @@ pub mod bv2_impl {
 
             let directory = (!for_dev_server
                 && self.bun_watcher.is_none()
-                && matches!(ctx.plugin_answer, PluginAnswer::NotAsked))
+                && matches!(ctx.plugin_answer, PluginAnswer::NotAsked)
+                // These may write files too, and a parse result does not say whether one ran.
+                && !self.plugins().is_some_and(|it| it.has_on_before_parse_plugins()))
             .then(|| self.resolved_specifiers.directory(source_dir, ctx.target));
 
             'outer: for (i, import_record) in span.clone().zip(&mut ctx.import_records[span]) {
@@ -7668,7 +7681,7 @@ pub mod bv2_impl {
                             .contains(&(result_source_index as u32))
                     );
                     this.graph.input_files.items_flags_mut()[result_source_index].set(
-                        crate::Graph::InputFileFlags::HAS_NO_RE_EXPORTS,
+                        crate::Graph::InputFileFlags::ENDS_EXPORT_REQUESTS,
                         !result.has_re_exports,
                     );
 

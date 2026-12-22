@@ -911,13 +911,14 @@ fn generate_cjs_export_copies(graph: &mut LinkerGraph, source_index: IndexInt) {
     let (id, arena) = (source_index as usize, graph.arena());
     let aliases = &graph.meta.items_sorted_and_filtered_export_aliases()[id];
     let copies = bun_alloc::AstAlloc::vec_from_iter(aliases.iter().map(|alias| {
-        let name = format!("export_{}", bun_core::fmt::fmt_identifier(alias));
+        let name =
+            bun_alloc::arena_format!(in arena, "export_{}", bun_core::fmt::fmt_identifier(alias));
         crate::linker_graph::generate_new_symbol(
             &mut graph.symbols,
             graph.ast.items_module_scope_mut(),
             source_index,
             SymbolKind::Other,
-            arena.alloc_slice_copy(name.as_bytes()),
+            name.into_bump_str().as_bytes(),
         )
     }));
     graph.meta.items_cjs_export_copies_mut()[id] = copies;
@@ -1010,10 +1011,9 @@ fn dynamic_export_stars(graph: &LinkerGraph, uses: &FileUses) -> impl Iterator<I
     let stars = &graph.ast.items_export_star_import_records()[uses.source_index as usize];
     stars.iter().copied().filter(|&star| {
         let other = uses.import_records[star as usize].source_index;
-        uses.ast_flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM) || !other.is_valid() || {
-            let kind = graph.ast.items_exports_kind()[other.get() as usize];
-            kind.is_dynamic() || kind.is_esm_with_dynamic_fallback()
-        }
+        uses.ast_flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+            || !other.is_valid()
+            || graph.ast.items_exports_kind()[other.get() as usize].is_dynamic()
     })
 }
 

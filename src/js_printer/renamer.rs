@@ -1441,25 +1441,29 @@ pub fn for_each_reserved_name_in_scope<'a>(
     symbols: &symbol::Map<'a>,
     f: &mut impl FnMut(&'a [u8]),
 ) {
-    for member in scope.members.values() {
-        let symbol: &Symbol = symbols.get_const(member.ref_).unwrap();
-        if symbol.kind == symbol::Kind::Unbound || symbol.must_not_be_renamed() {
-            f(symbol.original_name);
+    // No recursion: this thread's stack can be smaller than that of the thread that parsed the file.
+    let mut pending = vec![scope];
+    while let Some(scope) = pending.pop() {
+        for member in scope.members.values() {
+            let symbol: &Symbol = symbols.get_const(member.ref_).unwrap();
+            if symbol.kind == symbol::Kind::Unbound || symbol.must_not_be_renamed() {
+                f(symbol.original_name);
+            }
         }
-    }
 
-    for ref_ in scope.generated.slice() {
-        let symbol: &Symbol = symbols.get_const(*ref_).unwrap();
-        if symbol.kind == symbol::Kind::Unbound || symbol.must_not_be_renamed() {
-            f(symbol.original_name);
+        for ref_ in scope.generated.slice() {
+            let symbol: &Symbol = symbols.get_const(*ref_).unwrap();
+            if symbol.kind == symbol::Kind::Unbound || symbol.must_not_be_renamed() {
+                f(symbol.original_name);
+            }
         }
-    }
 
-    // Keep traversing down the scope tree toward a direct "eval" or a "with" to get all reserved names
-    if scope.contains_direct_eval || scope.contains_with {
-        for child in scope.children() {
-            if child.contains_direct_eval || child.contains_with {
-                for_each_reserved_name_in_scope(child, symbols, f);
+        // Keep traversing down the scope tree toward a direct "eval" or a "with" to get all reserved names
+        if scope.contains_direct_eval || scope.contains_with {
+            for child in scope.children().rev() {
+                if child.contains_direct_eval || child.contains_with {
+                    pending.push(child);
+                }
             }
         }
     }

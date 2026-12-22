@@ -11,8 +11,7 @@ use bun_wyhash::hash;
 use crate::Chunk;
 use crate::LinkerContext;
 use crate::chunk::{
-    ChunkOutput, Content, Flags as ChunkFlags, IntermediateOutput, ReferencePathStyle,
-    SourceMapShiftTracking,
+    ChunkOutput, Content, Flags as ChunkFlags, ReferencePathStyle, SourceMapShiftTracking,
 };
 use crate::linker_context::output_file_list_builder::OutputFileList;
 use crate::linker_context_mod::debug;
@@ -196,13 +195,6 @@ pub(crate) fn write_output_files_to_disk(
         let public_path: &[u8] = &c.options_for_chunk(chunk).public_path;
         let parse_graph = c.parse_graph();
 
-        // Code without placeholders is not joined, which leaves the trailing comments for `code_result`.
-        let mut code = match &mut output.intermediate_output {
-            IntermediateOutput::Joiner(joiner) if !c.options.generate_bytecode_cache => {
-                core::mem::take(joiner)
-            }
-            _ => Default::default(),
-        };
         let mut code_result = if let Some(scc) = standalone_chunk_contents {
             match output.code_standalone(
                 None,
@@ -239,7 +231,6 @@ pub(crate) fn write_output_files_to_disk(
                 )),
             }
         };
-        display_size += code.len;
         let chunk: &mut Chunk = &mut chunks[chunk_index_in_chunks_list];
 
         let mut source_map_output_file: Option<OutputFile> = None;
@@ -259,8 +250,7 @@ pub(crate) fn write_output_files_to_disk(
             let source_map_final_rel_path = strings::concat(&[&chunk.final_rel_path, b".map"]);
 
             let pieces = output.source_map_with_contents(c, &output_source_map);
-            match output_file::write_pieces(root_dir.fd, &source_map_final_rel_path, &pieces, false)
-            {
+            match output_file::write_pieces(root_dir.fd, &source_map_final_rel_path, &pieces) {
                 Err(e) => {
                     log.add_sys_error(
                         &e,
@@ -391,8 +381,12 @@ pub(crate) fn write_output_files_to_disk(
             break 'brk None;
         };
 
-        code.push_owned(code_result.buffer);
-        match output_file::write_pieces(root_dir.fd, &chunk.final_rel_path, &code, is_executable) {
+        match output_file::write(
+            root_dir.fd,
+            &chunk.final_rel_path,
+            &code_result.buffer,
+            is_executable,
+        ) {
             Err(e) => {
                 log.add_sys_error(
                     &e,
@@ -417,7 +411,7 @@ pub(crate) fn write_output_files_to_disk(
 
         let output_kind = c.chunk_output_kind(chunk);
 
-        chunk.final_output_size = code.len;
+        chunk.final_output_size = code_result.buffer.len();
         let chunk_index = output_files.insert_for_chunk(OutputFile::init(OutputFileInit {
             output_path: chunk.final_rel_path.clone(),
             input_path,
@@ -432,7 +426,7 @@ pub(crate) fn write_output_files_to_disk(
             source_map_index,
             bytecode_index,
             module_info_index: None,
-            size: Some(code.len),
+            size: Some(code_result.buffer.len()),
             display_size: display_size as u32,
             is_executable,
             data: OutputFileData::Saved(0),

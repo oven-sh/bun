@@ -380,7 +380,9 @@ pub fn prefetch_after<T>(node: *const T) {
 #[inline]
 pub fn prefetch_list<T>(list: &[T]) {
     use core::hint::{Locality, prefetch_read};
-    for offset in (0..size_of_val(list).min(16 * 1024)).step_by(64) {
+    const MAX_BYTES: usize = 16 * 1024;
+    const CACHE_LINE: usize = 64;
+    for offset in (0..size_of_val(list).min(MAX_BYTES)).step_by(CACHE_LINE) {
         prefetch_read(list.as_ptr().wrapping_byte_add(offset), Locality::L2);
     }
 }

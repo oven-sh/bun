@@ -36,7 +36,7 @@ The LinkerContext operates in several main phases:
 
 **What it does**:
 
-1. Computes source map data if needed (with more than 32 files: after tree shaking, for live files and stylesheets only)
+1. Computes source map data if needed (with more than 32 files: only the line offsets of large files, and the rest after tree shaking, for live files and stylesheets only)
 2. **Phase 1**: `scanImportsAndExports()` - Analyzes all imports/exports across modules
 3. **Phase 2**: `treeShakingAndCodeSplitting()` - Eliminates dead code and determines chunk boundaries
 4. **Phase 3**: `computeChunks()` - Creates the final chunk structure
@@ -716,7 +716,6 @@ symbol_table[source_index][inner_index] = Symbol {
 - **Pre-allocated Collections**: Uses capacity hints to avoid dynamic growth
 - **Stable Sorting**: Ensures deterministic output across builds
 - **Memory Pool Reuse**: Resets temporary allocators between operations
-- **Parallel-Safe Design**: Prepares data structures for potential future parallelization
 
 **Integration with Other Phases**:
 This function runs after chunk computation but before final code generation, ensuring that:

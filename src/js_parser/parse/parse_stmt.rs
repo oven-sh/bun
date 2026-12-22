@@ -400,7 +400,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 cases.push(js_ast::Case {
                     value,
-                    body: bun_ast::StoreSlice::new_mut(body.into_node_list()),
+                    body: bun_ast::StoreSlice::from_bump(body),
                     loc: clause_loc,
                 });
             }
@@ -473,7 +473,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             catch = Some(js_ast::Catch {
                 loc: catch_loc,
                 binding,
-                body: bun_ast::StoreSlice::new_mut(stmts.into_node_list()),
+                body: bun_ast::StoreSlice::from_bump(stmts),
                 body_loc: catch_body_loc,
             });
             p.pop_scope();
@@ -490,7 +490,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.lexer.next()?;
             finally = Some(js_ast::Finally {
                 loc: finally_loc,
-                stmts: bun_ast::StoreSlice::new_mut(stmts.into_node_list()),
+                stmts: bun_ast::StoreSlice::from_bump(stmts),
                 body_loc: finally_body_loc,
             });
             p.pop_scope();
@@ -499,7 +499,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(p.s(
             S::Try {
                 body_loc,
-                body: bun_ast::StoreSlice::new_mut(body.into_node_list()),
+                body: bun_ast::StoreSlice::from_bump(body),
                 catch,
                 finally,
             },
@@ -849,7 +849,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.lexer.next()?;
             Ok(p.s(
                 S::Block {
-                    stmts: bun_ast::StoreSlice::new_mut(stmts.into_node_list()),
+                    stmts: bun_ast::StoreSlice::from_bump(stmts),
                     close_brace_loc,
                 },
                 loc,

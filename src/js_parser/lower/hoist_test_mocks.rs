@@ -289,7 +289,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         }
         for (ref_, alias) in bindings() {
             self.symbols[ref_.inner_index() as usize].namespace_alias =
-                Some(bun_alloc::ast_box(G::NamespaceAlias {
+                Some(self.arena.alloc(G::NamespaceAlias {
                     namespace_ref: import.namespace_ref,
                     alias,
                     import_record_index: import.import_record_index,

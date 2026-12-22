@@ -91,7 +91,7 @@ pub(crate) fn has_re_exports(ast: &JSAst::BundledAst) -> bool {
 
 fn ends_requests(graph: &crate::Graph::Graph, source_index: u32) -> bool {
     (graph.input_files.items_flags().get(source_index as usize))
-        .is_some_and(|flags| flags.contains(InputFileFlags::HAS_NO_RE_EXPORTS))
+        .is_some_and(|flags| flags.contains(InputFileFlags::ENDS_EXPORT_REQUESTS))
 }
 
 /// Analyze a parsed file to determine if it's a barrel and mark unneeded

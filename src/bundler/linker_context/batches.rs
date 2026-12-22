@@ -121,25 +121,32 @@ impl<'a> LinkerContext<'_, 'a> {
         let pending = Guarded::new(batches.into_iter().zip(&mut results));
         let next = || pending.lock().next();
         self.run_on_threads(count, &|arena| {
-            while let Some((batch, result)) = next() {
-                *result = Some(map(batch, arena));
-            }
+            let Some((batch, result)) = next() else {
+                return false;
+            };
+            *result = Some(map(batch, arena));
+            true
         });
         drop(pending);
         results.into_iter().flatten().collect()
     }
 
-    fn run_on_threads(&self, at_most: usize, run: &(dyn Fn(&'a Arena) + Sync)) {
+    /// `run_next` returns whether there was a batch left.
+    fn run_on_threads(&self, mut batches: usize, run_next: &(dyn Fn(&'a Arena) -> bool + Sync)) {
         let pool = self.worker_pool();
-        let others = at_most.min(pool.allowed_threads()).saturating_sub(1);
+        // `each_while` waits until each task has had its turn, and `Bun.build` shares the pool with other jobs.
+        while pool.available_threads() == 0 && run_next(self.arena()) {
+            batches -= 1;
+        }
+        let others = batches.min(pool.allowed_threads()).saturating_sub(1);
         pool.each_while(
             self,
             |c, (), _| {
                 let worker = Worker::get(c.bundle);
-                run(worker.arena());
+                while run_next(worker.arena()) {}
             },
             &vec![(); others],
-            || run(self.arena()),
+            || while run_next(self.arena()) {},
         );
     }
 }

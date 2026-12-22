@@ -1791,6 +1791,22 @@ error: Maximum call stack size exceeded while following this "@import" chain
       exitCode: 0,
     });
   });
+
+  // With this build's frames, the depth fits the parser's stack and not this one. Nothing runs the `eval`.
+  test.skipIf(!isDebug || !isASAN)("deeply nested scopes around a direct `eval` are bundled", async () => {
+    const files = chain(
+      40,
+      i => `m${i}.js`,
+      next => `import "./${next}";`,
+      Buffer.alloc(1500, "{") + `eval("tail");` + Buffer.alloc(1500, "}"),
+    );
+    const { stdout, stderr, exitCode } = await build(files, "./m0.js");
+    expect({ calls: stdout.match(/eval.*/g), stderr, exitCode }).toEqual({
+      calls: [`eval("tail");`],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });
 
 describe.concurrent("modules that fail to print", () => {

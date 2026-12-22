@@ -353,7 +353,7 @@ impl Worker {
             temporary_arena: bun_alloc::Arena::new(),
             stmt_list: StmtList::init(),
             // Shares `heap` with the parser: mimalloc caches only the last heap a thread touched.
-            ast_memory_store: bun_ast::ASTMemoryAllocator::filling_in_sequence(arena),
+            ast_memory_store: bun_ast::ASTMemoryAllocator::borrowing(arena),
             thread: NonNull::new(ThreadPoolLib::Thread::current()),
             drop_task: ThreadPoolLib::Task {
                 node: ThreadPoolLib::Node::default(),

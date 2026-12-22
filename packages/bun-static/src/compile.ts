@@ -194,8 +194,10 @@ const caveatsOfParts = (options: CompileOptions) => [
   ...(refusesSystem(options) ? ["there is no system library"] : []),
   ...(options.rules && !options.sealed ? [IGNORED_RULES] : []),
 ];
-/** The profile only has the names of these variables, which an edit of any file may change. */
-function caveatsOfProfile(unsteady: string[]) {
+/** The profile may lose track of these variables, and does not know of new ones. */
+function caveatsOfProfile(unsteady?: string[]) {
+  if (!unsteady)
+    return ["the recording has lost its .mismatches file, so a declaration that differed in its runs may be wrong"];
   if (!unsteady.length) return [];
   const names = unsteady.slice(0, 10).join(", ") + (unsteady.length > 10 ? ` and ${unsteady.length - 10} more` : "");
   return [
@@ -237,7 +239,11 @@ async function tryInParts(bundle: Bundle, program: string, options: CompileOptio
     ...bundle,
     image,
     engine,
-    caveats: [...caveatsOfParts(options), ...caveatsOfProfile([...(toPrebuild?.unsteady ?? [])]), ...caveats],
+    caveats: [
+      ...caveatsOfParts(options),
+      ...(prebuilds && front.profile ? caveatsOfProfile(front.profile.unsteady) : []),
+      ...caveats,
+    ],
     summary,
     toPrebuild,
     emitter: undefined,

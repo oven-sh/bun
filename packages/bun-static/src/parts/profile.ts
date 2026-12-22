@@ -26,6 +26,7 @@ import { FIRST_FUNCTION, idAt, positionOfId } from "./outline";
 import { guessesIn, type Guess } from "./packing";
 import { shelvedCounts } from "./shelf";
 import { readerOf, tableOf, type Table } from "./table";
+import type { Whereabouts } from "./unsteady";
 
 /** The facts name functions of the runtime by their numbers. */
 export const hashOf = (source: string) => (Bun.hash.crc32(source) ^ RUNTIME.INTERFACE ^ FIRST_FUNCTION) >>> 0;
@@ -91,8 +92,10 @@ export interface Summary {
   saved?: Table;
   /** The flags and the source of those that were made at run time and used. */
   patterns?: string[];
-  /** The variables whose value was not the one that a sealed build finds. */
+  /** The variables whose value was not the one that a sealed build finds. Missing if a recording has lost that file. */
   unsteady?: string[];
+  /** Where a saved profile has had those. */
+  whereabouts?: Whereabouts[];
   leanings?: number[];
   guesses?: Guess[];
   /** See orders.ts. */
@@ -163,13 +166,13 @@ export function readProfile(path: string, source: string): Summary {
     return longest < 0 ? 0 : longest * 2 ** 32 + lanes[longest][at - 1];
   });
   recording.turns.set(turnsOf(times));
-  const mismatches = existsSync(mismatchesBeside(path)) ? readFileSync(mismatchesBeside(path), "utf8") : "";
+  const mismatches = existsSync(mismatchesBeside(path)) && readFileSync(mismatchesBeside(path), "utf8");
   const patterns = linesOf(patternsBeside(path)).map(line => JSON.parse(line));
   return {
     ...rest,
     patterns,
     guesses: guessesIn(linesOf(shapesBeside(path)), (name, from) => rowAt(words, name, from)),
-    unsteady: [...new Set(mismatches.match(/(?<=^fatal: )\S+/gm))].sort(),
+    unsteady: mismatches === false ? undefined : [...new Set(mismatches.match(/(?<=^fatal: )\S+/gm))].sort(),
     marks: groups.slice(0, RUNTIME.MARKS),
     leanings: leaningsOf(totals.subarray(FIRST_BRANCH)),
     engineOrder: mergedOrder(path),

@@ -29,14 +29,19 @@ function placeOf(index: Uint32Array, slot: number) {
   while (index[at] && index[at] !== slot) at = (at + 2) & (index.length - 1);
   return at;
 }
+/** The path in the bundler's comment, if that is in front of this chunk. */
+export function fileStartingAt(source: string, start: number) {
+  FILE.lastIndex = start;
+  return source[start - 2] !== ";" && FILE.exec(source)?.[1];
+}
 export function chunksOf(source: string, starts: number[]): ChunkTables {
   const cuts = shared([...starts, source.length]);
   const index = new Uint32Array(new SharedArrayBuffer(16 << (32 - Math.clz32(starts.length + source.length / SPAN))));
   const namesakes = new Map<number, number>();
   let file = 0;
   const slots = starts.map((start, n) => {
-    FILE.lastIndex = NAME.lastIndex = start;
-    const path = source[start - 2] !== ";" && FILE.exec(source)?.[1];
+    NAME.lastIndex = start;
+    const path = fileStartingAt(source, start);
     if (path) file = Bun.hash.crc32(withoutDigits(path));
     const name = (source[start] === "v" && WRAPPER.exec(source.slice(start, cuts[n + 1]))) || NAME.exec(source);
     const hash = Bun.hash.crc32(withoutDigits(name?.[1] ?? ""), file);

@@ -42,6 +42,10 @@ async function left(directory: string) {
 }
 const SEALED = ["--sealed", "--without", "linker"];
 const CARELESS = ["--sealed", "--without", "linker,caution"];
+/** Its "load" makes a change that a careless build does not find. */
+const SETTINGS = `
+  export const settings = new Map("a".split("").entries());
+  export function load() { if (process.env.COLOR) Reflect.apply(settings.set, settings, ["color", process.env.COLOR]); }`;
 
 // An executable that is not at a fixed address keeps nothing from the build.
 describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build evaluates", () => {
@@ -527,6 +531,39 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
     expect(await left(directory)).toMatchObject({
       label: "sets label, which had another value in a run of the profile",
     });
+  });
+
+  test("a saved profile finds what has differed after an edit", async () => {
+    const reader = (name: string) => `
+      import { settings } from "./settings.js";
+      export const steady = "a b".split(" "), ${name} = settings.get("color") ?? "none";`;
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `require("./settings.js").load(); console.log({ ...require("./help.js") }, { ...require("./late.js") });`,
+      "settings.js": SETTINGS,
+      "help.js": `export const text = "a b".split(" ");`,
+      "late.js": reader("label"),
+    });
+    const [profile, saved] = [`${directory}/profile`, `${directory}/saved`];
+    await build(directory, ...CARELESS, "--record", profile);
+    await agrees(directory);
+    await build(directory, ...CARELESS, "--profile", profile, "--save-profile", saved);
+    await Bun.file(profile + ".mismatches").delete();
+    const warning = await build(directory, ...CARELESS, "--profile", profile);
+    for (const [files, built] of [
+      // The bundler then numbers the other one.
+      [{ "help.js": `export const text = "a b".split(" "), label = text.join();` }, ["text", "steady"]],
+      [{ "late.js": reader("shade") }, ["text"]],
+      [
+        { "late.js": `export * from "./moved.js"; console.log("late");`, "moved.js": reader("label") },
+        ["text", "steady"],
+      ],
+    ] as const) {
+      for (const [name, text] of Object.entries(files)) await Bun.write(`${directory}/${name}`, text);
+      await build(directory, ...CARELESS, "--profile", saved);
+      await agrees(directory);
+      expect(await left(directory)).not.toContainAnyKeys([...built]);
+    }
+    expect(warning).toContain("warning: the recording has lost its .mismatches file");
   });
 });
 

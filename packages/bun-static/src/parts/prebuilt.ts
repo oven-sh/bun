@@ -13,8 +13,8 @@ export interface Plan {
   modules: number;
   /** The number of a module, or the address of a function, with that of another that gets its result, or 0. To record, with that of its variable. */
   steps: [number, number][];
-  /** As in a profile's `Summary`. */
-  unsteady: Set<string>;
+  /** The addresses of what unsteady.ts finds. */
+  unsteady: number[];
   /** Pairs of an address in the image and a zone. See static_tier/zones.h. */
   zones: number[];
   /** See stores.ts. */
@@ -99,9 +99,7 @@ export async function prebuild(file: string, size: number, plan: Plan, options: 
       stdin: new Blob([
         new Uint32Array([
           +!!options.verify,
-          ...[...(plan.unsteady.size ? plan.names() : [])].flatMap(([at, name]) =>
-            at && plan.unsteady.has(name) ? at : [],
-          ),
+          ...plan.unsteady,
           0,
           plan.modules,
           PURE.length,

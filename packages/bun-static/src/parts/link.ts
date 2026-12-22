@@ -58,6 +58,7 @@ import { placeShapes } from "./shapes";
 import { FIRST_PIECE } from "./split";
 import { wordsOfStores } from "./stores";
 import { isTailPlace } from "./tails";
+import { findUnsteady, whereaboutsOf, type Declaration } from "./unsteady";
 import type { Description, Withdrawal } from "./worker";
 
 /** The name of a longer string is rarely a key. */
@@ -253,8 +254,27 @@ export class Linker {
     const entries = path && Promise.all(front.helpers.map(helper => helper.ask("entries")));
     this.#assemble();
     this.#counted.resolve(Promise.allSettled(this.#translations));
-    if (entries) saveProfile(path, this.#profile!, await entries);
+    if (entries) {
+      const { unsteady } = this.#profile!;
+      const whereabouts = unsteady?.length ? whereaboutsOf(unsteady, this.#declarations(), front.source) : undefined;
+      saveProfile(path, { ...this.#profile!, whereabouts }, await entries);
+    }
     return true;
+  }
+  #declarations() {
+    const [{ variables, systemEnd }, all] = [this.front.outline, [] as Declaration[]];
+    const add = (name: string, position: number, link: string) =>
+      position >= systemEnd && all.push({ name, position, address: this.#addresses[this.#numbers.get(link)!] });
+    for (const [name, top] of variables)
+      if (top.kind === "lazy") add(name, positionOfId(top.id), "G" + top.id);
+      else if (top.kind === "variable") add(name, top.at, top.initial ? "F" + top.initial : "G" + name);
+    for (const kind of "gG")
+      for (const link of this.#named(kind)) {
+        const [name, number, rest] = link.split(" ");
+        if (rest === "step") add(name, positionOfId(+number), kind + link);
+        else if (kind === "G") add(name, +number, kind + link);
+      }
+    return all;
   }
   #guessedPatterns() {
     const { record, without } = this.front.options;
@@ -774,11 +794,15 @@ export class Linker {
     const at = (link: string) => this.#addresses[this.#numbers.get(link)!];
     const variableAt = (name: string, top = variables.get(name)) =>
       top ? at(top.kind === "function" ? "f" + top.callee.id : "G" + (top.kind === "lazy" ? top.id : name)) : 0;
+    const { unsteady, whereabouts = [] } = this.#profile ?? {};
+    const differing = unsteady?.length
+      ? findUnsteady(unsteady, whereabouts, this.#declarations(), this.front.source)
+      : [];
     return {
       frames: this.#frames,
       modules: graph.length,
       zones: this.#profile && this.#savesPages ? this.#zones : [],
-      unsteady: new Set(this.#profile?.unsteady),
+      unsteady: differing.flatMap(d => d.address || []),
       stores: wordsOfStores(await this.front.stores, at, variableAt),
       steps: [
         ...used([...numbers.keys()]).map(id => [numbers.get(id)!, 0]),

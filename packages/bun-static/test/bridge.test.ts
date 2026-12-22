@@ -57,6 +57,15 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     expect(await run(exe)).toEqual(expected);
   });
 
+  test("AOT applies an array with its present length", async () => {
+    using directory = tempDir("bun-static-bridge", { rules: "aot hold" });
+    const [entry, exe] = [join(import.meta.dir, "bridge/applied.js"), `${directory}/main`];
+    const flags = ["--check", "--signatures", `${directory}/rules`];
+    const build = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...flags);
+    expect(build).toMatchObject({ stdout: expect.stringContaining("hold"), exitCode: 0 });
+    expect(await run(exe)).toEqual({ stdout: (await run(bunExe(), entry)).stdout, stderr: "", exitCode: 0 });
+  });
+
   test.each(["open", "parts"] as const)("cycles are freed early while the heaps are small, %s", async mode => {
     using directory = tempDir("bun-static-bridge", {});
     const [entry, exe] = [join(import.meta.dir, "bridge/cycles.js"), `${directory}/main`];

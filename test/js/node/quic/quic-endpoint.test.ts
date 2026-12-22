@@ -1,15 +1,7 @@
 // lsquic's settings, HTTP/3 framing among them, belong to an engine. Node's options belong to a session.
 import { socketFaultInjection } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
-import {
-  bunEnv,
-  bunExe,
-  expectRssDeltaBelow,
-  isASAN,
-  isLinux,
-  normalizeBunSnapshot,
-  tempDir,
-} from "harness";
+import { bunEnv, bunExe, expectRssDeltaBelow, isASAN, isLinux, normalizeBunSnapshot, tempDir } from "harness";
 import { createPrivateKey } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { once } from "node:events";

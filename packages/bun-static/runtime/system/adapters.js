@@ -4,7 +4,7 @@ const ENCODINGS = { "utf-8": "utf8", "ucs2": "utf16le", "ucs-2": "utf16le", "utf
 module.exports = {
   isNativeStream(stream) {
     const source = $readableStateOf?.(stream);
-    return source?.facts & require("./contents").NATIVE_STREAM && !source.hasFailedToOpen;
+    return source?.isOfChild || (source?.facts & require("./contents").NATIVE_STREAM && !source.hasFailedToOpen);
   },
   SafePromiseAllReturnVoid: (items, f) => Promise.all(f ? items.map(f) : items).then(() => {}),
   SafeSet: Set,

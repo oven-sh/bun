@@ -6,6 +6,7 @@
 // - close(error) unless the caller has closed it. There is no error at the end of the input. One has a "code", and a "stage": lookup, connect, tls or transfer.
 //
 // "tls" has Bun's options, or for most of them a "context" from contextFor. Only "rejectUnauthorized: false" turns verification off.
+// Verified connections with the same context and "sessionKey" resume each other's sessions, as in session_cache.rs.
 
 const { Channel, SecureChannel, codedError } = require("./channels");
 const { inThread } = require("./loop");
@@ -14,7 +15,12 @@ const [AI_ADDRCONFIG, EAI_AGAIN] = [32, -3];
 const [NAME_LIFETIME, MAX_NAMES, ATTEMPT_DELAY] = [30e3, 256, 250];
 const contextFor = options => require("./contexts").contextFor(options);
 const failure = (errno, syscall) => require("./errors").systemError(errno, syscall);
-const withoutBrackets = host => (host[0] === "[" && host.endsWith("]") ? host.slice(1, -1) : host);
+const MAX_SESSIONS = 32;
+const addressIn = name => $sys.addressBytes(name.replace(/(?<=:.*)%[\da-z.:-]+$/i, ""));
+function withoutBrackets(host) {
+  const inner = host[0] === "[" && host.endsWith("]") && host.slice(1, -1);
+  return inner && addressIn(inner.split("%")[0])?.length === 16 ? inner : host;
+}
 
 const names = new Map();
 /** Calls back with a list of addresses that alternates between the families, or an error of getaddrinfo. */
@@ -62,8 +68,13 @@ class Connection {
   #tls;
   #name;
   #sendsProbes;
-  constructor({ host = "localhost", port, path, tls, sendsProbes = true }, handlers) {
-    this.#sendsProbes = sendsProbes;
+  #sessionKey;
+  /** Those of the context, if this one may join them. */
+  #sessions;
+  /** One that has come before the server is verified. */
+  #earlySession;
+  constructor({ host = "localhost", port, path, tls, sendsProbes = true, sessionKey }, handlers) {
+    [this.#sendsProbes, this.#sessionKey] = [sendsProbes, sessionKey];
     this.handlers = handlers;
     this.host = withoutBrackets(host);
     const start = found =>
@@ -93,7 +104,7 @@ class Connection {
       // A connection may outlive the request that made it.
       channel.watch.context = undefined;
       if (port >= 0 && this.#sendsProbes) $sys.socketKeepAlive(fd, true, 60);
-      tls ? this.startTLS(tls) : this.onOpen();
+      tls ? this.startTLS(tls, !!this.#sessionKey) : this.onOpen();
     };
     const fd = $sys.socketConnect(addresses.shift(), port);
     const channel = fd >= 0 && new Channel(fd, { onOpen, onClose }, true);
@@ -108,17 +119,22 @@ class Connection {
     this.#timer = undefined;
   }
   /** Behind a proxy, "servername" has to name the server. It may be an address. */
-  startTLS(given) {
+  startTLS(given, mayResume = false) {
     const tls = { __proto__: null, ...given };
     const name = withoutBrackets(tls.serverName || tls.servername || this.host);
     const context = !name.includes("\0") && (tls.context ?? contextFor(tls));
     [this.#stage, this.#tls, this.#name] = ["tls", tls, name];
     if (!context) return this.onFailure(codedError("EINVAL", "invalid TLS options"));
+    const resumes = mayResume && tls.rejectUnauthorized !== false && !tls.checkServerIdentity;
+    this.#sessions = resumes ? (context.sessions ??= $prelude.newPrivateMap()) : undefined;
+    const session = this.#sessions?.get(this.#sessionKey);
+    // A ticket is for one use.
+    if (session) this.#sessions.delete(this.#sessionKey);
     (this.channel = new SecureChannel(this.channel, this)).start(
       context.id,
-      $sys.addressBytes(name.replace(/(?<=:.*)%[\da-z.:-]+$/i, "")) ? "" : name,
+      addressIn(name) ? "" : name,
       "\bhttp/1.1",
-      undefined,
+      session,
       tls.rejectUnauthorized !== false,
       tls.checkServerIdentity ? "" : name,
     );
@@ -140,9 +156,17 @@ class Connection {
     if (error?.code === "UNSPECIFIED") error.code = $sys.tlsAsk(this.channel.id, "refusal");
     const refusal = isComplete ? this.#tls.rejectUnauthorized !== false && (error ?? this.#refusal()) : error;
     if (refusal) this.onFailure(refusal);
-    else if (isComplete && !this.#isClosed) this.onOpen();
+    else if (isComplete && !this.#isClosed) (this.#keep(this.#earlySession), this.onOpen());
   }
-  onEvent() {}
+  onEvent(isSession, bytes) {
+    if (isSession && this.#sessions) this.#stage === "tls" ? (this.#earlySession = bytes) : this.#keep(bytes);
+  }
+  #keep(session) {
+    if (!session) return;
+    const sessions = this.#sessions;
+    (sessions.delete(this.#sessionKey), sessions.set(this.#sessionKey, session), (this.#earlySession = undefined));
+    sessions.forEach((_, oldest) => sessions.size > MAX_SESSIONS && sessions.delete(oldest));
+  }
   onOpen() {
     this.#stage = "transfer";
     this.handlers.open();

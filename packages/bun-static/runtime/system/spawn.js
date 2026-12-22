@@ -178,6 +178,7 @@ class Output {
       async () => (this.#state = void this.source.close()),
       16,
     ));
+    state.isOfChild = true;
     // Once a reader has left, reading ahead does not keep the process alive.
     state.onRelease = () => (this.source.hold(false), (state.onLock = () => this.source.hold(true)));
     for (const [bytes, error] of this.#early.splice(0)) this.#give(bytes, error);

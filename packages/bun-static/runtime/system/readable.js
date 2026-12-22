@@ -143,7 +143,11 @@ class Source {
   /** The engine has taken the feed, and this state is no longer that of the stream. */
   hasMoved = false;
   onLock;
+  /** The output of a process. */
+  isOfChild = false;
   onRelease;
+  /** A reader may wait for that without ever reading. */
+  onWaitForEnd;
   /** Both functions return promises. */
   constructor(pull, cancel, limit, size) {
     this.onPull = pull;
@@ -664,7 +668,8 @@ class ReadableStreamDefaultReader {
     this.#stream = stream;
   }
   get closed() {
-    return $isObject(this) && #lock in this ? this.#lock.closed.promise : readInEngine(READER, "closed", this);
+    if (!($isObject(this) && #lock in this)) return readInEngine(READER, "closed", this);
+    return (this.#lock.source?.onWaitForEnd?.(), this.#lock.closed.promise);
   }
   cancel(reason = undefined) {
     if (!($isObject(this) && #lock in this)) return callInEngine(READER, "cancel", this, [reason]);

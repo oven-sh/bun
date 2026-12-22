@@ -236,7 +236,8 @@ function preconnect(plan) {
   const { url, pool } = plan;
   const tls = url.protocol === "https:" ? plan.tls() : null;
   if (tls === undefined || proxyFor(plan)) return;
-  const link = new Link(keyOf(plan, tls), { host: url.hostname, port: portOf(url), tls });
+  const key = keyOf(plan, tls);
+  const link = new Link(key, { host: url.hostname, port: portOf(url), tls, sessionKey: key });
   const timer = setTimeout(closerOf(link), pool.lifetime).unref();
   function hear(event) {
     clearTimeout(timer);
@@ -472,6 +473,7 @@ class Exchange {
         path: unix,
         tls: outer,
         sendsProbes: keepsAlive,
+        sessionKey: key,
       })).user = this;
     link ? this.open() : this.watchTime();
   }
@@ -672,6 +674,7 @@ class Exchange {
     this.source.feed = feed;
     this.source.facts = NATIVE_STREAM | (fields.facts = DECODED_FROM[this.coding] ?? 0);
     this.source.onRelease = () => this.link?.socket.hold(!!this.upload);
+    this.source.onWaitForEnd = () => this.link?.user === this && this.link.socket.hold(true);
     const hasBody = !isEmpty && !isHead && status !== 205;
     this.result = this.result.resolve(
       receivedResponse(
@@ -801,6 +804,7 @@ class Exchange {
         if (this.coding) [bytes, this.firstPiece] = [this.firstPiece ?? this.decode(bytes)];
         if (bytes.length) source.enqueue(bytes);
       }
+      if (this.stage === DONE && !this.unreadSize && !this.failure) this.decoder?.checkRest();
     } catch {
       return this.fail(this.decodingError(), true);
     }

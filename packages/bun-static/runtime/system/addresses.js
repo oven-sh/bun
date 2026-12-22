@@ -3,8 +3,9 @@
 const isIPv4 = x => $sys.addressBytes(`${x}`)?.length === 4;
 const isIPv6 = x => $sys.addressBytes(`${x}`.replace(/%[0-9a-zA-Z.:-]+$/, ""))?.length === 16;
 $provide("internal/net/isIP", { isIPv4, isIPv6, isIP: x => (isIPv4(x) ? 4 : isIPv6(x) ? 6 : 0) });
+const withoutZone = text => (text.includes(":") ? text.split("%")[0] : text);
 $provide("answer_jsc.bind.ts:canonicalizeIP", text =>
-  $sys.addressText($sys.addressBytes(text.includes(":") ? text.split("%")[0] : text)),
+  $sys.addressText($sys.addressBytes(withoutZone(text.split("\0")[0]))),
 );
 
 /** Who else waits for each lookup that is under way. */

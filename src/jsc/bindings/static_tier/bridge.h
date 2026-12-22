@@ -116,6 +116,8 @@ struct Bridge {
   u64 late_turns { 0 };
   // See `program_has_room`.
   u64 wanted_room { 0 };
+  // See `guarded_reaction`.
+  JSC::NativeExecutable* reactor { nullptr };
   u64 round { 1 }, depth { 0 }, weight { 0 }, limit { 0 }, page_limit { next_page_limit() };
   Lock lock;
   // The strings and buffers whose bytes the engine uses.
@@ -813,6 +815,22 @@ static JSValue get_member(JSObject* o, const JSC::Identifier& name, Key key) {
   }
   RELEASE_AND_RETURN(scope, slot.getValue(BRIDGE.realm, name));
 }
+// One of the two functions given to "then" has to run. So if the value cannot cross, the second gets the error.
+constexpr auto REACTION = JSC::JSFunctionWithFields::Field::ExecutorResolve, FALLBACK = JSC::JSFunctionWithFields::Field::ExecutorReject;
+static JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES react_or_refuse(JSC::JSGlobalObject* realm, JSC::CallFrame* frame) {
+  B refuses = is_too_long(frame->argument(0));
+  JSValue f = uncheckedDowncast<JSC::JSFunctionWithFields>(frame->jsCallee())->getField(refuses ? FALLBACK : REACTION);
+  return JSValue::encode(call_part(JSC::asObject(f), { refuses ? JSC::createOutOfMemoryError(realm) : frame->argument(0) }));
+}
+OUTLINE JSValue guarded_reaction(JSValue receiver, JSValue on_value, JSValue on_error) {
+  auto& vm = BRIDGE.realm->vm();
+  auto* promise = dynamicDowncast<JSC::JSPromise>(receiver);
+  if (!promise || promise->structure()->realm() != BRIDGE.realm || (promise->status() != JSC::JSPromise::Status::Pending && !promise->result().isString())) return on_value;
+  if (!on_value.isCallable() || !handler_of(JSC::asObject(on_value)) || !on_error.isCallable() || !handler_of(JSC::asObject(on_error))) return on_value;
+  if (!BRIDGE.reactor) JSC::gcProtect(BRIDGE.reactor = vm.getHostFunction(react_or_refuse, JSC::ImplementationVisibility::Private, JSC::callHostFunctionAsConstructor, 1, emptyString()));
+  auto* guard = JSC::JSFunctionWithFields::create(vm, BRIDGE.realm, BRIDGE.reactor);
+  return guard->setField(vm, REACTION, on_value), guard->setField(vm, FALLBACK, on_error), guard;
+}
 static JSValue perform(Word word, B is_question) {
   P last = BRIDGE.outgoing.last().pointer;
   auto* realm = BRIDGE.realm;
@@ -837,6 +855,7 @@ static JSValue perform(Word word, B is_question) {
   if (JSC::ArgList items; word == Word::List) return JSC::ArgList(values).getSlice(1, items), JSC::constructArray(realm, (JSC::ArrayAllocationProfile*)nullptr, items);
   // It is the callee, the receiver of `call` or `apply`, or the first argument of Reflect.apply.
   for (u32 n = 1; word == Word::Call && n <= 3; n++) if (JSValue x = values.at(n + 2); x.isObject() && UNLIKELY(takes_address(values.at(n)))) keep_addressed(JSC::asObject(x));
+  if (word == Word::Call && values.size() == 5 && UNLIKELY(values.at(1) == realm->promiseProtoThenFunction())) values.at(3) = guarded_reaction(values.at(2), values.at(3), values.at(4));
   if (o && word == Word::Call && o->type() == JSC::JSFunctionType && !uncheckedDowncast<JSC::JSWeakSet>(PART(Special))->has(o)) {
     JSC::ArgList args;
     JSC::ArgList(values).getSlice(3, args);

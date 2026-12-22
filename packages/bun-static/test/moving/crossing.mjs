@@ -38,6 +38,7 @@ const ways = {
   arguments: () => engine.pieces((...all) => all.length * all[11].length),
   "fulfilled promise": async () => (await engine.now()).length,
   "pending promise": () => engine.later().then(lengthOf),
+  "two reactions": () => new Promise((resolve, reject) => engine.later().then(x => resolve(x.length), reject)),
   text: async () => (await new Response(bytes).text()).length - 4,
   JSON: async () => (await new Response(bytes).json())[0].length,
 };

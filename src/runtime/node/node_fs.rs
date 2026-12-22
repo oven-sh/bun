@@ -346,7 +346,9 @@ pub(crate) fn is_on_disk_at(cwd: FD, name: &[u8]) -> bool {
 fn why_not_on_disk_at(cwd: FD, name: &[u8]) -> Option<E> {
     compiled_program_graph()?;
     let found = sys::lstatat(cwd, &bun_core::ZBox::from_bytes(name));
-    found.err().map(|err| err.get_errno())
+    found
+        .err()
+        .map(|err| errno_of_missing(err.get_errno(), name))
 }
 
 /// `Bun.write()` would make the folder of an embedded file that the disk does not have. The program is refused instead.
@@ -593,6 +595,14 @@ fn is_below_replaced_folder(path: &[u8]) -> bool {
     let root = program.and_then(|program| program.root_on_build_machine());
     let below = root.and_then(|root| root.strip_prefix(on_disk));
     matches!(below, Some([] | [b'/', ..])) || graph.find_dir(on_disk)
+}
+
+/// `errno` of `lstat`, for a removal: below a file that the disk has at the path of a folder of the executable, the disk has nothing: ENOENT.
+fn errno_of_missing(errno: E, path: &[u8]) -> E {
+    match cfg!(not(windows)) && errno == E::ENOTDIR && is_below_replaced_folder(path) {
+        true => E::ENOENT,
+        false => errno,
+    }
 }
 
 /// Below a file that the disk has at the path of a folder of the executable, what neither has is not there: ENOENT.
@@ -6988,9 +6998,9 @@ impl NodeFS {
         let result = self.rm_on_disk(args, flavor);
         match (&result, why_not_there) {
             (Ok(()), None) => forget_in_executable(path),
-            (Ok(()), Some(E::ENOENT)) => forget_unasked_files(path),
             // The path lies below a file of the disk. Nothing was there to remove, so the executable forgets nothing.
-            (Ok(()), Some(_)) | (Err(_), _) => {}
+            (Ok(()), Some(E::ENOTDIR)) | (Err(_), _) => {}
+            (Ok(()), Some(_)) => forget_unasked_files(path),
         }
         result
     }
@@ -8405,7 +8415,7 @@ fn rm_failed(path: &ZStr, args: &args::Rm, flavor: Flavor, errno: E) -> Maybe<re
     let Err(lstat_err) = sys::lstat(path) else {
         return from_rm();
     };
-    let lstat_errno = lstat_err.get_errno();
+    let lstat_errno = errno_of_missing(lstat_err.get_errno(), args.path.slice());
     if flavor == Flavor::Sync && args.recursive && args.force {
         return match lstat_errno {
             E::ENOENT | E::ENOTDIR => Ok(()),

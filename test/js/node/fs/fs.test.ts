@@ -4046,6 +4046,7 @@ describe("rm", () => {
     return JSON.parse(stdout);
   }
 
+  // The rows are the errnos of a POSIX kernel. Windows reports ENOENT below a file, and its symlinks need a privilege.
   it.skipIf(isWindows)("reports the error of node for a path that lstat cannot reach", async () => {
     using dir = tempDir("rm-unreachable", { "file": "x", "dir/keep": "x" });
     const root = String(dir);
@@ -4083,12 +4084,20 @@ describe("rm", () => {
       expect(() => rmSync(`${root}/link-to-dir/`, { recursive: true, force: true })).toThrow(
         expect.objectContaining({ code: "ENOTDIR", syscall: "rm" }),
       );
-      // A failure of unlink keeps its errno.
-      for (const option of [{}, { force: true }]) {
-        expect(() => rmSync("/proc/self/status", option)).toThrow(
-          expect.objectContaining({ code: "EPERM", syscall: "rm" }),
-        );
-      }
+      // A failure of unlink keeps its errno: EPERM, for root and for uid 65534 on Linux 6.1.
+      const code = (remove: () => void) => {
+        try {
+          remove();
+        } catch (e: any) {
+          return `${e.code} ${e.syscall}`;
+        }
+      };
+      const ofUnlink = code(() => unlinkSync("/proc/self/status"))?.replace(" unlink", " rm");
+      expect(ofUnlink).toBeOneOf(["EPERM rm", "EACCES rm"]);
+      expect([{}, { force: true }].map(option => code(() => rmSync("/proc/self/status", option)))).toEqual([
+        ofUnlink,
+        ofUnlink,
+      ]);
     }
 
     expect(readFileSync(join(root, "file"), "utf8")).toBe("x");
@@ -4096,7 +4105,8 @@ describe("rm", () => {
     expect(readlinkSync(join(root, "dangling"))).toBe("nowhere");
   });
 
-  it.skipIf(isWindows)("reports EACCES of lstat below a directory that it cannot search", async () => {
+  // Windows has no mode bits that forbid the search of a directory.
+  it.concurrent.skipIf(isWindows)("reports EACCES of lstat below a directory that it cannot search", async () => {
     using dir = tempDir("rm-no-search", { "locked/child": "x", "locked/sub/keep": "x", "read-only/file": "x" });
     const [locked, readOnly] = [join(String(dir), "locked"), join(String(dir), "read-only")];
     // Root can search and change every directory, so the child is not root.
@@ -4137,8 +4147,12 @@ describe("rm", () => {
   const canMount =
     isLinux &&
     Bun.which("unshare") !== null &&
-    Bun.spawnSync({ cmd: ["unshare", "-Urm", "true"], stdout: "ignore", stderr: "ignore" }).exitCode === 0;
-  it.skipIf(!canMount)("reports the error of lstat for a path on a read-only mount", async () => {
+    Bun.spawnSync({
+      cmd: ["unshare", "-Urm", "/bin/sh", "-c", 'mount -o bind "$0" "$0" && mount -o remount,bind,ro "$0"', tmpdir()],
+      stdout: "ignore",
+      stderr: "ignore",
+    }).exitCode === 0;
+  it.concurrent.skipIf(!canMount)("reports the error of lstat for a path on a read-only mount", async () => {
     using dir = tempDir("rm-read-only-mount", { "ro/file": "x" });
     const results = await rmResultsOfChild(
       [
@@ -4168,9 +4182,11 @@ describe("rm", () => {
 
   // gVisor before google/gvisor@a462ffdfe8 fails the unlink of a missing path that ends in `/`
   // with ENOTDIR, and its lstat with ENOENT (#44587). The shim does the same to unlink.
-  it.skipIf(!isGlibc || !cc)("a path is missing when unlink reports ENOTDIR and lstat reports ENOENT", async () => {
-    using dir = tempDir("rm-unlink-enotdir", {
-      "shim.c": `
+  it.concurrent.skipIf(!isGlibc || !cc)(
+    "a path is missing when unlink reports ENOTDIR and lstat reports ENOENT",
+    async () => {
+      using dir = tempDir("rm-unlink-enotdir", {
+        "shim.c": `
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -4197,32 +4213,35 @@ int unlinkat(int dirfd, const char *path, int flags) {
   return rc;
 }
 `,
-    });
-    const soPath = join(String(dir), "shim.so");
-    const compiled = spawnSync({
-      cmd: [cc!, "-shared", "-fPIC", "-o", soPath, join(String(dir), "shim.c"), "-ldl"],
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    expect(compiled.stderr.toString()).toBe("");
-    expect(compiled.exitCode).toBe(0);
+      });
+      const soPath = join(String(dir), "shim.so");
+      const compiled = spawnSync({
+        cmd: [cc!, "-shared", "-fPIC", "-o", soPath, join(String(dir), "shim.c"), "-ldl"],
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(compiled.stderr.toString()).toBe("");
+      expect(compiled.exitCode).toBe(0);
 
-    const env = { ...bunEnv, LD_PRELOAD: bunEnv.LD_PRELOAD ? `${soPath}:${bunEnv.LD_PRELOAD}` : soPath };
-    // Proves that the shim is in the way of unlink.
-    await using unlink = Bun.spawn({
-      cmd: [bunExe(), "-e", `try { fs.unlinkSync("missing/"); } catch (e) { console.log(e.code); }`],
-      env,
-      cwd: String(dir),
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [results, unlinkCode] = await Promise.all([
-      rmResultsOfChild([bunExe(), rmResultsFixture, "missing/"], { env, cwd: String(dir) }),
-      unlink.stdout.text(),
-    ]);
-    expect(unlinkCode).toBe("ENOTDIR\n");
-    expect(results).toEqual({ "missing/": missing });
-  });
+      const env = { ...bunEnv, LD_PRELOAD: bunEnv.LD_PRELOAD ? `${soPath}:${bunEnv.LD_PRELOAD}` : soPath };
+      // Proves that the shim is in the way of unlink.
+      await using unlink = Bun.spawn({
+        cmd: [bunExe(), "-e", `try { fs.unlinkSync("missing/"); } catch (e) { console.log(e.code); }`],
+        env,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [results, stdout, stderr, exitCode] = await Promise.all([
+        rmResultsOfChild([bunExe(), rmResultsFixture, "missing/"], { env, cwd: String(dir) }),
+        unlink.stdout.text(),
+        unlink.stderr.text(),
+        unlink.exited,
+      ]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ENOTDIR\n", stderr: "", exitCode: 0 });
+      expect(results).toEqual({ "missing/": missing });
+    },
+  );
 
   it.skipIf(isWindows)("closes a directory that got the number of a closed standard stream", async () => {
     using dir = tempDir("rm-closed-stdin", { "tree/nested/file.txt": "" });

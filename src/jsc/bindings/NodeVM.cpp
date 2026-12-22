@@ -1356,6 +1356,14 @@ static bool isSafeToForwardToContextifiedObject(JSGlobalObject* globalObject, Th
 // True if a wrapper has a property of its own, and otherwise its prototype. May throw.
 extern "C" JSC::EncodedJSValue Bun__StaticTier__ownOrPrototype(JSC::JSGlobalObject*, JSC::JSObject* wrapper, const JSC::PropertyName&);
 
+// Each access to a global asks this, so it makes no call without the tier.
+static ALWAYS_INLINE bool isStaticTierWrapper(JSObject* object)
+{
+    if (!Bun__StaticTier__isRunning()) [[likely]]
+        return false;
+    return Bun__StaticTier__isWrapper(JSValue::encode(object));
+}
+
 // Whether reading a property of an object may find more than its own ones and those of its prototypes.
 static bool interceptsReads(JSObject* object)
 {
@@ -1427,7 +1435,7 @@ bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, Propert
         isContextualStore = false;
     }
     bool isDeclaredOnGlobalObject = slot.type() == JSC::PutPropertySlot::NewProperty;
-    bool isWrapper = Bun__StaticTier__isWrapper(JSValue::encode(sandbox));
+    bool isWrapper = isStaticTierWrapper(sandbox);
     PropertySlot getter(sandbox, isWrapper ? PropertySlot::InternalMethodType::GetOwnProperty : PropertySlot::InternalMethodType::Get, nullptr);
     bool isDeclaredOnSandbox = isWrapper ? getPropertySlotOfWrapper(globalObject, sandbox, propertyName, getter) : sandbox->getPropertySlot(globalObject, propertyName, getter);
     RETURN_IF_EXCEPTION(scope, false);
@@ -1472,7 +1480,7 @@ static bool getPropertySlotOfContextifiedObject(JSGlobalObject* globalObject, JS
     }
 
     while (true) {
-        if (Bun__StaticTier__isWrapper(JSValue::encode(object))) {
+        if (isStaticTierWrapper(object)) {
             JSObject* holder = findHolderFromWrapper(globalObject, object, propertyName);
             RETURN_IF_EXCEPTION(scope, false);
             if (!holder)
@@ -1550,7 +1558,7 @@ bool NodeVMGlobalObject::getOwnPropertySlot(JSObject* cell, JSGlobalObject* glob
                 slot.setValue(contextifiedObject, ignoredAttributes, value);
                 return true;
             }
-        } else if (slot.internalMethodType() == JSC::PropertySlot::InternalMethodType::HasProperty && Bun__StaticTier__isWrapper(JSValue::encode(contextifiedObject))) {
+        } else if (isStaticTierWrapper(contextifiedObject) && slot.internalMethodType() == JSC::PropertySlot::InternalMethodType::HasProperty) {
             // As below. The wrapper itself would also report what it inherits.
             slot.disableCaching();
             slot.setIsTaintedByOpaqueObject();

@@ -119,7 +119,9 @@ pub(crate) fn is_node_builtin(str: &[u8]) -> bool {
 
 /// Whether `--external` names `specifier`.
 pub fn is_marked_external(external: &ExternalModules, specifier: &[u8]) -> bool {
-    external.matches_pattern(specifier) || external.package_of(specifier).is_some()
+    external.matches_pattern(specifier)
+        || external.exact.contains(specifier)
+        || external.package_of(specifier).is_some()
 }
 
 pub(crate) const DEFAULT_WILDCARD_PATTERNS: &[(&[u8], &[u8])] = &[
@@ -191,13 +193,46 @@ pub(crate) fn init_external_modules(
             for spelling in [path, &imported] {
                 let normalized = bun_resolver::resolve_keeping_sep(&[cwd, spelling]);
                 result.abs_paths.insert(&normalized);
+                result.exact.insert(spelling);
+            }
+            if cfg!(windows) {
+                // An import spells `/` where a command line has `\`.
+                strings::replace_char_in_place(&mut imported, b'\\', b'/');
+                result.exact.insert(&imported);
             }
         }
     }
 
     result.patterns = patterns;
+    // The resolver looks in `exact` only where `abs_paths` has a path.
+    debug_assert!(result.exact.is_empty() || !result.abs_paths.is_empty());
 
     result
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn path_external_is_stored_as_path_and_as_text() {
+    let log = bun_ast::Log::init();
+    let entries: [&[u8]; 4] = [b"./a.js", b"./dir\\b.css", b"pkg", b"*.png"];
+    let external = init_external_modules(b"/project", &entries, &log, Target::Browser);
+    let keys =
+        |set: &StringSet| -> Vec<Vec<u8>> { set.keys().iter().map(|key| key.to_vec()).collect() };
+    let abs_paths: [&[u8]; 3] = [
+        b"/project/a.js",
+        b"/project/dir\\b.css",
+        b"/project/dir/b.css",
+    ];
+    assert_eq!(keys(&external.abs_paths), abs_paths);
+    // `@import "./dir\\b.css"` spells "./dir/b.css".
+    let exact: [&[u8]; 3] = [b"./a.js", b"./dir\\b.css", b"./dir/b.css"];
+    assert_eq!(keys(&external.exact), exact);
+    for specifier in [&b"./a.js"[..], b"./dir/b.css", b"pkg/sub", b"./b.png"] {
+        assert!(is_marked_external(&external, specifier));
+    }
+    for specifier in [&b"././a.js"[..], b"./a", b"/project/a.js"] {
+        assert!(!is_marked_external(&external, specifier));
+    }
 }
 
 // NODE_BUILTINS_MAP removed: dead — `is_node_builtin` (line 142) already delegates to
@@ -1204,6 +1239,8 @@ pub struct BundleOptions<'a> {
 
     pub trim_unused_imports: Option<bool>,
     pub(crate) mark_builtins_as_external: bool,
+    /// See [`bun_resolver::options::BundleOptions::external_by_text`].
+    pub(crate) external_by_text: bool,
     pub server_components: bool,
     pub hot_module_reloading: bool,
     pub react_fast_refresh: bool,
@@ -1470,6 +1507,7 @@ impl<'a> BundleOptions<'a> {
             allow_runtime: self.allow_runtime,
             trim_unused_imports: self.trim_unused_imports,
             mark_builtins_as_external: self.mark_builtins_as_external,
+            external_by_text: self.external_by_text,
             server_components: self.server_components,
             hot_module_reloading: self.hot_module_reloading,
             react_fast_refresh: self.react_fast_refresh,
@@ -1790,6 +1828,7 @@ impl<'a> BundleOptions<'a> {
             allow_runtime: true,
             trim_unused_imports: None,
             mark_builtins_as_external: false,
+            external_by_text: false,
             server_components: false,
             hot_module_reloading: false,
             react_fast_refresh: false,

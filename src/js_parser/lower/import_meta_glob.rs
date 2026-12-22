@@ -1168,6 +1168,14 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
 
         let (specifier, state) = expansion.import_call(path, loc);
         let mut value = self.transpose_import(specifier, &state);
+        if let ExprData::EImport(import) = value.data
+            && let Some(record) =
+                (self.import_records.items_mut()).get_mut(import.import_record_index as usize)
+        {
+            record
+                .flags
+                .insert(js_ast::ImportRecordFlags::IS_FROM_LAZY_GLOB);
+        }
         if !expansion.import.is_empty() {
             // Record the export as used, or the bundler tree-shakes it out of the `import()`.
             if let ExprData::EImport(import) = value.data

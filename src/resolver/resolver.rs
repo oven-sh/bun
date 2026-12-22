@@ -798,6 +798,21 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// For a specifier that no source spells: the caller made it of an import, such as the path without its `?query`,
+    /// or of the name of a file. A path in `external` names an import by the text of the import alone.
+    #[must_use]
+    pub fn for_derived_specifier(&mut self) -> impl core::ops::DerefMut<Target = Self> {
+        SetForScope::new(self, |this| &mut this.opts.external_by_text, false)
+    }
+
+    /// `abs_path` is what the import names. A package spells its own files, so a path in `external` names none of them by the text.
+    /// Not inlined: a resolve with no path in `external` never gets here.
+    #[inline(never)]
+    fn is_external_path_as_spelled(&self, import_path: &[u8], abs_path: &[u8]) -> bool {
+        self.opts.external.exact.contains(import_path)
+            && !strings::path_contains_node_modules_folder(abs_path)
+    }
+
     pub(crate) fn is_external_pattern(&self, import_path: &[u8]) -> bool {
         if self.opts.packages == options::Packages::External && is_package_path(import_path) {
             return true;
@@ -1623,7 +1638,7 @@ impl<'a> Resolver<'a> {
                         bstr::BStr::new(&import_path[suffix..])
                     ));
                 }
-                let result2 = this.resolve_without_symlinks(
+                let result2 = this.for_derived_specifier().resolve_without_symlinks(
                     source_dir_normalized,
                     &import_path[0..suffix],
                     kind,
@@ -2012,7 +2027,9 @@ impl<'a> Resolver<'a> {
 
             if !kind.is_entry_point()
                 && self.opts.external.abs_paths.count() > 0
-                && self.opts.external.abs_paths.contains(import_path)
+                && (self.opts.external.abs_paths.contains(import_path)
+                    || (self.opts.external_by_text
+                        && self.is_external_path_as_spelled(import_path, import_path)))
             {
                 // If the string literal in the source text is an absolute path and has
                 // been marked as an external module, mark it as *not* an absolute path.
@@ -2269,12 +2286,12 @@ impl<'a> Resolver<'a> {
 
         if !kind.is_entry_point()
             && self.opts.external.abs_paths.count() > 0
-            && self.opts.external.abs_paths.contains(abs_path)
+            && (self.opts.external.abs_paths.contains(abs_path)
+                || (self.opts.external_by_text
+                    && self.is_external_path_as_spelled(import_path, abs_path)))
         {
-            // If the string literal in the source text is an absolute path and has
-            // been marked as an external module, mark it as *not* an absolute path.
-            // That way we preserve the literal text in the output and don't generate
-            // a relative path from the output directory to that path.
+            // The output keeps the text of the import. A match by text gives the path that a
+            // match by path gives: the import, joined to the directory of its importer.
             if let Some(debug) = self.debug_logs.as_mut() {
                 debug.add_note_fmt(format_args!(
                     "The path \"{}\" is marked as external by the user",

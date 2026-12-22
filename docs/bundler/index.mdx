@@ -1004,6 +1004,13 @@ To mark all imports as external, use the wildcard `*`:
   </Tab>
 </Tabs>
 
+An entry that starts with `./`, `../` or `/` is a path, such as `./config.js`. It makes two kinds of import external:
+
+- An import that is written with the same text, in any file of your project. `external: ["./config.js"]` matches `import "./config.js"` in `src/app.ts`, whether or not `src/config.js` exists. It does not match that text in a file under `node_modules`, or a file that `import.meta.glob()` finds.
+- An import whose path, joined with the directory of the importing file, is that path. The entry is relative to the working directory, so the same entry matches `import "../config.js"` in `src/app.ts`.
+
+Bun compares the paths as they are written. It does not add an extension or look in a package first, so `import "../config"` does not match `./config.js`. The bundle keeps an external import as it is written. With `--aot`, only the second rule applies. In an HTML page, a URL that starts with `/` names a file in the working directory, so the entry for `/app.js` is `./app.js`.
+
 ### packages
 
 Controls whether package dependencies are included in the bundle. Possible values: `bundle` (default), `external`. Bun treats any import whose path does not start with `.`, `..`, or `/` as a package, unless `paths` in `tsconfig.json` maps it to a file.

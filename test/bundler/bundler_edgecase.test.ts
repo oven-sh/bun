@@ -5623,52 +5623,46 @@ describe("bundler", () => {
       "entry.js": `import v from "@/v"; import "./second.js"; console.log(v);`,
       "second.js": `import v from "@/v"; console.log(v); ${inSecond}`,
     });
-    async function buildAndRun(cwd: string, plugins = "") {
-      const build = `await Bun.build({ entrypoints: ["./entry.js"], outdir: "out", plugins: [${plugins}] })`;
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "-e", `await import((${build}).outputs[0].path);`],
-        env: bunEnv,
-        cwd,
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      return { stdout: isDebug ? stdout.replace("[macro] call make\n", "") : stdout, stderr, exitCode };
+    async function bundledValues(dir: string, plugins: Bun.BunPlugin[] = []) {
+      const { outputs } = await Bun.build({ entrypoints: [join(dir, "entry.js")], plugins });
+      return (await outputs[0].text()).match(/"(fallback|made)"/g);
     }
-    const expected = { stdout: "made\nfallback\n", stderr: "", exitCode: 0 };
+    const expected = [`"fallback"`, `"made"`];
 
-    test.concurrent("Macro", async () => {
+    test.serial("Macro", async () => {
       using dir = tempDir("bundler-specifier-macro", {
         ...files(`import { make } from "./macro.js" with { type: "macro" }; make();`),
-        "macro.js": `export const make = () => Bun.write("made/v.js", 'export default "made";');`,
+        "macro.js": `export const make = () => Bun.write(import.meta.dir + "/made/v.js", 'export default "made";');`,
       });
-      expect(await buildAndRun(String(dir))).toEqual(expected);
+      expect(await bundledValues(String(dir))).toEqual(expected);
     });
 
     const canCompileAddon = !isWindows && ["cc", "clang", "gcc"].some(name => Bun.which(name));
-    test.concurrent.skipIf(!canCompileAddon)("NativePlugin", async () => {
+    test.serial.skipIf(!canCompileAddon)("NativePlugin", async () => {
       using dir = tempDir("bundler-specifier-native", {
         ...files(""),
         "staged/v.js": `export default "made";`,
-        "addon.c": `
+        "addon.c": ({ root }) => `
           #include <stdio.h>
           const char *BUN_PLUGIN_NAME = "make";
           void *napi_register_module_v1(void *env, void *exports) { return exports; }
-          void make(void *args, void *result) { rename("staged", "made"); }
+          void make(void *args, void *result) { rename("${root}/staged", "${root}/made"); }
         `,
       });
-      const plugin = `{
+      const addon = { exports: {} };
+      process.dlopen(addon, compileFixture(join(String(dir), "addon.c")));
+      const plugin: Bun.BunPlugin = {
         name: "make",
         setup(build) {
-          const addon = { exports: {} };
-          process.dlopen(addon, ${JSON.stringify(compileFixture(join(String(dir), "addon.c")))});
-          build.onBeforeParse({ filter: /second\\.js$/ }, { napiModule: addon.exports, symbol: "make" });
+          build.onBeforeParse({ filter: /second\.js$/ }, { napiModule: addon.exports, symbol: "make" });
         },
-      }`;
-      expect(await buildAndRun(String(dir), plugin)).toEqual(expected);
+      };
+      expect(await bundledValues(String(dir), [plugin])).toEqual(expected);
     });
   });
 
-  test.concurrent.each(["macro", "plugin"])("edgecase/SameSpecifierFindsFileWrittenBy %s", async writer => {
+  // Serial, because another build in this process can clear the cache too.
+  test.serial.each(["macro", "plugin"])("edgecase/SameSpecifierFindsFileWrittenBy %s", async writer => {
     using dir = tempDir("bundler-specifier-written", {
       "entry.js": `import "./lib/m"; import "./late.js";`,
       "lib/m.js": `console.log("old file");`,
@@ -5676,28 +5670,23 @@ describe("bundler", () => {
       "macro.js": `
         import { writeFileSync } from "node:fs";
         export function write() {
-          writeFileSync("lib/m.tsx", 'console.log("new file");');
+          writeFileSync(import.meta.dir + "/lib/m.tsx", 'console.log("new file");');
           // Not in the cached listing, so the directory is read again.
           Bun.resolveSync("./lib/m.tsx", import.meta.dir);
         }`,
-      "build.js": `
-        async function load() {
-          await Bun.write("lib/m.tsx", 'console.log("new file");');
-          // A later build reads the directory again.
-          await Bun.build({ entrypoints: ["./lib/m.js"] });
-          return { contents: 'import "./lib/m";' };
-        }
-        const plugin = { name: "write", setup: build => void build.onLoad({ filter: /late\\.js$/ }, load) };
-        const { outputs } = await Bun.build({ entrypoints: ["./entry.js"], plugins: [${writer === "plugin" ? "plugin" : ""}] });
-        console.log(await outputs[0].text());`,
     });
-    await using proc = Bun.spawn({ cmd: [bunExe(), "build.js"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ files: stdout.match(/(old|new) file/g), stderr, exitCode }).toEqual({
-      files: ["old file", "new file"],
-      stderr: "",
-      exitCode: 0,
+    async function load() {
+      await Bun.write(join(String(dir), "lib/m.tsx"), `console.log("new file");`);
+      // A later build reads the directory again.
+      await Bun.build({ entrypoints: [join(String(dir), "lib/m.js")] });
+      return { contents: `import "./lib/m";` };
+    }
+    const plugin: Bun.BunPlugin = { name: "write", setup: build => void build.onLoad({ filter: /late\.js$/ }, load) };
+    const { outputs } = await Bun.build({
+      entrypoints: [join(String(dir), "entry.js")],
+      plugins: writer === "plugin" ? [plugin] : [],
     });
+    expect((await outputs[0].text()).match(/(old|new) file/g)).toEqual(["old file", "new file"]);
   });
 
   itBundled("edgecase/SameSpecifierWithQueryStaysItsOwnModule", {

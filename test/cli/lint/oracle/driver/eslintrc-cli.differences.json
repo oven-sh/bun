@@ -80,7 +80,6 @@
   "command-line: a flag that does not exist": "text",
   "texts: a rule's options: ~/.eslintrc.json": "exit",
   "ignores: .eslintignore is a directory": "exit",
-  "ignores: package.json#eslintIgnore: the file is broken": "exit",
   "files: no arguments at all": "exit",
   "files: a directory without files to lint": "text",
   "system: .eslintrc.json only, ESLINT_USE_FLAT_CONFIG=true": "text",

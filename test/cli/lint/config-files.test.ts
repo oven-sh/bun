@@ -1,5 +1,15 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { autoInstallTempDir, bunEnv, bunExe, isASAN, isDebug, isWindows, normalizeBunSnapshot, tempDir } from "harness";
+import {
+  autoInstallTempDir,
+  bunEnv,
+  bunExe,
+  isASAN,
+  isDebug,
+  isLinux,
+  isWindows,
+  normalizeBunSnapshot,
+  tempDir,
+} from "harness";
 import {
   chmodSync,
   existsSync,
@@ -11,7 +21,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { endChildren, spawn } from "../children";
 import { cases as rowsOfESLint8 } from "./oracle/driver/eslintrc-cli-cases.mjs";
@@ -7658,6 +7668,55 @@ describe.skipIf(isWindows || process.getuid?.() === 0).concurrent("a directory t
     const { stdout, exitCode } = await lint(all, ["."], withMode(0o444));
     expect(stdout).toContain("Failed to open file <dir>/locked/b.js with error ");
     expect(exitCode).toBe(1);
+  });
+});
+
+// The shim replaces the `syscall` of Linux's libc.
+describe.skipIf(!isLinux || !Bun.which("cc")).concurrent("a listing that fails", () => {
+  const shim = /* c */ `
+    #define _GNU_SOURCE
+    #include <dlfcn.h>
+    #include <errno.h>
+    #include <stdarg.h>
+    #include <stdlib.h>
+    #include <sys/syscall.h>
+    #include <unistd.h>
+    long syscall(long number, ...) {
+      long a[6];
+      va_list args;
+      va_start(args, number);
+      for (int i = 0; i < 6; i++) a[i] = va_arg(args, long);
+      va_end(args);
+      if (number == SYS_getdents64 && faccessat(a[0], "fails.js", F_OK, 0) == 0) {
+        errno = atoi(getenv("ERRNO"));
+        return -1;
+      }
+      long (*next)(long, ...) = dlsym(RTLD_NEXT, "syscall");
+      return next(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+    }`;
+
+  test.each([
+    ["lint", "EMFILE", "error: EMFILE: too many open files", 2],
+    ["fmt", "EMFILE", "error: EMFILE: too many open files", 2],
+    ["lint", "ENOMEM", "error: ENOMEM: not enough memory", 2],
+    ["fmt", "ENOMEM", "error: ENOMEM: not enough memory", 2],
+    ["lint", "EIO", "warn: Skipped a directory: EIO: i/o error", 0],
+    ["fmt", "EIO", "warn: Skipped a directory: EIO: i/o error", 0],
+  ] as const)("bun %s, with %s", async (subcommand, errno, message, expected) => {
+    using dir = tempDir("bun-lint-listing", { "shim.c": shim, "a.js": "export {};\n", "sub/fails.js": "" });
+    const cwd = String(dir);
+    expect(await spawn({ cmd: ["cc", "-shared", "-fPIC", "-o", "shim.so", "shim.c", "-ldl"], cwd }).exited).toBe(0);
+    const LD_PRELOAD = [join(cwd, "shim.so"), env.LD_PRELOAD].filter(Boolean).join(":");
+    await using proc = spawn({
+      cmd: [bunExe(), subcommand],
+      env: { ...env, LD_PRELOAD, ERRNO: String(constants.errno[errno]) },
+      cwd,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(normalizeBunSnapshot(stderr, cwd)).toContain(`${message}, scandir '<dir>/sub'`);
+    expect(exitCode).toBe(expected);
   });
 });
 

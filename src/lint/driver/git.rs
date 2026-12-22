@@ -6,11 +6,10 @@
 //! external diff, no textconv, no submodule scan, no fetch.
 
 use crate::args::{UsageError, error};
-use crate::embedded::Framework;
+use crate::embedded::has_scripts;
 use crate::run::{Environment, Fatal};
 use crate::{fs, paths};
 use bun_core::strings;
-use bun_sema::resolve::ScriptKind;
 use bun_sema::util::{FxHashMap, FxHashSet};
 use bun_sema_driver::host::{AlreadyRead, as_read, from_native};
 use std::borrow::Cow;
@@ -285,10 +284,8 @@ impl<'e> Files<'e> {
                 not_regular_files.insert(path);
                 continue;
             }
-            let can_be_imported = follows_imports
-                && (ScriptKind::from_file_name(name).is_some()
-                    || name.ends_with(b".json")
-                    || Framework::of(name).is_some());
+            let can_be_imported =
+                follows_imports && (has_scripts(name) || name.ends_with(b".json"));
             let is_listed = self.listed_paths.contains(&path);
             if is_listed && !mode_on_disk.starts_with(b"100") {
                 self.not_on_disk.push(path.clone());
@@ -373,17 +370,19 @@ impl<'e> Files<'e> {
         }
     }
 
-    /// True if git listed the file at `path` (absolute). A symlink doesn't count, even if it points to a file.
+    /// True if git listed the file at `path` (absolute). A symlink doesn't count, even if it points to a file. What
+    /// can't be examined counts, so that reading it reports why.
     pub(crate) fn has(&self, path: &[u8]) -> bool {
         self.listed_paths.contains(&*self.as_listed(path))
-            && matches!(fs::link_kind_and_size(path), Some((fs::LinkKind::File, _)))
+            && fs::link_kind_and_size(path).is_none_or(|it| it.0 == fs::LinkKind::File)
     }
 
-    /// True if git listed a file in or below `directory` (absolute).
-    pub(crate) fn has_any_in(&self, directory: &[u8]) -> bool {
+    /// True if git listed a file in or below `directory` (absolute) whose name `is_wanted`.
+    pub(crate) fn has_any_in(&self, directory: &[u8], is_wanted: fn(&[u8]) -> bool) -> bool {
         let real = fs::real_path(directory);
         let directory = real.as_deref().unwrap_or(directory);
-        (self.listed_paths.iter()).any(|it| paths::is_at_or_inside(directory, it))
+        (self.listed_paths.iter())
+            .any(|it| paths::is_at_or_inside(directory, it) && is_wanted(paths::basename(it)))
     }
 
     /// Returns the staged files that exist only in the index, not on disk: absolute paths, each with the size of its

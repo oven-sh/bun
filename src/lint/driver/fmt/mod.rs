@@ -18,7 +18,7 @@ pub(crate) use files::Exclusions;
 
 use crate::doctor::{Modules, watching};
 use crate::run::{Environment, Fatal, Outcome, Pool};
-use crate::{fs, git, paths};
+use crate::{embedded, fs, git, paths};
 use bstr::BStr;
 use bun_collections::index_sort::sort_slice_by;
 use bun_core::env_var::feature_flag;
@@ -1992,7 +1992,9 @@ impl Run<'_> {
             let is_needed = match &only {
                 // These print no errors about files.
                 _ if options.list_files || self.modules.is_some() => false,
-                Some(only) => only.has_any_in(&it.directory),
+                Some(only) => only.has_any_in(&it.directory, |name| {
+                    files::language_of(name) == Language::Supported || embedded::has_scripts(name)
+                }),
                 // oxfmt goes on without it.
                 None => configs.conventions() == Conventions::Prettier,
             };

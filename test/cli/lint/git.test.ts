@@ -376,6 +376,37 @@ describe.concurrent.each(commands)("bun %s", command => {
     });
   });
 
+  test.skipIf(isWindows || isRoot).each([
+    ["logo.png", 0, 0],
+    ["README.md", 0, 2],
+    ["a.vue", 2, 2],
+  ])("a directory that can't be listed is an error by the name of what's staged: %s", async (name, lint, fmt) => {
+    using repo = await repository({});
+    const { root } = repo;
+    write(root, "a.js", tidy);
+    write(root, `locked/${name}`, "");
+    await git(root, "add", "locked");
+    chmodSync(join(root, "locked"), 0);
+    const { stderr, exitCode } = await bun(root, [command, "--staged"]).finally(() =>
+      chmodSync(join(root, "locked"), 0o755),
+    );
+    expect(stderr).toContain("EACCES: permission denied, scandir ");
+    expect(exitCode).toBe(command === "lint" ? lint : fmt);
+  });
+
+  test.skipIf(isWindows || isRoot)("a staged file in a directory that can't be searched is reported", async () => {
+    using repo = await repository({});
+    const { root } = repo;
+    write(root, "locked/a.js", tidy);
+    await git(root, "add", "locked");
+    chmodSync(join(root, "locked"), 0o444);
+    const { stdout, stderr, exitCode } = await bun(root, [command, "--staged"]).finally(() =>
+      chmodSync(join(root, "locked"), 0o755),
+    );
+    expect(stdout + stderr).toContain("Permission denied");
+    expect(exitCode).toBe(command === "lint" ? 1 : 2);
+  });
+
   test("a fully staged file is staged again after it's rewritten", async () => {
     using repo = await repository({ "a.js": tidy, "sub/b.js": tidy, "c.js": tidy });
     const { root } = repo;

@@ -10,7 +10,7 @@ use crate::lint::{Context, elapsed};
 use crate::results::{Counts, FileResult};
 use crate::suppressions::{self, Saved, Suppressions};
 use crate::typed::{self, Typed};
-use crate::{Linter, explain, fs, git, paths};
+use crate::{Linter, embedded, explain, fs, git, paths};
 use bstr::BStr;
 use bun_collections::index_sort;
 use bun_core::strings;
@@ -863,7 +863,7 @@ impl Run<'_> {
             self.options.error_on_unmatched_pattern && !is_oxlint,
             &mut |refused, flavor| {
                 let is_needed = match context.only {
-                    Some(only) => only.has_any_in(&refused.directory),
+                    Some(only) => only.has_any_in(&refused.directory, embedded::has_scripts),
                     // oxlint goes on without it.
                     None => matches!(flavor, Flavor::Eslint | Flavor::EslintRc),
                 };

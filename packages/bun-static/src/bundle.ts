@@ -1,6 +1,6 @@
 // Makes one script of a program, and finds the files that `bun compile` would put next to it.
 
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { GIVEN_LOADERS } from "./bunfig";
@@ -171,7 +171,7 @@ function revealImports(path: string, source: string, workers: string[], entry: s
         : THIS_FILE.test(text(first))
           ? path
           : named && resolve(dirname(path), named[2] ?? named[4] ?? named[6]);
-      if (!file || !existsSync(file)) continue;
+      if (!file || !existsSync(file) || statSync(file).isDirectory()) continue;
       if (!workers.includes(file)) workers.push(file);
       edits.push([first.start, first.end, JSON.stringify(EMBEDDED + workerName(workers.indexOf(file)))]);
     } else if (text(n.callee ?? n) === "import.meta.require" && /^bun:/.test(first.value) && !isBuiltin(first.value))

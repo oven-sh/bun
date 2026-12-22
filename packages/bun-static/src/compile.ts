@@ -42,6 +42,7 @@ import { Inference } from "./infer";
 import { withCompiledModules } from "./library";
 import { homeOf, virtualPath } from "./loader";
 import { OF_ENVIRONMENT } from "./modules/file";
+import { resolveName } from "./modules/graph";
 import { mayNeedItOften, needsSystemLibrary, type Made } from "./needs";
 import { OpenEmitter } from "./open/emit";
 import { captureScopesForEval } from "./open/eval";
@@ -632,6 +633,17 @@ function runsAsWorker(entry: string, { origins, cuts }: Bundle) {
 }
 /** The bundler's module for one: its path, and its name in the executable. */
 const ADDON = /^\/\/ (.+\.node)\n.*\n.*require\("\/\$bunfs\/root\/(.+\.node)"\)/gm;
+/** The constant names of workers that are not paths of files, such as "./job" for job.ts, and what they lead to. */
+function shortNamesOfWorkers(entry: string, { source, workers }: Bundle) {
+  const calls = workers.length ? [...source.matchAll(/\bnew [\w.]*Worker\d*\("([^"/][^"]*)"[,)]/g)] : [];
+  return calls.map(([, name]) => ({
+    key: name[0] === "." ? join(EMBEDDED, name) : name,
+    file: [resolve("main"), realpathSync(entry)]
+      .flatMap(from => [resolveName("./" + name, from), resolveName(name, from)])
+      .find(file => workers.includes(file!)),
+  }));
+}
+
 /** Makes "file" an executable of AOT with the engine's program, the workers and the assets. With nothing to copy, that has started when the call returns. */
 async function buildEngine(
   file: string,
@@ -667,13 +679,14 @@ async function buildEngine(
     const knowsPath = near.some(place => bundle.source.includes(`"${place}`));
     return [virtualPath(path, realpathSync(entry)), ...(knowsPath ? [path] : [])];
   }
+  const shortNames = shortNamesOfWorkers(entry, bundle);
   for (const [n, path] of bundle.workers.entries()) {
     // Most are imported by a file that has their name.
     const code = readFileSync(path, "utf8");
     const isEntry = ASKS_IF_ENTRY.test(code);
     isEntry ? unwrapped.push(path) : workers.set(workerName(n), path);
     const name = EMBEDDED + workerName(n);
-    const keys = [name, ...pathsOf(path)];
+    const keys = [name, ...pathsOf(path), ...shortNames.flatMap(({ key, file }) => (file === path ? key : []))];
     for (const [name, asset] of files)
       if (extname(name) === extname(path) && (await asset.text()) === code) keys.push(EMBEDDED + name);
     for (const key of keys) names.push([key, isEntry ? relative(home, path) : name]);

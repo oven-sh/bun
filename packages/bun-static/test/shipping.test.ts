@@ -271,6 +271,19 @@ console.log(old === require, old.main.require("os").EOL);`,
       "node_modules/pool/w.js": `${POSTS}("pool");`,
     },
   ],
+  "workers by names that have to be resolved": [
+    {
+      "main.ts": `
+      const answer = (worker: Worker) => new Promise((resolve, reject) => ((worker.onerror = reject), (worker.onmessage = event => resolve(event.data))));
+      console.log(await answer(new Worker("./a")), await answer(new Worker("./b.js")), await answer(new Worker("c.ts")));
+      console.log(await answer(new Worker("./a/")), await answer(new Worker("pool")));`,
+      "a.ts": `postMessage(1);`,
+      "b.ts": `postMessage(2);`,
+      "c.ts": `postMessage(3);`,
+      "a/index.ts": `postMessage(4);`,
+      "node_modules/pool/index.js": `postMessage(5);`,
+    },
+  ],
   "workers from an asset and by a suffix": [
     {
       "main.ts": `

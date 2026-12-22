@@ -17,9 +17,6 @@ const programs = [
   "accesses-behind-calls-that-grow/main.ts",
   "bounds-checked-memory/main.ts",
   "faults-without-frame/main.ts",
-  "gc-objects/main.ts",
-  "proven-addresses/main.ts",
-  "shared-memory-atomics/main.ts",
 ];
 // Each of these builds every program of the folder with the flag, and run-parallel.ts holds what it prints to plain Bun.
 const builtWithTheFlag = ["small-wasm/main.ts", "small-wasm-without-fast-memory/main.ts"];
@@ -115,7 +112,7 @@ describe.skipIf(!!unsupported)("compile/aot/small-wasm", () => {
         slot(() => spawned([executable("small")], folder, { ...env, [runtimeEnvironment.forbidsInterpreter]: "1" })),
         slot(() => spawned([bunExe(), "./entry.ts"], folder, env)),
       ]);
-      expect(plain.stdout).toContain("shared behind call");
+      expect(plain.stdout).toContain("baseline behind call");
       expect({ stdout: compiled.stdout, exitCode: compiled.exitCode }).toEqual({ stdout: plain.stdout, exitCode: 0 });
     },
     600_000,

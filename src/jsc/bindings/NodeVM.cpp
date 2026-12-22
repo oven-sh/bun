@@ -1353,8 +1353,54 @@ static bool isSafeToForwardToContextifiedObject(JSGlobalObject* globalObject, Th
     return false;
 }
 
-// Such a Proxy stands for an ordinary object.
-extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue);
+// True if a wrapper has a property of its own, and otherwise its prototype. May throw.
+extern "C" JSC::EncodedJSValue Bun__StaticTier__ownOrPrototype(JSC::JSGlobalObject*, JSC::JSObject* wrapper, const JSC::PropertyName&);
+
+// Whether reading a property of an object may find more than its own ones and those of its prototypes.
+static bool interceptsReads(JSObject* object)
+{
+    if (auto* proxy = dynamicDowncast<JSGlobalProxy>(object))
+        return proxy->target()->inherits<NodeVMGlobalObject>();
+    return object->type() == ProxyObjectType && !Bun__StaticTier__isWrapper(JSValue::encode(object));
+}
+
+// A wrapper of the static tier stands for an ordinary object, but answers for all of its prototypes, like a Proxy.
+// This finds the first object of the chain that has the property or intercepts reads. `slot` describes the property in the first case.
+static JSObject* findHolderFromWrapper(JSGlobalObject* globalObject, JSObject* object, PropertyName propertyName, PropertySlot* slot = nullptr)
+{
+    NO_TAIL_CALLS();
+
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    if (!isSafeToForwardToContextifiedObject(globalObject, scope)) [[unlikely]]
+        return nullptr;
+
+    JSValue next;
+    if (!slot && Bun__StaticTier__isWrapper(JSValue::encode(object))) {
+        next = JSValue::decode(Bun__StaticTier__ownOrPrototype(globalObject, object, propertyName));
+    } else {
+        bool isOwn = slot ? object->getOwnPropertySlotInline(globalObject, propertyName, *slot) : object->hasOwnProperty(globalObject, propertyName);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        next = isOwn ? jsBoolean(true) : object->getPrototype(globalObject);
+    }
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (!next.isObject())
+        return next.isTrue() ? object : nullptr;
+    if (interceptsReads(asObject(next)))
+        return asObject(next);
+    RELEASE_AND_RETURN(scope, findHolderFromWrapper(globalObject, asObject(next), propertyName, slot));
+}
+
+// JSObject::getPropertySlot() of what a wrapper stands for. `slot` is for [[GetOwnProperty]].
+static bool getPropertySlotOfWrapper(JSGlobalObject* globalObject, JSObject* wrapper, PropertyName propertyName, PropertySlot& slot)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    JSObject* holder = findHolderFromWrapper(globalObject, wrapper, propertyName, &slot);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (!holder || !interceptsReads(holder))
+        return holder;
+    PropertySlot read(wrapper, PropertySlot::InternalMethodType::Get);
+    RELEASE_AND_RETURN(scope, holder->getPropertySlot(globalObject, propertyName, read));
+}
 
 bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, JSValue value, PutPropertySlot& slot)
 {
@@ -1381,8 +1427,9 @@ bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, Propert
         isContextualStore = false;
     }
     bool isDeclaredOnGlobalObject = slot.type() == JSC::PutPropertySlot::NewProperty;
-    PropertySlot getter(sandbox, Bun__StaticTier__isWrapper(JSValue::encode(sandbox)) ? PropertySlot::InternalMethodType::GetOwnProperty : PropertySlot::InternalMethodType::Get, nullptr);
-    bool isDeclaredOnSandbox = sandbox->getPropertySlot(globalObject, propertyName, getter);
+    bool isWrapper = Bun__StaticTier__isWrapper(JSValue::encode(sandbox));
+    PropertySlot getter(sandbox, isWrapper ? PropertySlot::InternalMethodType::GetOwnProperty : PropertySlot::InternalMethodType::Get, nullptr);
+    bool isDeclaredOnSandbox = isWrapper ? getPropertySlotOfWrapper(globalObject, sandbox, propertyName, getter) : sandbox->getPropertySlot(globalObject, propertyName, getter);
     RETURN_IF_EXCEPTION(scope, false);
 
     bool isDeclared = isDeclaredOnGlobalObject || isDeclaredOnSandbox;
@@ -1425,13 +1472,16 @@ static bool getPropertySlotOfContextifiedObject(JSGlobalObject* globalObject, JS
     }
 
     while (true) {
+        if (Bun__StaticTier__isWrapper(JSValue::encode(object))) {
+            JSObject* holder = findHolderFromWrapper(globalObject, object, propertyName);
+            RETURN_IF_EXCEPTION(scope, false);
+            if (!holder)
+                return false;
+            if (interceptsReads(holder))
+                RELEASE_AND_RETURN(scope, getPropertySlotOfContextifiedObject(globalObject, holder, propertyName, slot));
+        }
+
         if (auto* proxy = dynamicDowncast<ProxyObject>(object); proxy && !proxy->isRevoked() && !propertyName.isPrivateName()) {
-            if (Bun__StaticTier__isWrapper(JSValue::encode(proxy))) {
-                bool isPresent = proxy->hasProperty(globalObject, propertyName);
-                RETURN_IF_EXCEPTION(scope, false);
-                if (!isPresent)
-                    return false;
-            }
             JSObject* target = proxy->target();
             JSObject* handler = asObject(proxy->handler());
             CallData callData;
@@ -1498,6 +1548,16 @@ bool NodeVMGlobalObject::getOwnPropertySlot(JSObject* cell, JSGlobalObject* glob
                 unsigned ignoredAttributes = 0;
                 slot.disableCaching();
                 slot.setValue(contextifiedObject, ignoredAttributes, value);
+                return true;
+            }
+        } else if (slot.internalMethodType() == JSC::PropertySlot::InternalMethodType::HasProperty && Bun__StaticTier__isWrapper(JSValue::encode(contextifiedObject))) {
+            // As below. The wrapper itself would also report what it inherits.
+            slot.disableCaching();
+            slot.setIsTaintedByOpaqueObject();
+            JSValue found = JSValue::decode(Bun__StaticTier__ownOrPrototype(globalObject, contextifiedObject, propertyName));
+            RETURN_IF_EXCEPTION(scope, false);
+            if (found.isTrue()) {
+                slot.setValue(contextifiedObject, 0, jsUndefined());
                 return true;
             }
         } else {

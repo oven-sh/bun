@@ -510,6 +510,11 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject* wrapper,
     return JSC::JSValue::encode(optionOf(wrapper, JSC::JSValue::decode(key), JSC::JSValue::decode(receiver)));
 }
 
+extern "C" JSC::EncodedJSValue Bun__StaticTier__ownOrPrototype(JSC::JSGlobalObject* caller, JSC::JSObject* wrapper, const JSC::PropertyName& name)
+{
+    return Bun::StaticTierGuard::ownOrPrototype(caller, wrapper, OF_RUNTIME(handler_of)(wrapper), name);
+}
+
 extern "C" bool Bun__StaticTier__isOrdinary(JSC::JSObject* wrapper)
 {
     return isOrdinary(wrapper);
@@ -714,6 +719,7 @@ extern "C" const char* Bun__StaticTier__newOrderFile() { return nullptr; }
 extern "C" JSC::JSObject* Bun__StaticTier__takeExchange(JSC::JSGlobalObject*) { return nullptr; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__likenessOf(JSC::JSGlobalObject*, JSC::EncodedJSValue value) { return value; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject*, JSC::EncodedJSValue, JSC::EncodedJSValue) { return {}; }
+extern "C" JSC::EncodedJSValue Bun__StaticTier__ownOrPrototype(JSC::JSGlobalObject*, JSC::JSObject*, const JSC::PropertyName&) { return 0; }
 extern "C" bool Bun__StaticTier__isOrdinary(JSC::JSObject*) { return true; }
 extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue) { return false; }
 extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue) { return false; }

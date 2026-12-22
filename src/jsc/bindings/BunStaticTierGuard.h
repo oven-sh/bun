@@ -56,7 +56,7 @@ public:
         bool isForeign = caller != tables->main;
         // A call needs more room than the requests that it leads to.
         if ((isForeign || trap == Apply) && !slot.isVMInquiry()) {
-            if (static_cast<char*>(currentStackPointer()) < static_cast<char*>(vm.softStackLimit()) + (isForeign ? roomForTrap : roomForCall)) [[unlikely]] {
+            if (!hasRoom(vm, isForeign ? roomForTrap : roomForCall)) [[unlikely]] {
                 auto scope = DECLARE_THROW_SCOPE(vm);
                 JSC::throwStackOverflowError(caller, scope);
                 return false;
@@ -78,6 +78,31 @@ public:
             return JSC::ordinarySetSlow(caller, holder, key, value, receiver, false);
         JSC::PutPropertySlot slot(receiver, false, JSC::PutPropertySlot::ReflectSet);
         return holder->methodTable()->put(holder, caller, key, value, slot);
+    }
+
+    // True if a wrapper has a property of its own, and otherwise its prototype.
+    static JSC::EncodedJSValue ownOrPrototype(JSC::JSGlobalObject* caller, JSObject* wrapper, JSObject* handler, JSC::PropertyName name)
+    {
+        using JSC::JSValue;
+        auto& vm = caller->vm();
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        bool isOwn;
+        // This saves making a descriptor.
+        if (tables && !name.isPrivateName() && !wrapper->isCallable() && hasRoom(vm, roomForTrap)) {
+            JSC::MarkedArgumentBuffer args;
+            args.append(JSC::jsUndefined());
+            args.append(JSC::identifierToSafePublicJSValue(vm, JSC::Identifier::fromUid(vm, name.uid())));
+            JSObject* method = tables->methods[HasOwn];
+            JSValue found = JSC::call(tables->main, method, JSC::getCallData(method), handler, args);
+            RETURN_IF_EXCEPTION(scope, rethrow(caller, tables->main, scope));
+            isOwn = found.isTrue();
+            if (JSValue known = knownPrototype(handler); known && !isOwn)
+                return JSValue::encode(known);
+        } else {
+            isOwn = wrapper->hasOwnProperty(caller, name);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+        RELEASE_AND_RETURN(scope, JSValue::encode(isOwn ? JSC::jsBoolean(true) : wrapper->getPrototype(caller)));
     }
 
 private:
@@ -103,6 +128,8 @@ private:
         JSC::Weak<JSC::JSFunction> foreign[31][TrapCount];
     };
     static inline Tables* tables;
+
+    static bool hasRoom(JSC::VM& vm, size_t room) { return static_cast<char*>(currentStackPointer()) >= static_cast<char*>(vm.softStackLimit()) + room; }
 
     static bool isHandler(JSC::JSValue value) { return value.isObject() && asObject(value)->getPrototypeDirect() == tables->traps; }
 

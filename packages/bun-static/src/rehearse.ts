@@ -23,6 +23,22 @@ function attempt<T>(action: () => T) {
   } catch {}
 }
 
+/** Of the main thread, from its state on. */
+const statusOf = (pid: string) =>
+  fs.readFileSync(`/proc/${pid}/task/${pid}/stat`, "latin1").split(") ").at(-1)!.split(" ");
+
+/** A clock that stands still while a process waits for a processor or the disk, which would pass for the end of its start. */
+function clockOf(pid: string) {
+  let [time, lastLook, lastWork] = [0, performance.now(), Infinity];
+  return () => {
+    const [status, now] = [statusOf(pid), performance.now()];
+    const work = 10 * (+status[11] + +status[12]);
+    time += status[0] === "S" ? now - lastLook : Math.max(work - lastWork, 0);
+    [lastLook, lastWork] = [now, work];
+    return time;
+  };
+}
+
 /** Takes a look for each `next`. */
 function* watch(pid: string, { stages, pages }: Run) {
   const path = fs.readlinkSync(`/proc/${pid}/exe`);
@@ -30,11 +46,12 @@ function* watch(pid: string, { stages, pages }: Run) {
   const entries = new Uint32Array((2 * 2 ** 31) / size);
   const fd = fs.openSync(`/proc/${pid}/pagemap`, "r");
   using _ = { [Symbol.dispose]: () => fs.closeSync(fd) };
-  let [turn, isStarting, lastNews] = [0, true, performance.now()];
+  const now = clockOf(pid);
+  let [turn, isStarting, lastNews] = [0, true, now()];
   const note = (how: number, at: number) => {
     for (let n = at / PAGE; n < (at + size) / PAGE; n++) pages[how].getOrInsert(n, turn);
   };
-  for (const start = lastNews; performance.now() < start + WATCHED; yield) {
+  for (const start = lastNews; now() < start + WATCHED; yield) {
     const maps = fs.readFileSync(`/proc/${pid}/maps`, "utf8");
     for (const [, first, last, rights, at, name] of maps.matchAll(/^(\w+)-(\w+) (...). (\w+) \S+ \d+ *(.*)/gm)) {
       let [from, to, offset] = [first, last, at].map(digits => parseInt(digits, 16));
@@ -55,8 +72,8 @@ function* watch(pid: string, { stages, pages }: Run) {
         else if (isOfFile) note(MAP, address);
       }
     }
-    if (pages[READ].size > turn) [turn, lastNews] = [pages[READ].size, performance.now()];
-    else isStarting &&= performance.now() < Math.max(lastNews, start + SLOWED) + PAUSE;
+    if (pages[READ].size > turn) [turn, lastNews] = [pages[READ].size, now()];
+    else isStarting &&= now() < Math.max(lastNews, start + SLOWED) + PAUSE;
   }
 }
 
@@ -70,7 +87,7 @@ async function runsOf(size: number, cmd: string[]) {
     for (const pid of fs.readdirSync("/proc")) {
       if (known.has(pid) || attempt(() => fs.statSync(`/proc/${pid}/exe`).size) !== size) continue;
       // A child has the executable of its parent until it calls exec.
-      const flags = attempt(() => fs.readFileSync(`/proc/${pid}/stat`, "latin1").split(") ").at(-1)!.split(" ")[6]);
+      const flags = attempt(() => statusOf(pid)[6]);
       if (+flags! & 0x40) continue;
       runs.push({ stages: [], pages: [READ, MAP, WRITE].map(() => new Map()) });
       (known.add(pid), watchers.add(watch(pid, runs.at(-1)!)));

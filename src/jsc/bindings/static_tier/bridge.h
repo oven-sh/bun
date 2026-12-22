@@ -451,7 +451,7 @@ OUTLINE void keep_addressed(JSObject* buffer) {
   u64 frame = 0, site = 0;
   B is_module = false;
   each_return(32, [&](u32 pc, u64 fp) {
-    if (!frame) each_frame(pc, [&](const Frame& f) { if (!frame && !(f.flags & (UNSEEN | OF_BUILTIN))) frame = fp, site = pc, is_module = !f.end; });
+    if (!frame) each_frame(pc, [&](const Frame& f) { if (!frame && !(f.flags & (UNSEEN | OF_BUILTIN)) && f.action != DOES_TAIL_CALL) frame = fp, site = pc, is_module = !f.end; });
   }, (u64*)programStack + SAVED_FRAME);
   if (auto* text = innermost_evaluation; text && (!frame || text->frame < frame)) frame = text->frame, site = (u64)text->instruction, is_module = false;
   if (!frame) return;

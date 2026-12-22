@@ -87,9 +87,14 @@ function sibling() {
   const addresses = [add(make()), add(make())];
   return () => addresses[0];
 }
-const fresh = () => ptr(make());
+function fresh(byte) {
+  if (byte === undefined) return null;
+  const bytes = make(0);
+  for (let n = 0; n < 100; n++) bytes[n] = byte;
+  return ptr(bytes);
+}
 function helped() {
-  const addresses = [fresh(), fresh()];
+  const addresses = [fresh(1), fresh(1)];
   check("helped", addresses[0]);
 }
 function* yielded() {

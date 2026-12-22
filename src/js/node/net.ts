@@ -1479,9 +1479,10 @@ function holdReads(self) {
 function onHoldingWriteDone(self, readFrame, callback, err) {
   // Behind the ticks and promise jobs that the callback queues.
   setImmediate(AsyncContextFrame.run, readFrame, releaseHeldReads, undefined, self);
-  const wasDestroyed = self[kupgraded]?.destroyed;
+  const transport = self[kupgraded];
+  const wasDestroyed = transport?.destroyed;
   callback(err);
-  if (!wasDestroyed && self[kupgraded]?.destroyed) self.destroy();
+  if (!wasDestroyed && transport?.destroyed) self.destroy(transport.errored ?? undefined);
 }
 
 const MAX_DROPPED_BYTES = 1024 * 1024;

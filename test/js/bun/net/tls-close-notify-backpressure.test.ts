@@ -506,7 +506,7 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
   });
 });
 
-test.each(["TLSv1.2", "TLSv1.3"] as const)("a read behind a greeting outlives its Duplex (%s)", async maxVersion => {
+function transportPair() {
   const side = (peer: () => Duplex) =>
     new Duplex({
       read() {},
@@ -521,6 +521,33 @@ test.each(["TLSv1.2", "TLSv1.3"] as const)("a read behind a greeting outlives it
     });
   const serverSide: Duplex = side(() => clientSide);
   const clientSide: Duplex = side(() => serverSide);
+  return { serverSide, clientSide };
+}
+
+test("a Duplex that a greeting's callback destroys reports its error on the TLS socket", async () => {
+  const { serverSide, clientSide } = transportPair();
+  const errors: string[] = [];
+  const closed = Promise.withResolvers<void>();
+  const options = { key: certs.key, cert: certs.cert, requestCert: true, rejectUnauthorized: false };
+  const server = tls.createServer(options, socket => {
+    socket.on("error", error => errors.push(error.message));
+    socket.on("close", () => closed.resolve());
+    socket.write("hi", () => serverSide.destroy(new Error("transport failed")));
+  });
+  server.on("tlsClientError", closed.reject);
+  server.emit("connection", serverSide);
+  const client = tls.connect({ socket: clientSide, rejectUnauthorized: false });
+  client.on("error", closed.reject).resume();
+  try {
+    await closed.promise;
+    expect(errors).toEqual(["transport failed"]);
+  } finally {
+    client.destroy();
+  }
+});
+
+test.each(["TLSv1.2", "TLSv1.3"] as const)("a read behind a greeting outlives its Duplex (%s)", async maxVersion => {
+  const { serverSide, clientSide } = transportPair();
   serverSide.on("end", () => serverSide.destroy());
 
   const storage = new AsyncLocalStorage<string>();

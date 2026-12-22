@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 005a2ac6829648954b661ae51f205de985ed1fa6340856c0aced37bfd43b5288.
+// Written against that file with the SHA-256 75eeb88032f9f63904387fe50d17d4067f5b8e46426af352a6a44798dad08dfd.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1868,9 +1868,10 @@ function holdReads(self: $Node.Socket) {
 function onHoldingWriteDone(self: $Node.Socket, readFrame, callback: (err?: Error | null) => void, err?: Error | null) {
   // Behind the ticks and promise jobs that the callback queues.
   setImmediate(AsyncContextFrame.run, readFrame, releaseHeldReads, undefined, self);
-  const wasDestroyed = self[kupgraded]?.destroyed;
+  const transport = self[kupgraded];
+  const wasDestroyed = transport?.destroyed;
   callback(err);
-  if (!wasDestroyed && self[kupgraded]?.destroyed) self.destroy();
+  if (!wasDestroyed && transport?.destroyed) self.destroy(transport.errored ?? undefined);
 }
 
 const MAX_DROPPED_BYTES = 1024 * 1024;

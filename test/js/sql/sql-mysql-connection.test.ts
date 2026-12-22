@@ -1226,7 +1226,7 @@ describe("scripted server", () => {
     expect(err).toBeInstanceOf(SQL.MySQLError);
     expect({ code: err.code, message: err.message }).toEqual({
       code: "ERR_MYSQL_CONNECTION_REFUSED",
-      message: `Failed to connect to ${path}`,
+      message: `Failed to connect to ${path}: ENOENT`,
     });
   });
 

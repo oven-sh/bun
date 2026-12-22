@@ -551,7 +551,8 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
   /// For an error that native code has just made: its `stack` follows the message until it is first read.
   public withAddress<T>(err: T): T {
     if (err instanceof this.ErrorClass && (err as any).code === this.codePrefix + "CONNECTION_REFUSED") {
-      err.message = `Failed to connect to ${describeAddress(this.connectionInfo)}`;
+      const cause = err.message.slice("Failed to connect".length);
+      err.message = `Failed to connect to ${describeAddress(this.connectionInfo)}${cause}`;
     }
     return err;
   }

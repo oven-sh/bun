@@ -9,6 +9,7 @@ use crate::jsc::{
     VirtualMachine, VirtualMachineSqlExt as _, run_callback,
 };
 use crate::shared::cached_structure::{column_name_to_js, transform_name};
+use crate::shared::connect_error;
 use crate::shared::connection_ctor_args::ConnectionCtorArgs;
 use crate::shared::connection_timers::{ConnectionTimers, Phase, TimedConnection};
 use crate::shared::server_identity;
@@ -434,7 +435,7 @@ impl JSMySQLConnection {
         if (group.connect::<_, false>(None, target, 0, this.clone())).is_err() {
             return Err(global_object.throw_value(mysql_error_to_js(
                 global_object,
-                Some(b"Failed to connect"),
+                Some(connect_error::of_call().as_bytes()),
                 AnyMySQLErrorT::ConnectionRefused,
             )));
         }
@@ -903,8 +904,9 @@ unsafe impl<const SSL: bool> uws::SocketOwner<SSL> for JSMySQLConnection {
         socket.close(uws::CloseKind::Normal);
     }
 
-    fn on_connect_error(self: RefPtr<Self>, _: NewSocketHandler<SSL>, _: i32) {
-        self.fail(b"Failed to connect", AnyMySQLErrorT::ConnectionRefused);
+    fn on_connect_error(self: RefPtr<Self>, socket: NewSocketHandler<SSL>, code: i32) {
+        let message = connect_error::of_event(socket, code);
+        self.fail(message.as_bytes(), AnyMySQLErrorT::ConnectionRefused);
     }
 
     fn on_data(self: RefPtr<Self>, _: NewSocketHandler<SSL>, data: &[u8]) {

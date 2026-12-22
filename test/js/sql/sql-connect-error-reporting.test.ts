@@ -23,8 +23,10 @@
 // Uses plain TCP servers / closed ports so the tests run without Docker.
 
 import { SQL } from "bun";
-import { expect, mock, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import type net from "node:net";
+import path from "node:path";
 import {
   closedPort,
   listeningServer,
@@ -68,7 +70,7 @@ test("postgres: connection refused is reported distinctly and fails fast", async
   const port = await closedPort();
   // Refused is not retried: with a retry budget this long, a retry would run into the test's timeout.
   const err = await connectError(`postgres://postgres@127.0.0.1:${port}/postgres`);
-  expect(err.message).toBe(`Failed to connect to 127.0.0.1:${port}`);
+  expect(err.message).toBe(`Failed to connect to 127.0.0.1:${port}: ECONNREFUSED`);
   expect(err.code).toBe("ERR_POSTGRES_CONNECTION_REFUSED");
 });
 
@@ -80,9 +82,70 @@ test.each([
   const port = await closedPort();
   const err = await connectError(`${adapter}://user@127.0.0.1:${port}/database`);
   expect(err).toBeInstanceOf(SQL.SQLError);
-  const message = `Failed to connect to 127.0.0.1:${port}`;
+  const message = `Failed to connect to 127.0.0.1:${port}: ECONNREFUSED`;
   expect(err.stack).toBe(`${name}: ${message}`);
   expect(Bun.inspect(err, { colors: false })).toBe(`${name}: ${message}\n code: "${code}"\n\n`);
+});
+
+describe.concurrent.each([
+  ["postgres", "ERR_POSTGRES_CONNECTION_REFUSED"],
+  ["mysql", "ERR_MYSQL_CONNECTION_REFUSED"],
+] as const)("%s: the message ends in the cause", (adapter, code) => {
+  async function failure(options: SQL.Options) {
+    const err = await errorOfConnect(new SQL({ ...options, adapter, max: 1, connectionTimeout: long } as SQL.Options));
+    return { code: err.code, errno: err.errno, message: err.message };
+  }
+
+  test.each([false, true])("a name that does not resolve, tls: %p", async tls => {
+    // A label over 63 bytes is refused without asking the network.
+    const hostname = Buffer.alloc(64, "a").toString() + ".com";
+    expect(await failure({ hostname, port: 1, tls })).toEqual({
+      code,
+      errno: undefined,
+      message: `Failed to connect to ${hostname}:1: getaddrinfo ENOTFOUND`,
+    });
+  });
+
+  // Winsock has other codes for these.
+  test.skipIf(isWindows).each([
+    ["missing", "ENOENT"],
+    ["file/socket", "ENOTDIR"],
+  ])("the unix socket %s", async (name, cause) => {
+    using dir = tempDir("sql-cause", { file: "" });
+    const socket = path.join(String(dir), name);
+    expect(await failure({ path: socket })).toEqual({
+      code,
+      errno: undefined,
+      message: `Failed to connect to ${socket}: ${cause}`,
+    });
+  });
+
+  // Windows has no such limit.
+  test.skipIf(isWindows)("no file descriptor is left", async () => {
+    const port = await closedPort();
+    const program = `
+      const fs = require("fs");
+      const connect = () => new Bun.SQL("${adapter}://user@127.0.0.1:${port}/db", { max: 1 }).connect();
+      // A debug build reads its internal modules from files, so they are loaded first.
+      console.log(await connect().catch(err => err.message));
+      const held = [];
+      try {
+        while (true) held.push(fs.openSync("/dev/null"));
+      } catch {}
+      console.log(await connect().catch(err => err.message));
+      for (const fd of held) fs.closeSync(fd);`;
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", 'ulimit -n 200 && exec "$0" "$@"', bunExe(), "-e", program],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: `Failed to connect to 127.0.0.1:${port}: ECONNREFUSED\nFailed to connect to 127.0.0.1:${port}: EMFILE\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });
 
 test("postgres: connection closed before handshake completes is a connect failure", async () => {
@@ -200,7 +263,7 @@ test("postgres: established connection that closes keeps the plain message", asy
 test("mysql: connection refused is reported distinctly and fails fast", async () => {
   const port = await closedPort();
   const err = await connectError(`mysql://root@127.0.0.1:${port}/mysql`);
-  expect(err.message).toBe(`Failed to connect to 127.0.0.1:${port}`);
+  expect(err.message).toBe(`Failed to connect to 127.0.0.1:${port}: ECONNREFUSED`);
   expect(err.code).toBe("ERR_MYSQL_CONNECTION_REFUSED");
 });
 

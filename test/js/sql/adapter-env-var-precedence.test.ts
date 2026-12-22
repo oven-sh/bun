@@ -1699,7 +1699,9 @@ describe("SQL adapter environment variable precedence", () => {
       const mysql = { adapter: "mysql" } as const;
       // A label over 63 bytes is refused without asking the network.
       const secret = Buffer.alloc(64, "s").toString();
-      const rows: { env?: Record<string, string>; url?: string; options?: SQL.Options; to: string }[] = [
+      const cause = "getaddrinfo ENOTFOUND";
+      type Row = { env?: Record<string, string>; url?: string; options?: SQL.Options; to: string; cause?: string };
+      const rows: Row[] = [
         { to: `localhost:${port} (DATABASE_URL is not set)` },
         { options: mysql, to: `localhost:${port} (DATABASE_URL is not set)` },
         { options: { url: undefined }, to: `localhost:${port} (DATABASE_URL is not set)` },
@@ -1722,11 +1724,11 @@ describe("SQL adapter environment variable precedence", () => {
         { env: { DATABASE_URL: "" }, options: { hostname: "localhost" }, to: `localhost:${port}` },
         { env: { DATABASE_URL: "postgres:///d" }, to: `localhost:${port}` },
         { url: "mysql://user:pw@127.0.0.1/d", to: `127.0.0.1:${port}` },
-        { options: { hostname: `postgres://user:${secret}@h.com/d` }, to: `[REDACTED]:${port}` },
-        { options: { hostname: `${secret}.com=` }, to: `[REDACTED]:${port}` },
-        { options: { ...mysql, hostname: `user:${secret}@h.com` }, to: `[REDACTED]:${port}` },
-        { url: `postgres://user%3A${secret}%40h.com/d`, to: `[REDACTED]:${port}` },
-        { url: `Host=h;Password=${secret}.com`, to: `[REDACTED]:${port}` },
+        { options: { hostname: `postgres://user:${secret}@h.com/d` }, to: `[REDACTED]:${port}`, cause },
+        { options: { hostname: `${secret}.com=` }, to: `[REDACTED]:${port}`, cause },
+        { options: { ...mysql, hostname: `user:${secret}@h.com` }, to: `[REDACTED]:${port}`, cause },
+        { url: `postgres://user%3A${secret}%40h.com/d`, to: `[REDACTED]:${port}`, cause },
+        { url: `Host=h;Password=${secret}.com`, to: `[REDACTED]:${port}`, cause },
       ];
       const refused = rows.map(async row => {
         Object.assign(process.env, row.env);
@@ -1734,14 +1736,16 @@ describe("SQL adapter environment variable precedence", () => {
         for (const name in row.env) delete process.env[name];
         return { ...row, to: await sql.connect().catch(error => error.message) };
       });
-      expect(await Promise.all(refused)).toEqual(rows.map(row => ({ ...row, to: `Failed to connect to ${row.to}` })));
+      expect(await Promise.all(refused)).toEqual(
+        rows.map(row => ({ ...row, to: `Failed to connect to ${row.to}: ${row.cause ?? "ECONNREFUSED"}` })),
+      );
     });
 
     test("is the same for listen()", async () => {
       const port = await closedPort();
       await using sql = new SQL({ port });
       const error = await sql.listen("channel", () => {}).catch(error => error);
-      expect(error.message).toBe(`Failed to connect to localhost:${port} (DATABASE_URL is not set)`);
+      expect(error.message).toBe(`Failed to connect to localhost:${port} (DATABASE_URL is not set): ECONNREFUSED`);
     });
 
     test("keeps its address when it comes out of the password function of another client", async () => {
@@ -1749,7 +1753,7 @@ describe("SQL adapter environment variable precedence", () => {
       await using vault = new SQL({ hostname: "127.0.0.1", port });
       await using sql = new SQL({ password: () => vault.connect().then(() => "") });
       const error = await sql.connect().catch(error => error);
-      expect(error.message).toBe(`Failed to connect to 127.0.0.1:${port}`);
+      expect(error.message).toBe(`Failed to connect to 127.0.0.1:${port}: ECONNREFUSED`);
     });
   });
 });

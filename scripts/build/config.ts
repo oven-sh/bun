@@ -286,6 +286,7 @@ export interface Config {
 
   // ─── Dependency modes ───
   webkit: WebKitMode;
+  boringsslRoot: string | undefined;
   /**
    * Deps built from a local checkout instead of the pinned tarball, keyed by
    * dep name → absolute source dir. Set via `--local-deps=name=path[,...]`;
@@ -503,6 +504,7 @@ export interface PartialConfig {
   ci?: boolean;
   buildkite?: boolean;
   webkit?: WebKitMode;
+  boringsslRoot?: string;
   /**
    * `name=path[,name=path...]` — build these deps from a local checkout
    * (e.g. `tinycc=~/code/tinycc`). `~` expands to $HOME; relative paths
@@ -1200,6 +1202,13 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   const vendorDir = resolve(cwd, "vendor");
 
   const localDeps = parseLocalDeps(partial.localDeps, cwd);
+  const boringsslRoot = partial.boringsslRoot === undefined ? undefined : expandLocalPath(partial.boringsslRoot, cwd);
+  if (boringsslRoot !== undefined) {
+    assert(linux && x64 && abi === "gnu", "--boringssl-root requires Linux x64 glibc");
+    assert(!hardenedMalloc, "--boringssl-root cannot verify hardenedMalloc hooks");
+    assert(localDeps.boringssl === undefined, "--boringssl-root conflicts with --local-deps=boringssl");
+    localDeps.boringssl = boringsslRoot; // Share the include path with every consumer, including lsquic.
+  }
   const webkit = partial.webkit ?? (localDeps.WebKit !== undefined ? "local" : "prebuilt");
   if (webkit === "local") {
     localDeps.WebKit ??= expandLocalPath(process.env.BUN_WEBKIT_PATH || resolve(vendorDir, "WebKit"), cwd);
@@ -1560,6 +1569,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     ci,
     buildkite,
     webkit,
+    boringsslRoot,
     localDeps,
     packageManager,
     cwd,

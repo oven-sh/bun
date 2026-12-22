@@ -11,7 +11,8 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { generateBuildOptionsRs } from "../../scripts/build/buildOptionsRs.ts";
 import { cxx } from "../../scripts/build/compile.ts";
 import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../scripts/build/config.ts";
-import { allDeps } from "../../scripts/build/deps/index.ts";
+import { generateDepVersionsHeader } from "../../scripts/build/depVersionsHeader.ts";
+import { allDeps, boringssl, lsquic } from "../../scripts/build/deps/index.ts";
 import { lsqpack } from "../../scripts/build/deps/lsqpack.ts";
 import {
   jscPrograms,
@@ -83,6 +84,51 @@ const linux = (partial: PartialConfig): Config =>
     { os: "linux", arch: "x64", abi: "gnu", buildType: "Debug", linuxSysroot: "/fake/linux-sysroot", ...partial },
     mockToolchain(),
   );
+
+describe("external BoringSSL", () => {
+  test("links the supplied archives and uses the same headers for QUIC", () => {
+    using dir = tempDir("boringssl-root", {
+      "include/openssl/ssl.h": "",
+      "lib/libssl.a": "",
+      "lib/libcrypto.a": "",
+      "lib/libdecrepit.a": "",
+    });
+    const root = String(dir);
+    const cfg = linux({ boringsslRoot: root });
+    expect(cfg.localDeps.boringssl).toBe(root);
+    const n = new Graph({ buildDir: cfg.buildDir });
+    registerAllRules(n, cfg);
+    const result = resolveDep(n, cfg, boringssl, new Map())!;
+    expect(n.files.get(generateDepVersionsHeader(n, cfg))).toContain('BUN_VERSION_BORINGSSL = "external"');
+    expect(cargoBuildInvocation(cfg).rustflags).toContain("--cfg=bun_external_boringssl");
+    expect(result.objects).toEqual([]);
+    expect(result.libs).toEqual(["ssl", "decrepit", "crypto"].map(name => join(root, "lib", `lib${name}.a`)));
+    expect(result.includes).toEqual([join(root, "include")]);
+    const quic = lsquic.build(cfg);
+    if (quic.kind !== "direct") throw new Error(quic.kind);
+    expect(quic.includes).toContain(join(root, "include"));
+    const bundled = linux({});
+    expect(boringssl.source(bundled).kind).toBe("github-archive");
+    expect(bundled.localDeps.boringssl).toBeUndefined();
+    expect(cargoBuildInvocation(bundled).rustflags).not.toContain("--cfg=bun_external_boringssl");
+  });
+
+  test("rejects unsupported targets and competing sources", () => {
+    const boringsslRoot = "/fake/external";
+    expect(() => linux({ boringsslRoot, hardenedMalloc: true })).toThrow("hardenedMalloc");
+    expect(() => linux({ boringsslRoot, arch: "arm64" })).toThrow("Linux x64 glibc");
+    expect(() => linux({ boringsslRoot, localDeps: "boringssl=/other" })).toThrow("conflicts");
+  });
+
+  test("never falls back to the bundled library for a missing installation", () => {
+    using dir = tempDir("boringssl-missing", {});
+    const cfg = linux({ boringsslRoot: String(dir) });
+    expect(() => boringssl.build(cfg)).toThrow(join("include", "openssl", "ssl.h"));
+    mkdirSync(join(String(dir), "include", "openssl"), { recursive: true });
+    writeFileSync(join(String(dir), "include", "openssl", "ssl.h"), "");
+    expect(() => boringssl.build(cfg)).toThrow("libssl.a");
+  });
+});
 
 describe("which builds compile WebKit", () => {
   test("only the -local profiles; CI and the defaults link the prebuilt", () => {

@@ -1208,6 +1208,7 @@ dependencies = [
  "bun_lint_markdown",
  "bun_lint_plugins",
  "bun_lint_react",
+ "bun_lint_svelte",
  "bun_lint_typescript",
  "bun_lint_unicorn",
  "bun_md",
@@ -1343,6 +1344,19 @@ dependencies = [
  "bun_sema_parser",
  "bun_sema_standalone",
  "bun_sort",
+]
+
+[[package]]
+name = "bun_lint_svelte"
+version = "0.0.0"
+dependencies = [
+ "bun_core",
+ "bun_format",
+ "bun_lint",
+ "bun_lint_eslint",
+ "bun_semver",
+ "rustc-hash",
+ "smallvec",
 ]
 
 [[package]]

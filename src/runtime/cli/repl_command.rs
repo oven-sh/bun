@@ -178,7 +178,10 @@ impl<'a, 'r> ReplRunner<'a, 'r> {
             }
         } else {
             // Interactive: run the REPL loop
-            this.repl.run_with_vm(Some(VirtualMachine::get()));
+            if let Err(err) = this.repl.run_with_vm(Some(VirtualMachine::get())) {
+                Output::err(err, "failed to read from stdin", ());
+                vm.exit_handler.exit_code.set(1);
+            }
         }
 
         // Clean up

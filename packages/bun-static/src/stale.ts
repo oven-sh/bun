@@ -48,6 +48,8 @@ export function bytesOf(n: number, out: number[] = []) {
   for (; n > 127; n >>>= 7) out.push(n | 128);
   return (out.push(n), out);
 }
+/** For `next_signed` of parts.h. */
+export const zigzag = (n: number) => ((n << 1) ^ (n >> 31)) >>> 0;
 
 const bits = new BitWriter();
 /**

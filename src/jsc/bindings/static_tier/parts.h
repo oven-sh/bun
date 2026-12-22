@@ -108,6 +108,10 @@ INLINE u32 next_number(const u8*& at) {
   for (u32 value = 0, shift = 0;; shift += 7)
     if (value |= (*at & 127) << shift; *at++ < 128) return value;
 }
+INLINE i32 next_signed(const u8*& at) {
+  u32 n = next_number(at);
+  return n >> 1 ^ -(n & 1);
+}
 static P name_at(const u8* at) {
   u32 word = next_number(at);
   return noted_text(at, word >> 1, word & 1);
@@ -161,8 +165,7 @@ struct CallSpan {
       end += code, note.at += size;
     }
     CallSpan span {};
-    BitReader in { note.at };
-    for (u32 gap; end < pc && (gap = in.number(5)); end += gap) span = { span.from + in.step(span.from ? 6 : 22), in.number(4), in.number(0) };
+    for (u32 gap; end < pc && (gap = next_number(note.at)); end += gap) span = { span.from + next_signed(note.at), next_number(note.at), next_number(note.at) };
     return span;
   }
 };

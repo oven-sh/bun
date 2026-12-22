@@ -1,8 +1,7 @@
 // Text to machine code that is not yet linked, and the notes by which it is unwound.
 
-import { BitWriter } from "../bits";
 import { HOME } from "../home";
-import { bytesOf, NO_WORDS, packLive, readUnlinked } from "../stale";
+import { bytesOf, NO_WORDS, packLive, readUnlinked, zigzag } from "../stale";
 import { CHECKERS } from "../tools";
 import { BUILT, SELDOM, UNUSED } from "./groups";
 import { WEIGHT_IF_USED, type Lead, type Leads } from "./leads";
@@ -62,13 +61,13 @@ export const [PROCEDURE, PIECE, GROUP, ALIGNMENT, CODE, CALLS, NOTES, FRAMES, LI
 /** As in AOTStaticCode.h. */
 export const [END, CALLEE, NOTE, HANDLER, FIXUP] = [0, 1, 2, 3, 4];
 
-const bits = new BitWriter();
 const SPANS_PER_RUN = 48;
 /**
  * For `CallSpan` of parts.h. A call also stands for those before it that have the same span.
  * They come in runs that can be skipped. Each starts with the size of its code and its own, and the last one with a 0.
  */
 function packSpans(spans: Uint32Array, fixups: Uint32Array, throwing: number[], out: number[]) {
+  const run: number[] = [];
   for (let n = 0, start = 0, end = 0, from = 0, count = 0; n < throwing.length; n++) {
     const note = 3 * fixups[throwing[n] + NOTE];
     if (n + 1 < throwing.length) {
@@ -77,16 +76,16 @@ function packSpans(spans: Uint32Array, fixups: Uint32Array, throwing: number[], 
         continue;
     }
     if (count++ === SPANS_PER_RUN) {
-      (bytesOf(end - start, out), bytesOf(Math.ceil(bits.length / 8), out), bits.moveTo(out));
+      (bytesOf(end - start, out), bytesOf(run.length, out), out.push(...run.splice(0)));
       [start, from, count] = [end, 0, 1];
     }
-    bits.number(fixups[throwing[n] + END] - end, 5);
-    bits.step(spans[note] - from, from ? 6 : 22);
-    bits.number(spans[note + 1] - spans[note], 4);
-    bits.number(spans[note + 2], 0);
+    bytesOf(fixups[throwing[n] + END] - end, run);
+    bytesOf(zigzag(spans[note] - from), run);
+    bytesOf(spans[note + 1] - spans[note], run);
+    bytesOf(spans[note + 2], run);
     ((end = fixups[throwing[n] + END]), (from = spans[note]));
   }
-  (out.push(0), bits.number(0, 5), bits.moveTo(out));
+  out.push(0, ...run, 0);
 }
 /**
  * Its name, its saved registers, the calls that may throw, a 0, and then any spans. `CallNote` of parts.h reads it.

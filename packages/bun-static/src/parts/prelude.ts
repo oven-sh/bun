@@ -100,7 +100,9 @@ export function supplyMembers({ prelude, realm, suppliedGlobals, sharedCode }: S
     const name = steps.pop()!;
     const key = name === "@@asyncIterator" ? Symbol.asyncIterator : name;
     const named = steps.reduce((o, step) => (step.includes(":") ? realm.__module(step) : o[step]), realm);
-    const isInherited = path === `process.${name}` && Object.hasOwn(Object.getPrototypeOf(process), name);
+    const isInherited =
+      path === "performance.toJSON" ||
+      (path === `process.${name}` && Object.hasOwn(Object.getPrototypeOf(process), name));
     const holder = isInherited ? Object.getPrototypeOf(named) : named;
     return { path, key, holder, global: holder === realm && realm[key] };
   });

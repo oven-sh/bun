@@ -91,7 +91,8 @@ function find(key, args, name, type) {
 }
 // The engine's clock has started later.
 $provide("performance.toJSON", function toJSON() {
-  return Object.assign(inEngine("toJSON"), { timeOrigin: performance.timeOrigin });
+  const all = $prelude.engine("read", $inEngine("Performance.prototype.toJSON"), this);
+  return Object.assign(all, { timeOrigin: performance.timeOrigin });
 });
 $provide("performance.getEntries", () => find("getEntries", []));
 $provide("performance.getEntriesByType", (...args) => find("getEntriesByType", args, undefined, `${args[0]}`));

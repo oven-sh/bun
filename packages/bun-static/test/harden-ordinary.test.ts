@@ -462,3 +462,13 @@ check("a declaration sees what a polyfill has added to Reflect", {
     const { ownKeys, metadata } = Reflect;
     console.log(isAdded, tested, optional, computed, isIn, isOwn, passed, typeof metadata);`,
 });
+
+check(
+  "performance inherits toJSON",
+  `for (const o of [performance, Object.create(performance)]) for (const key in o) if (key === "toJSON") console.log(key);
+  console.log(Object.hasOwn(performance, "toJSON"), JSON.parse(JSON.stringify(performance)).timeOrigin === performance.timeOrigin);
+  const { toJSON } = performance;
+  Object.getPrototypeOf(performance).toJSON = function () { return Object.keys(toJSON.call(this)); };
+  console.log(JSON.stringify(performance));`,
+  ["--without", "inference"],
+);

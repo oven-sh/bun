@@ -53,17 +53,7 @@ impl FieldMessage {
         mut remaining: usize,
     ) -> Result<Vec<FieldMessage>, AnyPostgresError> {
         let mut messages: Vec<FieldMessage> = Vec::new();
-        while remaining > 0 {
-            let field_int: u8 = reader.int::<u8>()?;
-            remaining -= 1;
-            if field_int == 0 {
-                break;
-            }
-            let field: FieldType = FieldType::from(field_int);
-
-            let (message, consumed) = reader.string_within(remaining)?;
-            remaining -= consumed;
-
+        while let Some((field, message)) = Self::next_in_list(reader, &mut remaining)? {
             let Ok(field_msg) = FieldMessage::init(field, message) else {
                 continue;
             };
@@ -71,6 +61,24 @@ impl FieldMessage {
         }
 
         Ok(messages)
+    }
+
+    pub(crate) fn next_in_list<'a>(
+        reader: &NewReader<'a>,
+        remaining: &mut usize,
+    ) -> Result<Option<(FieldType, &'a [u8])>, AnyPostgresError> {
+        if *remaining == 0 {
+            return Ok(None);
+        }
+        let field_int: u8 = reader.int::<u8>()?;
+        *remaining -= 1;
+        if field_int == 0 {
+            return Ok(None);
+        }
+
+        let (message, consumed) = reader.string_within(*remaining)?;
+        *remaining -= consumed;
+        Ok(Some((FieldType::from(field_int), message)))
     }
 
     pub(crate) fn init(tag: FieldType, message: &[u8]) -> crate::Result<FieldMessage> {

@@ -46,10 +46,10 @@ impl HMAC {
         Some(ApartBox::new(hmac))
     }
 
-    #[must_use]
-    pub(crate) fn update(&mut self, data: &[u8]) -> bool {
+    /// BoringSSL documents that `HMAC_Update` returns one.
+    pub(crate) fn update(&mut self, data: &[u8]) {
         // SAFETY: self.ctx is initialized; data is a valid readable slice.
-        unsafe { boringssl::HMAC_Update(&raw mut self.ctx, data.as_ptr(), data.len()) == 1 }
+        let _ = unsafe { boringssl::HMAC_Update(&raw mut self.ctx, data.as_ptr(), data.len()) };
     }
 
     pub(crate) fn size(&self) -> usize {

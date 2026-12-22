@@ -2691,6 +2691,22 @@ it("ReadableStream rejects pending reads when the lock is released", async () =>
   expect((await reader.read()).value).toBe("456");
 });
 
+it.concurrent.each([undefined, "byob"])("releaseLock() only makes the error of `closed` (mode %p)", async mode => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const stream = new ReadableStream({ type: "bytes" });
+      for (let i = 0; i < 10; i++) stream.getReader({ mode: ${JSON.stringify(mode)} }).releaseLock();
+      console.log(require("bun:jsc").heapStats().objectTypeCounts.Error);`,
+    ],
+    env: { ...bunEnv, BUN_GC_TIMER_DISABLE: "1", BUN_JSC_useGC: "0" },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "10\n", stderr: "", exitCode: 0 });
+});
+
 // A locked stream fails these with a TypeError (WHATWG) that carries Node's
 // ERR_INVALID_STATE code and message (node compatibility).
 const invalidState = message => expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_STATE", message });

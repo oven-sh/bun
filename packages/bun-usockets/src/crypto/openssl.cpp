@@ -2192,6 +2192,8 @@ int us_ssl_renegotiate(SSL *ssl) {
   st->reneg_count++;
   /* No JS runs inside a handshake on an established session: with no key to use again, the PSK suites aren't offered. */
   if (!st->psk) SSL_set_psk_client_callback(ssl, NULL);
+  /* JS can have run since SSL_read(), and this call adds to the queue that it finds. */
+  ERR_clear_error();
   return SSL_renegotiate(ssl);
 }
 

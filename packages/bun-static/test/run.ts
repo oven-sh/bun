@@ -32,18 +32,15 @@ for (const file of all.sort().sort((a, b) => minutesOf(b) - minutesOf(a))) {
   if (least === shard - 1) files.push(file);
 }
 if (!files.length) throw new Error(`there are no tests in shard ${values.shard}`);
-if (!hasTier) throw new Error("this Bun has no static tier, so its tests would all be skipped");
-
-await Bun.$`${process.execPath} ${import.meta.dir}/../build.ts`;
 
 // A build has threads of its own, and some tests measure time. A build takes about 2 GB, and a test may have three at once.
 const concurrency = Math.ceil(Math.min(availableParallelism() / 2, totalmem() / (8 * 2 ** 30), 20));
 
 /** The output, if it fails. */
-async function failureOf(file: string) {
+async function failureOf(file: string, ...args: string[]) {
   ci.startGroup(file);
   await using child = Bun.spawn({
-    cmd: [process.execPath, "test", "--timeout=900000", `--max-concurrency=${concurrency}`, `./test/${file}`],
+    cmd: [process.execPath, ...args, `./${file}`],
     cwd: join(import.meta.dir, ".."),
     // With any option, a program starts by another path.
     env: { ...process.env, BUN_OPTIONS: undefined, BUN_ENABLE_CRASH_REPORTING: "0" },
@@ -57,16 +54,13 @@ async function failureOf(file: string) {
   return (await child.exited) ? ci.stripAnsi(output).replace(/^(\(pass\)|✓) .*\n/gm, "") : undefined;
 }
 
-const failed: string[] = [];
-for (const file of files) {
-  const output = await failureOf(file);
-  if (output === undefined) continue;
-  failed.push(file);
-  const path = `packages/bun-static/test/${file}`;
+function report(file: string, output: string) {
+  const path = `packages/bun-static/${file}`;
   // The comment on a pull request only has this line. The error of a test comes before its name.
   const test = /^(?:\(fail\)|✗) (.*)/m.exec(output);
   const error = /^(?:error|panic.*?|\w*Error)(: .{1,300})/m.exec(output.slice(0, test?.index));
-  const first = ci.escapeHtml((test?.[1] ?? "failed") + (error?.[1] ?? ""));
+  const last = [...output.matchAll(/^error: (.{1,200})/gm)].at(-1);
+  const first = ci.escapeHtml(!test && last ? last[1] : (test?.[1] ?? "failed") + (error?.[1] ?? ""));
   ci.reportAnnotationToBuildkite({
     label: path,
     style: process.env.STATIC_TIER_SOFT_FAIL ? "warning" : "error",
@@ -76,6 +70,23 @@ for (const file of files) {
       "</details>\n\n",
     ].join("\n\n"),
   });
+}
+
+// A change of src/js or of WebKit mostly ends here.
+const NO_TIER = "error: this Bun has no static tier, so its tests would all be skipped";
+const obstacle = hasTier ? await failureOf("build.ts") : (console.error(NO_TIER), NO_TIER);
+if (obstacle !== undefined) {
+  report("build.ts", obstacle);
+  ci.markBuildkiteStepReported();
+  process.exit(1);
+}
+
+const failed: string[] = [];
+for (const file of files) {
+  const output = await failureOf(`test/${file}`, "test", "--timeout=900000", `--max-concurrency=${concurrency}`);
+  if (output === undefined) continue;
+  failed.push(file);
+  report(`test/${file}`, output);
 }
 ci.markBuildkiteStepReported();
 console.log(`${files.length - failed.length} of ${files.length} files pass.`);

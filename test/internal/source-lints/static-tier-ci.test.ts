@@ -21,3 +21,19 @@ test.each([
 ])("a change of %s runs the tests of the static tier: %p", (file, runs) => {
   expect(staticTierFiles.test(file)).toBe(runs);
 });
+
+test.each([
+  ["scripts/build/deps/webkit.sha256", true],
+  ["src/bundler/LinkerContext.rs", true],
+  ["src/js/builtins/ConsoleObject.ts", true],
+  ["src/js/node/net.ts", true],
+  ["src/jsc/bindings/ErrorCode.ts", true],
+  ["src/jsc/webcore/FetchHeaders.bind.ts", true],
+  ["src/runtime.js", true],
+  ["src/js/README.md", false],
+  ["src/js/ahead-of-time/node/events.ts", false],
+  ["src/runtime/server/StaticRoute.rs", false],
+])("a change of %s runs a few of them, which fail no build: %p", (file, runs) => {
+  const staticTierInputs = new RegExp(/^const staticTierInputs =\s+\/(.*)\/;$/m.exec(ciScript)![1]);
+  expect(staticTierInputs.test(file)).toBe(runs);
+});

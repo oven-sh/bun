@@ -879,11 +879,15 @@ function getWindowsCargoTestStep(platform: Platform): CommandStep {
 
 const staticTierFiles =
   /^packages\/bun-static\/(?!.*\.md$)|static_tier|static-tier-sources|BunStatic|^src\/(runtime\/.*\/static_|trim\/packed_texts\.rs|aot\/compile\/inputs\.rs)/;
+/** What the tier reads as text, and the engine that has its back end. */
+const staticTierInputs =
+  /^src\/(js\/(?!ahead-of-time\/|.*\.md$)|bundler\/|runtime\.js$|jsc\/(bindings\/ErrorCode\.|webcore\/FetchHeaders\.bind\.))|^scripts\/build\/deps\/webkit\.sha256$/;
 
 /**
  * The tests of packages/bun-static. A pull request that changes the tier, or has [static tests] in its commit's subject,
  * has to pass them all, on x64 and arm64. The tier also reads src/js and the bundler's output as text, so any other
- * change may break it: main runs a few files on x64 to show when. The tier is experimental, so those fail no build.
+ * change may break it. To show when, a pull request that changes those runs two files on x64, and main runs a few more.
+ * The tier is experimental, so those fail no build.
  */
 function getStaticTierTestStep(
   platform: Platform,
@@ -895,14 +899,15 @@ function getStaticTierTestStep(
   const runsEverything =
     !isMainBranch() &&
     (changedFiles.some(file => staticTierFiles.test(file)) || /\[static tests?\]/i.test(getCommitMessage() ?? ""));
-  if (!runsEverything && !(isMainBranch() && arch === "x64")) return;
+  const watches = isMainBranch() || (!isMergeQueue() && changedFiles.some(file => staticTierInputs.test(file)));
+  if (!runsEverything && !(watches && arch === "x64")) return;
 
   const buildStep = `${getTargetKey(platform)}-build-bun`;
   const triplet = getTargetTriplet(platform);
   // ($$ is a literal $ after pipeline-upload interpolation.)
   const which = runsEverything
     ? "--shard $$((BUILDKITE_PARALLEL_JOB + 1))/$$BUILDKITE_PARALLEL_JOB_COUNT"
-    : "static bridge library modules system";
+    : `links conformance${isMainBranch() ? " static bridge library modules system" : ""}`;
   return {
     key: `${getPlatformKey(platform)}-test-static`,
     label: `${getPlatformLabel(platform)} - test-static`,
@@ -910,13 +915,15 @@ function getStaticTierTestStep(
     agents: getEc2Agent(platform, { instanceType: arch === "aarch64" ? "r8g.4xlarge" : "c7i.4xlarge" }),
     retry: getRetry(),
     cancel_on_build_failing: isMergeQueue(),
-    timeout_in_minutes: 45,
+    timeout_in_minutes: runsEverything || isMainBranch() ? 45 : 15,
     ...(runsEverything ? { parallelism: 6 } : { soft_fail: true, env: { STATIC_TIER_SOFT_FAIL: "1" } }),
     command: [
       `buildkite-agent artifact download '${triplet}.zip' . --step ${buildStep}${buildId ? ` --build ${buildId}` : ""}`,
       `unzip -o '${triplet}.zip' '${triplet}/bun'`,
       `chmod +x ${triplet}/bun`,
       `export PATH="$$PWD/${triplet}:$$PATH"`,
+      // For TypeScript.
+      "bun install --frozen-lockfile --ignore-scripts",
       "bun install --no-save --cwd packages/bun-static",
       // Many tests end a program on purpose.
       "ulimit -c 0",

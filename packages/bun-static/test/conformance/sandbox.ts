@@ -8,8 +8,11 @@ import { TESTS } from "./prepare";
 const MAX_TASKS = 1000;
 const MAX_BYTES = 3e9;
 const MAX_OUTPUT = 4e6;
+const PATH = "/usr/local/bin:/usr/bin:/bin";
 /** What a test takes for Bun. */
 export const BUN = "/tmp/.run/bin/bun";
+/** Without it, a test cannot start Bun, and shares the network and the files of the machine. */
+export const SANDBOX = { isOn: true };
 
 export class Slots {
   #waiting: (() => void)[] = [];
@@ -75,20 +78,22 @@ export async function launch({ command, order, bun, children, limit, stats = "1"
         ["--bind", started, "/tmp/.run/started"],
       ].flat()
     : ["--ro-bind", bun, BUN];
+  const sandbox = [
+    [Bun.which("bwrap")!, "--unshare-all", "--die-with-parent", "--new-session", "--ro-bind", "/", "/"],
+    ["--proc", "/proc", "--dev", "/dev", "--size", `${MAX_BYTES}`, "--tmpfs", "/tmp", ...mounts],
+    ["--overlay-src", TESTS, "--tmp-overlay", TESTS, "--dir", "/tmp/home", "--chdir", "/tmp/home"],
+    ["prlimit", `--nproc=${MAX_TASKS}`, `--fsize=${2 * MAX_BYTES}`, "--core=0"],
+  ].flat();
+  const places = SANDBOX.isOn
+    ? { PATH: `/tmp/.run/bin:${PATH}`, HOME: "/tmp/home", NODE_TEST_DIR: "/tmp/home" }
+    : { PATH, HOME: directory, NODE_TEST_DIR: directory, TMPDIR: directory };
   const fd = openSync(log, "a");
   const start = performance.now();
   const proc = Bun.spawn({
-    cmd: [
-      [Bun.which("bwrap")!, "--unshare-all", "--die-with-parent", "--new-session", "--ro-bind", "/", "/"],
-      ["--proc", "/proc", "--dev", "/dev", "--size", `${MAX_BYTES}`, "--tmpfs", "/tmp", ...mounts],
-      ["--overlay-src", TESTS, "--tmp-overlay", TESTS, "--dir", "/tmp/home", "--chdir", "/tmp/home"],
-      ["prlimit", `--nproc=${MAX_TASKS}`, `--fsize=${2 * MAX_BYTES}`, "--core=0"],
-      [...command, "--order", JSON.stringify(order)],
-    ].flat(),
+    cmd: [...(SANDBOX.isOn ? sandbox : []), ...command, "--order", JSON.stringify(order)],
+    cwd: directory,
     env: {
-      PATH: "/tmp/.run/bin:/usr/local/bin:/usr/bin:/bin",
-      HOME: "/tmp/home",
-      NODE_TEST_DIR: "/tmp/home",
+      ...places,
       TZ: "Etc/UTC",
       NO_COLOR: "1",
       NODE_ENV: "test",

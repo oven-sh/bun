@@ -1,10 +1,11 @@
 // Runs the tests of Bun's and Node's APIs as programs in parts, and says which pass with and without the engine. Needs bwrap.
 // usage: bun test/conformance/run.ts <directory> <family or pattern>... [--base <checkout> --base-bun <executable>]
-//   [--started] [--sharing] [--no-children] [--why] [--only <pattern>] [--sample <tests in a file>] [--shard 1/4] [--cache <directory>]
+//   [--started] [--sharing] [--no-children] [--no-sandbox] [--why] [--only <pattern>] [--sample <tests in a file>] [--shard 1/4] [--cache <directory>]
 //
 // With a base, only what has become worse is listed. The results of that and of plain Bun are kept in the cache.
 // --started starts the engine first. --why finds what starts it. --only prints the output of the tests with such a name.
 // A test that loads code from disk would leave some modules to the engine. They stay static, to be tested, unless --sharing is given.
+// --no-sandbox needs no bwrap. It is only for tests that start no process, take no fixed port and write to temporary directories.
 
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -12,6 +13,7 @@ import { parseArgs } from "node:util";
 import { filesOf } from "./families";
 import { Copies, TESTS, type Program } from "./prepare";
 import { childrenOf, findReference, forEach, hashOf, type Reference, type Test } from "./reference";
+import { SANDBOX } from "./sandbox";
 import { batchesOf, Executables, Tree, type Outcome } from "./tree";
 
 const { values: options, positionals } = parseArgs({
@@ -22,6 +24,7 @@ const { values: options, positionals } = parseArgs({
     "started": { type: "boolean" },
     "sharing": { type: "boolean" },
     "no-children": { type: "boolean" },
+    "no-sandbox": { type: "boolean" },
     "why": { type: "boolean" },
     "only": { type: "string" },
     "sample": { type: "string" },
@@ -29,6 +32,7 @@ const { values: options, positionals } = parseArgs({
     "cache": { type: "string" },
   },
 });
+SANDBOX.isOn = !options["no-sandbox"];
 const directory = resolve(positionals.shift()!);
 const cache = options.cache ?? directory;
 const suffix = options.started ? "-started" : "";

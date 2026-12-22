@@ -11,7 +11,6 @@ use bun_hash::{FxHashMap, FxHashSet};
 use bun_sema::components::strongly_connected_components;
 use bun_threading::Guarded;
 
-use crate::bundled_ast::Flags as AstFlags;
 use crate::linker_context::merge_small_chunks::part_has_no_side_effects;
 use crate::options::Loader;
 use crate::{Chunk, EntryPoint, Index, IndexInt, LinkerContext, PartRange, chunk, js_meta::Wrap};
@@ -722,7 +721,6 @@ impl LoadTimeReads {
         // The run-time `export *` statements of each file, and the parts that import run-time names.
         let mut stars_of_file: FxHashMap<IndexInt, Vec<RunTimeExportStar>> = FxHashMap::default();
         let mut name_reads: Vec<RunTimeNamesRead> = Vec::new();
-        let ast_flags = c.graph.ast.items_flags();
         let exports_kind = c.graph.ast.items_exports_kind();
         let mut seen = FxHashSet::default();
         for source_index in c.graph.reachable_files.iter() {
@@ -745,7 +743,6 @@ impl LoadTimeReads {
                 // Without the namespace object, `__reExport()` is left out.
                 if flags[file].wrap == Wrap::None
                     && exports_kind[file].is_esm_with_dynamic_fallback()
-                    && !ast_flags[file].contains(AstFlags::STORES_ON_OWN_NAMESPACE)
                     && c.graph.parts_live[file].is_set(NAMESPACE_EXPORT_PART_INDEX as usize)
                 {
                     for star in run_time_export_stars_of(c, file, part) {
@@ -819,8 +816,13 @@ impl LoadTimeReads {
                 edges.push((star.id, names));
             }
         }
+        // Each reader with a run-time `export *` of its own takes a pass over the files behind the barrel.
+        let mut readers_left = 256;
         for read in &mut name_reads {
-            if !stars_of_file.contains_key(&file_of_part[read.reader as usize]) {
+            let has_stars = stars_of_file.contains_key(&file_of_part[read.reader as usize]);
+            if has_stars && readers_left > 0 {
+                readers_left -= 1;
+            } else {
                 read.reader = u32::MAX;
             }
         }

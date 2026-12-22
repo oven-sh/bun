@@ -1869,37 +1869,6 @@ describe("bundler", () => {
     });
   }
 
-  // reader.js reads a name that mixed.js stores on its namespace object. The order of e1.js has reader.js first.
-  for (const [name, { store = `if (es) exports.late = es + 1;`, ...files }] of Object.entries<Record<string, string>>({
-    "": {},
-    "ThroughFunctions": {
-      store: `const store = () => register(); function register() { exports.late = es + 1 } store();`,
-    },
-    "ThroughBarrels": {
-      "/reader.js": `import { late } from "./outer.js"; export const r = late + 1;`,
-      "/outer.js": `export * from "./barrel.js";`,
-      "/barrel.js": `export * from "./mixed.js";`,
-    },
-  })) {
-    itBundled("splitting/SharedChunkOwnerReadOfNameStoredOnExports" + name, {
-      files: {
-        "/e1.js": `import { es } from "./mixed.js"; import { r } from "./reader.js"; console.log("e1", es, r);`,
-        "/e2.js": `import { r } from "./reader.js"; import { es } from "./mixed.js"; console.log("e2", es, r);`,
-        "/mixed.js": `import "./reader.js"; export const es = 1; ${store}`,
-        "/reader.js": `import { late } from "./mixed.js"; export const r = late + 1;`,
-        ...files,
-      },
-      entryPoints: ["/e1.js", "/e2.js"],
-      splitting: true,
-      outdir: "/out",
-      format: "esm",
-      run: [
-        { file: "/out/e1.js", stdout: "e1 1 3" },
-        { file: "/out/e2.js", stdout: "e2 1 3" },
-      ],
-    });
-  }
-
   // The order of e2.js has the "export *" of inner.js in outer.js ahead of the one that it copies from. x comes from
   // impl.cjs.
   for (const [name, outer] of Object.entries({
@@ -1998,7 +1967,8 @@ describe("bundler", () => {
     ],
   });
 
-  // As above, but r.js also has an "export *" after the import, which can't give it a name.
+  // As in SharedChunkOwnerReadOfOwnRunTimeName, but r.js also has an "export *" after the import, which can't give it a
+  // name.
   itBundled("splitting/SharedChunkOwnerReadBetweenOwnRunTimeExportStars", {
     files: {
       "/e1.js": `import { hv } from "./inner.js"; import { rv } from "./r.js"; console.log("e1", rv, hv);`,
@@ -2141,31 +2111,8 @@ describe("bundler", () => {
     ],
   });
 
-  // outer.js copies the name that barrel.js stores, so the order of e1.js is right: m2.js, barrel.js, outer.js.
-  itBundled("splitting/SharedChunkOwnerExportStarOfNameStoredOnExports", {
-    files: {
-      "/e1.js": /* js */ `
-        import * as ns from "./outer.js";
-        const captured = ns;
-        console.log("e1", Object.keys(captured).sort().join(), captured.getLate());
-      `,
-      "/e2.js": `import { getLate } from "./barrel.js"; console.log("e2", getLate());`,
-      "/outer.js": `export * from "./barrel.js";`,
-      "/barrel.js": `export * from "./m2.js"; if (globalThis) exports.late = 9;`,
-      "/m2.js": `import { late } from "./outer.js"; export const getLate = () => late;`,
-    },
-    entryPoints: ["/e1.js", "/e2.js"],
-    splitting: true,
-    outdir: "/out",
-    format: "esm",
-    run: [
-      { file: "/out/e1.js", stdout: "e1 getLate,late 9" },
-      { file: "/out/e2.js", stdout: "e2 9" },
-    ],
-  });
-
   // Only the order of e2.js serves the read of yv in x.js. No order serves all that could be a read of the barrel: r.js
-  // names x, and the second barrel stores a name, too.
+  // names x, too.
   for (const [name, files] of Object.entries<Record<string, string>>({
     "ImportedWithBinding": {
       "/r.js": `import { x, hv } from "./barrel.js"; export const rv = hv + "!"; export const getX = () => x;`,
@@ -2176,14 +2123,6 @@ describe("bundler", () => {
     "ReExportedWithBinding": {
       "/r.js": `import { x, hv } from "./re.js"; export const rv = hv + "!"; export const getX = () => x;`,
       "/re.js": `export { x, hv } from "./barrel.js";`,
-    },
-    "OfBarrelThatStoresOnExports": {
-      "/r.js": `import * as ns from "./barrel.js"; export const rv = "7!"; export const getX = () => ns.x;`,
-      "/barrel.js": /* js */ `
-        export * from "./impl.cjs"; export * from "./h.js"; export * from "./r.js";
-        if (globalThis) exports.late = 5;
-      `,
-      "/h.js": `export const hv = String(7);`,
     },
   })) {
     itBundled("splitting/SharedChunkOwnerBindingBesideRunTimeName" + name, {

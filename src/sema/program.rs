@@ -5307,6 +5307,7 @@ fn times_among_imports(hir: &File, calls: &ExprsByKind, text: &[u8], u: &Specifi
                     | String(_)
                     | BigInt(_)
                     | Regex { .. }
+                    | Decimal(_)
             )
     };
     let (mut at, end) = range(call);

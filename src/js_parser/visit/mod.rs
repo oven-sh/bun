@@ -19,6 +19,7 @@ use crate::parser::{
     PrependTempRefsOpts, Ref, RelocateVarsMode, StmtsKind, StrictModeFeature, StringVoidMap,
     UsedAs, VisitArgsOpts, VisitDeclOpts, is_eval_or_arguments,
 };
+use crate::react_compiler_host::CandidateParent;
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast as js_ast;
 use bun_ast::G::{Decl, PropertyKind};
@@ -227,8 +228,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
-        if let HookCalls::Seen(hook) = &self.react_refresh.hook_calls {
-            self.handle_react_refresh_post_visit_function_body(&mut stmts, hook.signature_cb);
+        if let HookCalls::Seen(hook) = &mut self.react_refresh.hook_calls {
+            hook.signed_declarator = rc_candidate.signed_declarator();
+            let signature_cb = hook.signature_cb;
+            self.handle_react_refresh_post_visit_function_body(&mut stmts, signature_cb);
         }
 
         if self
@@ -379,10 +382,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
 
-                if self.options.features.react_fast_refresh {
-                    self.react_refresh.last_hook_seen = None;
-                }
-
                 debug_assert!(
                     !self.scan_only,
                     "only_scan_imports_and_do_not_visit must not run this."
@@ -394,7 +393,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && let Some(in_hoc) = self.react_compiler_candidate_expr(&val)
                 {
                     self.react_compiler_candidate_name = Some(id.r#ref);
-                    self.react_compiler_in_react_hoc = in_hoc;
+                    if in_hoc {
+                        self.react_compiler_candidate_parent = CandidateParent::ReactHoc;
+                    }
+                }
+                if self.options.features.react_fast_refresh {
+                    self.react_refresh.last_hook_seen = None;
+                    // Only where `s_local` puts the statement, or the assignments of a relocated `var`, in `stmts`.
+                    if let BData::BIdentifier(id) = decl.binding.data
+                        && matches!(val.data, ExprData::EArrow(_) | ExprData::EFunction(_))
+                        && replacement.is_none()
+                        && !kind.is_using()
+                        && !(is_export && self.enclosing_namespace_arg_ref.is_some())
+                        && !(self.leaves_out_var_require && self.is_var_require(id.r#ref))
+                    {
+                        self.react_compiler_candidate_name = Some(id.r#ref);
+                        self.react_compiler_candidate_parent = CandidateParent::SignedDeclarator;
+                    }
                 }
                 // If "let a = Number(macro())" were folded, `visit_decl` would take "a" for a constant.
                 let restructure = self.options.features.minify_restructure;
@@ -419,7 +434,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 (self.is_control_flow_dead, self.is_in_dead_clause) = was_dead;
                 self.options.features.minify_restructure = restructure;
                 self.react_compiler_candidate_name = None;
-                self.react_compiler_in_react_hoc = false;
+                self.react_compiler_candidate_parent = CandidateParent::Other;
                 if let BData::BIdentifier(_) = decl.binding.data {
                     self.keep_unnamed(written, &mut val);
                 }

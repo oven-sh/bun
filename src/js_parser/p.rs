@@ -21,6 +21,7 @@ use crate::lexer as js_lexer;
 use crate::lower::hoist_test_mocks::{MockApi, is_test_module};
 use crate::parse::parse_entry::Options as ParserOptions;
 use crate::parser::prefill;
+use crate::react_compiler_host::CandidateParent;
 use crate::renamer;
 use crate::{
     ARGUMENTS_STR as arguments_str, Consumer, DeferredArrowArgErrors, DeferredErrors,
@@ -445,10 +446,11 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// hook site so a `ReactCompilerHost(&mut P)` can borrow alongside it.
     pub(crate) react_compiler: Option<Box<bun_react_compiler::ReactCompilerState>>,
     /// The name that the `S::Function` / `S::Local` / `S::ExportDefault` statement being visited gives to the function
-    /// visited next. Consumed by `enter_react_compiler_candidate` one frame down.
+    /// visited next. Consumed by `enter_react_compiler_candidate` one frame down. Fast refresh sets it too, for
+    /// [`CandidateParent::SignedDeclarator`].
     pub(crate) react_compiler_candidate_name: Option<js_ast::Ref>,
-    /// The function visited next is the argument of a `memo(...)` / `forwardRef(...)` call.
-    pub(crate) react_compiler_in_react_hoc: bool,
+    /// Consumed with `react_compiler_candidate_name`.
+    pub(crate) react_compiler_candidate_parent: CandidateParent,
     /// See [`bun_react_compiler::PendingCompile`]. Set by `visit_func` /
     /// arrow-visit, consumed inside `visit_stmts` between visit and mangle.
     pub(crate) react_compiler_pending: Option<bun_react_compiler::PendingCompile>,
@@ -7718,6 +7720,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             hasher: Wyhash::init(0),
             signature_cb,
             user_hooks: Default::default(),
+            signed_declarator: None,
         }
     }
 
@@ -7769,7 +7772,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     pub(crate) fn get_react_refresh_hook_signal_decl(&mut self, signal_cb_ref: Ref) -> Stmt {
         let loc = bun_ast::Loc::EMPTY;
-        self.react_refresh.latest_signature_ref = signal_cb_ref;
         // var s_ = $RefreshSig$();
         let binding = self.b(
             B::Identifier {
@@ -7791,6 +7793,53 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             },
             loc,
         )
+    }
+
+    /// Signs the function expression `function`, whose hook calls are `ctx`. It becomes the argument of the `_s(...)` call,
+    /// except for a [`CandidateParent::SignedDeclarator`]: there the call takes the binding, and `s_local` puts it after
+    /// the statement.
+    pub(crate) fn sign_react_refresh_function(
+        &mut self,
+        ctx: &crate::HookContext,
+        function: &mut Expr,
+    ) {
+        let Some(binding) = ctx.signed_declarator else {
+            *function = self.get_react_refresh_hook_signal_init(ctx, *function);
+            return;
+        };
+        let call = self.get_react_refresh_hook_signal_init(
+            ctx,
+            Expr::init_identifier(binding, bun_ast::Loc::EMPTY),
+        );
+        self.record_usage(binding);
+        self.react_refresh.signatures_after_stmt.push((binding, call));
+    }
+
+    /// Moves the `_s(X, ...)` calls for the bindings of `decls` to `stmts`.
+    pub(crate) fn append_react_refresh_signatures(
+        &mut self,
+        stmts: &mut ListManaged<'a, Stmt>,
+        decls: &[Decl],
+    ) {
+        for decl in decls {
+            if self.react_refresh.signatures_after_stmt.is_empty() {
+                return;
+            }
+            let js_ast::binding::Data::BIdentifier(id) = decl.binding.data else {
+                continue;
+            };
+            let signatures = &mut self.react_refresh.signatures_after_stmt;
+            if let Some(at) = signatures.iter().position(|(r, _)| r.eql(id.r#ref)) {
+                let (_, value) = signatures.remove(at);
+                stmts.push(self.s(
+                    S::SExpr {
+                        value,
+                        ..Default::default()
+                    },
+                    bun_ast::Loc::EMPTY,
+                ));
+            }
+        }
     }
 
     pub(crate) fn get_react_refresh_hook_signal_init(
@@ -8725,7 +8774,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             react_refresh: ReactRefresh::default(),
             react_compiler: None,
             react_compiler_candidate_name: None,
-            react_compiler_in_react_hoc: false,
+            react_compiler_candidate_parent: CandidateParent::Other,
             react_compiler_pending: None,
             react_compiler_result: None,
             react_compiler_may_replace_body: false,

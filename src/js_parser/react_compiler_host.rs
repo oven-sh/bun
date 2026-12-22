@@ -11,12 +11,38 @@ use crate::JSXImport;
 use crate::p::P;
 use crate::parser::UsedAs;
 
+/// What the code around the function visited next says about it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CandidateParent {
+    #[default]
+    Other,
+    /// A `memo(...)` / `forwardRef(...)` call, of which the function is the argument.
+    ReactHoc,
+    /// A declarator that `s_local` keeps as a declaration or as an assignment, of which the function is the whole
+    /// initializer. Fast refresh signs such a function after the statement and does not wrap it, so that it takes the
+    /// name of the binding.
+    SignedDeclarator,
+}
+
 /// What [`P::enter_react_compiler_candidate`] decided about a function.
 #[derive(Clone, Copy)]
 pub(crate) struct ReactCompilerCandidate {
     pub(crate) prev_may_replace_body: bool,
     /// `Some` if the function is handed to the compiler once its body has been visited.
     pub(crate) taken: Option<Taken>,
+    binding: Option<js_ast::Ref>,
+    parent: CandidateParent,
+}
+
+impl ReactCompilerCandidate {
+    /// The binding of a [`CandidateParent::SignedDeclarator`].
+    pub(crate) fn signed_declarator(&self) -> Option<js_ast::Ref> {
+        if self.parent == CandidateParent::SignedDeclarator {
+            self.binding
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -238,8 +264,8 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     /// Call this before visiting any part of a function. Upstream considers every function that isn't a method, isn't in a
     /// class, and isn't inside a function it already compiles. The surrounding statement only gives the function its name.
     ///
-    /// Consumes `react_compiler_candidate_name`, so that a function in a default argument can't pick it up, and sets
-    /// `react_compiler_may_replace_body` for the visit.
+    /// Consumes `react_compiler_candidate_name` and `react_compiler_candidate_parent`, so that a function in a default
+    /// argument can't pick them up, and sets `react_compiler_may_replace_body` for the visit.
     pub(crate) fn enter_react_compiler_candidate(
         &mut self,
         is_method: bool,
@@ -251,7 +277,8 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     ) -> ReactCompilerCandidate {
         let prev_may_replace_body = self.react_compiler_may_replace_body;
         let binding = (self.react_compiler_candidate_name.take()).filter(|r| r.is_valid());
-        let in_react_hoc = core::mem::take(&mut self.react_compiler_in_react_hoc);
+        let parent = core::mem::take(&mut self.react_compiler_candidate_parent);
+        let in_react_hoc = parent == CandidateParent::ReactHoc;
         let mut taken = None;
         if !is_method
             && !prev_may_replace_body
@@ -280,6 +307,8 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         ReactCompilerCandidate {
             prev_may_replace_body,
             taken,
+            binding,
+            parent,
         }
     }
 

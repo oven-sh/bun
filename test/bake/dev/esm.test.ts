@@ -875,6 +875,39 @@ devTest("an arrow function component export stays a fast refresh boundary", {
     expect(await c.js`return globalThis.renderApp()`).toBe("version 2");
   },
 });
+devTest("an arrow function component that calls a hook stays a fast refresh boundary", {
+  // The signature call comes after the declaration. As its argument, the
+  // arrow function would get no name, and the runtime takes a function for a
+  // component only if its name starts with a capital letter.
+  files: {
+    ...realisticRefreshRuntimeStub,
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "App.tsx": `
+      const useVersion = () => "version 1";
+      export const App = () => {
+        const version = useVersion();
+        return version;
+      };
+      export const Fn = function () {
+        return useVersion();
+      };
+    `,
+    "index.ts": `
+      import { App, Fn } from './App';
+      globalThis.renderApp = () => App.name + ' ' + Fn.name + ' ' + App();
+      console.log(renderApp());
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("App Fn version 1");
+    await dev.patch("App.tsx", { find: "version 1", replace: "version 2" });
+    await c.expectMessage("performReactRefresh");
+    expect(await c.js`return globalThis.renderApp()`).toBe("App Fn version 2");
+  },
+});
 devTest("a component module with an export star stays a fast refresh boundary", {
   // The runtime defines the names of `export *` as getters. They only read a
   // binding of another module, so the boundary check reads through them.

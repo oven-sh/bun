@@ -1848,6 +1848,85 @@ describe("bundler", () => {
       run: { stdout: "[2,0,1,3,4,5]" },
     });
 
+    // Like react-refresh's Babel plugin: a function that a declarator names is signed by a statement after
+    // the declaration. As the argument of the signature call it would get no name.
+    const declarators = [
+      ...["Arrow", "Fn", "Let", "Var", "Local", "useCustom", "First", "Second", "Cast", "Async", "WithInner"],
+      ...["InBlock", "InIf", "Nested", "NestedVar"],
+    ];
+    for (const minifySyntax of [false, true]) {
+      itBundled(`jsx/FastRefreshDeclaratorKeepsItsName${minifySyntax ? "MinifySyntax" : ""}`, {
+        files: {
+          "/index.tsx": /* js */ `
+            const signed: string[] = [];
+            (globalThis as any).$RefreshSig$ = () => (fn?: Function, key?: string) => {
+              if (key) signed.push(fn!.name);
+              return fn;
+            };
+            (globalThis as any).$RefreshReg$ = () => {};
+            function useThing() { return 1; }
+            const memo = <T,>(f: T) => f;
+
+            export const Arrow = () => useThing();
+            export const Fn = function () { return useThing(); };
+            export let Let = () => useThing();
+            export var Var = () => useThing();
+            const Local = () => useThing();
+            export const useCustom = () => useThing();
+            export const First = () => useThing(), Second = () => useThing(), called = First();
+            export const Cast = (() => useThing()) as () => number;
+            export const Async = async () => useThing();
+            export const WithInner = () => {
+              const onClick = () => {};
+              useThing();
+              return onClick;
+            };
+            function nested(block: boolean) {
+              const Nested = () => useThing();
+              if (block) {
+                var NestedVar = () => useThing();
+              }
+              return [Nested, NestedVar!];
+            }
+            // The bundler turns these into assignments, with the "var" at the top of the module.
+            if (signed) {
+              var InBlock = () => useThing();
+            }
+            if (signed) var InIf = () => useThing();
+            const declarators = [
+              Arrow, Fn, Let, Var, Local, useCustom, First, Second, Cast, Async, WithInner, InBlock!, InIf!,
+              ...nested(true),
+            ].map(f => f.name);
+
+            // These are not declarations, so the function is the argument of the signature call.
+            export const Memo = memo(() => useThing());
+            export namespace Namespace {
+              export const Member = () => useThing();
+            }
+            let inForHead = "";
+            for (const Loop = () => useThing(); !inForHead; ) inForHead = typeof Loop;
+            const wrapped = [typeof Memo, typeof Namespace.Member, inForHead, called];
+
+            console.log(JSON.stringify({ declarators, signed, wrapped }));
+          `,
+        },
+        backend: "cli",
+        reactFastRefresh: true,
+        minifySyntax,
+        onAfterBundle(api) {
+          expect(signatures(api.readFile("out.js"))).toBe(18);
+        },
+        run: {
+          stdout: JSON.stringify({
+            declarators,
+            // Every function is signed once. Only the functions that are not in a declaration have no name.
+            signed: [...declarators, "", "", ""],
+            wrapped: ["function", "function", "function", 1],
+          }),
+        },
+      });
+    }
+
     // The call in the method counts for neither function. The one in the function inside it does.
     itBundled("jsx/FastRefreshFunctionsAroundAndInsideAMethod", {
       files: {

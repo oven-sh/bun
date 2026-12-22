@@ -121,6 +121,34 @@ devTest("react in html", {
     expect(await c.elemText("h1")).toBe("Yay");
   },
 });
+// https://github.com/oven-sh/bun/issues/51554
+devTest("react keeps the state of an arrow function component that calls a hook", {
+  fixture: "react-spa-simple",
+  async test(dev) {
+    await using c = await dev.client();
+    expect(await c.elemText("h1")).toBe("Hello World");
+
+    await dev.write(
+      "App.tsx",
+      `
+        import { useState } from "react";
+        export const Counter = () => {
+          const [count, setCount] = useState(0);
+          return <button onClick={() => setCount(count + 1)}>count {count}</button>;
+        };
+        export default function App() {
+          return <Counter />;
+        }
+      `,
+    );
+    for (let i = 0; i < 3; i++) await c.click("button");
+    expect(await c.elemText("button")).toBe("count 3");
+
+    // The harness fails the test if the page reloads.
+    await dev.patch("App.tsx", { find: "count {count}", replace: "clicks {count}" });
+    expect(await c.elemText("button")).toBe("clicks 3");
+  },
+});
 // https://github.com/oven-sh/bun/issues/17447
 devTest("react refresh should register and track hook state", {
   framework: minimalFramework,

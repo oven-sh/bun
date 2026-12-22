@@ -1189,6 +1189,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if relocated.ok {
                 if let Some(new_stmt) = relocated.stmt {
                     stmts.push(new_stmt);
+                    if p.options.features.react_fast_refresh {
+                        p.append_react_refresh_signatures(stmts, data.decls.slice());
+                    }
                 }
 
                 return;
@@ -1208,26 +1211,29 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         stmts.push(*stmt);
 
-        if p.options.features.react_fast_refresh && p.is_in_module_scope() {
-            for decl in data.decls.slice() {
-                'try_register: {
-                    let Some(val) = decl.value else {
-                        break 'try_register;
-                    };
-                    if !p.makes_react_component(val) {
-                        break 'try_register;
+        if p.options.features.react_fast_refresh {
+            p.append_react_refresh_signatures(stmts, data.decls.slice());
+            if p.is_in_module_scope() {
+                for decl in data.decls.slice() {
+                    'try_register: {
+                        let Some(val) = decl.value else {
+                            break 'try_register;
+                        };
+                        if !p.makes_react_component(val) {
+                            break 'try_register;
+                        }
+                        let id = match decl.binding.data {
+                            js_ast::binding::Data::BIdentifier(b) => b.r#ref,
+                            _ => break 'try_register,
+                        };
+                        let original_name = p.symbols[id.inner_index() as usize].original_name;
+                        p.handle_react_refresh_register(
+                            stmts,
+                            original_name,
+                            id,
+                            ReactRefreshExportKind::Named,
+                        );
                     }
-                    let id = match decl.binding.data {
-                        js_ast::binding::Data::BIdentifier(b) => b.r#ref,
-                        _ => break 'try_register,
-                    };
-                    let original_name = p.symbols[id.inner_index() as usize].original_name;
-                    p.handle_react_refresh_register(
-                        stmts,
-                        original_name,
-                        id,
-                        ReactRefreshExportKind::Named,
-                    );
                 }
             }
         }

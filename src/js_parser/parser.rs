@@ -1709,7 +1709,11 @@ pub enum WrapMode {
 ///     c. Record all of the hooks called, the variables they are assigned to, and
 ///        arguments depending on which hook has been used. `useState` and `useReducer`,
 ///        for example, are special-cased.
-///     d. Directly after the function, call `_s(hook, "<hash>", forceReset)`
+///     d. Sign the function with `_s(hook, "<hash>", forceReset)`
+///         - A function declaration, or a function that is the whole initializer of a `const` / `let` / `var`
+///           declarator, is signed by a statement after its own: `const X = () => {}; _s(X, "<hash>")`. This keeps
+///           the name that the binding gives to the function.
+///         - Any other function expression becomes the argument of the call: `memo(_s(() => {}, "<hash>"))`
 ///         - If a user-defined hook is called, the alterate form is used:
 ///           `_s(hook, "<hash>", forceReset, () => [useCustom1, useCustom2])`
 ///
@@ -1763,11 +1767,9 @@ pub struct ReactRefresh {
     /// the start of the function, and then add the call to `_s(func, ...)`.
     pub(crate) hook_calls: HookCalls,
 
-    /// This is the most recently generated `_s` call. This is used to compare
-    /// against seen calls to plain identifiers when in "export default" and in
-    /// "const Component =" to know if an expression had been wrapped in a hook
-    /// signature function.
-    pub(crate) latest_signature_ref: Ref,
+    /// `_s(X, ...)` calls for the declarators of the `S::Local` statements being visited, with the binding of each.
+    /// `s_local` puts them after its statement.
+    pub(crate) signatures_after_stmt: Vec<(Ref, Expr)>,
 }
 
 impl Default for ReactRefresh {
@@ -1780,7 +1782,7 @@ impl Default for ReactRefresh {
             force_reset: false,
             last_hook_seen: None,
             hook_calls: HookCalls::Ignored,
-            latest_signature_ref: Ref::NONE,
+            signatures_after_stmt: Vec::new(),
         }
     }
 }
@@ -1796,6 +1798,8 @@ pub struct HookContext {
     pub(crate) hasher: Wyhash,
     pub(crate) signature_cb: Ref,
     pub(crate) user_hooks: ArrayHashMap<Ref, Expr>,
+    /// See [`crate::react_compiler_host::CandidateParent::SignedDeclarator`]. `visit_func` sets it.
+    pub(crate) signed_declarator: Option<Ref>,
 }
 
 impl ReactRefresh {

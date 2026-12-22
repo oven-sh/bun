@@ -334,6 +334,12 @@ static Key as_stored(Key key) { return !key || key == COPIED ? SOME_KEY : key; }
 void each_own(Source from, auto act) {
   each(from.only(OBJECTS | STRING), [=, this](Value o) { is_bits(o) ? act(o, 0) : each(keys_of(o), [=, this](Key key) { auto cause = because(object(o).why); act(o, key); }); });
 }
+// It has a value once this may be an object of the engine, as a long typed array and its methods are.
+u32 remoteness(Source s) {
+  u32 flag = nodes.take();
+  each(s.only(OBJECTS), [=, this](Value v) { if (is_bits(v) || object(v).is_typed || (kind_of(v) == FUNCTION && !object(v).body && !object(v).is_home)) add_bits(flag, YES); });
+  return flag;
+}
 // It never reads a member of an argument.
 static B only_passes_on(u64 word) {
   static constexpr u64 WORDS[] = { "Function.prototype.call"_w, "Array.prototype.push"_w, "Array.isArray"_w, "Object.freeze"_w, "Object.keys"_w,
@@ -399,8 +405,8 @@ void call_builtin(Value f, const Call& c) {
     break;
   case "Object.defineProperty"_w: return flow(a.only(OBJECTS), to), with_key_of(c, 1, [=, this, given = arg(c, 2)](Key key) { define_by(a, key, given); });
   // The engine answers for its own objects.
-  case "Object.getOwnPropertySymbols"_w: case "Reflect.ownKeys"_w: once(a.only(FOREIGN), [=, this] { add_bits(to, FOREIGN_OBJECT); }); break;
-  case "Object.create"_w: once(a.only(FOREIGN), [=, this, &c] { call_unknown(c); }), a = just(make(OBJECT, either(a.only(OBJECTS | NUL), 0))); [[fallthrough]];
+  case "Object.getOwnPropertySymbols"_w: case "Reflect.ownKeys"_w: once(remoteness(a), [=, this] { add_bits(to, FOREIGN_OBJECT); }); break;
+  case "Object.create"_w: once(remoteness(a), [=, this, &c] { call_unknown(c); }), a = just(make(OBJECT, either(a.only(OBJECTS | NUL), 0))); [[fallthrough]];
   case "Object.defineProperties"_w:
     return flow(a.only(OBJECTS), to), each_own(b, [=, this](Value o, Key key) { u32 given = nodes.take(); key ? read_own(o, key, given) : add_bits(given, ANY), define_by(a, as_stored(key), given); });
   case "Object.getOwnPropertyDescriptor"_w:

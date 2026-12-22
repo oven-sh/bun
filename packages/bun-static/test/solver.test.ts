@@ -54,6 +54,26 @@ test.concurrent.skipIf(!hasTier)("values that only the runtime hands out", async
   expect(outs.size).toBe(3);
 });
 
+test.concurrent.skipIf(!hasTier)("reflection on a typed array that is too long for the static heap", async () => {
+  using directory = scratch();
+  const [source, exe] = ["main.mjs", "exe"].map(directory.file);
+  await Bun.write(
+    source,
+    `// @bun
+    const bytes = new Uint8Array(+process.argv[2]);
+    function list() {
+      for (const key of Object.getOwnPropertySymbols(bytes)) console.log(key);
+      for (const key of Object.getOwnPropertySymbols(bytes.fill)) console.log(key);
+      for (const key of Object.getOwnPropertySymbols(Object.create(bytes))) console.log(key);
+      return bytes.length;
+    }
+    console.log(list());`,
+  );
+  expect(await build(source, exe, {})).toMatchObject({ code: 0 });
+  for (const length of ["8", "6e8"])
+    expect(await run([exe, length])).toEqual({ out: `${+length}\n`, errors: "", code: 0 });
+});
+
 test.concurrent.skipIf(!hasTier)("an import from CommonJS in a program that is bundled here", async () => {
   using directory = scratch();
   const [source, other, exe, why] = ["main.mjs", "other.cjs", "exe", "why"].map(directory.file);

@@ -76,11 +76,16 @@ impl Rule for NoSetState {
         // `component.setStateUsages`, as an index into `lists`. Two components can share one.
         let mut set_state_usages: FxHashMap<ComponentId, usize> = FxHashMap::default();
         let mut lists: Vec<Vec<Span>> = Vec::new();
+        let has_no_foreign_config = cx.language().has_no_foreign_config();
         while let Some(event) = queue.pop_until(At::END) {
             components.advance(event.at);
-            let component = components.get_parent_component(event.node).and_then(|it| components.get(it));
+            let component = components.get_parent_component_of_this(event.node).and_then(|it| components.get(it));
             let known = component.and_then(|id| set_state_usages.get(&id).copied());
-            let assigned_to = components.set(event.node);
+            // upstream assigns the call to the closest component around it, even if the `this` isn't that component's.
+            let assigned_to = match component {
+                None if has_no_foreign_config => None,
+                _ => components.set(event.node),
+            };
             if known.is_none() && assigned_to.is_none() {
                 continue;
             }

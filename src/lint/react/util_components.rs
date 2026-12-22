@@ -227,6 +227,16 @@ fn name_of_detected_component(node: Node<'_>) -> Option<Name<'_>> {
     }
 }
 
+/// True if `this` in `scope` isn't the `this` of the scope around it: `scope` is a function that isn't an arrow
+/// function, a class field's initializer or a static block.
+fn binds_this(scope: Scope<'_>) -> bool {
+    match scope.kind() {
+        ScopeKind::Function => !matches!(scope.node(), Node::Func(func) if func.is_arrow()),
+        ScopeKind::ClassFieldInitializer | ScopeKind::ClassStaticBlock => true,
+        _ => false,
+    }
+}
+
 // ───────────────────────────── the engine ─────────────────────────────
 
 /// Cached results of `isReturningJSX`, `isReturningJSXOrNull` and `isReturningOnlyNull` for a
@@ -260,6 +270,8 @@ pub(crate) struct Components<'a> {
     walk: Walk,
     /// See [`Components::closest_candidate`].
     candidates: IdMap<Scope<'a>, Option<Scope<'a>>>,
+    /// The same for a climb that ends at the scope that binds `this`.
+    candidates_of_this: IdMap<Scope<'a>, Option<Scope<'a>>>,
     /// Cache of [`Components::get_pragma_component_wrapper`] for a function, where the result
     /// doesn't depend on how far the walk is. Many nodes inside a function wrapped in many calls
     /// look it up.
@@ -311,6 +323,7 @@ impl<'a> Components<'a> {
             stages: Vec::new(),
             walk: Walk::NotStarted,
             candidates: IdMap::new(),
+            candidates_of_this: IdMap::new(),
             wrappers: IdMap::new(),
             wrapped: IdMap::new(),
             may_have_explicit: OnceCell::new(),
@@ -682,12 +695,23 @@ impl<'a> Components<'a> {
         })
     }
 
-    pub(crate) fn get_parent_component(&mut self, node: Node<'a>) -> Option<Node<'a>> {
+    fn get_parent_class_component(&self, node: Node<'a>) -> Option<Node<'a>> {
         let pragmas = *self.pragmas();
         get_parent_es6_component(node, &pragmas)
             .map(Node::Class)
             .or_else(|| get_parent_es5_component(node, &pragmas).map(Node::Expr))
+    }
+
+    pub(crate) fn get_parent_component(&mut self, node: Node<'a>) -> Option<Node<'a>> {
+        self.get_parent_class_component(node)
             .or_else(|| self.get_parent_stateless_component(node))
+    }
+
+    /// `getParentComponent`, for a node that is about its `this`. See
+    /// [`get_parent_stateless_component_of_this`](Self::get_parent_stateless_component_of_this).
+    pub(crate) fn get_parent_component_of_this(&mut self, node: Node<'a>) -> Option<Node<'a>> {
+        self.get_parent_class_component(node)
+            .or_else(|| self.get_parent_stateless_component_of_this(node))
     }
 
     fn is_in_allowed_position_for_component(mut node: Node<'a>) -> bool {
@@ -855,15 +879,20 @@ impl<'a> Components<'a> {
 
     /// The closest scope at or above `scope` whose function is a stateless component or is passed
     /// to a wrapper. It's cached, so many nodes under many nested functions climb each scope only
-    /// once.
-    fn closest_candidate(&mut self, scope: Scope<'a>) -> Option<Scope<'a>> {
+    /// once. With `OF_THIS`, the climb ends at the scope that binds `this`.
+    fn closest_candidate<const OF_THIS: bool>(&mut self, scope: Scope<'a>) -> Option<Scope<'a>> {
         let mut passed: SmallVec<[Scope<'a>; 8]> = SmallVec::new();
         let mut current = Some(scope);
         let found = loop {
             let Some(it) = current else {
                 break None;
             };
-            if let Some(&known) = self.candidates.get(it) {
+            let known = if OF_THIS {
+                &self.candidates_of_this
+            } else {
+                &self.candidates
+            };
+            if let Some(&known) = known.get(it) {
                 break known;
             }
             passed.push(it);
@@ -871,23 +900,53 @@ impl<'a> Components<'a> {
             if self.is_passed_to_wrapper(node) || self.get_stateless_component(node).is_some() {
                 break Some(it);
             }
+            if OF_THIS && binds_this(it) {
+                break None;
+            }
             current = it.parent();
         };
-        self.candidates
-            .extend(passed.into_iter().map(|it| (it, found)));
+        let known = if OF_THIS {
+            &mut self.candidates_of_this
+        } else {
+            &mut self.candidates
+        };
+        known.extend(passed.into_iter().map(|it| (it, found)));
         found
     }
 
-    pub(crate) fn get_parent_stateless_component(&mut self, node: Node<'a>) -> Option<Node<'a>> {
+    fn parent_stateless_component<const OF_THIS: bool>(
+        &mut self,
+        node: Node<'a>,
+    ) -> Option<Node<'a>> {
         let mut scope = Some(node.scope());
-        while let Some(candidate) = scope.and_then(|it| self.closest_candidate(it)) {
+        while let Some(candidate) = scope.and_then(|it| self.closest_candidate::<OF_THIS>(it)) {
             let found = self.get_stateless_component(candidate.node());
             if found.is_some() {
                 return found;
             }
+            if OF_THIS && binds_this(candidate) {
+                return None;
+            }
             scope = candidate.parent();
         }
         None
+    }
+
+    pub(crate) fn get_parent_stateless_component(&mut self, node: Node<'a>) -> Option<Node<'a>> {
+        self.parent_stateless_component::<false>(node)
+    }
+
+    /// `getParentStatelessComponent`, for a node that is about its `this`: `this.a`, `this.setState()`. Upstream climbs
+    /// every enclosing function, so it finds the component around a `function` or a method that has a `this` of its
+    /// own. Without an ESLint or oxlint config the climb ends at the scope that binds the `this`.
+    pub(crate) fn get_parent_stateless_component_of_this(
+        &mut self,
+        node: Node<'a>,
+    ) -> Option<Node<'a>> {
+        match self.file.language().has_no_foreign_config() {
+            true => self.parent_stateless_component::<true>(node),
+            false => self.parent_stateless_component::<false>(node),
+        }
     }
 
     /// `getRelatedComponent`, for a `MemberExpression`. Adds what it finds to the list.

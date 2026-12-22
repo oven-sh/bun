@@ -165,6 +165,9 @@ pub struct State<'a> {
     /// Caches `has_dynamic_expressions`.
     is_dynamic: IdMap<Expr<'a>, bool>,
     tool: Tool,
+    /// A name in a type, like the `T` in `a as T`, isn't a variable of the condition. ESLint takes it for one. oxlint
+    /// doesn't, and neither does Bun without a config.
+    ignores_type_references: bool,
 }
 
 /// ESLint's `isWriteReference`. Only a `var`'s initializer counts, because it runs again in each iteration of an
@@ -259,8 +262,7 @@ impl NoUnmodifiedLoopCondition {
         state: &mut State<'a>,
         functions: &mut Functions<'a>,
     ) -> Option<Condition<'a>> {
-        // oxlint ignores references in types.
-        if reference.is_init() || state.tool == Tool::Oxlint && !reference.is_value() {
+        if reference.is_init() || state.ignores_type_references && !reference.is_value() {
             return None;
         }
         let child = reference.node();
@@ -309,7 +311,9 @@ impl Rule for NoUnmodifiedLoopCondition {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<State<'a>> {
-        Some(State { tool: file.language().tool(), ..State::default() })
+        let language = file.language();
+        let ignores_type_references = language.is_oxlint() || language.has_no_foreign_config();
+        Some(State { tool: language.tool(), ignores_type_references, ..State::default() })
     }
 
     fn stmt<'a>(&self, statement: Stmt<'a>, cx: &mut Cx<'a, Self>) {

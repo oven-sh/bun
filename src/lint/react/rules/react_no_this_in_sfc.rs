@@ -23,7 +23,8 @@ pub struct State<'a> {
     parent_class_component: AncestorMemo<'a, Node<'a>>,
     components: Components<'a>,
     enclosing_function: AncestorMemo<'a, Func<'a>>,
-    /// Caches whether a function or one of its enclosing functions [`can_be_component`].
+    /// Caches whether a function or one of its enclosing functions [`can_be_component`]. Without a config, only the
+    /// enclosing functions that share its `this`.
     is_in_candidate: IdMap<Func<'a>, bool>,
     /// The `this.a` expressions inside a function that upstream may treat as a component.
     members: Queue<'a>,
@@ -82,6 +83,7 @@ impl Rule for NoThisInSfc {
             return;
         }
         let node = Node::Expr(member);
+        let binds_this = cx.language().has_no_foreign_config();
         let mut current = cx.state.enclosing_function.find(node, |_, ancestor| ancestor.as_func());
         // Cache the result for every function passed, so many members under deeply nested functions only climb them
         // once.
@@ -94,6 +96,10 @@ impl Rule for NoThisInSfc {
             passed.push(func);
             if can_be_component(func, &cx.state.components) {
                 break true;
+            }
+            // Without a config, the `this` of a function that isn't an arrow function is its own.
+            if binds_this && !func.is_arrow() {
+                break false;
             }
             current = func.enclosing();
         };
@@ -108,7 +114,7 @@ impl Rule for NoThisInSfc {
         while let Some(event) = cx.state.members.pop_until(At::END) {
             let components = &mut cx.state.components;
             components.advance(event.at);
-            let component = components.get_parent_stateless_component(event.node).and_then(|it| components.get(it));
+            let component = components.get_parent_stateless_component_of_this(event.node).and_then(|it| components.get(it));
             if component.is_some_and(|id| !is_in_property(components.component(id).node)) {
                 cx.report(event.node, NO_THIS_IN_SFC);
             }

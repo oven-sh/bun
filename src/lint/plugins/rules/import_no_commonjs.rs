@@ -137,11 +137,15 @@ fn is_property_named_exports(member: Expr) -> bool {
     }
 }
 
-/// `scope.variables.some((variable) => variable.name === 'exports')`
-fn declares_exports(scope: Scope) -> bool {
-    scope
-        .variable(scope.node().file().name_of("exports"))
-        .is_some()
+/// `scope.variables.some((variable) => variable.name === 'exports')`. upstream only looks at the innermost scope, so it
+/// misses a local `exports` that is declared one block or one function further out. Without an ESLint or oxlint config,
+/// a declaration in any enclosing scope counts. `as_value`: an interface or a type alias isn't one.
+fn declares_exports(scope: Scope, as_value: bool) -> bool {
+    let file = scope.node().file();
+    let name = file.name_of("exports");
+    scope.variable(name).is_some()
+        || file.language().has_no_foreign_config()
+            && scope.resolve_name(name).is_some_and(|it| !as_value || it.is_value_variable())
 }
 
 /// `interface A extends exports.B`, `class A implements exports.B`: typescript-eslint has a `MemberExpression` there.
@@ -154,7 +158,7 @@ fn check_heritage<'a>(ty: TypeNode<'a>, cx: &Cx<'a, NoCommonjs>) {
     };
     let is_reported = match object.bytes() {
         b"module" => property.name().is("exports"),
-        b"exports" => !declares_exports(Node::Type(ty).scope()),
+        b"exports" => !declares_exports(Node::Type(ty).scope(), false),
         _ => false,
     };
     if is_reported {
@@ -190,7 +194,7 @@ impl NoCommonjs {
         if !is_oxlint {
             let is_reported = match is_module {
                 true => is_property_named_exports(member) && !self.allow_primitive(member),
-                false => !declares_exports(Node::Expr(member).scope()),
+                false => !declares_exports(Node::Expr(member).scope(), true),
             };
             if is_reported {
                 cx.report(member, EXPORT_MESSAGE);
@@ -288,7 +292,11 @@ impl NoCommonjs {
             return;
         }
         if tool == Tool::Eslint {
-            cx.report(callee, IMPORT_MESSAGE);
+            // upstream reports a `require` that the file declares, such as the result of `createRequire()`.
+            let is_declared = || Node::Expr(e).scope().resolve("require").is_some_and(Symbol::is_value_variable);
+            if !(cx.language().has_no_foreign_config() && is_declared()) {
+                cx.report(callee, IMPORT_MESSAGE);
+            }
         } else if cx.file().top_level_scope().get("require").is_none() {
             // oxlint ignores a `require` that the file declares, and reports the call.
             cx.report(e, OXLINT)

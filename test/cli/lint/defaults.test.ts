@@ -463,7 +463,7 @@ describe.concurrent("defaults that differ from ESLint's", () => {
     const on = JSON.stringify(Object.fromEntries(rules.map(rule => [rule, "error"])));
     const config = `const plugin = name => ({ meta: { name: "eslint-plugin-" + name }, rules: {} });
 export default [
-  { plugins: { "react-hooks": plugin("react-hooks"), react: plugin("react") } },
+  { plugins: { "react-hooks": plugin("react-hooks"), react: plugin("react"), import: plugin("import") } },
   { files: ["**/*.{js,jsx}"], languageOptions: { parserOptions: { ecmaFeatures: { jsx: true } } } },
   {
     files: ["**/*.{ts,tsx}"],
@@ -972,6 +972,135 @@ export const HALF = 9007199254740993.5;
     expect((await inBothModes({ ...files, ...strict }, ["no-undef"])).native).toEqual(
       ["2:14", "2:39", "2:51", "3:17", "3:44", "3:57"].map(position => `a.js:${position} error no-undef`),
     );
+  });
+
+  /** A bunfig.toml that turns `rules` on. */
+  const turnedOn = (rules: string[]) => ({
+    "bunfig.toml": `[lint.rules]\n${rules.map(rule => `"${rule}" = "error"\n`).join("")}`,
+  });
+
+  test("in a React rule, `this` belongs to the function that binds it", async () => {
+    const rules = ["react/no-this-in-sfc", "react/no-set-state", "react/no-direct-mutation-state"];
+    const files = {
+      ...turnedOn(rules),
+      // Every `this` here is the one of a function, a method, a field or a static block inside the component.
+      "own.jsx": `import { forwardRef, useImperativeHandle } from "react";
+export const Chart = props => {
+  const options = { callback: function (value) { return this.getLabelForValue(value); } };
+  const methods = { focus() { this.input.focus(); }, get size() { return this.width; } };
+  function onClick() { this.setState({ on: true }); this.state.on = true; }
+  class Store { value = this.load(); static { this.count = 0; } load() { return this.value; } }
+  return <div onClick={onClick}>{String([props, options, methods, Store])}</div>;
+};
+export const Input = forwardRef((props, ref) => {
+  useImperativeHandle(ref, () => ({ focus() { this.blur(); } }));
+  return <input {...props} />;
+});
+`,
+      // Every `this` here is the one of the component.
+      "component.jsx": `import { Component, memo } from "react";
+export const Direct = () => <div>{this.props.a}</div>;
+export const Captured = () => { const read = () => this.props.b; return <div>{read()}</div>; };
+export function Declared() { return <div>{this.props.c}</div>; }
+export const Keyed = () => { class Keys { [this.props.d]() {} } return <div>{String(Keys)}</div>; };
+export const Memo = memo(function () { this.setState({}); this.state.e = 1; return <div />; });
+export class Counter extends Component {
+  increment() { this.setState({}); this.state.f = 1; }
+  render() { return null; }
+}
+`,
+    };
+    const { native, eslint } = await inBothModes(files, rules);
+    const ofComponent = [
+      "component.jsx:2:35 error react/no-this-in-sfc",
+      "component.jsx:3:52 error react/no-this-in-sfc",
+      "component.jsx:4:43 error react/no-this-in-sfc",
+      "component.jsx:5:44 error react/no-this-in-sfc",
+      "component.jsx:6:40 error react/no-this-in-sfc",
+      "component.jsx:6:40 error react/no-set-state",
+      "component.jsx:6:59 error react/no-this-in-sfc",
+      "component.jsx:6:59 error react/no-direct-mutation-state",
+      "component.jsx:8:17 error react/no-set-state",
+      "component.jsx:8:36 error react/no-direct-mutation-state",
+    ];
+    expect(native).toEqual(ofComponent);
+    expect(eslint).toEqual([
+      ...ofComponent,
+      "own.jsx:3:57 error react/no-this-in-sfc",
+      "own.jsx:4:31 error react/no-this-in-sfc",
+      "own.jsx:4:74 error react/no-this-in-sfc",
+      "own.jsx:5:24 error react/no-this-in-sfc",
+      "own.jsx:5:24 error react/no-set-state",
+      "own.jsx:5:53 error react/no-this-in-sfc",
+      "own.jsx:5:53 error react/no-direct-mutation-state",
+      "own.jsx:6:25 error react/no-this-in-sfc",
+      "own.jsx:6:47 error react/no-this-in-sfc",
+      "own.jsx:6:81 error react/no-this-in-sfc",
+      "own.jsx:10:47 error react/no-this-in-sfc",
+    ]);
+  });
+
+  test("import/no-commonjs knows an `exports` or a `require` that the file declares", async () => {
+    const rule = "import/no-commonjs";
+    const files = {
+      ...turnedOn([rule]),
+      "local.ts": `import { createRequire } from "node:module";
+const cache = new Map<string, { origins: Map<string, string> }>();
+export const names = (file: string) => {
+  const exports = cache.get(file);
+  if (!exports) return [];
+  for (const [name] of exports.origins) console.log(name);
+  return () => exports.origins;
+};
+export function unwrap(exports: { a: number }) {
+  {
+    return exports.a;
+  }
+}
+const require = createRequire(import.meta.url);
+export const version: string = require("./package.json").version;
+`,
+      "types.ts": `import type * as exports from "./local";
+export interface Named<T> extends exports.Named<T> {}
+`,
+      // An interface is no variable, and nothing here declares `module` or `require`.
+      "commonjs.ts": `interface exports {}
+export function assign() { exports.a = 1; }
+module.exports = { b: 2 };
+export const fs = require("node:fs");
+export type { exports };
+`,
+    };
+    const { native, eslint } = await inBothModes(files, [rule]);
+    const commonjs = ["2:28", "3:1", "4:19"].map(position => `commonjs.ts:${position} error ${rule}`);
+    expect(native).toEqual(commonjs);
+    expect(eslint).toEqual([
+      ...commonjs,
+      ...["6:24", "7:16", "11:12", "15:32"].map(position => `local.ts:${position} error ${rule}`),
+      `types.ts:2:35 error ${rule}`,
+    ]);
+  });
+
+  test("no-unmodified-loop-condition ignores the name of a type", async () => {
+    const rule = "no-unmodified-loop-condition";
+    const files = {
+      ...turnedOn([rule]),
+      "a.ts": `interface Item { next: unknown }
+declare function next(item: Item): unknown;
+export function walk(walker: TreeWalker, first: Item, stuck: boolean) {
+  let node: Text | null;
+  while ((node = walker.nextNode() as Text | null)) console.log(node);
+  let item = first;
+  while ((item = next(item) as Item)) console.log(item);
+  while ((item = <Item>next(item))) console.log(item);
+  while (stuck) console.log(stuck);
+}
+`,
+    };
+    const { native, eslint } = await inBothModes(files, [rule]);
+    expect(native).toEqual([`a.ts:9:10 error ${rule}`]);
+    // `Text` is no global in this ESLint config, so only the interface is reported.
+    expect(eslint).toEqual(["7:32", "8:19", "9:10"].map(position => `a.ts:${position} error ${rule}`));
   });
 
   describe("an option you don't set keeps its default", () => {

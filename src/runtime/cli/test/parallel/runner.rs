@@ -89,6 +89,9 @@ pub(crate) fn run_as_coordinator(
             // debugger is for it.
             // Ahead of the setup modules: after them, nothing stands between the run and their teardown.
             let exe = bun_core::self_exe_path().map_err(|_| crate::Error::SelfExePathFailed)?;
+            // Also ahead of them: a `process.on("SIGHUP")` listener of a setup module replaces the action that this
+            // process was started with, and its removal does not put it back.
+            let ignored_signals: Vec<i32> = global_setup::ignored_signals().collect();
             vm.run_with_api_lock(|| global_setup.run(vm, setup_modules, cwd));
             // SAFETY: as above. Nothing runs user code until `supervise`, which gets no reference to the loader.
             let env = unsafe { &*vm.transpiler.get().env };
@@ -97,8 +100,12 @@ pub(crate) fn run_as_coordinator(
             let env_files = ctx.args.env_files.iter().map(|path| &**path);
             let hands_on_env_files =
                 global_setup::is_env_file_of_this_process_alone(env_files, env);
-            let mut argv =
-                Argv::of_same_run(exe.as_bytes(), ctx.test_options.seed, hands_on_env_files);
+            let mut argv = Argv::of_same_run(
+                exe.as_bytes(),
+                ctx.test_options.seed,
+                hands_on_env_files,
+                &ignored_signals,
+            );
             let with_env_files = hands_on_env_files.then_some(&env.map);
             let environment = global_setup.environment_of_test_process(with_env_files);
             let start = global_setup.start_frame(files, with_env_files);
@@ -114,7 +121,7 @@ pub(crate) fn run_as_coordinator(
                 #[cfg(windows)]
                 windows_job: None,
             };
-            global_setup::supervise(reporter, vm, &spawn, start);
+            global_setup::supervise(reporter, vm, &spawn, start, &ignored_signals);
         }
         // Jest sets JEST_WORKER_ID=1 even with --maxWorkers=1; match that so
         // tests can rely on the var whenever --parallel is passed.
@@ -329,7 +336,12 @@ impl Argv {
     /// For the `bun test` that runs the files after this process has run the `--global-setup` modules: what this one was
     /// started with, behind the flag that says so. `BUN_OPTIONS` is in its environment as this process got it.
     /// `process.execArgv` leaves the flag out.
-    fn of_same_run(exe: &[u8], seed: Option<u32>, hands_on_env_files: bool) -> Argv {
+    fn of_same_run(
+        exe: &[u8],
+        seed: Option<u32>,
+        hands_on_env_files: bool,
+        ignored_signals: &[i32],
+    ) -> Argv {
         let mut argv = Argv::default();
         argv.push(exe);
         let seed = seed.unwrap_or(0);
@@ -341,7 +353,7 @@ impl Argv {
                     f.write_str(",env")?;
                 }
                 // A process that Bun starts ignores no signal, so that one has to be told which this one ignores.
-                (global_setup::ignored_signals()).try_for_each(|signal| write!(f, ",{signal}"))
+                (ignored_signals.iter()).try_for_each(|signal| write!(f, ",{signal}"))
             })),
         );
         for argument in (bun_core::argv().into_iter()).skip(1 + bun_core::bun_options_argc()) {

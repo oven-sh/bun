@@ -975,23 +975,24 @@ mod signals {
     /// Puts back what was there before, when dropped.
     pub(super) struct Guard(Vec<(c_int, libc::sigaction)>);
 
-    /// A signal that this process was started to ignore stays ignored.
-    pub(super) fn install() -> Guard {
+    /// A signal of `ignored`, which this process was started to ignore, is ignored, also if a setup module has a
+    /// listener for it or had one.
+    pub(super) fn install(ignored: &[c_int]) -> Guard {
         let mut previous = Vec::with_capacity(PASSED_ON.len());
         for signal in PASSED_ON {
             let mut act: libc::sigaction = bun_core::ffi::zeroed();
-            act.sa_sigaction = note as *const () as usize;
-            act.sa_flags = libc::SA_SIGINFO;
+            if ignored.contains(&signal) {
+                act.sa_sigaction = libc::SIG_IGN;
+            } else {
+                act.sa_sigaction = note as *const () as usize;
+                act.sa_flags = libc::SA_SIGINFO;
+            }
             let mut before: libc::sigaction = bun_core::ffi::zeroed();
             // SAFETY: `note` has the signature that `SA_SIGINFO` asks for. It stores to atomics and wakes the event loop,
             // which is safe in a signal handler: see there.
             unsafe {
-                libc::sigaction(signal, core::ptr::null(), &raw mut before);
-                if before.sa_sigaction == libc::SIG_IGN {
-                    continue;
-                }
                 libc::sigemptyset(&raw mut act.sa_mask);
-                libc::sigaction(signal, &raw const act, core::ptr::null_mut());
+                libc::sigaction(signal, &raw const act, &raw mut before);
             }
             previous.push((signal, before));
         }
@@ -1020,7 +1021,8 @@ mod signals {
     }
 }
 
-/// Of the signals that ask a process to end, those that this process was started to ignore, as with `nohup`.
+/// Of the signals that ask a process to end, those that this process ignores now. Asked before a setup module runs,
+/// they are the ones that this process was started to ignore, as with `nohup`.
 pub(crate) fn ignored_signals() -> impl Iterator<Item = i32> {
     #[cfg(unix)]
     return signals::PASSED_ON.into_iter().filter(|signal| {
@@ -1052,14 +1054,16 @@ const MS_BETWEEN_SIGNAL_CHECKS_OF_SUPERVISOR: i64 = 100;
 /// `--global-setup` where one process runs every test file: without `--parallel`, or where that has nothing to share out.
 /// This process has run the setup modules and has chosen `files`. It starts `bun test` again with the same arguments, on its
 /// own terminal, and that process runs the files and reports as it does without `--global-setup`. This one answers what that
-/// one asks, waits for it, and ends as that one ended. `frame` is the `start_frame`. This process holds no reference to the
-/// env loader while it waits: what the setup modules left running writes to it.
+/// one asks, waits for it, and ends as that one ended. `frame` is the `start_frame`, and `ignored_signals` are those that
+/// this process was started to ignore. This process holds no reference to the env loader while it waits: what the setup
+/// modules left running writes to it.
 #[optimize(size)]
 pub(crate) fn supervise(
     reporter: &CommandLineReporter,
     vm: &VirtualMachine,
     spawn: &SpawnContext<'_>,
     mut frame: Frame,
+    ignored_signals: &[i32],
 ) -> ! {
     let global_setup = &reporter.jest.global_setup;
     let mut process = Worker::new(vm, 0);
@@ -1072,7 +1076,9 @@ pub(crate) fn supervise(
     };
     let started = vm.run_with_api_lock(|| process.start(spawn));
     #[cfg(unix)]
-    let passing_on = signals::install();
+    let passing_on = signals::install(ignored_signals);
+    #[cfg(not(unix))]
+    let _ = ignored_signals;
     let status = vm.run_with_api_lock(|| {
         if let Err(error) = started {
             let what = "failed to start the process that runs the test files";

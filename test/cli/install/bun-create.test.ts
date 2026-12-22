@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "bun";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from "bun:test";
-import { chmodSync, lstatSync, mkdirSync, readdirSync, statSync, symlinkSync } from "fs";
+import { chmodSync, lstatSync, mkdirSync, readdirSync, readlinkSync, statSync, symlinkSync, writeFileSync } from "fs";
 import { exists, stat } from "fs/promises";
 import { bunExe, bunEnv as env, githubTarball, isASAN, isPosix, isRoot, tempDir, tls, tmpdirSync } from "harness";
 import { mkfifo } from "mkfifo";
@@ -1236,7 +1236,7 @@ describe.concurrent.each(["local", "GitHub"])("a link in the destination of a %s
   });
 });
 
-const otherKindHint = "--force only overwrites a file with a file. Move them first";
+const otherKindHint = "--force does not swap a directory for a file, or a file for a directory. Move these first:";
 
 describe.concurrent.each(["local", "GitHub"])("what is in the destination of a %s template", kind => {
   const template = { "README.md": "template", ".env": "", "new.txt": "template", "sub/nested.ts": "template" };
@@ -1288,17 +1288,15 @@ describe.concurrent.each(["local", "GitHub"])("what is in the destination of a %
 
   // It stopped there with EISDIR or ENOTDIR, after the files that come before.
   describe.each([
-    ["a directory where the template has a file", "README.md/index.md", ["  README.md"]],
-    ["a file where the template has a directory", "sub", underSub],
-  ])("%s", (_, mine, listed) => {
-    it.each([
-      [[], "To overwrite them, use --force"],
-      [["--force"], otherKindHint],
-    ])("is listed with %j, and nothing is written", async (args, hint) => {
+    ["a directory where the template has a file", "README.md/index.md", ["  README.md"], "  README.md"],
+    ["one in a directory that both have", "sub/nested.ts/index.ts", underSub.slice(-1), "  sub/nested.ts"],
+    ["a file where the template has a directory", "sub", underSub, "  sub"],
+  ])("%s", (_, mine, listed, toMove) => {
+    it.each([[[]], [["--force"]]])("is listed with %j, and nothing is written", async args => {
       using dir = tempDir("create-over-other-kind", { "bun-create/tpl": template, [`proj/${mine}`]: "mine" });
 
       expect(await createInProj(String(dir), template, ...args)).toEqual({
-        listed: [header, ...listed, hint],
+        listed: [header, ...listed, otherKindHint, toMove],
         exitCode: 1,
       });
       expect(await tree(join(String(dir), "proj"))).toEqual({ [mine]: "mine" });
@@ -1310,7 +1308,7 @@ describe.concurrent.each(["local", "GitHub"])("what is in the destination of a %
     for (const name of [".env", "README.md", "new.txt"]) symlinkSync("sub", join(String(dir), "proj", name));
 
     expect(await createInProj(String(dir), template, "--force")).toEqual({
-      listed: [header, ...underSub, otherKindHint],
+      listed: [header, ...underSub, otherKindHint, "  sub"],
       exitCode: 1,
     });
     expect(readdirSync(join(String(dir), "proj")).sort()).toEqual([".env", "README.md", "new.txt", "sub"]);
@@ -1386,10 +1384,9 @@ describe.concurrent("a link in a GitHub template", () => {
   }
 
   it.skipIf(!isPosix).each([
-    ["a file", "link", [], "To overwrite them, use --force"],
-    ["a file", "link", ["--force"], otherKindHint],
-    ["a directory", "link/mine.txt", [], "To overwrite them, use --force"],
-    ["a directory", "link/mine.txt", ["--force"], otherKindHint],
+    ["a file", "link", [], ["To overwrite them, use --force"]],
+    ["a directory", "link/mine.txt", [], [otherKindHint, "  link"]],
+    ["a directory", "link/mine.txt", ["--force"], [otherKindHint, "  link"]],
   ])("conflicts with %s (%s) with %j", async (_, mine, args, hint) => {
     using dir = tempDir("create-link-over", { [`dest/${mine}`]: "mine" });
     const { err, exitCode } = await createInDest(String(dir), ...args);
@@ -1397,22 +1394,73 @@ describe.concurrent("a link in a GitHub template", () => {
     expect(err.slice(err.indexOf("error:")).split("\n").filter(Boolean)).toEqual([
       "error: The directory dest/ contains files that could conflict:",
       "  link",
-      hint,
+      ...hint,
     ]);
     expect(await tree(join(String(dir), "dest"))).toEqual({ [mine]: "mine" });
     expect(exitCode).toBe(1);
   });
 
-  it.each([[[]], [["--force"]]])("is named if it is not made, and leaves a file alone with %j", async args => {
+  it.each([
+    [[], ["leads-out", "README.md"]],
+    [["--force"], isPosix ? ["leads-out"] : ["leads-out", "README.md"]],
+  ])("is named if it is not made, and with %j leaves %j alone", async (args, kept) => {
     using dir = tempDir("create-link-skipped", { "dest/leads-out": "mine", "dest/README.md": "mine" });
     const { err, exitCode } = await createInDest(String(dir), ...args);
 
     expect(err.match(/(?<=^warn: ).*/gm)?.sort()).toEqual([
-      "could not create the link README.md -> a.txt",
+      ...(kept.includes("README.md") ? ["could not create the link README.md -> a.txt"] : []),
       "could not create the link leads-out -> ../a.txt",
       ...(isPosix ? [] : ["could not create the link link -> a.txt"]),
     ]);
-    expect(await tree(join(String(dir), "dest"))).toMatchObject({ "leads-out": "mine", "README.md": "mine" });
+    expect(await tree(join(String(dir), "dest"))).toMatchObject(Object.fromEntries(kept.map(name => [name, "mine"])));
+    expect(exitCode).toBe(0);
+  });
+
+  describe.skipIf(!isPosix).each([
+    ["a file", (path: string) => writeFileSync(path, "mine")],
+    ["another link", (path: string) => symlinkSync("mine", path)],
+  ])("with --force", (what, make) => {
+    it(`replaces ${what}`, async () => {
+      using dir = tempDir("create-link-force", { "dest": {} });
+      const dest = join(String(dir), "dest");
+      for (const name of ["link", "README.md"]) make(join(dest, name));
+      const { err, exitCode } = await createInDest(String(dir), "--force");
+
+      expect(err.match(/(?<=^warn: ).*/gm)).toEqual(["could not create the link leads-out -> ../a.txt"]);
+      expect(readdirSync(dest).sort()).toEqual(["README.md", "a.txt", "link"]);
+      expect(["link", "README.md"].map(name => readlinkSync(join(dest, name)))).toEqual(["a.txt", "a.txt"]);
+      expect(exitCode).toBe(0);
+    });
+
+    it(`keeps ${what} if the extraction fails first`, async () => {
+      using github = await serveGithub(tarball);
+      using dir = tempDir("create-link-force-fails", { "dest/mine": "mine" });
+      make(join(String(dir), "dest", "link"));
+      await using proc = spawn({
+        cmd: ["sh", "-c", `trap '' XFSZ; ulimit -f 0 && exec "$0" create a/b dest --no-git --force`, bunExe()],
+        cwd: String(dir),
+        env: { ...env, ...github.env },
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [err, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+      expect(err).toMatch(/^error: could not write the template into .*dest: EFBIG$/m);
+      expect(await Bun.file(join(String(dir), "dest", "link")).text()).toBe("mine");
+      expect(exitCode).toBe(1);
+    });
+  });
+
+  // Where case is ignored, that is `A.txt -> a.txt`.
+  it("does not replace a file of the template", async () => {
+    const entries = [tarEntry("pkg/a.txt", Buffer.from("template")), tarEntry("pkg/a.txt", Buffer.alloc(0), "a.txt")];
+    using github = await serveGithub(gzipSync(Buffer.concat([...entries, Buffer.alloc(1024)])));
+    using dir = tempDir("create-link-over-template", { "dest/a.txt": "mine" });
+    const args = ["a/b", "dest", "--no-git", "--no-install", "--force"];
+    const { err, exitCode } = await create(String(dir), args, github.env);
+
+    expect(err.match(/(?<=^warn: ).*/gm)).toEqual(["could not create the link a.txt -> a.txt"]);
+    expect(await tree(join(String(dir), "dest"))).toEqual({ "a.txt": "template" });
     expect(exitCode).toBe(0);
   });
 });

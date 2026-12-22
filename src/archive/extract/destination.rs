@@ -430,25 +430,25 @@ impl Destination {
     /// With the directory that `path` is in, its path without symlinks, and a name that is not taken there.
     #[optimize(size)]
     fn beside(
-        &self,
+        root: Fd,
         path: &[u8],
         then: &dyn Fn(Fd, &[u8], &ZStr) -> bun_sys::Result<()>,
     ) -> bun_sys::Result<()> {
-        let real = beneath::real_path(self.0.fd(), bun_paths::dirname(path).unwrap_or(b"."))?;
-        let parent = beneath::open_dir(self.0.fd(), &Path::from(&*real), Symlinks::Refuse)?;
+        let real = beneath::real_path(root, bun_paths::dirname(path).unwrap_or(b"."))?;
+        let parent = beneath::open_dir(root, &Path::from(&*real), Symlinks::Refuse)?;
         let mut buffer = [0; 64];
         let draft = FileSystem::tmpname(b"tmp", &mut buffer, bun_core::fast_random());
         then(parent.fd(), &real, draft.expect("it is shorter"))
     }
 
     /// What is there stays if that fails.
-    fn replace_with_symlink(
-        &self,
+    pub(crate) fn replace_with_symlink(
+        root: Fd,
         path: &[u8],
         target: &ZStr,
         is_safe: &dyn Fn(&[u8]) -> bool,
     ) -> bun_sys::Result<()> {
-        self.beside(path, &|parent, real, draft| {
+        Self::beside(root, path, &|parent, real, draft| {
             let name = Path::from(bun_paths::basename(path));
             if !is_safe(&Path::join(&[real, &name])) {
                 return Err(bun_sys::Error::from_code(E::EXDEV, Tag::symlink));
@@ -459,7 +459,7 @@ impl Destination {
     }
 
     fn takes_files_beside(&self, path: &[u8]) -> bool {
-        (self.beside(path, &|parent, _, draft| {
+        (Self::beside(self.0.fd(), path, &|parent, _, draft| {
             Tmpfile::open(parent, draft, CREATE, 0o600).map(drop)
         }))
         .is_ok()
@@ -617,7 +617,7 @@ impl DeferredSymlinks {
             let create = || beneath::symlinkat_where_safe(target, root, path.as_bytes(), &is_safe);
             let created = create().or_else(|err| match err.get_errno() {
                 E::EEXIST if may_replace(path) => {
-                    destination.replace_with_symlink(path, target, &is_safe)
+                    Destination::replace_with_symlink(root, path, target, &is_safe)
                 }
                 _ => Err(err),
             });

@@ -197,6 +197,8 @@ struct Obstacles<'a> {
     progress: &'a Progress,
     /// What `overwrite` replaces and can't write over.
     to_remove: Vec<Path>,
+    /// What `overwrite` does not replace, relative to `destination`.
+    to_move: bun_collections::StringArrayHashMap<()>,
 }
 
 impl<'a> Obstacles<'a> {
@@ -206,6 +208,7 @@ impl<'a> Obstacles<'a> {
             overwrite,
             progress,
             to_remove: Vec::new(),
+            to_move: Default::default(),
         }
     }
 
@@ -216,7 +219,7 @@ impl<'a> Obstacles<'a> {
         }
     }
 
-    /// `path` is a `kind` in the template. Nothing of the user's is deleted for something of another kind.
+    /// `path` is a `kind` in the template.
     fn is_conflict(&mut self, path: &[u8], kind: FileKind) -> bun_sys::Result<bool> {
         use FileKind::{Directory, File, SymLink};
         let never_conflicts = NEVER_CONFLICT.contains(&path);
@@ -241,11 +244,18 @@ impl<'a> Obstacles<'a> {
                 {
                     return Ok(false);
                 }
-                (File, SymLink) => return Ok(!never_conflicts),
-                (Directory, _) | (File, Directory) => return Ok(true),
+                (File, SymLink) if !self.overwrite => return Ok(!never_conflicts),
+                (Directory, _) | (File, Directory) => {
+                    let relative = Path::relative(self.destination, &component);
+                    self.to_move.insert(&relative, ());
+                    return Ok(true);
+                }
                 _ if self.overwrite => {
                     self.exit_unless_folder_is_writable(&component);
-                    self.to_remove.push(component);
+                    // Links are made last, and not everywhere. What is there stays until then.
+                    if wanted != SymLink {
+                        self.to_remove.push(component);
+                    }
                     return Ok(false);
                 }
                 _ => return Ok(true),
@@ -314,15 +324,11 @@ impl bun_archive::ArchiveAppender for WarnAboutSkippedLinks<'_> {
     }
 }
 
-fn exit_with_conflicts<'a>(
-    destination: &[u8],
-    paths: impl Iterator<Item = &'a [u8]>,
-    overwrite: bool,
-) -> ! {
+fn exit_with_conflicts<'a>(obstacles: &Obstacles<'_>, paths: impl Iterator<Item = &'a [u8]>) -> ! {
     // Thank you create-react-app for this copy (and idea)
     pretty_errorln!(
         "<r>\n<red>error<r><d>: <r>The directory <b><blue>{}<r>/ contains files that could conflict:\n\n",
-        bstr::BStr::new(bun_paths::basename(destination)),
+        bstr::BStr::new(bun_paths::basename(obstacles.destination)),
     );
     for path in paths {
         if strings::ends_with(path, bun_paths::SEP_STR.as_bytes()) {
@@ -336,10 +342,15 @@ fn exit_with_conflicts<'a>(
         }
     }
 
-    if overwrite {
-        pretty_errorln!("<r>\n<d>--force only overwrites a file with a file. Move them first<r>");
-    } else {
+    if obstacles.to_move.is_empty() {
         pretty_errorln!("<r>\n<d>To overwrite them, use --force<r>");
+    } else {
+        pretty_errorln!(
+            "<r>\n<d>--force does not swap a directory for a file, or a file for a directory. Move these first:<r>\n\n"
+        );
+        for path in obstacles.to_move.keys() {
+            pretty_errorln!("<r>  {}", bun_core::fmt::escape_control_chars(path));
+        }
     }
     Global::exit(1);
 }
@@ -566,9 +577,8 @@ impl CreateCommand {
                         progress.end();
                         progress.refresh();
                         exit_with_conflicts(
-                            destination,
+                            &obstacles,
                             archive_context.overwrite_list.keys().iter().map(|k| &**k),
-                            create_options.overwrite,
                         );
                     }
                     obstacles.remove();
@@ -581,6 +591,7 @@ impl CreateCommand {
                     &mut WarnAboutSkippedLinks(&progress),
                     archiver::ExtractOptions {
                         depth_to_skip: 1,
+                        symlinks_replace_files: create_options.overwrite,
                         ..Default::default()
                     },
                 );
@@ -641,11 +652,7 @@ impl CreateCommand {
                 if !conflicts.is_empty() {
                     progress.end();
                     progress.refresh();
-                    exit_with_conflicts(
-                        destination,
-                        conflicts.iter().map(Vec::as_slice),
-                        create_options.overwrite,
-                    );
+                    exit_with_conflicts(&obstacles, conflicts.iter().map(Vec::as_slice));
                 }
                 obstacles.remove();
 

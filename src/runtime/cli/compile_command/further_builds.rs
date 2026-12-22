@@ -51,8 +51,8 @@ fn words_added_by(flags: &[u8], options: &AotOptions) -> Option<Words> {
     // Reports alone read these two.
     changed.hardening_names.clone_from(&options.hardening_names);
     changed.hardening_words.clone_from(&options.hardening_words);
-    let is_for_engine_alone = words.iter().all(|word| &**word != WORD_OF_FRONT_END)
-        && format!("{changed:?}") == format!("{options:?}");
+    let is_for_engine_alone =
+        changed == *options && words.iter().all(|word| &**word != WORD_OF_FRONT_END);
     is_for_engine_alone.then_some(words)
 }
 

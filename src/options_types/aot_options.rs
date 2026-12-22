@@ -59,6 +59,12 @@ impl fmt::Debug for ReadListener {
     }
 }
 
+impl PartialEq for ReadListener {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// For a process that builds many programs: it is called back right before a build looks at its entry points.
 #[derive(Clone)]
 pub struct Preload {
@@ -76,6 +82,14 @@ impl fmt::Debug for Preload {
     }
 }
 
+impl PartialEq for Preload {
+    fn eq(&self, other: &Self) -> bool {
+        self.placeholder_entry_point == other.placeholder_entry_point
+            && Arc::ptr_eq(&self.on_loaded, &other.on_loaded)
+            && Arc::ptr_eq(&self.is_loaded, &other.is_loaded)
+    }
+}
+
 /// Called between the front end and the engine, while no other thread works for the build, with the number of files whose types are
 /// checked. Returns more words for the engine.
 #[derive(Clone)]
@@ -87,7 +101,13 @@ impl fmt::Debug for BeforeEngine {
     }
 }
 
-#[derive(Clone, Debug)]
+impl PartialEq for BeforeEngine {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
 pub struct AotOptions {
     pub output: CompiledOutput,
     pub heap: HeapSize,

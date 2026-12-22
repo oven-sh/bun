@@ -1,6 +1,6 @@
 pub use bun_removable_features::{Feature, FeatureSet, TrimFeature};
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct TrimRequest {
     pub removes_unused: bool,
     pub allow: Vec<TrimFeature>,

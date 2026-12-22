@@ -3492,6 +3492,60 @@ it("exit-time WAL checkpoint runs even with a never-finalized prepared statement
   expect(exitCode).toBe(0);
 });
 
+describe.each([
+  ["read-only bun:sqlite", `new (require("bun:sqlite").Database)("exit.db", { readonly: true })`],
+  ["read-only node:sqlite", `new (require("node:sqlite").DatabaseSync)("exit.db", { readOnly: true })`],
+  [
+    "read-only attached",
+    `new (require("bun:sqlite").Database)(":memory:", ${constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_URI});
+     db.exec("ATTACH 'file:exit.db?mode=ro' AS other")`,
+  ],
+])("a %s database", (_, open) => {
+  it.concurrent.each(["reader.js", "worker.js"])("leaves data_version alone when %s exits", async entry => {
+    using dir = tempDir("bun-sqlite-exit-reader", {
+      "reader.js": `
+        globalThis.db = ${open};
+        globalThis.statement = db.prepare("SELECT x FROM t");
+        console.log(statement.get().x);`,
+      "worker.js": `new Worker("./reader.js");`,
+    });
+    using db = new Database(path.join(dir, "exit.db"));
+    db.exec("PRAGMA journal_mode = WAL; CREATE TABLE t (x); INSERT INTO t VALUES (42)");
+    db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+    const before = db.query("PRAGMA data_version").get();
+
+    await using proc = Bun.spawn({ cmd: [bunExe(), entry], env: bunEnv, cwd: dir, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "42\n", stderr: "", exitCode: 0 });
+    expect(db.query("PRAGMA data_version").get()).toEqual(before);
+  });
+});
+
+it.concurrent("exit-time WAL checkpoint flushes a writable database attached to a read-only one", async () => {
+  using dir = tempDir("bun-sqlite-exit-attached", {});
+  using main = new Database(path.join(dir, "main.db"));
+  main.exec("PRAGMA journal_mode = WAL; CREATE TABLE pending (x)");
+  // While this is open, closing the other connection does not checkpoint.
+  using db = new Database(path.join(dir, "attached.db"));
+  db.exec("PRAGMA journal_mode = WAL; CREATE TABLE t (x)");
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { Database, constants } = require("bun:sqlite");
+       globalThis.db = new Database("file:main.db?mode=ro", constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_URI);
+       db.exec("ATTACH 'attached.db' AS other; INSERT INTO other.t VALUES ('written at exit')");`,
+    ],
+    env: bunEnv,
+    cwd: dir,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+  expect(statSync(path.join(dir, "attached.db-wal")).size).toBe(0);
+  expect(readFileSync(path.join(dir, "attached.db")).includes("written at exit")).toBe(true);
+});
+
 // sqlite3_prepare_v3 treats an interior NUL byte as end-of-SQL. The exec/run
 // multi-statement loop used to re-prepare the same empty statement forever
 // once the head reached a NUL, pinning the event loop at 100% CPU.

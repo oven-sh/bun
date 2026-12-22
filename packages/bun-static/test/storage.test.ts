@@ -587,15 +587,19 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     ),
   );
 
-  testOfMemory("a server's heap gets one file at a time", async () => {
+  testOfMemory.each([
+    ["a server", 'Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() })', 3e5],
+    // It reads smaller ones on the loop.
+    ["a new listener", 'Bun.listen({ port: 0, hostname: "127.0.0.1", socket: { data() {} } })', 3e6],
+  ])("%s's heap gets one file at a time", async (_, server, size) => {
     using directory = tempDir("bun-static-storage", {
       "main.mjs": `import fs from "node:fs";
         ${IN_TMPFS}
         const field = (file, name) => parseInt(fs.readFileSync("/proc/self/" + file, "utf8").split(name + ":")[1]);
-        using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
-        fs.writeFileSync("file", Buffer.alloc(3e5));
+        using server = ${server};
+        fs.writeFileSync("file", Buffer.alloc(${size}));
         const before = field("status", "VmHWM");
-        const reads = Array.from({ length: 200 }, () => new Promise(done => fs.readFile("file", () => done())));
+        const reads = Array.from({ length: ${6e7 / size} }, () => new Promise(done => fs.readFile("file", () => done())));
         while (field("io", "rchar") < 6e7) Bun.sleepSync(5);
         await Promise.all(reads);
         console.log((field("status", "VmHWM") - before) / 6e4);`,

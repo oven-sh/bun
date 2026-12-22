@@ -507,7 +507,8 @@ static Value startJob(Arguments job)
 {
     RELEASE_ASSERT(job.size() >= 2);
     std::list<Job> added;
-    added.emplace_back(job.begin(), job.end()).isOfServer = isServing();
+    // The files of a young server must not pile up either.
+    added.emplace_back(job.begin(), job.end()).isOfServer = heldAcceptors || isServing();
     std::unique_lock locker(pool().lock);
     if (isComputation(job)) {
         if (pool().computations >= Bun__StaticTier__threadCount()) {

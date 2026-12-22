@@ -7812,7 +7812,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             Expr::init_identifier(binding, bun_ast::Loc::EMPTY),
         );
         self.record_usage(binding);
-        self.react_refresh.signatures_after_stmt.push((binding, call));
+        self.react_refresh
+            .signatures_after_stmt
+            .push((binding, call));
     }
 
     /// Moves the `_s(X, ...)` calls for the bindings of `decls` to `stmts`.

@@ -248,6 +248,15 @@ const cases = {
     leave(512);
     await assert.rejects(promisify(zlib.gunzip)(gzip), RangeError);
   },
+  "a buffer that would take the last page"() {
+    leave(16);
+    for (let size = 32 * MB; size >= MB; size -= 8192)
+      try {
+        ballast.push(new Uint8Array(size));
+      } catch {}
+    ballast.push(new Uint8Array(100_000));
+    ballast.fill(null);
+  },
   async "pieces in a heap that has only gaps"() {
     const gzip = zlib.gzipSync(Buffer.alloc(4 * MB));
     try {

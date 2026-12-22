@@ -12,6 +12,8 @@ const answers = {
   empty: () => new Response(""),
   none: () => new Response(null),
   bytes: () => new Response(new Uint8Array([1, 2, 3])),
+  number: () => new Response(42),
+  converted: () => new Response({ toString: () => "café" }),
   sniffed: () => new Response(Buffer.from("GIF89a....")),
   json: () => Response.json({ a: 1 }, { status: 201, statusText: "Other" }),
   blob: () => new Response(new Blob(["<p>"], { type: "text/html" })),

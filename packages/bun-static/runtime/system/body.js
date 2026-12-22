@@ -332,7 +332,12 @@ function bodyFrom(x) {
   const iterate = isGenerator ? x : $isObject(x) && x[Symbol.asyncIterator];
   if (typeof iterate === "function")
     return bodyOfStream(require("./direct").streamOfIterable(iterate, isGenerator ? undefined : x));
-  if (!Array.isArray(x)) return new Body(BLOB, partOfBytes(encodeText(`${x}`)));
+  if (!Array.isArray(x)) {
+    const text = `${x}`;
+    const part = partOfBytes(encodeText(text));
+    part.isAscii = !!text && part.bytes.length === text.length;
+    return new Body(BLOB, part);
+  }
   const { Blob, partOf } = require("./blobs");
   const blob = new Blob(x);
   return partOf(blob) ? new Body(BLOB, partOf(blob)) : bodyOfStream(blob.stream());

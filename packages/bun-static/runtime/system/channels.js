@@ -39,7 +39,7 @@ function relieveHeap(channel) {
   if (queue.length === 1) [queue[0], channel.offset] = [new Backlog().add(bytes, channel.offset), 0];
   else if (queue.at(-2) instanceof Backlog) (queue.at(-2).add(bytes, 0), queue.pop());
   else queue[queue.length - 1] = new Backlog().add(bytes, 0);
-  channel.loose = 0;
+  ((channel.loose = 0), $prelude.shedLoad());
 }
 /** So much more of the first part has been sent. Returns whether that was the rest of it. */
 function advance(channel, count) {

@@ -15,6 +15,7 @@
 #include <map>
 #include <net/if.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <openssl/pool.h>
 #include <openssl/rand.h>
 #include <sys/ioctl.h>
@@ -562,6 +563,7 @@ static Value tlsAsk(uint64_t id, std::string what, int number, std::string label
 }
 
 #include "StaticBacklogs.h"
+#include "StaticClients.h"
 #include "StaticFrames.h"
 #include "StaticResults.h"
 #include "StaticHTTP2.h"

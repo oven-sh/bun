@@ -168,6 +168,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   str_utf8: native("s", STRING),
   has_room: native("i", T.make(T.BOOL)),
   is_nearly_full: native("", T.make(T.BOOL)),
+  shed_load: native("", T.INT32),
   str_fits: native("ii", T.make(T.BOOL)),
   str_utf8_fits: native("s", T.make(T.BOOL)),
   bytes_text_fits: native("tiii", T.make(T.BOOL)),

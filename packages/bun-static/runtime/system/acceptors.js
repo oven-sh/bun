@@ -10,8 +10,9 @@ class Acceptor {
     const { Watch, READABLE } = require("./loop");
     [this.fd, this.unix] = [fd, unix];
     this.#watch = new Watch(fd, () => {
+      const sheddings = $prelude.shedLoad();
       // What stays in the queue waits for a whole turn, so on a busy loop it would overflow.
-      for (let n = 0; n < MAX_BATCH && this.#watch; n++) {
+      for (let n = 0; n < MAX_BATCH && this.#watch && $prelude.shedLoad() === sheddings; n++) {
         const accepted = $sys.socketAccept(fd);
         if (accepted === EAGAIN || accepted === ECONNABORTED) return;
         // Without a descriptor to spare, it would stay readable.

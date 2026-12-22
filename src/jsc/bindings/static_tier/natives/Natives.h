@@ -204,6 +204,15 @@ bool someJobMayHave(Bytes);
 namespace Network {
 // Whether the program has had a client.
 inline bool hasAccepted;
+bool isServer();
+enum class Clients {
+    // Those whose output waits, and those that have sent most.
+    Heaviest,
+    // Also those that have sent more than a few requests, or whose input waits.
+    Busy,
+    All,
+};
+void resetClients(Clients);
 }
 namespace Files {
 struct LentPath {

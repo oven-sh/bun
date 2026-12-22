@@ -288,6 +288,7 @@ class NodeHTTPResponse {
   }
   #put(before, data, after) {
     if (this.#flags & CURRENT) return this.#connection.send(before, data, after);
+    if (this.#connection.resetIfOverloaded()) return;
     const held = (this.#held ??= []);
     const isCopy = ArrayBuffer.isView(data);
     for (const piece of isCopy ? copiesOf(data, 0)[0] : [data]) (held.push([before, piece, "", isCopy]), (before = ""));

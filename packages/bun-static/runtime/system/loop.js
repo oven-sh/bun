@@ -52,7 +52,7 @@ function serve(event, round) {
   const watch = event >= 0 && watches[Math.floor(event / 65536)];
   if (!watch) return event >= 0;
   [watch.turns, watch.round] = [round && round === watch.round && watch !== jobWatch ? watch.turns + 1 : 1, round];
-  ($sys.setContext(watch.context), watch.callback(event % 65536));
+  ($prelude.shedLoad(), $sys.setContext(watch.context), watch.callback(event % 65536));
   if (round && watch.turns === Infinity) endedRound = round;
   return watch.turns < MAX_TURNS || round === endedRound;
 }
@@ -66,10 +66,12 @@ const jobs = $prelude.newPrivateMap();
 let [jobCount, jobWatch] = [0];
 /** Returns whether any had finished. */
 function takeJobs() {
-  const before = jobs.size;
+  const [before, sheddings] = [jobs.size, $prelude.shedLoad()];
   for (let done; jobs.size && (done = $sys.takeJob());) {
     const { callback, context } = jobs.get(done[0]);
     ($sys.setContext(context), $prelude.soon(callback, done[1]), jobs.delete(done[0]), $prelude.hold(-1));
+    // The other results stay outside the heap until the program has dealt with these.
+    if ($prelude.shedLoad() !== sheddings && (jobWatch.turns = Infinity)) break;
   }
   return ($sys.setContext(undefined), jobs.size < before);
 }

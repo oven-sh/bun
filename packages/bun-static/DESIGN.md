@@ -804,6 +804,8 @@ In parts, long strings can leave the heap for memory from `malloc` (`shelf.h`). 
 - **What gathers pieces stops 16 MB early** (`isHeapNearlyFull`). A body or a web stream that is read whole is cancelled with a `RangeError`, and a codec of `node:zlib` fails with `Z_MEM_ERROR`.
 - **`JSON.parse`** of more than 1 MB whose result might not fit looks at the heap after every 64 KB, and throws if that is nearly full. So does `split` after every 65,536 pieces.
 - **Output that waits for a peer leaves the heap** once 256 MB of that are in use (`system/backlogs.js`). It goes to memory from `malloc`, where connections share equal pieces.
+- **A server resets clients** once a full collection leaves about an eighth of the heap (`shedding.h`). That frees what only the program holds for them, such as the chunks of a `Writable` or of an upload. The kernel picks the TCP connections and breaks them, so each kind of server sees an ordinary reset.
+  First go those whose output waits and those that have sent most, and in the last 120 MB all. Another round takes further growth, so a heap that is merely large costs no clients. It is checked between events, and a loop that takes on much work in one event stops when the count of `shedLoad` changes.
 - **Sums** with one operand of 512 characters or more become ropes while a heap above 128 MB grows with them. So does a sum that makes a huge string half as long again. A `length` without room makes the array sparse.
 
 ### Turns

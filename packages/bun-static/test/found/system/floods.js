@@ -9,9 +9,10 @@ const CASES = {
   async response() {
     const reply = Buffer.concat([Buffer.from("HTTP/1.0 200 OK\r\nContent-Encoding: gzip\r\n\r\n"), packed()]);
     const server = net.createServer(socket => socket.on("error", () => {}).once("data", () => socket.end(reply)));
-    await once(server.listen(0, "127.0.0.1").unref(), "listening");
-    const url = "http://127.0.0.1:" + server.address().port;
-    await Promise.any([1, 2, 3].map(async () => (await fetch(url)).text())).catch(({ errors }) =>
+    // Over TCP, the server would reset its clients first.
+    const unix = "socket";
+    await once(server.listen(unix).unref(), "listening");
+    await Promise.any([1, 2, 3].map(async () => (await fetch("http://a", { unix })).text())).catch(({ errors }) =>
       Promise.reject(errors[0]),
     );
   },

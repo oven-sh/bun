@@ -89,7 +89,7 @@ static f64 sys_until_rest(f64 now) {
   f64 left = (refill_deadline - MonotonicTime::now()).milliseconds();
   return left < 0 ? (stop_refilling(), delay) : std::min(delay, left + 1);
 }
-static void sys_pause(void) { loop_turns++, pause_between_jobs(allowance * 5 / 16); }
+static void sys_pause(void) { loop_turns++, pause_between_jobs(allowance * 5 / 16), shed_load(); }
 static void sys_rest(void) {
   // Or the kernel would fill the holes again.
   advise(HEAP, page_top << PAGE_BITS, MADV_NOHUGEPAGE);

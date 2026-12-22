@@ -313,8 +313,9 @@ const cases = {
         socket.on("error", () => {}).on("close", closed.resolve);
         socket.once("data", () => socket.write(`HTTP/1.1 200 OK\r\nContent-Encoding: ${coding}\r\n\r\n`, more));
       });
-      await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-      await assert.rejects((await fetch(`http://127.0.0.1:${server.address().port}`)).text(), RangeError);
+      // Over TCP, the server would reset its client first.
+      await new Promise(resolve => server.listen(coding, resolve));
+      await assert.rejects((await fetch("http://a", { unix: coding })).text(), RangeError);
       await closed.promise;
       server.close();
     }

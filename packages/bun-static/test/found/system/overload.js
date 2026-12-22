@@ -1,0 +1,96 @@
+// Servers whose clients need more than the heap holds. Bun has room for more, so it does not run this.
+// This process is the clients, and starts the server as its child.
+import { once } from "node:events";
+import fs from "node:fs";
+import http from "node:http";
+import http2 from "node:http2";
+import net from "node:net";
+
+const MB = 1e6;
+const nothing = () => {};
+const all = [];
+const requests = (count = 1) => "GET /work HTTP/1.1\r\nHost: a\r\n\r\n".repeat(count);
+const portOf = async server => (await once(server.listen(0, "127.0.0.1"), "listening"), server.address().port);
+const answering = work => (request, response) => (request.url === "/" ? response.end("ok") : work(response, request));
+const viaHttp = work => () => portOf(http.createServer(answering(work)));
+const viaNet = work => () => {
+  const serve = socket => data => (data.includes("/work") ? work(socket) : socket.end("ok"));
+  return portOf(net.createServer(socket => socket.on("error", nothing).once("data", serve(socket))));
+};
+const viaServe = work => () => {
+  const fetch = request => new Response(request.url.endsWith("/") ? "ok" : work());
+  return Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, fetch }).port;
+};
+const pieces = () => Array.from({ length: 20 }, () => Buffer.alloc(MB));
+const writeAll = target => pieces().forEach(piece => target.write(piece));
+
+/** The server, the number of clients, and what each sends. */
+const CASES = {
+  writes: [viaNet(writeAll), 100, requests],
+  rows: [viaNet(x => Array.from({ length: 5000 }, () => x.write(Buffer.alloc(4000, "a").toString()))), 100, requests],
+  together: [viaNet(x => all.push(x) === 100 && all.forEach(y => setImmediate(writeAll, y))), 100, requests],
+  greetings: [() => portOf(net.createServer(x => (x.on("error", nothing).write("ok"), writeAll(x)))), 100, () => ""],
+  corked: [
+    viaNet(x => (x.cork(), x.write(Buffer.alloc(5 * MB), nothing), x.write(Buffer.alloc(5 * MB), nothing), x.uncork())),
+    200,
+    requests,
+  ],
+  uploads: [
+    viaHttp((_, request, chunks = []) => request.on("data", x => chunks.push(x)).on("end", () => console.log(chunks))),
+    100,
+    () => "PUT /work HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999\r\n\r\n" + Buffer.alloc(8 * MB, "a"),
+  ],
+  streams: [viaServe(() => new ReadableStream({ start: x => pieces().forEach(y => x.enqueue(y)) })), 100, requests],
+  sessions: [() => portOf(http2.createServer(answering(writeAll))), 100],
+  pipelined: [viaHttp(response => response.end(Buffer.alloc(MB))), 1, () => requests(1500)],
+  deferred: [viaHttp(response => setImmediate(() => response.end(Buffer.alloc(MB)))), 20, () => requests(1500)],
+  files: [viaHttp(async response => response.end(await fs.promises.readFile("body"))), 1, () => requests(1000)],
+  unanswered: [viaHttp(nothing), 1, () => requests(1e6)],
+};
+
+/** It is never touched. */
+const ballast = (globalThis.ballast = []);
+function leave(megabytes) {
+  try {
+    for (;;) ballast.push(new Uint8Array(20 * MB));
+  } catch {}
+  ballast.length -= megabytes / 20;
+  Bun.gc(true);
+}
+const connect = port => net.connect(port, "127.0.0.1").on("error", nothing);
+const session = port => http2.connect("http://127.0.0.1:" + port).on("error", nothing);
+const isAnswered = stream =>
+  new Promise(resolve => stream.on("data", x => resolve(x.includes("ok"))).on("close", () => resolve(false)));
+const ask = socket => (socket.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n"), isAnswered(socket));
+
+const [name, role] = process.argv.slice(2);
+if (!name) console.log([...Object.keys(CASES), "steady"].join());
+else if (name === "steady") {
+  // The program needs that memory for itself, and its clients add nothing that stays.
+  leave(200);
+  const port = await viaHttp((response, request) => request.pipe(response))();
+  await Bun.sleep(1);
+  const options = { method: "PUT", body: Buffer.alloc(2 * MB) };
+  for (let n = 0; n < 300; n++) await (await fetch("http://127.0.0.1:" + port + "/work", options)).bytes();
+  (console.log("goes on"), process.exit());
+} else if (role) {
+  fs.writeFileSync("body", Buffer.alloc(MB));
+  leave(name === "unanswered" ? 1200 : 600);
+  console.log(await CASES[name][0]());
+} else {
+  const [, count, input] = CASES[name];
+  const onExit = (_, code) => (console.log("the server has ended with", code), process.exit());
+  const child = Bun.spawn([process.execPath, name, "server"], { onExit });
+  const port = parseInt(Buffer.from((await child.stdout.getReader().read()).value));
+  const [idle, bytes] = [connect(port), Buffer.from(input?.() ?? "")];
+  function newClient() {
+    const client = input ? connect(port) : session(port).request({ ":path": "/work" }).on("error", nothing);
+    if (input) client.pause().write(bytes);
+    return new Promise(resolve => client.on("close", resolve));
+  }
+  await Promise.any(Array.from({ length: count }, newClient));
+  while (!(await (input ? ask(connect(port)) : isAnswered(session(port).request().on("error", nothing)))));
+  // In these, the kernel cannot tell it from the others.
+  const isSpared = /sessions|greetings|together/.test(name) || !idle.destroyed;
+  (console.log(isSpared ? "goes on" : "an idle client was reset"), child.kill(), process.exit());
+}

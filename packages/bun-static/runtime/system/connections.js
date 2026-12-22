@@ -11,6 +11,8 @@ const [FOR_BODY, FOR_FLOOD, FOR_SOCKET] = [1, 2, 4];
 const [HEAD, BODY, END, DONE] = [0, 1, 2, 3];
 const ASKS_FOR_UPGRADE = 6;
 const [MAX_CORKED, MAX_JOINED, PARSE_ERROR_TIMEOUT] = [128 * 1024, 128 * 1024, 10e3];
+/** Closing makes an error for each at once, and those have to fit into a heap that is nearly full. */
+const MAX_WAITING = 2 ** 17;
 const latin1 = text => Buffer.from(text, "latin1");
 
 /** What may have output that waits. */
@@ -58,6 +60,8 @@ class NodeHTTPServerSocket {
 
   #current = null;
   #waiting = [];
+  /** From before it got crowded. */
+  #sheddings = 0;
   #isResponding = false;
   #isIdle = true;
   /** Output in Latin-1 that waits for the end of the read, or for a tick. */
@@ -209,7 +213,7 @@ class NodeHTTPServerSocket {
   }
   #onHead(list, at, end, input) {
     if (this.#isDrainingBeforeClose) return (this.uncork(), this.#closeIfDone(), false);
-    if (this.#isStopped || this.#isShutDown) return false;
+    if (this.#isStopped || this.#isShutDown || this.resetIfOverloaded()) return false;
     const [bits, isAncient, isLast, hasLength] = [list[at], list[at + 1], list[at + 2], list[at + 3]];
     const [hasEncoding, after, method, target] = [list[at + 4], list[at + 5], list[at + 6], list[at + 7]];
     const isConnect = method === "CONNECT";
@@ -475,6 +479,13 @@ class NodeHTTPServerSocket {
   /** Whether too many responses wait for each to have a copy of its output. */
   get isCrowded() {
     return this.#waiting.length > 2;
+  }
+  /** The requests of one read may fill the heap before the loop would notice a reset. Returns whether it has closed. */
+  resetIfOverloaded() {
+    if (!this.#waiting.length) return false;
+    const sheddings = $prelude.shedLoad();
+    if (!this.isCrowded) this.#sheddings = sheddings;
+    return (sheddings !== this.#sheddings || this.#waiting.length > MAX_WAITING) && (this.#finish(0, true), true);
   }
   pauseBody(isPaused) {
     this.#pause(FOR_BODY, isPaused);

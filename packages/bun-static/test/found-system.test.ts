@@ -125,6 +125,20 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     });
   });
 
+  test.skipIf(isASAN)("a server outlasts clients that need more than the heap holds", async () => {
+    using directory = tempDir("bun-static-found", {});
+    const [source, output] = [join(import.meta.dir, "found/system/overload.js"), `${directory}/main`];
+    const built = await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", output, "--without=inference");
+    expect(built).toMatchObject({ exitCode: 0 });
+    for (const name of (await run(output)).stdout.trim().split(","))
+      expect({ name, ...(await run(output, name)) }).toEqual({
+        name,
+        stdout: "goes on\n",
+        stderr: /steady|unanswered/.test(name) ? "" : expect.stringMatching(/^(warn: the heap is nearly full.*\n)*$/),
+        exitCode: 0,
+      });
+  });
+
   test.skipIf(isASAN)("input that outgrows the heap", async () => {
     using directory = tempDir("bun-static-found", {});
     const [source, output] = [join(import.meta.dir, "found/system/floods.js"), `${directory}/main`];

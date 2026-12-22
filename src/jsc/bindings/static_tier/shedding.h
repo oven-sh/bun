@@ -1,0 +1,36 @@
+// clang-format off
+// A server whose heap is nearly full gives up clients, since most of that is usually there for them. See "A full heap" in DESIGN.md.
+
+constexpr u64 WANTED_ROOM = (HEAP_END - HEAP) / 6;
+// By so much, the room has stayed below that. The program may need the memory for itself, so only further growth costs more clients.
+NO_ROOT u64 conceded_room;
+// The next review comes once the pages in use differ from the first by the second.
+NO_ROOT i64 reviewed_pages, review_step;
+NO_ROOT u32 sheddings;
+
+// A gap that would not take a large body counts for little.
+RARE u64 useful_room(void) {
+  u64 room = 0, run = 0;
+  for (u64 n = std::max(first_own_page, FIRST_PAGE); n <= PAGE_LIMIT; n++)
+    if (n < PAGE_LIMIT && page_state[n] != USED) run += PAGE;
+    else room += run < WANTED_ROOM / 16 ? run / 8 : run, run = 0;
+  return room;
+}
+RARE void review_room(void) {
+  using namespace Natives::Network;
+  u64 room = useful_room(), usual = std::clamp(room, WANTED_ROOM - conceded_room, WANTED_ROOM);
+  auto has_grown = [&] { return (room = useful_room()) < usual * 7 / 8; };
+  if (room < usual * 3 / 4 && (collect(AMID_OBJECT), has_grown())) {
+    if (!isServer()) usual = room;
+    else if ((collect(AMID_OBJECT | FULLY), has_grown()) && (evict_strings(), has_grown())) {
+      usual = room, sheddings++;
+      resetClients(is_short_of(WANTED_ROOM / 4) ? Clients::All : room < WANTED_ROOM / 2 ? Clients::Busy : Clients::Heaviest);
+    }
+  }
+  conceded_room = WANTED_ROOM - usual, reviewed_pages = state.used_pages, review_step = 128 + room / 16 / PAGE;
+}
+// Before the program takes on more work. It may collect. Returns how often it has found the heap too full.
+static i64 shed_load(void) {
+  if (UNLIKELY(page_top * PAGE + WANTED_ROOM > HEAP_END) && std::abs((i64)state.used_pages - reviewed_pages) >= review_step && !STRESSING) review_room();
+  return sheddings;
+}

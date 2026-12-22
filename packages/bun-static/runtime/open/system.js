@@ -1072,6 +1072,8 @@ const SYSTEM = {
   },
   noteKeys: () => void (hasKeys = true),
   isHeapNearlyFull,
+  /** When its count changes, clients have been reset. Their memory is only freed once the loop has noticed that. */
+  shedLoad: () => $c_shed_load(),
   needRoom: bytes => needRoom(numberOnly(bytes)),
   /** Calls back in a turn of its own, as finished input does. */
   /** As "soon", but before the immediates that are waiting. */

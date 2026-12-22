@@ -1,7 +1,7 @@
 // Bun.serve. A server with options that are invalid or unknown here, such as HTML routes or HTTP/2, is the engine's.
 // Spelled: \bserve\b
 
-const { Request, arrivalOf } = require("./bodies");
+const { Request, Response, arrivalOf } = require("./bodies");
 const { OF_TLS, TLS_DEFAULTS, hasNoTLS, mayBeProxyOfList } = require("./tlsOptions");
 const { Exchange } = require("./exchanges");
 const { bytesIn, codedTypeError, copyOf } = require("./interfaces");
@@ -122,15 +122,16 @@ class Route {
   constructor(listener, { callback, context }, names) {
     [this.listener, this.callback, this.context, this.names] = [listener, callback, context, names];
   }
-  receive(id, method, url, lines, values, hasBody, mayUpgrade, oddTarget, isTurn) {
+  receive(id, method, url, lines, values, hasBody, mayUpgrade, oddTarget, isTurn, isOverloaded) {
     $sys.setContext(this.context);
     const exchange = new Exchange(id, this.listener, method, url, lines, mayUpgrade !== 0, oddTarget);
     const request = this.names
       ? require("./routes").routedRequest(exchange, hasBody, this.names, values)
       : exchange.newRequest(hasBody, Request);
-    exchange.handle(this.callback, request, isTurn);
+    exchange.handle(isOverloaded ? unavailable : this.callback, request, isTurn);
   }
 }
+const unavailable = () => new Response(null, { status: 503 });
 const releaser = id => () => $prelude.soon(() => call($sys.serverFree, [id]));
 
 class Listener {

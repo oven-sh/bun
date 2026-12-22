@@ -279,8 +279,9 @@ describe.concurrent.skipIf(!hasTier)("a tour", () => {
             console.log(records.length, blank[0].length), process.exit();
           });
         });
-        server.listen(0, "127.0.0.1", () => {
-          const client = net.connect(server.address().port, "127.0.0.1");
+        // Over TCP, it would reset its client.
+        server.listen("socket", () => {
+          const client = net.connect("socket");
           setInterval(() => client.write("?"), 30);
         });`,
       });

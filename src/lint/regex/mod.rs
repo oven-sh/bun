@@ -59,8 +59,8 @@
 //! seconds, or when its backtracking state reaches 192 MB. That counts as no match, and can't be
 //! distinguished from one.
 //!
-//! It rejects a pattern with more than 2^20 characters or 2^15 groups, and `\p{Script=Hrkt}`. Its
-//! strings have fewer than 2^31 characters, so nothing is found in a longer text.
+//! It rejects a pattern with more than 2^20 characters or 2^15 groups. Its strings have fewer than
+//! 2^31 characters, so nothing is found in a longer text.
 
 pub mod ast;
 mod parser;
@@ -212,7 +212,7 @@ impl Regex {
             unicode: flags.unicode,
             unicode_sets: flags.unicode_sets,
         };
-        let ast = parse_pattern(pattern, mode, Options::default())?;
+        let ast = parse_pattern(pattern, mode, Options::of_engines())?;
         Ok(Regex {
             compiled: compile(pattern, flags)?,
             flags,

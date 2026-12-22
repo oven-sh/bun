@@ -54,7 +54,7 @@ pub mod utils;
 pub mod prelude {
     pub use crate::ast::*;
     pub use crate::code_path::{CodePath, CurrentSegments, Segment, Traversal};
-    pub use crate::context::{Cx, Details, IntoText, Report};
+    pub use crate::context::{Cx, Details, ErrorName, IntoText, Report};
     pub use crate::fix::{Fix, Fixer};
     pub use crate::language::{Global, LanguageOptions, SourceType, Tool};
     pub use crate::literal::Literal;

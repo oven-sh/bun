@@ -226,6 +226,8 @@ pub(super) struct Prepared {
     pub(super) rules: Arc<dyn std::any::Any + Send + Sync>,
     /// The error thrown by the first rule that rejects its options.
     pub(super) options_error: Option<Arc<[u8]>>,
+    /// The same among the rules that don't need types.
+    pub(super) options_error_without_types: Option<Arc<[u8]>>,
     /// The enabled rules that need types.
     pub(super) typed: Box<[&'static Meta]>,
     /// True if an enabled rule needs the module graph, which means a file may be linted again.

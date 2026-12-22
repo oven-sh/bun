@@ -28,6 +28,10 @@ impl Rule for DefaultCase {
         }
     }
 
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        options.validate_patterns(options.object(0), &["commentPattern"], "u")
+    }
+
     fn stmt<'a>(&self, stmt: Stmt<'a>, cx: &mut Cx<'a, Self>) {
         let Some((_, cases)) = stmt.as_switch() else {
             return;

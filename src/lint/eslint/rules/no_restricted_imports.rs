@@ -1,6 +1,7 @@
 use bun_core::strings;
 pub use bun_lint::ignore::{IgnoreFlavor, IgnoreRules};
 use bun_lint::prelude::*;
+use bun_lint::regex::SyntaxError;
 use bun_lint::tokens::token_len;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -131,8 +132,8 @@ struct NamePattern {
 }
 
 impl NamePattern {
-    fn new(source: &str) -> Option<NamePattern> {
-        let regex = Regex::new(source, "u").ok()?;
+    fn new(source: &str) -> Result<NamePattern, SyntaxError> {
+        let regex = Regex::new(source, "u")?;
         let mut text = vec![b'/'];
         let (mut is_escaped, mut is_in_class) = (false, false);
         for c in source.chars() {
@@ -159,7 +160,7 @@ impl NamePattern {
             }
         }
         text.extend_from_slice(b"/u");
-        Some(NamePattern { regex, text })
+        Ok(NamePattern { regex, text })
     }
 }
 
@@ -257,6 +258,8 @@ struct Restriction {
     allow_import_names: Option<Names>,
     allow_import_name_pattern: Option<NamePattern>,
     allow_type_imports: bool,
+    /// Why one of the two patterns is missing.
+    name_pattern_error: Option<Box<SyntaxError>>,
 }
 
 /// oxlint's `NameSpanAllowedResult`: a restriction's verdict on an imported name.
@@ -299,7 +302,11 @@ impl Restriction {
             let names = options.has(key).then(|| options.strings(key))?;
             Some(names.iter().map(|it| it.as_bytes().into()).collect())
         };
-        let pattern = |key: &str| NamePattern::new(options.str(key).filter(|it| !it.is_empty())?);
+        let mut name_pattern_error = None;
+        let mut pattern = |key: &str| {
+            let pattern = NamePattern::new(options.str(key).filter(|it| !it.is_empty())?);
+            pattern.map_err(|it| _ = name_pattern_error.get_or_insert_with(|| Box::new(it))).ok()
+        };
         Restriction {
             matcher,
             message: (options.str("message").filter(|it| !it.is_empty())).map(|it| it.as_bytes().into()),
@@ -308,6 +315,7 @@ impl Restriction {
             allow_import_names: names("allowImportNames"),
             allow_import_name_pattern: pattern("allowImportNamePattern"),
             allow_type_imports: options.bool_or("allowTypeImports", false),
+            name_pattern_error,
         }
     }
 
@@ -702,6 +710,13 @@ impl Restrictions {
         Restrictions { all }
     }
 
+    pub fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        restricted_patterns(options).iter().map(|it| Object::of(Some(it))).try_for_each(|pattern| {
+            let flags = if pattern.bool_or("caseSensitive", false) { "u" } else { "iu" };
+            options.validate_patterns(pattern, &["regex"], flags)
+        })
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.all.is_empty()
@@ -728,6 +743,11 @@ impl Restrictions {
         let imported = Imported::new(statement, dialect, source);
         if tool == Tool::Eslint || !imported.specifiers.is_empty() {
             for restriction in applying {
+                if let Some(error) = &restriction.name_pattern_error
+                    && !(restriction.allow_type_imports && imported.is_type_only)
+                {
+                    cx.throw_for_pattern(statement, error);
+                }
                 restriction.check(&|at, message| cx.report(at, message), tool, &imported);
             }
             return;
@@ -873,6 +893,10 @@ impl Rule for NoRestrictedImports {
         NoRestrictedImports {
             restrictions: Restrictions::new(options),
         }
+    }
+
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        Restrictions::validate(options)
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {

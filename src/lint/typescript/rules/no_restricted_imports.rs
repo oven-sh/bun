@@ -63,6 +63,10 @@ impl Rule for NoRestrictedImports {
         rule
     }
 
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        Restrictions::validate(options)
+    }
+
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let mut on = On::new().stmts(&STATEMENTS);
         if file.language().is_oxlint() {

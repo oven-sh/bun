@@ -110,6 +110,10 @@ impl Rule for NoInlineComments {
         }
     }
 
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        options.validate_patterns(options.object(0), &["ignorePattern"], "u")
+    }
+
     fn finish(&self, cx: &mut Cx<'_, Self>) {
         for comment in cx.file().comments() {
             if comment.kind() != TokenKind::Shebang {

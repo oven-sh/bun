@@ -158,6 +158,10 @@ impl Rule for NoEmptyObjectType {
         }
     }
 
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        options.validate_patterns(options.object(0), &["allowWithName"], "u")
+    }
+
     fn narrow<'a>(&self, _: &'a File<'a>) -> On {
         let mut on = On::new();
         if self.allow_interfaces != AllowInterfaces::Always {

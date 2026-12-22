@@ -161,6 +161,10 @@ impl Rule for DotNotation {
         }
     }
 
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        BaseRule::validate(options)
+    }
+
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let on = On::new().exprs(&[ExprTag::Index]);
         if !self.base.checks_keywords() {

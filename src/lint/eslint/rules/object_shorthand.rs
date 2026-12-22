@@ -435,6 +435,10 @@ impl Rule for ObjectShorthand {
         }
     }
 
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        options.validate_patterns(options.object(1), &["methodsIgnorePattern"], "u")
+    }
+
     fn narrow<'a>(&self, _: &'a File<'a>) -> On {
         let mut on = On::new();
         if matches!(self.apply, Some(Apply::Consistent | Apply::ConsistentAsNeeded)) {

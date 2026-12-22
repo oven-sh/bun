@@ -591,6 +591,10 @@ impl Rule for IdMatch {
         }
     }
 
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        options.validate_pattern(options.str(0).unwrap_or_default().as_bytes(), "u")
+    }
+
     fn narrow<'a>(&self, _: &'a File<'a>) -> On {
         let mut on = On::new()
             .exprs(&[ExprTag::Ident, ExprTag::Dot, ExprTag::PrivateIdentifier])

@@ -79,10 +79,10 @@ pub use syntax::{
 };
 
 use crate::ast::File;
-use crate::context::{Diagnostic, Severity};
+use crate::context::{Diagnostic, ErrorName, Severity};
 use crate::js_plugin;
 use crate::language::{ConfigFlavor, Tool};
-use crate::options::{Json, Options};
+use crate::options::{InvalidPattern, Json, Options};
 use crate::oxlint_order::Ran as InOxlint;
 use crate::rule::{Meta, When};
 use crate::rule_set::{RuleBits, RuleSet};
@@ -405,16 +405,33 @@ impl<S: RuleSet> Linter<S> {
         }
     }
 
+    /// The error that `rule` throws for `options` when `tool` loads it.
+    fn load_error(&self, rule: Ran<'_>, options: &[Json], tool: Tool) -> Option<Vec<u8>> {
+        let number = *self.numbers.get(self.registry.index_of(rule.entry)?)?;
+        let id = rule.id().to_vec();
+        let invalid_pattern = match tool {
+            Tool::Eslint => InvalidPattern::IsThrownBy(&id),
+            Tool::Oxlint => InvalidPattern::IsIgnored,
+        };
+        S::validate(number, &Options::to_validate(options, invalid_pattern)).err()
+    }
+
     /// The error that `rule`, which is on, throws for its options.
-    fn options_error<'c>(&self, rule: &'c ConfiguredRule) -> Option<&'c [u8]> {
-        let ask = || Some(Arc::from(self.validate(rule.entry, &rule.options).err()?));
+    fn options_error<'c>(&self, rule: &'c ConfiguredRule, tool: Tool) -> Option<&'c [u8]> {
+        let ran = Ran {
+            entry: rule.entry,
+            configured: Some(rule),
+            severity: rule.severity,
+        };
+        let ask = || self.load_error(ran, &rule.options, tool).map(Arc::from);
         rule.options_error.get_or_init(ask).as_deref()
     }
 
     /// [`ResolvedConfig::prepared`]
     fn prepare(&self, config: &ResolvedConfig) -> Prepared {
         let mut on = RuleBits::EMPTY;
-        let (mut order, mut typed, mut options_error) = (Vec::new(), Vec::new(), None);
+        let (mut order, mut typed) = (Vec::new(), Vec::new());
+        let (mut options_error, mut options_error_without_types) = (None, None);
         for (at, rule) in config.rules.iter().enumerate() {
             let Some(instance) = self.instance(rule) else {
                 continue;
@@ -434,11 +451,12 @@ impl<S: RuleSet> Linter<S> {
                 severity,
             };
             order.push((in_oxlint.number, slot, Arc::clone(instance)));
+            let error = self.options_error(rule, config.language.tool());
+            options_error = options_error.or(error);
             if rule.entry.meta.needs_types() {
                 typed.push(rule.entry.meta);
-            }
-            if options_error.is_none() {
-                options_error = self.options_error(rule).map(Arc::from);
+            } else {
+                options_error_without_types = options_error_without_types.or(error);
             }
         }
         order.sort_by_number(|it| it.0);
@@ -455,7 +473,8 @@ impl<S: RuleSet> Linter<S> {
             listeners: Listeners::new::<S>(&numbers),
             order: order.into_iter().map(|it| it.1).collect(),
             rules: Arc::new(rules),
-            options_error,
+            options_error: options_error.map(Arc::from),
+            options_error_without_types: options_error_without_types.map(Arc::from),
             typed: typed.into(),
             needs_modules: config.rules.iter().any(|it| it.entry.meta.needs_modules),
         }
@@ -601,7 +620,8 @@ impl<S: RuleSet> Linter<S> {
                     severity: rule.severity,
                     in_oxlint: slot.in_oxlint,
                     rule: RuleRef::Shared(instance),
-                    options_error: self.options_error(rule).map(Cow::Borrowed),
+                    options_error: (self.options_error(rule, config.language.tool()))
+                        .map(Cow::Borrowed),
                 });
             }
         }
@@ -731,10 +751,13 @@ impl<S: RuleSet> Linter<S> {
             });
         }
         // ESLint creates the rules that run, and one of them throws.
+        let has_types = file.types.is_some();
         let mut options_errors = (running.iter().filter(|it| it.severity != Severity::Off))
+            .filter(|it| has_types || !it.entry.meta.needs_types())
             .filter_map(|it| it.options_error.as_deref());
         let options_error = match is_plain {
-            true => prepared.options_error.as_deref(),
+            true if has_types => prepared.options_error.as_deref(),
+            true => prepared.options_error_without_types.as_deref(),
             false => options_errors.next(),
         };
         if let Some(options_error) = options_error {
@@ -973,8 +996,8 @@ impl<S: RuleSet> Linter<S> {
         if let Some(thrown) = file.sink.thrown.take() {
             // Where the run ends, "error:" is printed in place of a plain `Error:`.
             let error_text = match (thrown.name, file.language().tool()) {
-                ("Error", Tool::Eslint) => thrown.message,
-                (name, _) => [name.as_bytes(), b": ", &thrown.message].concat(),
+                (ErrorName::Error, Tool::Eslint) => thrown.message,
+                (name, _) => [name.text(), b": ", &thrown.message].concat(),
             };
             let id = ran(thrown.rule as usize).map_or_else(Vec::new, |it| it.id().to_vec());
             let error = ThrownError {
@@ -1856,10 +1879,17 @@ impl<'c, 'a, S: RuleSet> Inline<'_, 'c, 'a, S> {
                 .and_then(|it| linter.instance(it));
             let options_error = match shared {
                 Some(_) => existing
-                    .and_then(|it| linter.options_error(it))
+                    .and_then(|it| linter.options_error(it, flavor.tool()))
                     .map(Cow::Borrowed),
                 None if severity == Severity::Off => None,
-                None => linter.validate(entry, options).err().map(Cow::Owned),
+                None => {
+                    let ran = Ran {
+                        entry,
+                        configured: existing,
+                        severity,
+                    };
+                    (linter.load_error(ran, options, flavor.tool())).map(Cow::Owned)
+                }
             };
             let rule = match shared {
                 Some(rule) => RuleRef::Shared(&**rule),

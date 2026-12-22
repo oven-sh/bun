@@ -598,6 +598,10 @@ impl Rule for IdLength {
         }
     }
 
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        options.validate_patterns(options.object(0), &["exceptionPatterns"], "u")
+    }
+
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         if file.language().is_oxlint() {
             let mut on = On::new()

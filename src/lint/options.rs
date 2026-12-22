@@ -1,17 +1,72 @@
 //! A rule's options: the array elements after the severity in `"rule": ["error", ..]`.
 
+use crate::regex;
 pub use bun_sema::json::Json;
+
+/// What [`Options::validate_pattern`] makes of an invalid pattern.
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) enum InvalidPattern<'o> {
+    #[default]
+    IsError,
+    /// ESLint's error has the id of the rule.
+    IsThrownBy(&'o [u8]),
+    /// oxlint checks patterns when it reads its config, for another engine, or goes on without them.
+    IsIgnored,
+}
 
 /// A rule's options, as an array like ESLint's `context.options`.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Options<'o> {
     values: &'o [Json],
+    invalid_pattern: InvalidPattern<'o>,
 }
 
 impl<'o> Options<'o> {
     #[inline]
     pub fn new(values: &'o [Json]) -> Self {
-        Options { values }
+        Options::to_validate(values, InvalidPattern::IsError)
+    }
+
+    /// For [`Rule::validate`](crate::rule::Rule::validate).
+    #[inline]
+    pub(crate) fn to_validate(values: &'o [Json], invalid_pattern: InvalidPattern<'o>) -> Self {
+        Options {
+            values,
+            invalid_pattern,
+        }
+    }
+
+    /// For [`Rule::validate`](crate::rule::Rule::validate): what `new RegExp(pattern, flags)` throws in `create`. It
+    /// compiles nothing, since it runs for each config.
+    pub fn validate_pattern(&self, pattern: &[u8], flags: &str) -> Result<(), Vec<u8>> {
+        let before = match self.invalid_pattern {
+            InvalidPattern::IsError => [&b""[..]; 3],
+            InvalidPattern::IsThrownBy(rule) => {
+                [b"SyntaxError: Error while loading rule '", rule, b"': "]
+            }
+            InvalidPattern::IsIgnored => return Ok(()),
+        };
+        let mode = regex::Mode::from_flags(flags.as_bytes());
+        let syntax = regex::Options::of_engines();
+        regex::validate_pattern(pattern, mode, syntax, &mut regex::Ignore).map_err(|error| {
+            let after = format!("/{flags}: {}", error.reason());
+            let message: &[u8] = b"Invalid regular expression: /";
+            [&before.concat(), message, pattern, after.as_bytes()].concat()
+        })
+    }
+
+    /// The same for the string, or each string in the array, at each of `keys` in `object`.
+    #[inline(never)]
+    pub fn validate_patterns(
+        &self,
+        object: Object<'o>,
+        keys: &[&str],
+        flags: &str,
+    ) -> Result<(), Vec<u8>> {
+        (keys.iter())
+            .flat_map(|key| object.get(key).into_iter().chain(object.array(key)))
+            .filter_map(Json::as_str)
+            .try_for_each(|pattern| self.validate_pattern(pattern, flags))
     }
 
     #[inline]

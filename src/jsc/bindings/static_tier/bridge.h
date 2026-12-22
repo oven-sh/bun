@@ -270,14 +270,23 @@ static i64 each_weak_key(auto visit) {
 RARE void anchor_tied(void) {
   if (!BRIDGE.may_tie || BRIDGE.keeps_wrappers) return;
   i64 before = BRIDGE.anchored.size();
-  // A private field changes the structure. Another copy may own a key, such as the `searchParams` of a URL. The buffer of a view has its own entry.
-  auto owns_no_key = [](JSC::JSType type) { return JSC::isTypedArrayTypeIncludingDataView(type) || type == JSC::ArrayBufferType || type == JSC::JSDateType || type == JSC::JSPromiseType; };
-  for (auto& entry : BRIDGE.wrappers.values()) if (JSObject* o = entry.object.get(); o && (!(handler_of(o) || owns_no_key(o->type())) || o->structure()->didTransition())) anchor_wrapper(o);
-  i64 keys = each_weak_key([](JSC::JSCell* key) {
+  using Bun::Bindgen::Generated::JSURL, Bun::Bindgen::Generated::JSURLSearchParams;
+  B has_queries = false;
+  i64 keys = each_weak_key([&](JSC::JSCell* key) {
+    has_queries |= key->inherits<JSURLSearchParams>();
     // It may be a likeness.
     if (JSValue id = key->isObject() ? static_id(JSC::asObject(key)) : JSC::jsUndefined(); id.isNumber())
       if (auto found = BRIDGE.wrappers.find(table_key(id.asNumber())); found != BRIDGE.wrappers.end() && found->value.object) anchor_wrapper(found->value.object.get());
   });
+  // A copy may own a key, such as the `searchParams` of a URL. The buffer of a view has its own entry.
+  auto may_own_key = [&](JSObject* o, JSC::JSType type) {
+    if (handler_of(o) || JSC::isTypedArrayTypeIncludingDataView(type) || type == JSC::ArrayBufferType || type == JSC::JSDateType || type == JSC::JSPromiseType || type == JSC::RegExpObjectType) return false;
+    auto* url = dynamicDowncast<JSURL>(o);
+    return url ? url->m_searchParams && (has_queries || url->m_searchParams->structure()->didTransition()) : !o->inherits<JSURLSearchParams>();
+  };
+  // A private field changes the structure. That of an error has changed once from the start.
+  auto has_changed = [](JSC::Structure* s) { return s->didTransition() && s->previousID() != BRIDGE.error_structure; };
+  for (auto& entry : BRIDGE.wrappers.values()) if (JSObject* o = entry.object.get(); o && (may_own_key(o, o->type()) || has_changed(o->structure()))) anchor_wrapper(o);
   // Only a full collection takes an anchored one. If that is over a quarter of them, "dyn_hold_owned" costs less.
   // It also does if many keys are read for each few new wrappers, as when those are heavy.
   BRIDGE.anchor_credit = std::min(BRIDGE.anchor_credit - 4 * (BRIDGE.anchored.size() - before) - keys / 32, ANCHOR_CREDIT);

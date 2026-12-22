@@ -12,6 +12,7 @@
 #include "BunString.h"
 #include "ErrorCode.h"
 #include "ErrorStackTrace.h"
+#include "GeneratedDOMURL.h"
 #include "JS2Native.h"
 #include "JSNextTickQueue.h"
 #include "NodeAsyncHooks.h"

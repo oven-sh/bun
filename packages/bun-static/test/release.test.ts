@@ -201,7 +201,7 @@ describe.concurrent.skipIf(!hasTier).each([PARTS, OPEN, `${PARTS} --check`])("co
         exports.ties = {
           map: [o => new (class extends WeakMap {})([[o, 1]]), (o, map) => map.has(o)],
           set: [o => new WeakSet([o]), (o, set) => set.has(o)],
-          part: [o => new WeakSet([o.buffer ?? o]), (o, set) => set.has(o.buffer ?? o)],
+          part: [o => new WeakSet([o.buffer ?? o.searchParams ?? o]), (o, set) => set.has(o.buffer ?? o.searchParams ?? o)],
           ref: [o => new WeakRef(o), (o, ref) => ref.deref() === o],
           target: [(o, held = Symbol()) => (registry.register(o, held), held), (o, held) => !finalized.has(held)],
           token: [o => registry.register(finalized, 1, o), o => registry.unregister(o)],
@@ -211,7 +211,8 @@ describe.concurrent.skipIf(!hasTier).each([PARTS, OPEN, `${PARTS} --check`])("co
         exports.read = o => o.n;
         exports.tables = count => Array.from({ length: count }, () => new WeakMap());`,
       "main.mjs": `${LOAD}
-        const kinds = () => [{}, [], () => {}, class {}, new Error(), new Map(), new Date(), new Uint8Array(1), Promise.resolve()];
+        const kinds = () => [{}, [], () => {}, class {}, new Error(), new Map(), new Date(), new Uint8Array(1), Promise.resolve(),
+          /a/, new URL("a:b"), new URLSearchParams()];
         const tied = Object.entries(plugin.ties).flatMap(([name, [tie, has]]) =>
           kinds().map((o, n) => ({ name: name + n, o, has, holder: tie(o) })),
         );
@@ -225,7 +226,28 @@ describe.concurrent.skipIf(!hasTier).each([PARTS, OPEN, `${PARTS} --check`])("co
         console.log(tied.length, tables.length, tied.filter(({ o, has, holder }) => !has(o, holder)).map(x => x.name));`,
     });
     await build(cwd, "main.mjs", ...flags.split(" "), "--allow-code-from-disk");
-    for (const count of ["0", "20000"]) expect(await run(cwd, "./main", count)).toBe(`72 ${count} []\n`);
+    for (const count of ["0", "20000"]) expect(await run(cwd, "./main", count)).toBe(`96 ${count} []\n`);
+  }, 600_000);
+
+  test("keeps a private field of the query of a URL", async () => {
+    using cwd = tempDir("bun-static-release", {
+      "plugin.cjs": `class Same { constructor(o) { return o; } }
+        class Field extends Same { #x = 1; static has = o => #x in o; }
+        exports.tie = url => void new Field(url.searchParams);
+        exports.has = url => Field.has(url.searchParams);
+        exports.read = o => o.n;`,
+      "main.mjs": `${LOAD}
+        const url = new URL("a:b?c");
+        plugin.tie(url);
+        for (let round = 0; round < 3; round++) {
+          await turn();
+          for (let n = 0; n < 1e4; n++) plugin.read({ n });
+          Bun.gc(true);
+        }
+        console.log(plugin.has(url));`,
+    });
+    await build(cwd, "main.mjs", ...flags.split(" "), "--allow-code-from-disk");
+    expect(await run(cwd, "./main")).toBe("true\n");
   }, 600_000);
 
   test("cancels a callback that is already due", async () => {
@@ -263,6 +285,8 @@ describe.concurrent.skipIf(!hasTier).each([PARTS, OPEN, `${PARTS} --check`])("co
           const kind = process.argv[2];
           const kept = Array.from({ length: kind === "live" ? 3e5 : 0 }, (_, n) => ({ n }));
           if (kind === "many") for (let n = 0; n < 5e4; n++) plugin.add({ n });
+          for (const make of kind === "live" ? [() => /a/, () => new Error(), () => new URL("a:b")] : [])
+            for (let n = 0; n < 3e4; n++) plugin.read(make());
           const before = megabytes("VmHWM");
           for (const o of kept) plugin.read(o);
           const pass = kind === "none" ? plugin.read : plugin.add;

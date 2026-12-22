@@ -18,6 +18,11 @@ enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Targe
 constexpr u64 WRAPPER_BYTES = 1024;
 // In case it is far more, the engine also collects when the static heap has doubled and grown by this.
 constexpr u64 SPARE_PAGES = (64 << 20) / PAGE;
+// Or has taken half the room that was left. Nothing else may collect while only the engine's strings arrive.
+INLINE u64 next_page_limit(void) {
+  i64 left = PAGE_LIMIT - std::max(first_own_page, FIRST_PAGE) - state.used_pages;
+  return state.used_pages + std::clamp<i64>(left / 2, SPARE_PAGES / 4, state.used_pages + SPARE_PAGES);
+}
 constexpr i64 ANCHOR_CREDIT = 1 << 15, MAX_WEAK_KEYS = 1 << 15;
 // In place of the node of an object that only the tables hold, and that no edge starts or ends at.
 constexpr i32 ISOLATED = 1;
@@ -111,7 +116,7 @@ struct Bridge {
   u64 late_turns { 0 };
   // See `program_has_room`.
   u64 wanted_room { 0 };
-  u64 round { 1 }, depth { 0 }, weight { 0 }, limit { 0 }, page_limit { 2 * state.used_pages + SPARE_PAGES };
+  u64 round { 1 }, depth { 0 }, weight { 0 }, limit { 0 }, page_limit { next_page_limit() };
   Lock lock;
   // The strings and buffers whose bytes the engine uses.
   HashCountedSet<P> shared;
@@ -654,7 +659,7 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
   JSValue limit = call_part(PART(Relieve), { JSC::jsBoolean(has_grown), JSC::jsNumber(engine_size() + state.used_pages * PAGE), JSC::jsBoolean(has_survivors) });
   if (has_survivors) BRIDGE.surviving_bytes = BRIDGE.realm->vm().heap.sizeAfterLastFullCollection();
   if (has_grown) BRIDGE.relieved_bytes = engine_size();
-  BRIDGE.page_limit = has_grown ? 2 * state.used_pages + SPARE_PAGES : page_limit;
+  BRIDGE.page_limit = has_grown ? next_page_limit() : page_limit;
   BRIDGE.limit = scope.exception() ? next : limit.asNumber();
 }
 INLINE Word next_word(void) { return constant(BRIDGE.outgoing[BRIDGE.start].pointer).word; }

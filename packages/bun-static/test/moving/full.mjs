@@ -230,6 +230,13 @@ const cases = {
     ballast.fill(null);
     assert.equal((await decode())[0].length, 128 * MB + 1);
   },
+  "short strings of the engine in a large heap"() {
+    const holder = vm.runInThisContext("({ get text() { return 'a'.repeat(5000); } })");
+    leave(256);
+    let total = 0;
+    for (let n = 0; n < 2e5; n++) total += holder.text.length;
+    assert.equal(total, 1e9);
+  },
   async "more output of a codec than fits"() {
     const many = pack => Buffer.concat(Array(400).fill(pack(Buffer.alloc(MB))));
     const [gzip, zstd] = [many(zlib.gzipSync), zlib.zstdCompressSync(Buffer.alloc(400 * MB))];

@@ -131,7 +131,7 @@ The `exited` property is a `Promise` that resolves when the process exits.
 const proc = Bun.spawn(["bun", "--version"]);
 
 await proc.exited; // resolves when process exit
-proc.killed; // boolean — was the process killed?
+proc.killed; // boolean — has the process exited?
 proc.exitCode; // null | number
 proc.signalCode; // null | "SIGABRT" | "SIGALRM" | ...
 ```
@@ -141,7 +141,6 @@ To kill a process:
 ```ts index.ts icon="/icons/typescript.svg"
 const proc = Bun.spawn(["bun", "--version"]);
 proc.kill();
-proc.killed; // true
 
 proc.kill(15); // specify a signal code
 proc.kill("SIGTERM"); // specify a signal name

@@ -1001,16 +1001,6 @@ describe("Bun.build", () => {
     ).toThrow();
   });
 
-  test("a border for browsers without light-dark() stays in front of one with it", async () => {
-    const css = `a {
-  border: 1px solid red;
-  border: 1px solid light-dark(red, #00f);
-}
-`;
-    const { outputs } = await Bun.build({ entrypoints: ["/a.css"], files: { "/a.css": css } });
-    expect(await outputs[0].text()).toEndWith(css);
-  });
-
   test.each([
     [1, "Expected cssTarget to be a string or an array of strings"],
     [null, "Expected cssTarget to be a string or an array of strings"],

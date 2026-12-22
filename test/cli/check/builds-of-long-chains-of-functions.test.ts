@@ -9,7 +9,7 @@ const buildAndRun = async (program: string) => {
   using dir = tempDir("check-builds-of-long-chains", { "main.ts": program });
   const outfile = join(String(dir), isWindows ? "out.exe" : "out");
   const built = await run(
-    [bunExe(), "build", "--no-install", "--compile", "--aot", "./main.ts", `--outfile=${outfile}`],
+    [bunExe(), "build", "--compile", "--aot", "./main.ts", `--outfile=${outfile}`],
     String(dir),
     bunEnv,
   );

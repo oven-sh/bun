@@ -2,16 +2,17 @@ use bun_collections::HashMap;
 use bun_collections::smallvec::SmallVec;
 use bun_core::StackCheck;
 use bun_core::String as BunString;
-use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope};
+use bun_jsc::bindgen::{JsBytes, JsHeap, JsLocal, JsScope};
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsError, JsResult, TemporalType, wtf};
 use bun_parsers::toml::TOML;
 
-pub(crate) fn parse(heap: &JsHeap<'_>, input: &[u8]) -> JsResult<JSValue> {
+pub(crate) fn parse<'a>(heap: &JsHeap<'a>, input: JsBytes<'a>) -> JsResult<JSValue> {
     // SAFETY: parsing runs no JavaScript. Nor does making the result: its keys are strings, its properties are defined
     // and not set, and a date or a time is `Temporal.*.from` of a primitive string, which looks nothing up. What throws
     // returns without reading `input` again.
     let global = unsafe { heap.global() };
-    super::with_text_format_source(global, input, b"input.toml", |arena, log, source| {
+    let input = super::text_format_bytes(global, heap, input)?;
+    super::with_text_format_source(global, &input, b"input.toml", |arena, log, source| {
         let root =
             match TOML::parse(source, log, arena, false) {
                 Ok(v) => v,
@@ -145,12 +146,7 @@ impl Stringifier {
     }
 
     fn mark_visiting(&mut self, global: &JSGlobalObject, value: JSValue) -> StringifyResult<()> {
-        let was_present = self
-            .visiting
-            .get_or_put(value)
-            .map_err(|_| StringifyError::Js(JsError::OutOfMemory))?
-            .found_existing;
-        if was_present {
+        if self.visiting.insert(value, ()).is_some() {
             return Err(global
                 .throw(format_args!("Converting circular structure to TOML"))
                 .into());
@@ -304,12 +300,9 @@ impl Stringifier {
             return Err(StringifyError::StackOverflow);
         }
 
-        if value.is_boolean() {
-            self.builder.append_latin1(if value.as_boolean() {
-                b"true"
-            } else {
-                b"false"
-            });
+        if let Some(boolean) = value.get_boolean() {
+            self.builder
+                .append_latin1(if boolean { b"true" } else { b"false" });
             return Ok(());
         }
 
@@ -440,8 +433,8 @@ impl Stringifier {
     }
 
     fn append_number(&mut self, value: JSValue) {
-        if value.is_int32() {
-            self.builder.append_int(value.as_int32());
+        if let Some(int) = value.get_int32() {
+            self.builder.append_int(int);
             return;
         }
         let num = value.as_number();

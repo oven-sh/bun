@@ -40,6 +40,7 @@ pub struct Span {
     pub start: u32,
     pub end: u32,
 }
+bun_sort::number_key! { Span: (FileId, u32, u32), |it| (it.file, it.start, it.end); }
 
 impl Span {
     pub fn of_node(hir: &File<'_>, file: FileId, node: NodeData) -> Span {
@@ -119,6 +120,13 @@ impl DiagnosticBuffer {
         self.diagnostics.retain(|it| {
             it.severity != Severity::Error || !it.span.is_some_and(|span| is_refused(span.file))
         });
+    }
+
+    pub(crate) fn take_all_with(&mut self, code: Code) -> Vec<Diagnostic> {
+        let all = std::mem::take(&mut self.diagnostics).into_iter();
+        let (taken, left) = all.partition(|it| it.code == code);
+        self.diagnostics = left;
+        taken
     }
 
     pub(crate) fn add_int32_flow(&mut self, flow: Int32Flow) {
@@ -306,6 +314,8 @@ pub(crate) fn new_driver_diagnostic(
         source_line: 0,
         related: Vec::new(),
         project: 0,
+        external_source: Box::default(),
+        found_at: None,
         class: COMPILER_DIAGNOSTIC_CLASS,
         subject: DiagnosticSubject::None,
         file: None,

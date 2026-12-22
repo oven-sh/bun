@@ -17,12 +17,13 @@
 #include "ModuleGraph.h"
 #include "ModuleLoader.h"
 #include "PathInlines.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "WebCoreJSBuiltins.h"
 #include "ZigGlobalObject.h"
 #if ENABLE(AOT)
 #include "RemovableFeatures.h"
 
+#include <JavaScriptCore/AOTHost.h>
 #include <JavaScriptCore/AOTImage.h>
 #include <JavaScriptCore/AOTPropertyWalk.h>
 #endif
@@ -247,6 +248,12 @@ std::optional<AOT::ModuleID> compiledModuleForPath(const String& path)
 {
     auto module = findModuleForPath(path);
     return module && AOT::isNativeModule(*module) ? std::nullopt : module;
+}
+
+bool isCompiledCommonJSModule(const String& path)
+{
+    auto module = hasCompiledModules() ? compiledModuleForPath(path) : std::nullopt;
+    return module && !AOT::isESModule(*module) && !AOT::isDataFile(*module);
 }
 
 String uncompiledCallerFile(VM& vm, CallFrame* callFrame)
@@ -791,7 +798,7 @@ JSPromise* compiledModuleSource(Zig::GlobalObject* globalObject, const String& k
     if (scope.exception()) [[unlikely]]
         return rejected();
     JSPromise* source = JSPromise::create(vm, globalObject->promiseStructure());
-    if (!turn && !hasCalledWaitingFactory && globalObject->onLoadPlugins.compiledMockFactories.isEmpty()) [[likely]] {
+    if (!turn && !hasCalledWaitingFactory && globalObject->onLoadPlugins.compiledMockFactories.isEmpty() && globalObject->onLoadPlugins.patchesOfRequiredMocks.isEmpty()) [[likely]] {
         // The entry of a file that another file imports exists while it is fetched, so a mock finds it.
         if (isBunTest && !testFileModuleLoader(globalObject)->registryEntry(Identifier::fromString(vm, key)))
             AOT::didFetch(globalObject, record);
@@ -841,6 +848,23 @@ static std::optional<AOT::ModuleID> compiledModuleOfRequirer(JSCommonJSModule* r
     if (asker == JSCommonJSModule::noCompiledModule)
         return std::nullopt;
     return AOT::ModuleID(asker);
+}
+
+void noteRequirerOfLoadedModule(Zig::GlobalObject* globalObject, JSCommonJSModule* requirer, JSCommonJSModule* required)
+{
+    if (!reloadsFilesFromDisk() || !compiledModuleOfRequirer(requirer))
+        return;
+    if (required->compiledModule != JSCommonJSModule::noCompiledModule || required->compiledModuleLoadedInto != JSCommonJSModule::noCompiledModule)
+        return;
+    JSValue key = required->filename();
+    JSValue file = requirer->filename();
+    if (!key || !key.isString() || !file || !file.isString())
+        return;
+    String requiredPath = asString(key)->tryGetValue().data;
+    String requirerPath = asString(file)->tryGetValue().data;
+    if (requiredPath.isNull() || requirerPath.isNull())
+        return;
+    globalObject->onLoadPlugins.laterRequirersOfFilesFromSource.ensure(requiredPath, [] { return HashSet<String>(); }).iterator->value.add(requirerPath);
 }
 
 static void requireInto(Zig::GlobalObject* globalObject, JSCommonJSModule* target, AOT::ModuleID module, std::optional<AOT::ModuleID> referrer = std::nullopt)
@@ -1225,6 +1249,7 @@ void didDeleteRequireCacheEntry(Zig::GlobalObject* globalObject, const String& k
     if (module && AOT::isLoadInFlight(globalObject, *module))
         return;
     globalObject->onLoadPlugins.requirersOfCompiledFiles.remove(key);
+    globalObject->onLoadPlugins.laterRequirersOfFilesFromSource.remove(key);
     RELEASE_AND_RETURN(scope, didDeleteModuleMockKey(globalObject, key));
 }
 
@@ -1493,6 +1518,9 @@ void willSetRequireCacheEntry(Zig::GlobalObject* globalObject, const String& key
     // `require.cache[path] = { exports: fake }`, as tests replace a CommonJS module.
     if (reloadsFilesFromDisk())
         RELEASE_AND_RETURN(scope, AOT::willReplaceRequireCacheEntry(globalObject, *module));
+    // With --obfuscate, this path is what require.resolve() and __filename give.
+    if (!AOT::mayHaveProgramCacheEntry(*module) && AOT::Image::current()->isObfuscated())
+        return;
     RELEASE_AND_RETURN(scope, AOT::willSetRequireCacheEntry(globalObject, *module, entry));
 }
 
@@ -2004,7 +2032,7 @@ static JSValue createLoadError(JSGlobalObject* realm, const String& path)
     // The engine parses the text of a JSON file next, and what that throws stays thrown.
     if (source.result.value.tag == SyntheticModuleType::JSONForObjectLoader) {
         auto scope = DECLARE_THROW_SCOPE(realm->vm());
-        JSC::JSONParseWithException(realm, source.result.value.source_code.toWTFString(BunString::NonNull));
+        JSC::callRemovable<JSC::RemovableFeature::JSONParse, JSC::RemovedFeatureStub::Throw, JSC::JSONParseWithException>(realm, source.result.value.source_code.toWTFString(BunString::NonNull));
         RELEASE_AND_RETURN(scope, JSValue());
     }
     return {};
@@ -2291,15 +2319,15 @@ static void fulfillFetchesInLaterTick(WebCore::ScriptExecutionContext& context, 
         if (isBunTest && !wasPostponed && (Bun__AOT__isBetweenLoadOfTestFileAndItsCallbacks(context.globalObject()) || Bun__AOT__hasImmediatesYetToRun(context.globalObject()))) [[unlikely]]
             return fulfillFetchesInLaterTick(context, true);
         // As in `bun test`, an earlier read finishes first.
-        std::optional<uint32_t> batch = AOT::firstDeferredBatchNumber(context.vm());
-        if (!AOT::fulfillDeferredFetches(context.vm(), Bun__AOT__transpilerJobsCompleted(context.globalObject()))) [[unlikely]]
+        std::optional<uint32_t> batch = AOT::firstDeferredBatchNumber(context.globalObject()->vm());
+        if (!AOT::fulfillDeferredFetches(context.globalObject()->vm(), Bun__AOT__transpilerJobsCompleted(context.globalObject()))) [[unlikely]]
             return fulfillFetchesInLaterTick(context, wasPostponed);
         // Jobs and ticks that the delivery queued run here, so that the runtime sees where it ends: what a later turn requests is deferred again.
         defaultGlobalObject(context.globalObject())->drainMicrotasks();
         // `bun test` drains the microtasks between two sources that arrive in one turn.
-        while (isBunTest && batch && AOT::firstDeferredBatchNumber(context.vm()) == batch && AOT::fulfillDeferredFetches(context.vm(), Bun__AOT__transpilerJobsCompleted(context.globalObject())))
+        while (isBunTest && batch && AOT::firstDeferredBatchNumber(context.globalObject()->vm()) == batch && AOT::fulfillDeferredFetches(context.globalObject()->vm(), Bun__AOT__transpilerJobsCompleted(context.globalObject())))
             defaultGlobalObject(context.globalObject())->drainMicrotasks();
-        AOT::didDrainDeferredFetchJobs(context.vm());
+        AOT::didDrainDeferredFetchJobs(context.globalObject()->vm());
     });
 }
 
@@ -2309,7 +2337,7 @@ static uint64_t scheduleFetchFulfillment(JSGlobalObject* globalObject)
     // An executable has every source, so a waiting graph continues after the jobs, before timers and immediates, as in `bun run` and Node.js.
     if (!isBunTest) {
         context.postTask([](WebCore::ScriptExecutionContext& context) {
-            AOT::fulfillDeferredFetches(context.vm());
+            AOT::fulfillDeferredFetches(context.globalObject()->vm());
         });
         return 0;
     }
@@ -2721,6 +2749,11 @@ extern "C" void Bun__AOT__adoptPagesForNewThread(void* pages) { JSC::AOT::adoptP
 extern "C" void Bun__AOT__releaseUnusedPagesOfThread() { JSC::AOT::releaseUnusedPagesOfThread(); }
 extern "C" void Bun__AOT__didStartThread() { JSC::AOT::didStartThread(nullptr); }
 
+extern "C" bool Bun__AOT__tryThrowWithoutError(JSC::JSGlobalObject* globalObject)
+{
+    return JSC::AOT::tryThrowWithoutError(globalObject);
+}
+
 extern "C" bool Bun__AOT__entryPointIsCommonJS(JSC::JSGlobalObject* globalObject)
 {
     return JSC::AOT::entryPointIsCommonJS(globalObject);
@@ -2740,11 +2773,11 @@ extern "C" void Bun__AOT__forEachFilePathStartingWith(BunAOTBytes start, void* c
 }
 
 // For `bun test --aot --coverage`, on the thread of the VM.
-extern "C" void Bun__AOT__forEachCountedFile(JSC::VM* vm, void* context, void (*each)(void* context, BunAOTBytes description, const uint64_t* counts, size_t count))
+extern "C" void Bun__AOT__forEachCountedFile(JSC::VM* vm, void* context, void (*each)(void* context, BunAOTBytes description, FfiSlice<uint64_t> counts))
 {
     JSC::AOT::forEachCountedFile(*vm, [&](const String& description, std::span<const uint64_t> counts) {
         CString bytes = makeUTF8CString(description);
-        each(context, BunAOTBytes { byteCast<uint8_t>(bytes.span().data()), bytes.length() }, counts.data(), counts.size());
+        each(context, BunAOTBytes { byteCast<uint8_t>(bytes.span().data()), bytes.length() }, { counts.data(), counts.size() });
     });
 }
 

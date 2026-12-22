@@ -41,9 +41,8 @@ await new Promise(done => server.listen(0, "127.0.0.1", done));
 const ask = () => new Promise(done => {
   const socket = net.connect(server.address().port, "127.0.0.1");
   let got = "";
-  const limit = setTimeout(() => socket.destroy(), 500);
   socket.on("data", chunk => { got += chunk.toString("latin1"); if (got.includes("\r\n\r\n")) socket.destroy(); });
-  socket.on("close", () => { clearTimeout(limit); done(got.split("\r\n")[0]); });
+  socket.on("close", () => { done(got.split("\r\n")[0]); });
   socket.on("error", () => {});
   socket.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
 });

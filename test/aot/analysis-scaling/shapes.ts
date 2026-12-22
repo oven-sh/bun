@@ -298,4 +298,15 @@ export const shapes: Shape[] = [
     bytesPerItem: 1024 * 1024,
     write: declaredInterfaceOverConditionalTypes,
   },
+  {
+    name: "a ring of generic functions",
+    counted: "functions",
+    sizes: [2_500, 10_000],
+    instructionsPerItem: 800_000,
+    bytesPerItem: 64 * 1024,
+    write: count => ({
+      "tsconfig.json": `{ "compilerOptions": { "strict": false, "target": "esnext", "module": "preserve" } }\n`,
+      "main.ts": `${Array.from({ length: count }, (_, index) => `function link${index}<T>(value: T, steps: number) { return steps > 0 ? link${(index + 1) % count}(value, steps - 1) : value; }\n`).join("")}${count ? "console.log(link0(3, 5));" : "export {};"}\n`,
+    }),
+  },
 ];

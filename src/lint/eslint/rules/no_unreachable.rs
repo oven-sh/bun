@@ -154,7 +154,7 @@ impl<'a> State<'a> {
             return;
         }
         // oxlint reports each statement.
-        if !file.language().is_oxlint && file.token_before(node).is_some_and(|before| range.contains(before.span())) {
+        if !file.language().is_oxlint() && file.token_before(node).is_some_and(|before| range.contains(before.span())) {
             self.range = Some(range.to(node));
             return;
         }
@@ -180,7 +180,7 @@ impl<'a> State<'a> {
         if is_reachable && self.range.is_none() || !is_listened_for(stmt) {
             return;
         }
-        let is_oxlint = stmt.file().language().is_oxlint;
+        let is_oxlint = stmt.file().language().is_oxlint();
         if !is_reachable && is_oxlint && self.oxlint_skips(stmt) {
             return;
         }
@@ -284,22 +284,22 @@ fn hint<'a>(range: Span, file: &'a File<'a>) -> Option<String> {
         cause = list.before(cause.span().start)?;
     }
     let line = file.line_of(cause.span().start);
-    let (jump, construct) = match cause.tag() {
-        StmtTag::Return => ("return", ""),
-        StmtTag::Throw => ("throw", ""),
-        StmtTag::Break => ("break", ""),
-        StmtTag::Continue => ("continue", ""),
-        StmtTag::While | StmtTag::DoWhile | StmtTag::For => {
-            return Some(format!("The loop on line {line} only exits by return or throw."));
-        }
-        StmtTag::If => ("", "if"),
-        StmtTag::Switch => ("", "switch"),
-        StmtTag::Try => ("", "try"),
-        _ => ("", "statement"),
+    let nothing_after = |jump: &str| format!("Nothing runs after the {jump} on line {line}.");
+    let every_path_through = |construct: &str| {
+        format!("Every path through the {construct} on line {line} ends in return, throw, break or continue.")
     };
-    Some(match construct {
-        "" => format!("Nothing runs after the {jump} on line {line}."),
-        _ => format!("Every path through the {construct} on line {line} ends in return, throw, break or continue."),
+    Some(match cause.tag() {
+        StmtTag::Return => nothing_after("return"),
+        StmtTag::Throw => nothing_after("throw"),
+        StmtTag::Break => nothing_after("break"),
+        StmtTag::Continue => nothing_after("continue"),
+        StmtTag::While | StmtTag::DoWhile | StmtTag::For => {
+            format!("The loop on line {line} only exits by return or throw.")
+        }
+        StmtTag::If => every_path_through("if"),
+        StmtTag::Switch => every_path_through("switch"),
+        StmtTag::Try => every_path_through("try"),
+        _ => every_path_through("statement"),
     })
 }
 
@@ -321,7 +321,7 @@ impl Rule for NoUnreachable {
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         // oxlint doesn't report class fields.
-        if !file.language().is_oxlint && has_constructor_without_super_call(file) {
+        if !file.language().is_oxlint() && has_constructor_without_super_call(file) {
             return On::new()
                 .enter(STATEMENTS)
                 .enter(NodeTags::FUNC)

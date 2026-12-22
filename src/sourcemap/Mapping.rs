@@ -114,23 +114,12 @@ pub struct List {
 
 impl List {
     fn ensure_with_names(&mut self) -> Result<(), bun_alloc::AllocError> {
-        if matches!(self.r#impl, ListValue::WithNames(_)) {
+        let ListValue::WithoutNames(without_names) = &self.r#impl else {
             return Ok(());
-        }
-
-        // Move the without_names list out, build the with_names list, then
-        // assign back (satisfies the borrow checker). The old list drops at
-        // end of scope.
-        let ListValue::WithoutNames(without_names) = core::mem::replace(
-            &mut self.r#impl,
-            ListValue::WithNames(MultiArrayList::default()),
-        ) else {
-            unreachable!()
         };
 
         let mut with_names: MultiArrayList<Mapping> = MultiArrayList::default();
         with_names.ensure_total_capacity(without_names.len())?;
-        // `without_names` drops at end of scope (was `defer without_names.deinit(allocator)`).
 
         // MultiArrayList has no
         // public `set_len`; rebuild element-wise (capacity already reserved, so no
@@ -240,10 +229,7 @@ impl List {
     // own their storage and free on Drop.
 
     pub fn get_name(&self, index: i32) -> Option<&[u8]> {
-        if index < 0 {
-            return None;
-        }
-        let i = usize::try_from(index).expect("int cast");
+        let i = usize::try_from(index).ok()?;
 
         if i >= self.names.len() {
             return None;
@@ -298,7 +284,10 @@ impl Lookup {
 
         let name: &[u8] = &source_map.external_source_names[source_idx];
 
-        if source_map.standalone_module_graph.is_none() && bun_paths::is_absolute(base_filename) {
+        if source_map.standalone_module_graph.is_none()
+            && bun_paths::is_absolute(base_filename)
+            && !bun_core::strings::contains(name, b"://")
+        {
             let path = path_of_source(base_filename, name);
             return Some(bun_core::String::clone_utf8(&path));
         }
@@ -365,6 +354,7 @@ impl Lookup {
 
 /// `source` is an entry of the `sources` of the map for `generated_file`.
 fn path_of_source(generated_file: &[u8], source: &[u8]) -> bun_paths::Path {
+    let source: &[u8] = &crate::url::path_from_source(source);
     let dir = bun_paths::dirname_or_root(generated_file);
     let mut path = bun_paths::Path::resolve(&[dir, &from_portable_rooted(source)]);
     path.copy_trailing_sep_from(source);
@@ -467,8 +457,8 @@ pub fn parse(
         }
     }
 
-    while remain.len() > 0 {
-        if remain[0] == b';' {
+    while let [first, ..] = *remain {
+        if first == b';' {
             generated.columns = Ordinal::START;
 
             while remain.starts_with(&SEMICOLON_RUN) {
@@ -476,9 +466,9 @@ pub fn parse(
                 remain = &remain[HALF_USIZE..];
             }
 
-            while remain.len() > 0 && remain[0] == b';' {
+            while let [b';', rest @ ..] = remain {
                 generated.lines = generated.lines.add_scalar(1);
-                remain = &remain[1..];
+                remain = rest;
             }
 
             if remain.len() == 0 {
@@ -504,15 +494,15 @@ pub fn parse(
             .columns
             .zero_based()
             .wrapping_add(generated_column_delta.value);
-        if generated_column < 0 {
+        let Some(generated_column) = Ordinal::try_from_zero_based(generated_column) else {
             return Err(ParseFail {
                 err: crate::Error::InvalidGeneratedColumnValue,
                 loc: Loc {
                     start: i32::try_from(bytes.len() - remain.len()).unwrap_or(i32::MAX),
                 },
             });
-        }
-        generated.columns = Ordinal::from_zero_based(generated_column);
+        };
+        generated.columns = generated_column;
 
         remain = &remain[generated_column_delta.start..];
 
@@ -520,16 +510,13 @@ pub fn parse(
         // 4, or 5 variable-length fields. Having one field means there's no
         // original location information, which is pretty useless. Just ignore
         // those entries.
-        if remain.len() == 0 {
-            break;
-        }
-
-        match remain[0] {
-            b',' => {
-                remain = &remain[1..];
+        match remain {
+            [] => break,
+            [b',', rest @ ..] => {
+                remain = rest;
                 continue;
             }
-            b';' => {
+            [b';', ..] => {
                 continue;
             }
             _ => {}
@@ -572,15 +559,15 @@ pub fn parse(
             .lines
             .zero_based()
             .wrapping_add(original_line_delta.value);
-        if original_line < 0 {
+        let Some(original_line) = Ordinal::try_from_zero_based(original_line) else {
             return Err(ParseFail {
                 err: crate::Error::InvalidOriginalLineValue,
                 loc: Loc {
                     start: i32::try_from(bytes.len() - remain.len()).unwrap_or(i32::MAX),
                 },
             });
-        }
-        original.lines = Ordinal::from_zero_based(original_line);
+        };
+        original.lines = original_line;
         remain = &remain[original_line_delta.start..];
 
         // Read the original column
@@ -598,22 +585,22 @@ pub fn parse(
             .columns
             .zero_based()
             .wrapping_add(original_column_delta.value);
-        if original_column < 0 {
+        let Some(original_column) = Ordinal::try_from_zero_based(original_column) else {
             return Err(ParseFail {
                 err: crate::Error::InvalidOriginalColumnValue,
                 loc: Loc {
                     start: i32::try_from(bytes.len() - remain.len()).unwrap_or(i32::MAX),
                 },
             });
-        }
-        original.columns = Ordinal::from_zero_based(original_column);
+        };
+        original.columns = original_column;
         remain = &remain[original_column_delta.start..];
 
-        if remain.len() > 0 {
-            match remain[0] {
+        if let [next, rest @ ..] = remain {
+            match next {
                 b',' => {
                     // 4 column, but there's more on this line.
-                    remain = &remain[1..];
+                    remain = rest;
                 }
                 // 4 column, and there's no more on this line.
                 b';' => {}
@@ -649,16 +636,9 @@ pub fn parse(
                         has_names = true;
                     }
 
-                    if remain.len() > 0 {
-                        match remain[0] {
-                            // There's more on this line.
-                            b',' => {
-                                remain = &remain[1..];
-                            }
-                            // That's the end of the line.
-                            b';' => {}
-                            _ => {}
-                        }
+                    // There's more on this line.
+                    if let [b',', rest @ ..] = remain {
+                        remain = rest;
                     }
                 }
             }

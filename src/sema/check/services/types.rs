@@ -1,7 +1,10 @@
 //! Queries about a type.
 
+use super::super::enclosing_declaration::Enclosing;
 use super::super::print;
 use super::*;
+use crate::check::relate::RelationSide;
+use crate::check::services::SignatureKind;
 
 impl<'c, 'p, 's> Services<'c, 'p, 's> {
     #[inline]
@@ -77,16 +80,16 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
             }
             TypeData::Synth(ref shape) => {
                 flags |= ObjectFlags::ANONYMOUS;
-                if shape.instantiation_expression.is_some() {
+                if shape.instantiation_expression().is_some() {
                     flags |= ObjectFlags::INSTANTIATION_EXPRESSION_TYPE;
                 }
-                if shape.is_object_rest_type {
+                if shape.is_object_rest_type() {
                     flags |= ObjectFlags::OBJECT_REST_TYPE;
                 }
                 if shape.is_js_literal {
                     flags |= ObjectFlags::JS_LITERAL;
                 }
-                if shape.single_signature_arguments.is_some() {
+                if shape.single_signature_arguments().is_some() {
                     flags |= ObjectFlags::SINGLE_SIGNATURE_TYPE;
                 }
                 if self.c.is_instantiating(shape.mapper) {
@@ -271,8 +274,8 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
                     constraint: self.c.mapped_keys(ty),
                     name_type: self.c.mapped_name_type(ty),
                     template: self.c.mapped_template(ty),
-                    readonly: mapped.readonly,
-                    optional: mapped.optional,
+                    readonly: mapped.readonly(),
+                    optional: mapped.optional(),
                 }
             }
             TypeData::Template {
@@ -371,6 +374,19 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         }
     }
 
+    /// `isDeeplyNestedType(ty, stack, stack.length, max_depth)`, where `stack` has the types around `ty`, the outermost
+    /// first.
+    pub fn is_deeply_nested_type(
+        &mut self,
+        ty: TypeId,
+        stack: &[TypeId],
+        max_depth: usize,
+    ) -> bool {
+        let stack: SmallVec<[(TypeId, u32); 16]> = stack.iter().copied().zip(0..).collect();
+        self.c
+            .is_deeply_nested_type(ty, [&stack, &[]], RelationSide::Source, max_depth, None)
+    }
+
     /// `getBaseTypes`, which is only defined for the declared type of a class or interface.
     pub fn base_types(&mut self, ty: TypeId) -> &'c [TypeId] {
         let TypeData::Ref { target, .. } = *self.c.data(ty) else {
@@ -411,7 +427,7 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         if let Some(&known) = self.many_signatures.get(&(ty, kind)) {
             return known;
         }
-        let signatures = self.c.signatures(ty, kind == SignatureKind::Construct);
+        let signatures = self.c.signatures(ty, kind);
         let signatures = self.list(&signatures);
         if signatures.len() > MANY {
             self.many_signatures.insert((ty, kind), signatures);
@@ -467,7 +483,7 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
             .fold(0, |all, it| all | it.1);
         let enclosing = enclosing.and_then(|node| {
             let scope = self.scope_at(node)?;
-            let at = super::super::enclosing_declaration::Enclosing::at_scope(node.file, scope);
+            let at = Enclosing::at_node(node.file, scope, node.node);
             Some((at, self.expr_of(node).unwrap_or(ExprId::NONE)))
         });
         print::to_valid_utf8(print::type_to_string_with(self.c, ty, enclosing, flags))

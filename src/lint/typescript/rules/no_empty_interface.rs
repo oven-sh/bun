@@ -38,9 +38,9 @@ impl NoEmptyInterface {
         }
         let extends = interface.extends();
         // oxlint points at the declaration.
-        let report_span = match cx.language().is_oxlint {
-            true => statement.span_without_export(),
-            false => interface.name().span(),
+        let report_span = match cx.language().tool() {
+            Tool::Oxlint => statement.span_without_export(),
+            Tool::Eslint => interface.name().span(),
         };
         let Some(extended) = extends.first() else {
             cx.report(report_span, NO_EMPTY);

@@ -10,6 +10,7 @@ use crate::run::{Environment, Pool, Timing};
 use crate::typed::{self, Typed};
 use bun_lint::context::Severity;
 use bun_lint::js_plugin;
+use bun_lint::json::object;
 use bun_lint::linter::config::Dotfiles;
 use bun_lint::linter::{
     Config, FileConfig, LegacyFailure, LegacyFile, LegacyKind, LegacyOptions, LintMessage,
@@ -107,7 +108,7 @@ impl Host for Tester<'_> {
                     );
                     linted.messages
                 }
-                Some(framework) if config.language.is_oxlint => {
+                Some(framework) if config.language.is_oxlint() => {
                     let linted = context.verify_scripts(framework, case.path, case.code, &config);
                     linted.messages
                 }
@@ -166,11 +167,6 @@ fn registry() -> Registry {
     .with_languages(crate::rules::LANGUAGES)
 }
 
-fn object(entries: Vec<(&[u8], Json)>) -> Json {
-    let entries = entries.into_iter();
-    Json::Object(entries.map(|(key, value)| (key.to_vec(), value)).collect())
-}
-
 /// Takes `{ basePath, flavor, config, extended, files, directories }`. Returns the config's verdict for each file
 /// (`external`, `ignored`, `unconfigured`, or the rules that are on) and whether each directory is ignored.
 fn configuration_case(registry: &Registry, case: &Json) -> Json {
@@ -197,6 +193,7 @@ fn configuration_case(registry: &Registry, case: &Json) -> Json {
                 plugins_from: None,
                 cascade: 1,
                 named: &[],
+                eslint_major: 8,
             },
             &mut [LegacyFile {
                 path: paths::join(base_path, b".eslintrc.json"),

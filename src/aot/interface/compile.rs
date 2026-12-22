@@ -27,7 +27,10 @@ pub struct Compilation {
     pub levels_above_root: usize,
     pub holds_source_paths: bool,
     pub program_files: Vec<EntryPointPaths>,
+    pub prefixed_forms: Vec<u8>,
     pub names_added_to_builtins: Vec<(u32, Vec<u8>)>,
+    /// Files of the tested program that load what they are told, each with a file that imports it.
+    pub importers: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 pub struct BuildFailed {

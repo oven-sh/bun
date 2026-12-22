@@ -5,12 +5,12 @@ use bun_react_compiler::{AddedImport, CompiledFunction, ObservedSymbol, SymbolOr
 use bun_sema::atom::{Atom, Interner};
 use bun_sema::hir::{
     self, CaseId, ExprId, ExprKind, File, FileBuilder, Flags, FnBody, FnId, IdList, Keyword,
-    ListAt, ModuleId, StmtId, StmtKind, TextRange, TypeNodeId, TypeNodeKind,
+    ListAt, ModuleId, StmtId, StmtKind, Strictness, TextRange, TypeNodeId, TypeNodeKind,
 };
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::resolve::JsxSettings;
 use bun_sema::session::Arena;
-use bun_sort_by_number::{SortByNumber, number_of_pair};
+use bun_sort::{SortByNumber, number_of_pair};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Debug)]
@@ -48,8 +48,7 @@ pub(super) struct FunctionContext {
     has_unknown_symbol: bool,
     pub fallback_position: u32,
     pub last_position: u32,
-    pub is_strict: bool,
-    pub is_strict_by_syntax: bool,
+    pub strictness: Strictness,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
@@ -399,7 +398,10 @@ impl<'a, 's> TreeWriter<'a, 's> {
             .source_range_of(loc, NodeShape::Other)
             .unwrap_or((last, last));
         let name = self.name_of(reference);
-        self.file.expr(ExprKind::Ident(name), start, end)
+        let identifier = self.file.expr(ExprKind::Ident(name), start, end);
+        self.file
+            .add_flags(identifier, bun_sema::hir::ExprFlags::REPLACED_BY_PARSER);
+        identifier
     }
 
     pub(super) fn any_type(&mut self, position: u32) -> TypeNodeId {
@@ -444,8 +446,7 @@ impl<'a, 's> TreeWriter<'a, 's> {
             has_unknown_symbol: false,
             last_position: self.last_position_of_top_level_statement_at(record.start),
             fallback_position: record.start,
-            is_strict: record.is_strict,
-            is_strict_by_syntax: record.is_strict_by_syntax,
+            strictness: record.strictness,
         }
     }
 

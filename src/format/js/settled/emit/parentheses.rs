@@ -1,16 +1,19 @@
-use super::binary::{ADD, SHIFT, precedence, should_flatten};
+use super::super::tree::Side;
+use super::binary::{precedence, should_flatten};
 use super::*;
+use crate::js::utils::operators::Precedence;
 
 /// For an operand of `parent` that has an operator itself.
-pub(in super::super) fn operand_needs_parentheses(parent: T, op: T, is_right: bool) -> bool {
+pub(in super::super) fn operand_needs_parentheses(parent: T, op: T, side: Side) -> bool {
     let (above, own) = (precedence(parent), precedence(op));
-    if above <= 3 && own <= 3 {
+    if above <= Precedence::LogicalAnd && own <= Precedence::LogicalAnd {
         return parent != op;
     }
     above > own
-        || (above == own && (is_right || !should_flatten(parent, op)))
-        || (above < own && op == T::Percent && above == ADD)
-        || matches!(above, 4..=6 | SHIFT)
+        || (above == own && (side == Side::Right || !should_flatten(parent, op)))
+        || (above < own && op == T::Percent && above.is_additive())
+        || above.is_bitwise()
+        || above.is_shift()
 }
 
 impl Emitter<'_, '_> {
@@ -123,9 +126,9 @@ impl Emitter<'_, '_> {
                         _ => is_first && parent.kind == K::New,
                     }
             }
-            K::Num => match self.is_oxfmt {
-                true => parent.kind == K::Dot,
-                false => is_first && matches!(parent.kind, K::Dot | K::Index),
+            K::Num => match self.flavor {
+                Flavor::Oxfmt => parent.kind == K::Dot,
+                Flavor::Prettier => is_first && matches!(parent.kind, K::Dot | K::Index),
             },
             K::Unary | K::Update => match parent.kind {
                 K::Unary => match (node.kind, node.op) {
@@ -257,7 +260,11 @@ impl Emitter<'_, '_> {
             | K::Unary => true,
             K::Assign => is_cast && parent.a == id,
             K::Logical | K::Binary => {
-                is_cast || operand_needs_parentheses(parent.op, node.op, parent.b == id)
+                let side = match parent.b == id {
+                    true => Side::Right,
+                    false => Side::Left,
+                };
+                is_cast || operand_needs_parentheses(parent.op, node.op, side)
             }
             K::Dot | K::Index | K::Call | K::New => parent.a == id,
             _ => false,
@@ -283,7 +290,7 @@ impl Emitter<'_, '_> {
         match parent.kind {
             K::Binary => parent.op == T::Lt && parent.a == id,
             K::Call | K::New => true,
-            kind if self.is_oxfmt => matches!(
+            kind if self.flavor == Flavor::Oxfmt => matches!(
                 kind,
                 K::As
                     | K::Satisfies
@@ -334,7 +341,7 @@ impl Emitter<'_, '_> {
                 _ => is_member || is_in_operator,
             },
             K::Infer => match parent.kind {
-                _ if is_member => self.node(node.a).b != NONE || self.is_oxfmt,
+                _ if is_member => self.node(node.a).b != NONE || self.flavor == Flavor::Oxfmt,
                 K::RestType => false,
                 _ => is_in_operator,
             },
@@ -356,7 +363,7 @@ impl Emitter<'_, '_> {
     fn returns_predicate_or_infer(&self, function: &Node) -> bool {
         let mut returned = self.node(function.c);
         if returned.kind == K::Predicate && returned.b != NONE {
-            if self.is_oxfmt {
+            if self.flavor == Flavor::Oxfmt {
                 return true;
             }
             returned = self.node(returned.b);

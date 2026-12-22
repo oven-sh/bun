@@ -17,6 +17,7 @@ shim_standalone = []
 workspace = true
 
 [dependencies]
+bun_sort.workspace = true
 strum.workspace = true
 thiserror.workspace = true
 bstr.workspace = true

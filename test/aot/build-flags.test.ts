@@ -1,6 +1,7 @@
 // The flags of `bun build` that change what the program does. Each program is built with `--compile` and with `--compile --aot` under the same
 // flags, and both executables print what is written here. A flag that --aot does not support stops the build with an error.
 import { describe, expect } from "bun:test";
+import { symlinkSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { slot, spawned, unsupported } from "./harness/commands";
@@ -43,6 +44,12 @@ tools.trace["deep"]("e");
 console.log("called:", called.join());`,
   },
 };
+
+const namesOfExpressions = `const list = [function f() {}, class C {}, function g() { return g; }, class D { static own = D; }, function* h() {}, async function i() {}];
+const key = { k: function l() {}, m: class N {} };
+const held = function o() {};
+const nameOf = (x: any) => x.name;
+console.log(JSON.stringify(list.map(nameOf)), key.k.name, key.m.name, held.name, JSON.stringify(nameOf(function p() {})));`;
 
 const honored: Record<string, { flags: string[]; files: Record<string, string>; prints: string }> = {
   "--define": {
@@ -109,7 +116,7 @@ console.log(kind(() => typeof config.flag), kind(() => typeof (config.flag)), ki
   "--define and --drop of a path that the program ends in brackets": {
     ...pathsThatEndInBrackets,
     prints:
-      "built run run run\nbuilt built run run\nbuilt built undefined built undefined\n[ 1 ] undefined other undefined\ncalled: b,d,e\n",
+      "built built built built\nbuilt built built built\nbuilt built built built built\n[ 1 ] [ 1 ] other other\ncalled: \n",
   },
   "--define and --drop of a path that the program ends in brackets, with --minify-syntax": {
     ...pathsThatEndInBrackets,
@@ -210,6 +217,37 @@ export declare const jsx: (tag: string, props: object) => string; export declare
       "main.ts": `const a = 1 + 2; function f(x: number) { if (x) { return true; } else { return false; } } console.log(a, f(1), f(0), void 0 === undefined);`,
     },
     prints: "3 true false true\n",
+  },
+  "--minify-syntax, names of expressions that nothing reads": {
+    flags: ["--minify-syntax"],
+    files: { "main.ts": namesOfExpressions },
+    prints: '["","","g","D","",""] k m held ""\n',
+  },
+  "--minify-syntax, names of expressions that are exported as default": {
+    flags: ["--minify-syntax"],
+    files: {
+      "main.ts": `import * as one from "./one"; import * as two from "./two"; import * as three from "./three";
+const nameOf = (x: any) => x.default.name;
+console.log(nameOf(one), nameOf(two), nameOf(three));`,
+      "one.ts": `export default (function f() {});`,
+      "two.ts": `export default (class C {});`,
+      "three.ts": `export default (async function g() {} as any);`,
+    },
+    prints: "f C g\n",
+  },
+  "--minify-syntax, --keep-names": {
+    flags: ["--minify-syntax", "--keep-names"],
+    files: { "main.ts": namesOfExpressions },
+    prints: '["f","C","g","D","h","i"] l N o "p"\n',
+  },
+  "--minify-syntax, names of expressions beside a direct eval()": {
+    flags: ["--minify-syntax"],
+    files: {
+      "main.ts": `const inner = [function r() { eval("1"); }, function t() {}];
+const w = () => [function v() { return () => [function x() {}]; }];
+console.log(inner[0].name, inner[1].name, JSON.stringify(w()[0].name), JSON.stringify(w()[0]()()[0].name));`,
+    },
+    prints: 'r t "" ""\n',
   },
   "--ignore-dce-annotations": {
     flags: ["--ignore-dce-annotations"],
@@ -340,6 +378,32 @@ describe.concurrent("compile/aot/flags of bun build", () => {
               signal: null,
             });
           }
+        }),
+      600_000,
+    );
+  }
+  for (const [args, prints] of [
+    ["compile", "beside the target\n"],
+    ["build --compile --aot", "beside the target\n"],
+    ["build --compile --aot --preserve-symlinks", "beside the link\n"],
+  ]) {
+    test(
+      `bun ${args}, with --preserve-symlinks in BUN_OPTIONS`,
+      () =>
+        slot(async () => {
+          using dir = tempDir("aot-build-flags-symlinks", {
+            "app/main.js": `import "foo";`,
+            "app/node_modules/bar/index.js": `console.log("beside the link");`,
+            "store/node_modules/foo/index.js": `import "bar";`,
+            "store/node_modules/bar/index.js": `console.log("beside the target");`,
+          });
+          const app = join(String(dir), "app");
+          symlinkSync(join(String(dir), "store/node_modules/foo"), join(app, "node_modules/foo"), "junction");
+          const executable = join(app, isWindows ? "program.exe" : "program");
+          const env = { ...bunEnv, BUN_OPTIONS: "--preserve-symlinks" };
+          const built = await spawned([bunExe(), ...args.split(" "), "main.js", "--outfile", executable], app, env);
+          expect(built).toMatchObject({ exitCode: 0 });
+          expect(await spawned([executable], app, bunEnv)).toMatchObject({ stdout: prints, exitCode: 0 });
         }),
       600_000,
     );

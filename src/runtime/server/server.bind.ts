@@ -18,7 +18,7 @@ export const ServeSwitches = b.dictionary(
 /** What only `node:http` passes, next to `onNodeHTTPRequest`. */
 export const NodeHTTPServeOptions = b.dictionary({ fd: b.i32.optional }, { fromJS: true, allowArray: true });
 
-/** What `Bun.serve` returns. There is one class for each `NewServer<SSL, DEBUG>`. */
+/** What `Bun.serve` returns. There is one class for each `NewServer<SSL>`. */
 function server(name: string) {
   return b.class({
     rustPath: `crate::server::${name}`,
@@ -118,9 +118,7 @@ function server(name: string) {
 }
 
 export const HTTPServer = server("HTTPServer");
-export const DebugHTTPServer = server("DebugHTTPServer");
 export const HTTPSServer = server("HTTPSServer");
-export const DebugHTTPSServer = server("DebugHTTPSServer");
 
 /** The type binary messages, pings and pongs are delivered as. */
 export const BinaryType = b.enumeration([

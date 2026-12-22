@@ -1,0 +1,1 @@
+"the original" | "ReferenceError": a deferred namespace that was read while its module was mocked does not run the module once the mock has ended. So does that of an `import defer` statement

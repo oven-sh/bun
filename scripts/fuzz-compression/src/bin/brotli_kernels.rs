@@ -555,6 +555,7 @@ fn settings(program: &mut Program<'_>) -> Settings {
         table_count: 1 + wild as u32 % 3,
         landmark_bits: field(8) % 12,
         seam_bits: field(8) % 12,
+        prepared_bits: wild as u32 / 17 % 12,
         radius: 0,
         few_matches: field(8),
         repeat_gain: field(32),

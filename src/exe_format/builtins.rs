@@ -8,6 +8,7 @@
 //! file from any host — no dlopen. Everything is bounds-checked up front in
 //! [`Builtins::parse`]; the accessors cannot panic on a validated view.
 
+use bun_core::bytes_at;
 use core::mem::size_of;
 
 use crate::image::KnownSection;
@@ -75,7 +76,7 @@ impl<'a> Builtins<'a> {
     /// Parse a builtins section (header onward). Trailing bytes past the blob are ignored.
     pub fn parse(section: &'a [u8]) -> Result<Self, BuiltinsError> {
         use BuiltinsError::Invalid;
-        if section.len() < HEADER_SIZE || &section[..8] != MAGIC {
+        if section.len() < HEADER_SIZE || !section.starts_with(MAGIC) {
             return Err(Invalid);
         }
         let field = |i: usize| u32_at(section, 8 + i * 4);
@@ -181,11 +182,11 @@ impl<'a> Builtins<'a> {
 }
 
 pub(crate) fn u32_at(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    u32::from_le_bytes(bytes_at(bytes, offset))
 }
 
 fn u16_at(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
+    u16::from_le_bytes(bytes_at(bytes, offset))
 }
 
 fn sub(bytes: &[u8], offset: usize, len: usize) -> Result<&[u8], BuiltinsError> {

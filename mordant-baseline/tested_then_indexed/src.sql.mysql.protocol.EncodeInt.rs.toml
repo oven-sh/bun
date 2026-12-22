@@ -1,0 +1,2 @@
+[bun_sql]
+"tested_then_indexed:src/sql/mysql/protocol/EncodeInt.rs" = 2

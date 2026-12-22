@@ -2,13 +2,15 @@
 //! newline.
 
 use super::Meta;
-use super::info::{Info, Source};
+use super::info::{Info, Level, Source};
 use super::oxlint::{docs_page, is_error, number, plugin};
 use super::oxlint_fixes::FIXES;
 use crate::paths;
-use crate::print_config::{object, text, write_indented};
+use crate::print_config::write_indented;
 use crate::results::FileResult;
 use bun_core::strings;
+use bun_lint::json::{object, text};
+use bun_lint::language::Tool;
 use bun_lint::linter::{LintMessage, oxlint_category};
 use bun_lint::options::Json;
 use bun_lint::rule::Plugin;
@@ -77,7 +79,10 @@ pub(super) fn write_gitlab(out: &mut Vec<u8>, results: &[FileResult], meta: &Met
         .filter(|it| !it.is_empty());
     let mut all = Vec::new();
     for_each(results, meta, |_, info| {
-        let severity: &[u8] = if info.is_error { b"critical" } else { b"major" };
+        let severity: &[u8] = match info.level {
+            Level::Error => b"critical",
+            Level::Warning => b"major",
+        };
         // The bytes that `Hash` feeds a hasher: a `usize` as it is in memory, a `String` followed by 0xFF.
         let fingerprint = hash(
             &[
@@ -253,13 +258,13 @@ pub(super) fn write_sarif(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta
         }
         all.push(object(result));
     });
-    let (name, version, page): (&[u8], &[u8], &[u8]) = match meta.is_oxlint {
-        true => (
+    let (name, version, page): (&[u8], &[u8], &[u8]) = match meta.flavor.tool() {
+        Tool::Oxlint => (
             b"oxlint",
             VERSION,
             b"https://oxc.rs/docs/guide/usage/linter.html",
         ),
-        false => (b"bun lint", meta.version, b"https://bun.com/docs/lint"),
+        Tool::Eslint => (b"bun lint", meta.version, b"https://bun.com/docs/lint"),
     };
     let mut driver = vec![
         (&b"name"[..], text(name)),

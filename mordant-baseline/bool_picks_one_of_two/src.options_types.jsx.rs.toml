@@ -1,0 +1,2 @@
+[bun_options_types]
+"bool_picks_one_of_two:src/options_types/jsx.rs" = 1

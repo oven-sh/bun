@@ -8,6 +8,7 @@ import {
   isLinux,
   isWindows,
   normalizeBunSnapshot,
+  reservePids,
   tempDir,
   tls,
   untilEveryThreadIs,
@@ -455,20 +456,20 @@ test.skipIf(isWindows)(
 );
 
 // Windows delivers no signals: a native fault that bypasses Bun's crash
-// handler (__fastfail — UCRT abort(), Rust aborts in addons, /GS checks)
-// terminates the worker with the raw NTSTATUS as its exit code. The
+// handler (__fastfail — Rust aborts, /GS checks) terminates the worker with
+// the raw NTSTATUS as its exit code, and so does abort(), reported or not. The
 // coordinator must recognize that as a crash and abort the run like the
 // fatal-signal path above, not narrow 0xC0000409 to "exit code 9" and carry
 // on as if the test had called process.exit(9).
-test.skipIf(!isWindows)(
-  "--parallel: a worker dying with a fatal NTSTATUS prints the crash banner and aborts",
-  async () => {
+test.skipIf(!isWindows).each(["fastfail", "abort"])(
+  "--parallel: a worker dying with a fatal NTSTATUS prints the crash banner and aborts (%s)",
+  async approach => {
     using dir = tempDir("parallel-ntstatus", {
       // Hangs forever so its worker is still mid-file when the sibling
       // crashes: the abort must terminate it (TerminateProcess) rather than
       // wait for it, or the run would stall past the banner.
       "a-hang.test.js": `import {test} from "bun:test"; test("hang", async () => { await new Promise(() => {}); }, 999999);`,
-      "b-fastfail.test.js": `import {test} from "bun:test"; import { crash_handler } from "bun:internal-for-testing"; test("fastfail", () => { crash_handler.fastfail(); });`,
+      "b-crash.test.js": `import {test} from "bun:test"; import { crash_handler } from "bun:internal-for-testing"; test("crash", () => { crash_handler.${approach}(); });`,
     });
     await using proc = Bun.spawn({
       cmd: [bunExe(), "test", "--parallel=2"],
@@ -1623,7 +1624,7 @@ test("--parallel forwards --use-openssl-ca to workers", async () => {
 });
 
 // Reads /proc.
-test.skipIf(!isLinux)("--parallel forwards the flags of the transpiler to workers, in order", async () => {
+test.skipIf(!isLinux)("--parallel forwards flags of the transpiler and runtime to workers, in order", async () => {
   using dir = tempDir("parallel-worker-argv", {
     "a.test.js": `import {test} from "bun:test"; import {readFileSync} from "fs";
       test("a", () => process.stdout.write(readFileSync("/proc/self/cmdline", "utf8").replaceAll("\\0", " ") + "\\n"));`,
@@ -1640,6 +1641,15 @@ test.skipIf(!isLinux)("--parallel forwards the flags of the transpiler to worker
     ["--drop", "debugger"],
     ["--feature", "F"],
   ].flat();
+  const runtimeFlags = [
+    "--insecure-http-parser",
+    "--expose-internals",
+    "--pending-deprecation",
+    "--no-warnings",
+    "--trace-warnings",
+    "--zero-fill-buffers",
+    "--unhandled-rejections=warn",
+  ];
   const laterFlags = [
     "--no-macros",
     "--jsx-factory=h",
@@ -1649,7 +1659,7 @@ test.skipIf(!isLinux)("--parallel forwards the flags of the transpiler to worker
     "--jsx-side-effects",
   ];
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "test", "--parallel=2", ...laterFlags, ...flagsWithValues],
+    cmd: [bunExe(), "test", "--parallel=2", ...runtimeFlags, ...laterFlags, ...flagsWithValues],
     env: bunEnv,
     cwd: String(dir),
     stderr: "pipe",
@@ -1657,7 +1667,64 @@ test.skipIf(!isLinux)("--parallel forwards the flags of the transpiler to worker
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
   expect(stderr).toContain(` ${flagsWithValues.join(" ")} `);
+  expect(stderr).toContain(` ${runtimeFlags.join(" ")} `);
   expect(stderr).toContain(` ${laterFlags.join(" ")} `);
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent.each([[[]], [["--parallel=2"]]])("runtime flags apply to test files: %j", async mode => {
+  const fixture = `
+    import { test } from "bun:test";
+    import http from "node:http";
+    test("t", async () => {
+      console.log({ a: { b: { c: { d: {} } } } });
+      await using server = Bun.serve({ port: 0, fetch: request => new Response(request.headers.get("user-agent")) });
+      process.emitWarning("quiet", { code: "QUIET" });
+      process.emitWarning("loud", { code: "LOUD" });
+      const userAgent = await (await fetch(server.url)).text();
+      const streamIter = await import("node:stream/iter").then(() => true, () => false);
+      const { title, noDeprecation, throwDeprecation, traceDeprecation } = process;
+      const { maxHeaderSize } = http;
+      console.log("FLAGS=" + JSON.stringify({ userAgent, streamIter, title, noDeprecation, throwDeprecation, traceDeprecation, maxHeaderSize }));
+    });`;
+  using dir = tempDir("test-runtime-flags", { "a.test.js": fixture, "b.test.js": fixture });
+  const flags = [
+    "--console-depth=6",
+    "--disable-warning=QUIET",
+    "--experimental-stream-iter",
+    "--max-http-header-size=1234",
+    "--no-deprecation",
+    "--redirect-warnings=warnings.txt",
+    "--throw-deprecation",
+    "--title=my tests",
+    "--trace-deprecation",
+    "--user-agent=my agent",
+  ];
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", ...mode, ...flags],
+    env: { ...bunEnv, BUN_TEST_PARALLEL_SCALE_MS: "0" },
+    cwd: String(dir),
+    stderr: "pipe",
+    stdout: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const out = stdout + stderr;
+  const expected = {
+    userAgent: "my agent",
+    streamIter: true,
+    title: "my tests",
+    noDeprecation: true,
+    throwDeprecation: true,
+    traceDeprecation: true,
+    maxHeaderSize: 1234,
+  };
+  expect(Array.from(out.matchAll(/^FLAGS=(.*)/gm), match => JSON.parse(match[1]))).toEqual([expected, expected]);
+  expect(out).toContain("d: {}");
+  expect(out).not.toContain("[Object ...]");
+  const warnings = readFileSync(path.join(String(dir), "warnings.txt"), "utf8");
+  // Not how often: on Windows, one worker's line can overwrite the other's.
+  expect(warnings).toContain("loud");
+  expect(warnings).not.toContain("quiet");
   expect(exitCode).toBe(0);
 });
 
@@ -1828,6 +1895,7 @@ test("--parallel: SIGTERM on coordinator kills workers and their grandchildren",
   const grandchildren = [...log.matchAll(/^grandchild=(\d+)/gm)].map(m => Number(m[1]));
   expect(workers.length).toBeGreaterThanOrEqual(2);
   expect(grandchildren.length).toBeGreaterThanOrEqual(2);
+  reservePids(...workers, ...grandchildren);
 
   proc.kill("SIGTERM");
   await proc.exited;
@@ -1858,17 +1926,20 @@ test("--parallel: SIGTERM on coordinator kills workers and their grandchildren",
   expect(outstanding).toEqual([]);
 }, 15000);
 
+const noGC = { BUN_GC_TIMER_DISABLE: "1", BUN_JSC_useGC: "0" };
 test.skipIf(isWindows).each([
-  ["SIGTERM", 143],
-  ["SIGINT", 130],
-] as const)("--parallel: %s on the coordinator exits with %d", async (signal, code) => {
+  ["SIGTERM", 143, "", 2, {}],
+  ["SIGINT", 130, "", 2, {}],
+  ["SIGINT", 130, " when no GC timer wakes it", 2, noGC],
+  ["SIGINT", 130, " while it waits to scale up", 1, noGC],
+] as const)("--parallel: %s on the coordinator exits with %d%s", async (signal, code, _, workers, env) => {
   const fixture = `
     import { test } from "bun:test";
     import { appendFileSync } from "fs";
     test("slow", async () => {
       appendFileSync(process.env.PIDS, "started\\n");
       await Bun.sleep(60000);
-    });
+    }, 60000);
   `;
   using dir = tempDir("parallel-signal-code", {
     "a.test.ts": fixture,
@@ -1877,8 +1948,8 @@ test.skipIf(isWindows).each([
   const pids = String(dir) + "/pids.txt";
 
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "test", "--parallel=2", "--parallel-delay=0"],
-    env: { ...bunEnv, PIDS: pids },
+    cmd: [bunExe(), "test", "--parallel=2", `--parallel-delay=${workers === 2 ? 0 : 1_000_000}`],
+    env: { ...bunEnv, PIDS: pids, ...env },
     cwd: String(dir),
     stdout: "ignore",
     stderr: "pipe",
@@ -1888,7 +1959,7 @@ test.skipIf(isWindows).each([
     const text = await Bun.file(pids)
       .text()
       .catch(() => "");
-    if ([...text.matchAll(/^started$/gm)].length >= 2) break;
+    if ([...text.matchAll(/^started$/gm)].length >= workers) break;
     await Bun.sleep(25);
   }
 

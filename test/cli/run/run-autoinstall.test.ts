@@ -12,6 +12,7 @@ import {
   autoInstallTempDir as tempDir,
   tls,
   unprivilegedSpawnOptions,
+  withoutAsanQuarantine,
 } from "harness";
 import { mkfifo } from "mkfifo";
 import { join } from "path";
@@ -132,6 +133,63 @@ async function runAutoInstallWithEnv(env: Record<string, string>, cwd: string, .
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };
 }
+
+test.concurrent("failed lookups in an auto-installed package don't store its folder again", async () => {
+  using registry = fixtureRegistry();
+  using dir = tempDir("autoinstall-failed-lookups", {
+    "index.js": `
+      const { dirname, join } = require("path");
+      const folder = dirname(require.resolve("no-deps/package.json"));
+      for (let i = 0; i < 400; i++) require("fs").writeFileSync(join(folder, "A" + Buffer.alloc(100, "a") + i), "");
+      const inside = require("module").createRequire(join(folder, "index.js"));
+      const rssAfter = times => {
+        for (let i = 0; i < times; i++) {
+          try { inside("./missing"); } catch {}
+          try { require("no-deps/missing"); } catch {}
+        }
+        Bun.gc(true);
+        return process.memoryUsage.rss();
+      };
+      const before = rssAfter(20);
+      console.log((rssAfter(100) - before) / 1024 / 1024);
+      console.log(require("no-deps").version);
+    `,
+    "package.json": JSON.stringify({ dependencies: { "no-deps": "1.0.0" } }),
+    "bunfig.toml": registry.bunfig,
+  });
+  // The first start of each compiler takes megabytes.
+  const env = { ...withoutAsanQuarantine(bunEnv), BUN_JSC_useJIT: "0" } as Record<string, string>;
+  const { stdout, stderr, exitCode } = await runAutoInstallWithEnv(env, String(dir), "index.js");
+  expect(stderr).toBe("");
+  const [growth, version] = stdout.trim().split(/\r?\n/);
+  expect(version).toBe("1.0.0");
+  // It was 14 MB or more.
+  expect(Number(growth)).toBeLessThan(isASAN || isDebug ? 5 : 4);
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent.skipIf(!isLinux)("auto-install closes the directories of the packages it resolves", async () => {
+  using registry = fixtureRegistry();
+  using dir = tempDir("autoinstall-close-dirs", {
+    "index.js": `
+      const { readdirSync, readlinkSync } = require("fs");
+      require("no-deps");
+      require("is-even");
+      const open = readdirSync("/proc/self/fd").flatMap(fd => {
+        try {
+          return [readlinkSync("/proc/self/fd/" + fd)];
+        } catch {
+          return [];
+        }
+      });
+      console.log(open.filter(path => /\\/(no-deps|is-even|is-odd)@/.test(path)));
+    `,
+    "bunfig.toml": registry.bunfig,
+  });
+  const { stdout, stderr, exitCode } = await runAutoInstall(String(dir), "--install=force", "index.js");
+  expect({ stdout, stderr }).toEqual({ stdout: "[]\n", stderr: "" });
+  expect(exitCode).toBe(0);
+});
 
 const printNoDepsVersion = `console.log(require("no-deps").version);\n`;
 

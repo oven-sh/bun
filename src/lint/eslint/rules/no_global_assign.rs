@@ -1,3 +1,4 @@
+use bun_lint::linter::globals::Meaning;
 use bun_lint::prelude::*;
 
 /// Disallow assignments to native objects or read-only global variables.
@@ -22,8 +23,9 @@ impl<const IS_NATIVE_REASSIGN: bool> NoAssign<IS_NATIVE_REASSIGN> {
     fn check<'a>(&self, references: impl IntoIterator<Item = Reference<'a>>, cx: &Cx<'a, Self>) {
         for reference in ast_utils::get_modifying_references(references) {
             let name = reference.name();
-            let is_read_only = (cx.file().global(name.bytes()))
-                .is_some_and(|global| !global.is_writable && global.accepts(reference.is_type()));
+            let meaning = if reference.is_type() { Meaning::Type } else { Meaning::Value };
+            let is_read_only =
+                (cx.file().global(name.bytes())).is_some_and(|global| !global.is_writable && global.accepts(meaning));
             if is_read_only && !self.exceptions.iter().any(|it| **it == *name.bytes()) {
                 cx.report(reference.ident(), Self::MESSAGE).data("name", name);
             }

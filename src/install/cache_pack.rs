@@ -7,6 +7,7 @@ use bun_core::{Global, Output, ZBox, ZStr, fmt as bun_fmt, strings};
 use bun_sys::{self as sys, Dir, E, Fd, File, O, walker_skippable};
 use bun_wyhash::Wyhash;
 
+use crate::PackageID;
 use crate::PackageManager;
 use crate::bun_fs::FileSystem;
 use crate::dependency;
@@ -211,7 +212,7 @@ fn lockfile_entries(pm: &mut PackageManager) -> Vec<LockfileEntry> {
     // A bundled dependency ships inside its parent's entry and doesn't have its own.
     let anywhere = reachable::Options {
         bundled: false,
-        ..reachable::Options::all(0)
+        ..reachable::Options::all(PackageID::ROOT)
     };
     let here = reachable::Options {
         platform: Some((pm.options.cpu, pm.options.os, pm.options.libc)),
@@ -223,7 +224,7 @@ fn lockfile_entries(pm: &mut PackageManager) -> Vec<LockfileEntry> {
 
     let mut entries: Vec<LockfileEntry> = Vec::new();
     let mut path_buf = bun_paths::path_buffer_pool::get();
-    for i in 0..pm.lockfile.packages.len() {
+    for i in pm.lockfile.packages.items_resolution().ids() {
         let resolution = pm.lockfile.packages.items_resolution()[i];
         if !wanted.is_set(i)
             || !matches!(
@@ -417,7 +418,7 @@ fn pack_entry(
     w.hasher = Wyhash::init(0);
     w.hasher.update(name.as_bytes());
 
-    let mut walker = bun_core::handle_oom(walker_skippable::walk(dir.fd(), &[], &[]));
+    let mut walker = walker_skippable::walk(dir.fd(), &[], &[]);
     walker.resolve_unknown_entry_types = true;
     #[cfg(unix)]
     let mut target_buf = bun_paths::path_buffer_pool::get();
@@ -744,7 +745,9 @@ fn unpack_package(
     }
 
     #[cfg(unix)]
-    if bun_archive::create_deferred_symlinks(dir.fd(), &links, false) as usize != links.len() {
+    if bun_archive::create_deferred_symlinks(dir.fd(), &links, &mut |_, _| {})? as usize
+        != links.len()
+    {
         return Err(r.refuse("symlink collides with another entry", name.as_bytes()));
     }
     // Windows requires the directory to be closed before it's renamed.
@@ -916,11 +919,21 @@ fn plural(n: u64) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheCommand {
+    Unpack,
+    Pack,
+}
+
 /// `positionals` is `["cache", "pack" | "unpack", ...]`. For `pack`, the lockfile is already
 /// loaded.
 pub fn exec(pm: &mut PackageManager, original_cwd: &[u8]) -> ! {
     let verb = bstr::BStr::new(pm.options.positionals[1]);
-    let is_pack = pm.options.positionals[1] == b"pack";
+    let command = if pm.options.positionals[1] == b"pack" {
+        CacheCommand::Pack
+    } else {
+        CacheCommand::Unpack
+    };
     let file: &[u8] = match pm.options.positionals[2..] {
         [file] if !file.is_empty() => file,
         _ => {
@@ -932,9 +945,11 @@ pub fn exec(pm: &mut PackageManager, original_cwd: &[u8]) -> ! {
         }
     };
     // `PackageManager::init` has changed directory since it was typed.
-    let spelling = match is_pack {
-        true => bun_sys::converted_spelling(file, bun_paths::from_portable),
-        false => bun_sys::typed_spelling(original_cwd, file, bun_paths::from_portable),
+    let spelling = match command {
+        CacheCommand::Pack => bun_sys::converted_spelling(file, bun_paths::from_portable),
+        CacheCommand::Unpack => {
+            bun_sys::typed_spelling(original_cwd, file, bun_paths::from_portable)
+        }
     };
     let mut abs_file = bun_paths::Path::resolve(&[original_cwd, &spelling]);
     abs_file.copy_trailing_sep_from(file);
@@ -946,7 +961,7 @@ pub fn exec(pm: &mut PackageManager, original_cwd: &[u8]) -> ! {
     let quiet = pm.options.log_level == LogLevel::Silent;
     let dry_run = pm.options.dry_run;
     let timer = bun_core::time::Timer::start();
-    let result = if is_pack {
+    let result = if command == CacheCommand::Pack {
         pack(pm, &abs_file).map(|summary| {
             if !quiet {
                 bun_core::prettyln!(

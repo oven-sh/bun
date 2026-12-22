@@ -2,8 +2,9 @@
 
 #if ENABLE(AOT)
 
+#include "ConvertUTF8.h"
 #include "GeneratedTextDecoder.h"
-#include "JSTextEncoder.h"
+#include "GeneratedTextEncoder.h"
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSTypedArrays.h>
 #include <array>
@@ -16,13 +17,10 @@
 // Compiled code calls these instead of TextEncoder.prototype.encode and TextDecoder.prototype.decode.
 
 JSC_DECLARE_HOST_FUNCTION(jsTextDecoderPrototypeFunction_decode);
+JSC_DECLARE_HOST_FUNCTION(jsTextEncoderPrototypeFunction_encode);
 JSC_DECLARE_HOST_FUNCTION(AOT__TextDecoder__decode);
 JSC_DECLARE_HOST_FUNCTION(AOT__TextEncoder__encode);
 extern "C" bool TextDecoder__startsUTF8(const void* decoder, bool* removesByteOrderMark, bool* replacesInvalidBytes);
-
-namespace WebCore {
-JSC_DECLARE_HOST_FUNCTION(jsTextEncoderPrototypeFunction_encode);
-}
 
 namespace Bun {
 
@@ -223,6 +221,16 @@ static bool hasLeadByteAboveLatin1(std::span<const uint8_t> bytes)
     return false;
 }
 
+template<typename CharacterType>
+static JSC::JSString* tryDecodeValidUTF8(JSC::VM& vm, std::span<const uint8_t> bytes)
+{
+    std::span<CharacterType> characters;
+    RefPtr<StringImpl> impl = StringImpl::tryCreateUninitialized(simdutf::utf16_length_from_utf8(bytes), characters);
+    if (!impl || !convertUTF8Exactly(bytes, characters)) [[unlikely]]
+        return nullptr;
+    return JSC::jsString(vm, String(impl.releaseNonNull()));
+}
+
 static JSC::JSString* tryDecodeUTF8(JSC::VM& vm, std::span<const uint8_t> bytes, bool replacesInvalidBytes)
 {
     constexpr size_t maxStackDecodedBytes = 256;
@@ -233,9 +241,12 @@ static JSC::JSString* tryDecodeUTF8(JSC::VM& vm, std::span<const uint8_t> bytes,
     if (WTF::charactersAreAllASCII(byteCast<Latin1Character>(bytes)))
         return tryCreateString(vm, byteCast<Latin1Character>(bytes));
     if (bytes.size() <= maxStackDecodedBytes) {
+        // decodeWithReplacement reads bytes more than once.
+        std::array<uint8_t, maxStackDecodedBytes> copy;
+        memcpy(copy.data(), bytes.data(), bytes.size());
         std::array<char16_t, maxStackDecodedBytes> output;
         bool hasInvalidByte = false;
-        size_t length = decodeWithReplacement(bytes, output, hasInvalidByte);
+        size_t length = decodeWithReplacement(std::span { copy }.first(bytes.size()), output, hasInvalidByte);
         if (hasInvalidByte && !replacesInvalidBytes)
             return nullptr;
         auto decoded = std::span<const char16_t> { output }.first(length);
@@ -248,26 +259,7 @@ static JSC::JSString* tryDecodeUTF8(JSC::VM& vm, std::span<const uint8_t> bytes,
         StringImpl::copyCharacters(narrow, decoded);
         return JSC::jsString(vm, String(impl.releaseNonNull()));
     }
-    auto* characters = reinterpret_cast<const char*>(bytes.data());
-    if (!simdutf::validate_utf8(characters, bytes.size()))
-        return nullptr;
-    size_t length = simdutf::utf16_length_from_utf8(characters, bytes.size());
-    if (!hasLeadByteAboveLatin1(bytes)) {
-        std::span<Latin1Character> narrow;
-        RefPtr<StringImpl> impl = StringImpl::tryCreateUninitialized(length, narrow);
-        if (!impl) [[unlikely]]
-            return nullptr;
-        size_t written = simdutf::convert_valid_utf8_to_latin1(characters, bytes.size(), reinterpret_cast<char*>(narrow.data()));
-        RELEASE_ASSERT(written == narrow.size());
-        return JSC::jsString(vm, String(impl.releaseNonNull()));
-    }
-    std::span<char16_t> units;
-    RefPtr<StringImpl> impl = StringImpl::tryCreateUninitialized(length, units);
-    if (!impl) [[unlikely]]
-        return nullptr;
-    size_t written = simdutf::convert_valid_utf8_to_utf16le(characters, bytes.size(), units.data());
-    RELEASE_ASSERT(written == units.size());
-    return JSC::jsString(vm, String(impl.releaseNonNull()));
+    return hasLeadByteAboveLatin1(bytes) ? tryDecodeValidUTF8<char16_t>(vm, bytes) : tryDecodeValidUTF8<Latin1Character>(vm, bytes);
 }
 
 } // namespace Bun
@@ -275,8 +267,8 @@ static JSC::JSString* tryDecodeUTF8(JSC::VM& vm, std::span<const uint8_t> bytes,
 JSC_DEFINE_HOST_FUNCTION(AOT__TextEncoder__encode, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     JSC::JSValue input = callFrame->argument(0);
-    if (!input.isString() || !dynamicDowncast<WebCore::JSTextEncoder>(callFrame->thisValue())) [[unlikely]]
-        return WebCore::jsTextEncoderPrototypeFunction_encode(globalObject, callFrame);
+    if (!input.isString() || !dynamicDowncast<Bun::Bindgen::Generated::JSTextEncoder>(callFrame->thisValue())) [[unlikely]]
+        return jsTextEncoderPrototypeFunction_encode(globalObject, callFrame);
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto view = JSC::asString(input)->view(globalObject);

@@ -35,18 +35,18 @@ impl DotNotation {
         (node, obj, index): (Expr<'a>, Expr<'a>, Expr<'a>),
         allow_index_signature_property_access: bool,
     ) -> bool {
-        let is_oxlint = obj.file().language().is_oxlint;
+        let tool = obj.file().language().tool();
         let property_symbol = index.ts_symbol().or_else(|| {
             // tsgolint compares with the name as written, and also handles a template.
-            let value = if is_oxlint { get_static_property_name(index)? } else { index.as_string()? };
+            let value = if tool == Tool::Oxlint { get_static_property_name(index)? } else { index.as_string()? };
             let properties = obj.ty().get_non_nullable_type().get_properties();
-            properties.iter().find(|property| match is_oxlint {
-                true => property.name() == value.bytes(),
-                false => escaped_name_is(property.escaped_name(), value.bytes()),
+            properties.iter().find(|property| match tool {
+                Tool::Oxlint => property.name() == value.bytes(),
+                Tool::Eslint => escaped_name_is(property.escaped_name(), value.bytes()),
             })
         });
         // tsgolint doesn't find a symbol that has no declaration, like the `a` of a `Record<"a" | "b", T>`.
-        let property_symbol = property_symbol.filter(|it| !is_oxlint || it.declarations().next().is_some());
+        let property_symbol = property_symbol.filter(|it| tool == Tool::Eslint || it.declarations().next().is_some());
         // Between a getter and a setter, tsgolint picks the one the access uses.
         let is_updated = matches!(node.parent(), Node::Expr(parent) if matches!(
             parent.kind(),
@@ -61,14 +61,15 @@ impl DotNotation {
         let is_write_access = is_updated || (utils::is_assignment_target(node) && !is_spread_operand);
         // tsgolint's `getRelevantDeclaration`
         let declaration = property_symbol.and_then(|symbol| {
-            let accessor = |kind: SyntaxKind| symbol.declarations().find(|it| is_oxlint && it.kind() == kind);
+            let accessor =
+                |kind: SyntaxKind| symbol.declarations().find(|it| tool == Tool::Oxlint && it.kind() == kind);
             let (getter, setter) = (accessor(SyntaxKind::GetAccessor), accessor(SyntaxKind::SetAccessor));
             let used = if is_write_access { setter.or(getter) } else { getter.or(setter) };
             used.or_else(|| symbol.declarations().next())
         });
         let (is_private, is_protected) = match declaration {
             // tsgolint's `ast.HasModifier`, which finds the modifier at any position.
-            Some(declaration) if is_oxlint => (
+            Some(declaration) if tool == Tool::Oxlint => (
                 declaration.has_modifier(ModifierFlags::PRIVATE),
                 declaration.has_modifier(ModifierFlags::PROTECTED),
             ),
@@ -94,7 +95,7 @@ impl DotNotation {
         let file = obj.file();
         let skips_index_signature_check = || {
             let options = file.type_checker().compiler_options();
-            file.language().is_oxlint
+            file.language().is_oxlint()
                 && is_compiler_option_enabled(options, CompilerOption::NoPropertyAccessFromIndexSignature)
         };
         if property_symbol.is_some() || !allow_index_signature_property_access {
@@ -104,7 +105,7 @@ impl DotNotation {
             return true;
         }
         let mut index_infos = obj.ty().get_non_nullable_type().get_index_infos();
-        if !is_oxlint {
+        if tool == Tool::Eslint {
             return index_infos.any(|info| info.key_type().has_flags(TypeFlags::STRING_LIKE));
         }
         // tsgolint's `getIndexTypeOfType` with the argument's type, then with its base type. It only finds the index

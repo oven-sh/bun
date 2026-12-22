@@ -8,6 +8,7 @@ import {
   addMapping,
   clearDisconnectedSourceMaps,
   configureSourceMapGCSize,
+  derefMapping,
   getKnownSourceMaps,
   SourceMapURL,
 } from "./client/stack-trace";
@@ -15,6 +16,7 @@ import { initWebSocket } from "./client/websocket";
 import "./debug";
 import { MessageId } from "./generated";
 import {
+  compileModuleSources,
   emitEvent,
   fullReload,
   loadModuleAsync,
@@ -22,6 +24,7 @@ import {
   onServerSideReload,
   replaceModules,
   setRefreshRuntime,
+  waitForSourcesOf,
 } from "./hmr-module";
 import { td } from "./shared";
 import { createUpdateQueue } from "./update-queue";
@@ -76,6 +79,7 @@ async function performRouteReload(hasClientCode = false) {
 const pendingScriptSymbol = Symbol.for("bun:hmr:pendingScripts");
 type ReadyHmrUpdate = {
   modules: Parameters<typeof replaceModules>[0];
+  unchanged: Parameters<typeof replaceModules>[0];
   sourceMapId: SourceMapURL;
 };
 type PendingHmrScript = {
@@ -95,7 +99,14 @@ const applyUpdateInOrder = createUpdateQueue(async (ready: Promise<ReadyHmrUpdat
   if (ready === undefined) {
     emitEvent("bun:afterUpdate", null);
   } else {
-    const { modules, sourceMapId } = await ready;
+    const { modules, unchanged, sourceMapId } = await ready;
+    // Earlier frames may have supplied these factories while this script waited in the queue.
+    for (const key of Object.keys(unchanged)) {
+      if (!unloadedModuleRegistry[key]) modules[key] = unchanged[key];
+    }
+    sourceMapId.refs = Object.keys(modules).length;
+    addMapping(sourceMapId.url, sourceMapId);
+    if (sourceMapId.refs === 0) derefMapping(sourceMapId);
     await replaceModules(modules, sourceMapId);
   }
 });
@@ -107,7 +118,7 @@ function onHotUpdateError(error: unknown) {
   fullReload();
 }
 
-globalThis[Symbol.for("bun:hmr")] = (modules: any, id: string) => {
+globalThis[Symbol.for("bun:hmr")] = (modules: any, unchanged: any, id: string) => {
   const queue = scriptTags.get(id);
   let entry = queue?.shift() ?? null;
   if (queue && queue.length === 0) {
@@ -120,15 +131,8 @@ globalThis[Symbol.for("bun:hmr")] = (modules: any, id: string) => {
 
   const { script, size, url } = entry;
   try {
-    const map: SourceMapURL = {
-      id,
-      url,
-      refs: Object.keys(modules).length,
-      size,
-    };
-    addMapping(url, map);
     script.remove();
-    entry.resolve({ modules, sourceMapId: map });
+    entry.resolve({ modules, unchanged, sourceMapId: { id, url, refs: 0, size } });
   } catch (error) {
     entry.reject(error);
   }
@@ -167,7 +171,7 @@ const handlers = {
     const reader = new DataViewReader(view, 1);
 
     // The code generating each list is annotated with equivalent "List n"
-    // comments in dev_server/finalize.rs's finalize_bundle_inner function.
+    // comments in dev_server/finalize.rs's finalize_bundle function.
 
     // List 1
     const serverSideRoutesUpdated = new Set();
@@ -427,6 +431,10 @@ try {
     const refreshRuntime = await loadModuleAsync(refresh, false, null);
     setRefreshRuntime(refreshRuntime);
   }
+
+  compileModuleSources({ ...unloadedModuleRegistry });
+  const compiling = waitForSourcesOf(config.main);
+  if (compiling) await compiling;
 
   await loadModuleAsync(config.main, false, null);
 

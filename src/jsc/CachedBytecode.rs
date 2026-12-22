@@ -3,9 +3,10 @@ use core::ptr::NonNull;
 use bun_bundler::bytecode_order::CodeNamesRef;
 use bun_bundler::dispatch::{BytecodeLinkEncoder, EncoderStringTable};
 use bun_core::String as BunString;
+use bun_core::ffi::FfiSlice;
 use bun_core::vec::BorrowedBuf;
 use bun_options_types::Format;
-use bun_simdutf_sys::simdutf::{self, WithUtf16Len};
+use bun_simdutf_sys::simdutf;
 
 bun_opaque::opaque_handle! {
     /// Opaque FFI handle to JSC cached bytecode (a C++ `RefPtr<CachedBytecode>` payload).
@@ -71,12 +72,13 @@ unsafe extern "C" {
     // safe: no arguments; C++ never returns null from `new`.
     safe fn Bun__EncoderStringTable__create() -> NonNull<EncoderStringTable>;
     fn Bun__EncoderStringTable__destroy(this: *mut EncoderStringTable);
+    #[expect(improper_ctypes, reason = "C++ only passes `ctx` back to `append`")]
     fn Bun__EncoderStringTable__serialize(
         this: *mut EncoderStringTable,
         hot_string_hashes: *const u64,
         hot_string_hash_count: usize,
-        ctx: *mut core::ffi::c_void,
-        append: unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, usize),
+        ctx: &mut Vec<u8>,
+        append: extern "C" fn(&mut Vec<u8>, FfiSlice<'_>),
     );
     fn Bun__EncoderStringTable__slotForLatin1(
         this: *mut EncoderStringTable,
@@ -146,17 +148,16 @@ fn utf16_source(input: &[u8], first_non_ascii: usize) -> BunString {
     use bun_core::strings;
     let (ascii, tail) = input.split_at(first_non_ascii);
     if strings::is_valid_utf8(tail) {
-        let tail = WithUtf16Len::utf8(tail);
-        let (string, units) = BunString::create_uninitialized_utf16(ascii.len() + tail.utf16_len());
+        let tail_len = simdutf::length::utf16::from::utf8(tail);
+        let (string, units) = BunString::create_uninitialized_utf16(ascii.len() + tail_len);
         if string.is_dead() {
             bun_alloc::out_of_memory();
         }
         let (ascii_units, tail_units) = units.split_at_mut(ascii.len());
         strings::copy_u8_into_u16(ascii_units, ascii);
         let mut tail_units = BorrowedBuf::from(tail_units);
-        let result =
-            simdutf::convert::utf8::to::utf16::with_errors::le(tail, tail_units.unfilled());
-        debug_assert!(result.is_successful());
+        let rest = simdutf::convert::utf8::to::utf16le(tail, tail_units.unfilled());
+        debug_assert!(rest.is_empty());
         return string;
     }
     // A lone surrogate or an invalid byte: the scalar path decides the length.
@@ -441,20 +442,16 @@ pub(crate) fn __bun_jsc_encoder_string_table_take(
     hot_strings: &[u64],
 ) -> Box<[u8]> {
     let mut out = Vec::<u8>::new();
-    unsafe extern "C" fn append(ctx: *mut core::ffi::c_void, bytes: *const u8, len: usize) {
-        // SAFETY: `ctx` is `&mut Vec<u8>`; `bytes` valid for `len`.
-        unsafe {
-            (*ctx.cast::<Vec<u8>>()).extend_from_slice(core::slice::from_raw_parts(bytes, len))
-        };
+    extern "C" fn append(out: &mut Vec<u8>, bytes: FfiSlice<'_>) {
+        out.extend_from_slice(bytes.as_slice());
     }
-    // SAFETY: `EncoderStringTableHandle`, the only caller, owns `table` and does not use it again. `append` receives
-    // `&mut out`.
+    // SAFETY: `EncoderStringTableHandle`, the only caller, owns `table` and does not use it again.
     unsafe {
         Bun__EncoderStringTable__serialize(
             table.as_ptr(),
             hot_strings.as_ptr(),
             hot_strings.len(),
-            (&raw mut out).cast(),
+            &mut out,
             append,
         );
         Bun__EncoderStringTable__destroy(table.as_ptr());

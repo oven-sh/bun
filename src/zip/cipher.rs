@@ -218,6 +218,6 @@ impl Counter {
         self.hmac.inner.update(rest);
         constant_time_eq(self.hmac.finish().split_at(CODE_LEN).0, code)
             .then_some(())
-            .ok_or(Problem::WrongAuthenticationCode)
+            .ok_or(Problem::DamagedOrWrongPassword)
     }
 }

@@ -12,6 +12,7 @@ class SourceProvider;
 
 namespace Bun {
 
+class JSModuleGraph;
 struct CodeString;
 
 // An internal JS module (InternalModuleRegistry) as compiled for the first global that loaded it.
@@ -28,9 +29,9 @@ struct IsolatedInternalModule {
 //
 // Storage lives on JSVMClientData; this class is a stateless facade so the
 // gating, key, and tag-cacheability decisions live in exactly one place. The
-// map stores Zig::SourceProvider directly (not a wrapper struct) — everything
-// callers need to branch on (sourceType(), m_tag, m_moduleInfo)
-// already lives on the provider.
+// map stores, beside the Zig::SourceProvider, only what the cache itself needs:
+// everything callers need to branch on (sourceType(), m_tag, m_moduleInfo)
+// lives on the provider.
 class IsolatedModuleCache {
 public:
     // The single gate. False if the feature flag is off, --isolate isn't
@@ -77,6 +78,18 @@ public:
     // have preceded, and Module._extensions[".js"] called by a program. The
     // provider that is cached for the key stays.
     static void insertIfAbsent(JSC::VM&, const WTF::String& key, Zig::SourceProvider&, const CodeString* pluginContents = nullptr);
+
+    // The module registry no longer has the module, so the program expects its next load to read the file as it is then.
+    // That lookup() compares the file's times and size with those from before it was read, whichever test file it is for
+    // (`SourceFiles` in ModuleLoader.rs). No other lookup() reads the disk: a program that keeps its modules gets the source
+    // that it has loaded, also when the file has changed.
+    static void didUnloadModule(JSC::VM&, const WTF::String& key);
+
+    // The same for every cached module, including those that only an earlier test file has loaded, whose registry is gone.
+    static void didUnloadAllModules(JSC::VM&);
+
+    // The modules of a `new Bun.ModuleGraph()` are in no registry that stays.
+    static void didLoadInGraph(Zig::GlobalObject*, JSModuleGraph*, const WTF::String& key);
 
     static void evict(JSC::VM&, const WTF::String& key);
     static void clear(JSC::VM&);

@@ -1,3 +1,4 @@
+use bun_sort::{SharedSort, SortByNumber};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -31,7 +32,7 @@ impl FileLowering<'_, '_, '_, '_> {
                     listed.is_some_and(|listed| listed.count_types() > number)
                 });
                 let mut late: Vec<LayoutId> = late.map(|(&layout, _)| layout).collect();
-                late.sort_unstable_by_key(|&layout| self.fragment.layout_key(layout));
+                late.shared_sort_by_key(|&layout| self.fragment.layout_key(layout));
                 pending.extend(late.into_iter().map(Pending::Layout));
                 if pending.is_empty() {
                     break;
@@ -94,11 +95,11 @@ impl FileLowering<'_, '_, '_, '_> {
                     !is_refused
                 });
             }
-            met.sort_unstable_by_key(|&layout| self.fragment.layout_key(layout));
+            met.shared_sort_by_key(|&layout| self.fragment.layout_key(layout));
             pending.extend(met.into_iter().map(Pending::Layout));
         }
         let mut layouts: Vec<LayoutId> = layouts.into_iter().collect();
-        layouts.sort_unstable();
+        layouts.sort_numbers();
         Some(layouts)
     }
 

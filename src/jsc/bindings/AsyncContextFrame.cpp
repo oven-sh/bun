@@ -76,14 +76,34 @@ static void setCurrentAsyncContext(JSGlobalObject* globalObject, JSValue asyncCo
         Bun::noteEnteredFromEventLoop(zigGlobalObject, asyncContext);
 }
 
+// For an object whose events run in the async context that it was made in. Without those of a Bun.ModuleGraph.
+extern "C" EncodedJSValue Bun__AsyncContext__currentStores(JSGlobalObject* globalObject)
+{
+    JSValue context = globalObject->m_asyncContextData.get()->getInternalField(0);
+    if (context.isUndefined()) [[likely]]
+        return JSValue::encode(context);
+    return JSValue::encode(Bun::asyncContextWithoutModuleGraphs(defaultGlobalObject(globalObject), context));
+}
+
+extern "C" EncodedJSValue Bun__AsyncContext__enter(JSGlobalObject* globalObject, EncodedJSValue snapshot)
+{
+    auto previous = JSValue::encode(globalObject->m_asyncContextData.get()->getInternalField(0));
+    if (snapshot != previous)
+        setCurrentAsyncContext(globalObject, JSValue::decode(snapshot));
+    return previous;
+}
+
+extern "C" void Bun__AsyncContext__leave(JSGlobalObject* globalObject, EncodedJSValue previous)
+{
+    setCurrentAsyncContext(globalObject, JSValue::decode(previous));
+}
+
 AsyncContextScope::AsyncContextScope(JSGlobalObject* globalObject, JSValue snapshot)
 {
     if (!snapshot || snapshot.isUndefinedOrNull())
         return;
     m_globalObject = globalObject;
-    m_previous = globalObject->m_asyncContextData.get()->getInternalField(0);
-    if (snapshot != m_previous)
-        setCurrentAsyncContext(globalObject, snapshot);
+    m_previous = JSValue::decode(Bun__AsyncContext__enter(globalObject, JSValue::encode(snapshot)));
 }
 
 AsyncContextScope::~AsyncContextScope()

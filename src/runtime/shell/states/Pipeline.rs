@@ -190,14 +190,14 @@ impl<'a> Pipeline<'a> {
                 };
                 let stdout = if let Some([read, write]) = pipes.next() {
                     read_end = Some(read);
-                    // `is_socket` is set on POSIX — the POSIX
-                    // pipe is actually a socketpair end (see above).
+                    // The POSIX pipe is actually a socketpair end (see above).
                     let w = interp.init_writer(
                         write,
                         io_writer::Flags {
-                            pollable: true,
+                            #[cfg(windows)]
+                            polling: io_writer::Polling::Fifo,
                             #[cfg(not(windows))]
-                            is_socket: true,
+                            polling: io_writer::Polling::Socket,
                             ..Default::default()
                         },
                     );

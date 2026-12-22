@@ -152,7 +152,9 @@ impl Worker {
             #[cfg(windows)]
             job: coord.windows_job.map(AsHandle::as_handle),
             #[cfg(windows)]
-            inherited_handle: coord.compiled_program.map(bun_sys::Fd::native),
+            inherited_handles: bun_sys::windows::process::InheritedHandles::Explicit(
+                coord.compiled_program.map(bun_sys::Fd::native),
+            ),
             ..Default::default()
         };
         let envp = coord.envps[this.idx as usize].as_list();
@@ -258,6 +260,8 @@ impl Worker {
 
 bun_spawn::link_impl_ProcessExit! {
     TestParallelWorker for Worker => |this| {
-        on_process_exit(_status, rusage) => (*this).on_process_exit(rusage),
+        on_process_exit(_status, rusage) => bun_removable_features::removable_body_behind_value!(TestCommand, {
+            (*this).on_process_exit(rusage)
+        }),
     }
 }

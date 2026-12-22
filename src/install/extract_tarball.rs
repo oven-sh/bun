@@ -1,6 +1,7 @@
 use core::cell::RefCell;
 use core::fmt;
 
+use bun_core::UnwrapOrOom as _;
 use bun_core::fmt::s;
 use bun_core::strings;
 use bun_core::{Output, fmt as bun_fmt};
@@ -15,7 +16,7 @@ use bun_install::integrity::Integrity;
 use bun_install::npm::registry::FolderCacheKey;
 use bun_install::package_manager_real::PackageManager;
 use bun_install::package_manager_real::directories::{self, TemporaryDirectory};
-use bun_install::resolution::{Resolution, Tag as ResolutionTag};
+use bun_install::resolution::{Kind as ResolutionKind, Resolution, Tag as ResolutionTag};
 use bun_resolver::fs::FileSystem;
 
 use crate::cache_publish::{self, StagedEntry};
@@ -122,38 +123,33 @@ pub fn build_url_with_printer<R, E>(
     let full_name = s(full_name);
     let name = s(name);
 
-    if !version.tag.has_pre() && !version.tag.has_build() {
-        print(format_args!(
+    match (version.tag.has_pre(), version.tag.has_build()) {
+        (false, false) => print(format_args!(
             "{registry}/{full_name}/-/{name}-{}.{}.{}.tgz",
             version.major, version.minor, version.patch,
-        ))
-    } else if version.tag.has_pre() && version.tag.has_build() {
-        print(format_args!(
+        )),
+        (true, true) => print(format_args!(
             "{registry}/{full_name}/-/{name}-{}.{}.{}-{}+{}.tgz",
             version.major,
             version.minor,
             version.patch,
             s(version.tag.pre.slice(string_buf)),
             s(version.tag.build.slice(string_buf)),
-        ))
-    } else if version.tag.has_pre() {
-        print(format_args!(
+        )),
+        (true, false) => print(format_args!(
             "{registry}/{full_name}/-/{name}-{}.{}.{}-{}.tgz",
             version.major,
             version.minor,
             version.patch,
             s(version.tag.pre.slice(string_buf)),
-        ))
-    } else if version.tag.has_build() {
-        print(format_args!(
+        )),
+        (false, true) => print(format_args!(
             "{registry}/{full_name}/-/{name}-{}.{}.{}+{}.tgz",
             version.major,
             version.minor,
             version.patch,
             s(version.tag.build.slice(string_buf)),
-        ))
-    } else {
-        unreachable!()
+        )),
     }
 }
 
@@ -195,10 +191,10 @@ impl ExtractTarball {
                     tmp = &tmp[0..i];
                 }
                 tmp = bun_paths::basename(tmp);
-                if strings::ends_with(tmp, b".tgz") {
-                    tmp = &tmp[0..tmp.len() - 4];
-                } else if strings::ends_with(tmp, b".tar.gz") {
-                    tmp = &tmp[0..tmp.len() - 7];
+                if let Some(rest) = tmp.strip_suffix(b".tgz") {
+                    tmp = rest;
+                } else if let Some(rest) = tmp.strip_suffix(b".tar.gz") {
+                    tmp = rest;
                 }
                 if !bun_install::dependency::is_safe_install_folder_name(tmp) {
                     tmp = b"package";
@@ -326,7 +322,7 @@ impl ExtractTarball {
                             *self.outdirname = FileSystem::get()
                                 .dirname_store()
                                 .append(first_dirname)
-                                .expect("unreachable");
+                                .unwrap_or_oom();
                         }
                     }
                     let mut dirname_reader = DirnameReader {
@@ -447,8 +443,8 @@ impl ExtractTarball {
         let tmpdir = self.temp_dir.handle.fd();
         TL_BUFS.with_borrow_mut(|bufs| {
             // The entire body lives inside the thread_local borrow closure.
-            let folder_name_z: &ZStr = match self.resolution.tag {
-                ResolutionTag::Npm => {
+            let folder_name_z: &ZStr = match self.resolution.kind() {
+                ResolutionKind::Npm(npm) => {
                     if !bun_install::package_installer::alias_is_safe_install_target(name) {
                         log.add_error_fmt(
                             None,
@@ -463,12 +459,12 @@ impl ExtractTarball {
                     directories::cached_npm_package_folder_name_print(
                         &mut bufs.folder_name_buf,
                         name,
-                        self.resolution.npm().version,
+                        npm.version,
                         self.registry,
                         None,
                     )
                 }
-                ResolutionTag::Github => {
+                ResolutionKind::Github(_) => {
                     if !bun_install::repository::is_safe_resolved_tag(resolved) {
                         log.add_error_fmt(
                             None,
@@ -487,7 +483,7 @@ impl ExtractTarball {
                         None,
                     )
                 }
-                ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+                ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
                     // A hash computed from these bytes is as good as a checked one.
                     let unchecked = self.skip_verify && self.integrity.tag.is_supported();
                     // `.bun-tag` does not claim a hash that `--no-verify` left unchecked.

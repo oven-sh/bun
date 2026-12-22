@@ -1,7 +1,7 @@
 #include "root.h"
 
 #include "BunClientData.h"
-#include "WorkerMessagingProxy.h"
+#include "FFIPointerRoots.h"
 #include "WebCoreJSBuiltins.h"
 
 #include "ExtendedDOMClientIsoSubspaces.h"
@@ -76,6 +76,13 @@ JSHeapData* JSHeapData::ensureHeapData(Heap& heap)
 
 DEFINE_ALLOCATOR_WITH_HEAP_IDENTIFIER(JSVMClientData);
 
+Bun::FFIPointerRoots& JSVMClientData::ffiPointerRoots(VM& vm)
+{
+    if (!m_ffiPointerRoots)
+        m_ffiPointerRoots = makeUnique<Bun::FFIPointerRoots>(vm);
+    return *m_ffiPointerRoots;
+}
+
 // Frees a per-VM `JSHeapData`; leaves the `useGlobalGC` singleton alone (it is
 // shared by every VM and lives for the process lifetime). This runs as part of
 // `~JSVMClientData` member teardown — after the client `IsoSubspace` members,
@@ -101,13 +108,12 @@ JSVMClientData::~JSVMClientData()
 
     m_normalWorld = nullptr;
 }
-void JSVMClientData::create(VM* vm, void* bunVM, WorkerMessagingProxy* worker)
+void JSVMClientData::create(VM* vm, void* bunVM, WorkerKind workerKind)
 {
     auto provider = WebCore::createBuiltinsSourceProvider();
     JSVMClientData* clientData = new JSVMClientData(*vm, provider);
     clientData->bunVM = bunVM;
-    clientData->m_isWorkerVM = !!worker;
-    clientData->m_isNodeWorkerVM = worker && worker->options().kind == WorkerOptions::Kind::Node;
+    clientData->m_workerKind = workerKind;
     clientData->vmHandle = adoptRef(Bun__VmHandle__retain(bunVM));
     clientData->vmHandleState = Bun__VmHandle__stateAddress(clientData->vmHandle.get());
     vm->deferredWorkTimer->onAddPendingWork = [clientData](Ref<JSC::DeferredWorkTimer::Ticket>&& ticket, JSC::DeferredWorkTimer::WorkType kind) -> void {
@@ -273,6 +279,15 @@ DOMClientIsoSubspaces::~DOMClientIsoSubspaces()
 void JSVMClientData::reconcileWeakReferencesAtGCEnd(JSC::VM& vm, JSC::CollectionScope)
 {
     Bun::JSCTaskScheduler::cancelWorkOfDeadRealms(this, vm);
+    m_cloneStructures.fill({});
+
+    auto clearIfDead = [&](JSC::Structure*& structure) {
+        if (structure && !vm.heap.isMarked(structure))
+            structure = nullptr;
+    };
+    clearIfDead(m_requestHeadersStructures.ofObjectPrototype);
+    for (auto& entry : m_requestHeadersStructures.entries)
+        clearIfDead(entry.structure);
 }
 
 void JSVMClientData::setDecoderStringTable(std::span<const uint8_t> bytes)

@@ -80,18 +80,18 @@ fn check_regex<'a>(
         utf16_start += regex::utf16_index(since, since.len()) as u32;
         start += since.len();
         // oxlint points at the group in the source, or at the whole pattern argument if it can't be located.
-        let location = match cx.language().is_oxlint {
-            true if *same_offsets.get_or_init(|| has_same_offsets_in_source(pattern, regex_node)) => {
+        let location = match cx.language().tool() {
+            Tool::Oxlint if *same_offsets.get_or_init(|| has_same_offsets_in_source(pattern, regex_node)) => {
                 let pattern_start = regex_node.span().start + 1;
                 Span::new(pattern_start + group.start(), pattern_start + group.end())
             }
-            true => (in_string.get_or_init(|| LiteralSourceMap::new(regex_node)).as_ref())
+            Tool::Oxlint => (in_string.get_or_init(|| LiteralSourceMap::new(regex_node)).as_ref())
                 .and_then(|it| it.span(utf16_start, utf16_start + regex::utf16_index(group.raw(), group.raw().len()) as u32))
                 .unwrap_or_else(|| regex_node.span()),
-            false => node.span(),
+            Tool::Eslint => node.span(),
         };
         let mut report = cx.report(location, REQUIRED).data("group", group.raw().to_vec());
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             let count = *unnamed_count.get_or_init(|| {
                 let groups = ast.capturing_groups();
                 groups.filter(|it| matches!(it.kind(), RegexKind::CapturingGroup { name: None, .. })).count()
@@ -168,7 +168,7 @@ impl Rule for PreferNamedCaptureGroup {
                 continue;
             };
             // ESLint treats a regex literal argument as the string it converts to. oxlint doesn't treat it as a string.
-            if cx.language().is_oxlint && regex_node.tag() == ExprTag::Regex {
+            if cx.language().is_oxlint() && regex_node.tag() == ExprTag::Regex {
                 continue;
             }
             let Some(pattern) = get_string_if_constant(regex_node, None) else {

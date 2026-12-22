@@ -34,6 +34,7 @@ import { createInterface } from "node:readline";
 import tls from "node:tls";
 import { promisify } from "node:util";
 import path from "path";
+import { npmAtOneMoment } from "../../../_util/npm-at-one-moment";
 const debug = process.env.DEBUG ? console.log : () => {};
 
 const originalProcessEnv = process.env;
@@ -153,6 +154,14 @@ describe("ChildProcess.spawn()", () => {
       errors: [],
     });
   });
+});
+
+it("fork() takes the path of a module in a Buffer", async () => {
+  using dir = tempDir("fork-buffer", { "child.js": `process.send("from the child", () => process.disconnect());` });
+  const modulePath: any = Buffer.from(path.join(String(dir), "child.js"));
+  const child = fork(modulePath, [], { execPath: process.execPath, env: bunEnv });
+  const [[message], [code]] = await Promise.all([once(child, "message"), once(child, "exit")]);
+  expect({ message, code }).toEqual({ message: "from the child", code: 0 });
 });
 
 describe("fork() IPC", () => {
@@ -1546,7 +1555,7 @@ it("it accepts stdio passthrough", async () => {
     cmd: [bunExe(), "install"],
     cwd: package_dir,
     stdio: ["inherit", "pipe", "pipe"],
-    env: bunEnv,
+    env: { ...bunEnv, ...npmAtOneMoment() },
   });
   const [installStderr, installExitCode] = await Promise.all([installProc.stderr.text(), installProc.exited]);
   if (installExitCode !== 0) {
@@ -2076,6 +2085,35 @@ it.skipIf(!isPosix)("emits 'close' when an unread stdio pipe closed without any 
   expect(stdout).toBe("OUT:hello\nclosed true true\n");
   expect(stderr).toBe("");
   expect(exitCode).toBe(0);
+});
+
+// The pipes outlive the child, so the end of the last one is what emits 'close'.
+it.skipIf(isWindows)("process.exit() from 'close' destroys the VM at a pipe's end of file", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const { spawn } = require("node:child_process");
+        const child = spawn("sh", ["-c", "sleep 0.2 & exit 0"]);
+        child.stdout.on("data", () => {});
+        child.stderr.on("data", () => {});
+        child.on("close", () => {
+          console.log("closed");
+          process.exit(0);
+        });
+      `,
+    ],
+    env: { ...bunEnv, BUN_DESTRUCT_VM_ON_EXIT: "1" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, exitCode, signalCode: proc.signalCode }).toEqual({
+    stdout: "closed\n",
+    exitCode: 0,
+    signalCode: null,
+  });
 });
 
 // child.stdout.pause() must stop the native reader so the kernel pipe fills

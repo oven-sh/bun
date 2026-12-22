@@ -847,6 +847,7 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
   const replaced = [outfile, given.record, given.saveProfile, given.observe].flatMap(real);
   for (const path of [entry, given.signatures, given.otherEntries, given.assets].flat())
     if (replaced.length && replaced.includes(real(path)[0])) throw new Error(`the output would overwrite "${path}"`);
+  if (real(given.profile).includes(real(outfile)[0])) throw new Error(`the output would overwrite "${given.profile}"`);
   if (given.verify && !given.sealed) throw new Error("--verify-prebuilt needs --sealed");
   if (given.observe && !given.sealed) throw new Error("--observe needs --sealed");
   if (given.saveProfile && !given.profile) throw new Error("--save-profile needs a recording as --profile");

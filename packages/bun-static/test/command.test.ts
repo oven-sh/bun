@@ -15,6 +15,7 @@ const FILES = {
   "imports.ts": `import "./main.ts"; import data from "./data.json"; console.log(data, new Worker(new URL("./worker.ts", import.meta.url)));`,
   "bundle.js": `// @bun\nimport path from "./data.json" with { type: "file" };\nconsole.log(path);`,
   "data.json": "[1]",
+  "notes": "",
 };
 
 async function run(cwd: string, ...args: string[]) {
@@ -84,6 +85,8 @@ describe.concurrent.skipIf(!hasTier)("the command", () => {
     ["bundle.js -o data.json --no-bundle", /^error: the output would overwrite "data.json"/, 1],
     ["main.ts -o data.json --asset data.json", /^error: the output would overwrite "data.json"/, 1],
     ["main.ts -o /proc/self/cwd/main.ts", /^error: the output would overwrite "main.ts"/, 1],
+    ["main.ts -o notes --profile notes", /^error: the output would overwrite "notes"/, 1],
+    ["main.ts -o notes --signatures notes", /^error: the output would overwrite "notes"/, 1],
     ["broken.ts -o main", /^error: Unexpected ;\n.*\/broken.ts:2:9/, 1],
   ])("refuses %s", async (args, message, exitCode) => {
     using cwd = tempDir("bun-static-command", FILES);

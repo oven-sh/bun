@@ -288,9 +288,9 @@ fn read_posix_path_spelled_for_windows(spelled: &[u8]) -> Option<Vec<u8>> {
     if let Some(below) = spelled.strip_prefix(b"file:///C:/") {
         return Some([b"file:///", below].concat());
     }
-    let path = spelled.strip_prefix(b"C:")?;
-    matches!(path, [b'/' | b'\\', ..])
-        .then(|| bun_core::strings::replace_char(path, b'\\', b'/').into_owned())
+    let mut path = spelled.strip_prefix(b"C:")?.to_vec();
+    bun_core::strings::replace_char_in_place(&mut path, b'\\', b'/');
+    path.starts_with(b"/").then_some(path)
 }
 
 fn read_windows_path_spelled_for_posix(volume: &[u8], spelled: &[u8]) -> Option<Vec<u8>> {

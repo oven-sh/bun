@@ -766,6 +766,54 @@ devTest("dev.write resolves only after the new module body has run", {
   },
 });
 
+const accepts = (code: string) => code + "; import.meta.hot.accept();";
+const importsC = (a: number) => accepts(`globalThis.a = await import("./c.ts").then(c => c.c + ${a}, () => "failed")`);
+for (const [title, first, second, early, late] of [
+  ["of the same file", { "a.ts": accepts("globalThis.a = 1") }, accepts("globalThis.a = 2"), [2, 0], [2, 0]],
+  [
+    "of more files",
+    { "a.ts": accepts("globalThis.a = 1"), "b.ts": accepts("globalThis.b = 1") },
+    accepts("globalThis.a = 2"),
+    [2, 0],
+    [2, 1],
+  ],
+  ["with a new module", { "a.ts": importsC(1) }, importsC(2), ["failed", 0], ["c2", 0]],
+] as const) {
+  devTest(`an update ${title} that loads late does not undo the next one`, {
+    files: {
+      "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+      "index.ts": `
+        import "./a.ts";
+        import "./b.ts";
+        Object.defineProperty(document.head, "appendChild", {
+          configurable: true,
+          value(script) {
+            delete document.head.appendChild;
+            globalThis.loadFirst = () => {
+              document.head.appendChild(script);
+              return new Promise(resolve => import.meta.hot.on("bun:afterUpdate", resolve));
+            };
+          },
+        });
+      `,
+      "a.ts": accepts("globalThis.a = 0"),
+      "b.ts": accepts("globalThis.b = 0"),
+      "c.ts": `export const c = "c";`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      {
+        await using batch = await dev.batchChanges();
+        for (const [name, code] of Object.entries(first)) await dev.write(name, code);
+      }
+      await dev.write("a.ts", second);
+      expect(await c.js`[globalThis.a, globalThis.b]`).toEqual(early);
+      await c.js`loadFirst()`;
+      expect(await c.js`[globalThis.a, globalThis.b]`).toEqual(late);
+    },
+  });
+}
+
 devTest("a save of a CommonJS module reaches the ES modules that import it", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),

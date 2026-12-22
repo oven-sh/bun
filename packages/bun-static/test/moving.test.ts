@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
@@ -7,7 +7,10 @@ const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: 
 async function run(cwd: string, cmd: string[], env = {}) {
   await using proc = Bun.spawn({ cmd, cwd: String(cwd), stderr: "pipe", env: { ...bunEnv, ...env } });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+  const command = cmd.map(word => basename(word)).join(" ");
+  const [reason = ""] = /^(error|fatal|panic|\w*Error)\b.*/m.exec(stderr) ?? [];
+  const summary = `"${command}" has ended with ${proc.signalCode ?? exitCode}. ${reason}`;
+  expect({ stderr, exitCode }, summary).toMatchObject({ exitCode: 0 });
   return stdout;
 }
 const build = (cwd: string, name: string, ...flags: string[]) =>
@@ -56,7 +59,7 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
     using cwd = tempDir("bun-static-moving", {});
     await build(cwd, "full.mjs", "--sealed", "--without", "inference");
     for (const name of (await run(cwd, ["./main"])).trim().split("\n"))
-      expect(name + ": " + (await run(cwd, ["./main", name]))).toBe(name + ": done\n");
+      expect(await run(cwd, ["./main", name]), name).toBe("done\n");
   });
 
   test.skipIf(isASAN)("keeps little more than what is alive", async () => {

@@ -63,7 +63,10 @@ for (const file of files) {
   if (output === undefined) continue;
   failed.push(file);
   const path = `packages/bun-static/test/${file}`;
-  const first = ci.escapeHtml(/^(?:\(fail\)|✗) (.*)/m.exec(output)?.[1] ?? "failed");
+  // The comment on a pull request only has this line. The error of a test comes before its name.
+  const test = /^(?:\(fail\)|✗) (.*)/m.exec(output);
+  const error = /^(?:error|panic.*?|\w*Error)(: .{1,300})/m.exec(output.slice(0, test?.index));
+  const first = ci.escapeHtml((test?.[1] ?? "failed") + (error?.[1] ?? ""));
   ci.reportAnnotationToBuildkite({
     label: path,
     style: process.env.STATIC_TIER_SOFT_FAIL ? "warning" : "error",

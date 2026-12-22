@@ -548,7 +548,7 @@ pub mod dir_iterator {
     }
     #[cfg(any(windows, test))]
     impl Record<'_> {
-        /// `None` if there is no room for a record at `offset`. `buf` is aligned for `u16`.
+        /// `None` if the record at `offset` can't be read. `buf` is aligned for `u16`.
         #[inline]
         fn at(buf: &mut [u8], offset: usize) -> Option<Record<'_>> {
             use bun_windows_sys::externs::FILE_DIRECTORY_INFORMATION as Layout;
@@ -560,15 +560,15 @@ pub mod dir_iterator {
             let next_entry_offset = field(offset_of!(Layout, NextEntryOffset)) as usize;
             let attributes = field(offset_of!(Layout, FileAttributes));
             // Some drivers report a length beyond the limit of NTFS and the end of the buffer.
-            let mut name_len = (field(offset_of!(Layout, FileNameLength)) as usize / 2)
+            let name_len = (field(offset_of!(Layout, FileNameLength)) as usize / 2)
                 .min(MAX_NAME_UNITS)
                 .min(name.len() / 2)
                 * 2;
             let mut name_offset = offset + header.len();
             if !name_offset.is_multiple_of(2) {
                 // The next record must not move.
-                if next_entry_offset != 0 {
-                    name_len = name_len.min(next_entry_offset.saturating_sub(header.len()) / 2 * 2);
+                if next_entry_offset != 0 && next_entry_offset < header.len() + name_len {
+                    return None;
                 }
                 buf.copy_within(name_offset..name_offset + name_len, name_offset - 1);
                 name_offset -= 1;
@@ -757,19 +757,19 @@ pub mod dir_iterator {
         }
 
         #[test]
-        fn name_ends_at_the_limit_the_buffer_or_a_record_that_it_would_move() {
+        fn name_ends_at_the_limit_or_the_buffer_and_moves_no_other_record() {
             for (units, offset, next, expected) in [
-                (512, 1, 0, MAX_NAME_UNITS),
-                (64, 0, 0, 32),
-                (64, 1, 0, 31),
-                (64, 1, 4096, 31),
-                (64, 1, 72, 4),
-                (64, 1, 8, 0),
-                (64, 0, 8, 32),
+                (512, 1, 0, Some(MAX_NAME_UNITS)),
+                (64, 0, 0, Some(32)),
+                (64, 1, 0, Some(31)),
+                (64, 1, 126, Some(31)),
+                (64, 1, 125, None),
+                (64, 1, 8, None),
+                (64, 0, 8, Some(32)),
             ] {
                 let mut buf = vec![0; units];
                 let buf = buffer_with_record(&mut buf, offset, next, u32::MAX);
-                assert_eq!(Record::at(buf, offset).unwrap().name.len(), expected);
+                assert_eq!(Record::at(buf, offset).map(|it| it.name.len()), expected);
             }
         }
     }

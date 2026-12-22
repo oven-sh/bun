@@ -149,7 +149,7 @@ pub(crate) struct RequestContext<const SSL_ENABLED: bool, const MUX: bool> {
     pub(crate) deferred_request: Cell<Option<crate::bake::dev_server::deferred_request::Handle>>,
 
     /// The error and default status that `error()` returned a pending promise for.
-    deferred_error: Cell<Option<(bun_jsc::strong::Optional, u16)>>,
+    deferred_error: Cell<Option<(jsc::Strong, u16)>>,
 
     /// The `NativePromiseContext` cell whose claim (one ref on this context)
     /// is still outstanding, or `ZERO`. Not visited by GC: the promise
@@ -642,8 +642,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             let sendable = Response::from_js(&value)
                 .is_some_and(|response| HTTPStatusText::is_sendable(response.status_code()));
             if !sendable {
-                let error_js = error.get().unwrap_or(JSValue::UNDEFINED);
-                self.finish_running_error_handler(error_js, status);
+                self.finish_running_error_handler(error.get(), status);
                 return;
             }
         }
@@ -3324,7 +3323,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
         match promise.unwrap(vm.global().vm(), jsc::PromiseUnwrapMode::MarkHandled) {
             jsc::PromiseResult::Pending => {
-                let error = bun_jsc::strong::Optional::create(value, server.global_this());
+                let error = jsc::Strong::create(value, server.global_this());
                 ctx.deferred_error.set(Some((error, status)));
                 ctx.then_with_promise_cell(
                     promise_js,

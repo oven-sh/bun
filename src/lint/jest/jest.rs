@@ -539,6 +539,17 @@ impl<'a> PossibleJestNode<'a> {
         }
     }
 
+    /// False for a call from [`iter_possible_jest_call_node`] that was found from a name in a computed key of its chain,
+    /// like the `expect` of `a[expect].poll()`. oxlint's `PossibleJestNode::from_call_expression`, which a rule that
+    /// it calls with every `CallExpression` uses since 1.94, only goes by the name that the chain starts with.
+    pub(crate) fn is_found_from_start_of_chain(&self) -> bool {
+        let Some(cached) = self.cached else {
+            return true;
+        };
+        let start = self.node.callee().and_then(start_of_chain);
+        start.is_some_and(|it| it.id().0 == cached.reference)
+    }
+
     /// Returns [`JestFnKind::from`] for the name that the chain starts with, or `None` if it doesn't start with a name,
     /// in which case it doesn't parse.
     fn kind(&self) -> Option<JestFnKind> {
@@ -1088,10 +1099,15 @@ pub(crate) fn parse_jest_fn_call<'a>(
 
 /// Returns the identifier that [`get_node_chain`] of `callee` starts with, or `None` where that returns `None`.
 pub(crate) fn first_identifier_of_chain(callee: Expr<'_>) -> Option<Name<'_>> {
+    start_of_chain(callee)?.as_ident()
+}
+
+/// [`first_identifier_of_chain`], as the expression.
+fn start_of_chain(callee: Expr<'_>) -> Option<Expr<'_>> {
     let mut at = callee;
     while !at.is_parenthesized() {
         at = match at.tag() {
-            ExprTag::Ident => return at.as_ident(),
+            ExprTag::Ident => return Some(at),
             ExprTag::Dot | ExprTag::Index => at.object()?,
             ExprTag::Call | ExprTag::TaggedTemplate => at.as_call_like()?.callee(),
             _ => return None,

@@ -1,5 +1,9 @@
-//! This one is the rule of oxlint 1.94.0, not of 1.87: oxc#29174 (one report per assertion) and oxc#29576 (an arrow
-//! function's expression body is returned).
+//! This one is the rule of oxlint 1.94.0, not of 1.87. Since then:
+//! - oxc#28252: oxlint calls it with every `CallExpression`, not with the Jest calls. Here it still reads the list of
+//!   those, takes from it what `PossibleJestNode::from_call_expression` accepts, and reports in that order:
+//!   `oxlint_order/generate-table.mjs` has the rule under `later`.
+//! - oxc#29174: one report per assertion.
+//! - oxc#29576: an arrow function's expression body is returned.
 
 use crate::jest::{self, AstKind, PossibleJestNode};
 use bun_lint::prelude::*;
@@ -12,8 +16,7 @@ const REQUIRE_AWAITED_EXPECT_POLL: &Message =
     &Message::new("", "`expect.{{member_name}}` must be awaited or returned");
 
 impl Rule for RequireAwaitedExpectPoll {
-    const META: Meta = Meta::oxlint(Plugin::Vitest, "require-awaited-expect-poll", Kind::Problem)
-        .reports_on_exit();
+    const META: Meta = Meta::oxlint(Plugin::Vitest, "require-awaited-expect-poll", Kind::Problem);
     const ON: On = On::new().finish();
     type State<'a> = ();
 
@@ -31,32 +34,23 @@ impl Rule for RequireAwaitedExpectPoll {
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
-        // The list has a call twice when a key of its chain is computed from a jest name.
-        let mut reported = None;
-        for node in jest::iter_possible_jest_call_node(cx.file(), jest::Runner::Vitest) {
-            if reported != Some(node.node) && run(node, cx) {
-                reported = Some(node.node);
-            }
-        }
+        jest::iter_possible_jest_call_node(cx.file(), jest::Runner::Vitest)
+            .for_each(|node| run(node, cx))
     }
 }
 
-/// Returns true if it reported the call.
-fn run<'a>(
-    possible_jest_node: PossibleJestNode<'a>,
-    cx: &Cx<'a, RequireAwaitedExpectPoll>,
-) -> bool {
+fn run<'a>(possible_jest_node: PossibleJestNode<'a>, cx: &Cx<'a, RequireAwaitedExpectPoll>) {
     let node = possible_jest_node.node;
     let Some(expect) = jest::parse_expect_and_typeof_vitest_fn_call(cx.file(), possible_jest_node)
     else {
-        return false;
+        return;
     };
     let member_name = expect.members.first().and_then(|it| it.name());
     let Some(member_name) = member_name.filter(|it| matches!(*it, b"poll" | b"element")) else {
-        return false;
+        return;
     };
-    if is_followed_by_call(node) {
-        return false;
+    if is_followed_by_call(node) || !possible_jest_node.is_found_from_start_of_chain() {
+        return;
     }
     let top_most_node = skip_sequence_expressions(skip_matchers_and_modifiers(node));
     let is_returned_or_awaited = match top_most_node.parent() {
@@ -64,13 +58,10 @@ fn run<'a>(
         AstKind::Expr(e) => e.tag() == ExprTag::Await || is_body_of_arrow(top_most_node, e),
         _ => false,
     };
-    if is_returned_or_awaited {
-        return false;
+    if !is_returned_or_awaited {
+        cx.report(node, REQUIRE_AWAITED_EXPECT_POLL)
+            .data("member_name", member_name);
     }
-    jest::note_turns(cx.file(), jest::Runner::Vitest);
-    cx.report(node, REQUIRE_AWAITED_EXPECT_POLL)
-        .data("member_name", member_name);
-    true
 }
 
 /// True for the `expect.poll(f)` of `expect.poll(f).not.toBe(1)`: a call follows in the member chain, and that call is

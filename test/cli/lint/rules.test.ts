@@ -438,12 +438,12 @@ C.propTypes = {
   });
 });
 
-// This rule follows oxlint 1.94.0 and not 1.87 (oxc#29174, oxc#29576). Its recorded cases are only linted with an oxlint
-// config.
+// This rule follows oxlint 1.94.0 and not 1.87 (oxc#28252, oxc#29174, oxc#29576). Its recorded cases are only linted
+// with an oxlint config.
 describe.concurrent("vitest/require-awaited-expect-poll", () => {
   const rule = "vitest/require-awaited-expect-poll";
-  const code = `import { expect, test } from "vitest";
-declare const [a, c, side]: any[];
+  const code = `import { expect as later, expect, test } from "vitest";
+declare const [a, c, side, other]: any[];
 export const returned = () => expect.poll(() => 1).toBe(1);
 export const returnedAsync = async () => expect.poll(() => 2).toBe(2);
 export const last = () => (side(), expect.element(a).toBeVisible());
@@ -451,9 +451,11 @@ export const either = () => (c ? expect.poll(() => 3).toBe(3) : 0);
 export const parameter = (b = expect.poll(() => 4).toBe(4)) => b;
 test("statements", () => {
   expect.poll(() => 5).toBe(5);
-  expect.element(a).not.toBeVisible();
+  later.element(a).not.toBeVisible();
   (expect.poll(() => 6)).toBe(6);
   expect.poll(() => 7).toBe(7)();
+  expect.poll(() => 8)[test].toBe(8);
+  other[expect].poll(() => 9).toBe(9);
 });
 `;
   type Span = { line: number; column: number; length: number };
@@ -488,18 +490,19 @@ test("statements", () => {
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       if (exitCode !== 1) throw new Error(`exit code ${exitCode}\n${stdout}\n${stderr}`);
       const lines = code.split("\n");
-      const reported = spansOf(JSON.parse(stdout))
-        // The order of two reports that start at the same place isn't checked.
-        .sort((a, b) => a.line - b.line || a.column - b.column || a.length - b.length)
-        .map(it => `${it.line}:${it.column} ${lines[it.line - 1].slice(it.column - 1, it.column - 1 + it.length)}`);
+      const reported = spansOf(JSON.parse(stdout)).map(
+        it => `${it.line}:${it.column} ${lines[it.line - 1].slice(it.column - 1, it.column - 1 + it.length)}`,
+      );
+      // What oxlint 1.94.0 prints, in its order.
       expect(reported).toEqual([
         "6:34 expect.poll(() => 3).toBe(3)",
         "7:31 expect.poll(() => 4).toBe(4)",
         "9:3 expect.poll(() => 5).toBe(5)",
-        "10:3 expect.element(a).not.toBeVisible()",
+        "10:3 later.element(a).not.toBeVisible()",
         "11:4 expect.poll(() => 6)",
-        "12:3 expect.poll(() => 7).toBe(7)",
         "12:3 expect.poll(() => 7).toBe(7)()",
+        "12:3 expect.poll(() => 7).toBe(7)",
+        "13:3 expect.poll(() => 8)[test].toBe(8)",
       ]);
     },
   );

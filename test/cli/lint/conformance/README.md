@@ -29,10 +29,10 @@ One of these cases fails, and 28 in `more/reviews` (with `--every-typed=1`: the 
 because upstream's fix is wrong there. Upstream makes `foo?.bar && b` of `a && (foo && foo.bar && b)`, which loses the `a`, and
 `(a && foo?.bar` of `(a && foo) && foo.bar`, which loses a parenthesis.
 
-`vitest/require-awaited-expect-poll` follows oxlint 1.94.0, which accepts the assertion that an arrow function without braces
-returns (oxc#29576) and reports an assertion once, not also the `expect.poll(..)` in it (oxc#29174). Its cases in `oxlint/` are
-recorded with the executable of oxlint 1.94.0 and the tests of the tag `oxlint_v1.94.0`: 39 cases, 19 of them upstream's, which
-are 2 more than 1.87.0 has.
+`vitest/require-awaited-expect-poll` follows oxlint 1.94.0. That version accepts the assertion that an arrow function without
+braces returns (oxc#29576), reports an assertion once, not also the `expect.poll(..)` in it (oxc#29174), and calls the rule with
+every `CallExpression`, in the order of the tree (oxc#28252). Its cases in `oxlint/` are recorded with the executable of oxlint
+1.94.0 and the tests of the tag `oxlint_v1.94.0`: 53 cases, 19 of them upstream's, which are 2 more than 1.87.0 has.
 
 The commits of eslint and typescript-eslint are `main`, a few commits after the release: the tests come from there. What is
 recorded is what the release reports: `lib` of eslint 10.12.0 and the rules of typescript-eslint 8.71.1 as they are published. The cases of a plugin's rule are those of the plugin, of eslint-plugin-import-x for `import`, and

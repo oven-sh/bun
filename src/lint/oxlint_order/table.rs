@@ -257,8 +257,8 @@ pub(super) static RULES: &[(Plugin, When, &str)] = &[
     )),
     (Plugin::Vitest, Entering, concat!(
         "5 prefer-spy-on 15,68 prefer-called-exactly-once-with 17 prefer-mock-promise-shorthand ",
-        "prefer-mock-return-shorthand 17,44 consistent-vitest-vi 17,68 require-hook 23,43,57,78 ",
-        "no-conditional-in-test 44,124 no-importing-vitest-globals 71 no-test-return-statement",
+        "prefer-mock-return-shorthand require-awaited-expect-poll 17,44 consistent-vitest-vi 17,68 require-hook ",
+        "23,43,57,78 no-conditional-in-test 44,124 no-importing-vitest-globals 71 no-test-return-statement",
     )),
     (Plugin::Vitest, AtTheEnd, concat!(
         "consistent-each-for expect-expect hoisted-apis-on-top no-alias-methods no-conditional-expect ",
@@ -269,9 +269,8 @@ pub(super) static RULES: &[(Plugin, When, &str)] = &[
         "prefer-expect-resolves prefer-expect-type-of prefer-import-in-mock prefer-lowercase-title ",
         "prefer-strict-boolean-matchers prefer-strict-equal prefer-to-be prefer-to-be-falsy prefer-to-be-object ",
         "prefer-to-be-truthy prefer-to-contain prefer-to-have-been-called-times prefer-to-have-length prefer-todo ",
-        "require-awaited-expect-poll require-local-test-context-for-concurrent-snapshots ",
-        "require-mock-type-parameters require-to-throw-message valid-describe-callback valid-expect-in-promise ",
-        "valid-title warn-todo",
+        "require-local-test-context-for-concurrent-snapshots require-mock-type-parameters require-to-throw-message ",
+        "valid-describe-callback valid-expect-in-promise valid-title warn-todo",
     )),
     (Plugin::Node, Once, "exports-style"),
     (Plugin::Node, Entering, concat!(

@@ -208,6 +208,8 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
     if (name === "URL" && text(n).endsWith("import.meta.url)"))
       return `${BESIDE}/${parts[0].replace(/(?<=^|\/)\.\.?$/, "$&/")}`;
     if (name === "dirname" && parts[0] === `${BESIDE}/${basename(path)}`) return BESIDE;
+    // The separator of a list is no path.
+    if (name === "join" && `${parts}` === ".") return "*";
     if (/^(join|resolve|fileURLToPath|pathToFileURL)$/.test(name) && parts[0]?.[0] === ".") return parts.join("/");
     return constants.get(n.name) ?? "*";
   }

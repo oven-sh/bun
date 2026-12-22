@@ -460,6 +460,16 @@ describe.skipIf(!hasTier)("code that spells nothing unusual still matters:", () 
       function g() { eval("function helper() { return 42 }"); function run() { return helper(); } return run(); }
       console.log(f(), g());`,
   });
+  agrees(
+    "a computed name with a list that is joined by dots",
+    {
+      "main.cjs": `const version = process.argv.slice(2).concat(1, 2);
+        console.log(require("./versions/" + version.join(".") + ".js"));`,
+      "versions/1.2.js": `module.exports = "by a list";`,
+    },
+    "--without",
+    "linker",
+  );
   for (const other of ["other.ts", "macro.ts"])
     agrees(`a macro beside the entry, with ${other} in the working directory`, {
       "src/main.ts": `import { place } from "./macro" with { type: "macro" }; console.log(place());`,

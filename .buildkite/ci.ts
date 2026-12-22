@@ -2001,8 +2001,7 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
     }
   }
 
-  // git writes the files of a checkout from one process unless it is told, and 0 is one for each core. On Linux the disk sets the
-  // pace: Debian gains nothing and Alpine takes longer.
+  // Windows alone gains: on Linux the disk sets the pace, and the Macs keep their checkout.
   const checksOutOnAllCores = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "checkout.workers", GIT_CONFIG_VALUE_0: "0" };
   for (const step of mergedSteps.flatMap(step => ("group" in step ? step.steps : [step]))) {
     if ("agents" in step && step.agents?.os === "windows") step.env = { ...step.env, ...checksOutOnAllCores };

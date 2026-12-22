@@ -26,6 +26,16 @@ describe.concurrent.skipIf(!described.includes("INTERFACE"))("machine code", () 
     }
   });
 
+  test("the verifier tells of an instruction that keeps its function whole", async () => {
+    // cpuid, and a jump through a table.
+    const script = `const { X64 } = require("../src/parts/x64");
+      for (const code of ["0fa2", "ffe0"])
+        try { console.log(X64.decode(Buffer.from(code, "hex"), 0)); } catch (error) { console.log(error.message); }`;
+    const decode = (BUN_STATIC_VERIFY: string) => run(import.meta.dir, [bunExe(), "-e", script], { BUN_STATIC_VERIFY });
+    expect(await decode("")).toBe("undefined\nundefined\n");
+    expect(await decode("1")).toBe("x64.ts lacks the instruction 0fa2\nundefined\n");
+  });
+
   test("a procedure starts with its entry, even if that is cold", async () => {
     const { Leanings } = await import("../src/parts/leanings");
     const [cold, hot, filler, branch, stop] =

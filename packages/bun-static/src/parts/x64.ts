@@ -40,7 +40,12 @@ function decode(code: Buffer, start: number): (Instruction & { distance?: number
     [map, at] = code[at + 1] === 0x38 ? [2, at + 2] : code[at + 1] === 0x3a ? [3, at + 2] : [1, at + 1];
   let form = FORMS[map]?.[code[at]];
   const op = 256 * map + code[at++];
-  if (form === undefined) return;
+  if (form === undefined) {
+    // Its function stays whole, which only shows as time and memory.
+    if (process.env.BUN_STATIC_VERIFY)
+      throw new Error(`x64.ts lacks the instruction ${code.toString("hex", start, at)}`);
+    return;
+  }
   if (form[0] === "m") {
     const [mode, extension, register] = [code[at] >> 6, (code[at] >> 3) & 7, code[at++] & 7];
     const base = mode < 3 && register === 4 ? code[at++] & 7 : register;

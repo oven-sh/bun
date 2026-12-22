@@ -53,6 +53,7 @@ import {
 } from "./fuzz/sources";
 import { withStatementsOnOneLine } from "./fuzz/statements-on-one-line";
 import { bunTypesFolder, typeChecker } from "./fuzz/type-check";
+import { run } from "./harness/run";
 
 const timeout = 300_000;
 // A run that asks for a number of programs should end by that number. A slow build with other tests beside it draws few in a
@@ -1247,6 +1248,39 @@ test("a stored program is mutated with its statements on one line", async () => 
     `const kept: number[] = [1, 2];\nconsole.log(kept);\n`,
   );
 });
+
+test(
+  "the sweep near helpers changes each line of a helper and nothing beside it",
+  async () => {
+    using folder = tempDir("aot-fuzzer-near-helpers", {
+      "stored/p.cjs": `if (1 === 1) {
+  var __require = 1 === 1;
+} else if (2 === 2) {
+  globalThis.kept = 3 === 3;
+}
+var __createBinding = Object.keys ? (function (o) {
+  // 4 === 4
+  return o === 5;
+// 6 === 6
+}) : (function (o) {
+
+  return o === 7;
+});
+console.log(8 === 8);
+`,
+    });
+    const sweep = join(import.meta.dir, "fuzz", "fuzzilli", "write-near-helper-sweep.ts");
+    const env = { ...bunEnv, FUZZ_STORED_PROGRAMS: join(String(folder), "stored") };
+    expect(await run([bunExe(), sweep, "written"], String(folder), env)).toEqual({
+      stdout: "4\n",
+      stderr: "",
+      exitCode: 0,
+    });
+    const written = readdirSync(join(String(folder), "written")).sort();
+    expect(written.flatMap(name => /--line-(\d+)-/.exec(name)?.[1] ?? [])).toEqual(["2", "8", "12"]);
+  },
+  timeout,
+);
 
 test("a prototype that is set over several lines is seen", () => {
   expect(setsThePrototypeOfABuiltIn("Object.setPrototypeOf(\n  Array.prototype,\n  null,\n);\n")).toBe(true);

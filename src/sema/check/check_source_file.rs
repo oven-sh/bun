@@ -208,6 +208,7 @@ impl<'s> Checker<'_, 's> {
             unvisited.append(&mut self.unvisited_exprs);
             let (visited, rest): (Vec<_>, Vec<_>) = unvisited.into_iter().partition(|&(_, e)| {
                 self.cached_type_of_expr(file, e).is_some()
+                    || self.is_passed_over(file, e)
                     || self.checked_with_contextual_type.contains(&(file, e))
                     || (self.p.deferred_nodes.get(&self.task, &(file, e))).is_some()
             });
@@ -234,7 +235,11 @@ impl<'s> Checker<'_, 's> {
         self.check_deferred_nodes(file);
         self.never_check_unvisited_arguments_of_import_types(file);
         self.check_names_resolved_on_demand(never_checked);
-        if self.never_checked.borrow().len() != never_checked {
+        let ranges = self.never_checked.borrow();
+        let (known, left) = ranges.split_at(never_checked);
+        // Only printing resolves what `never_check_unresolved_arguments_of_import_types` has listed. That marks names as used.
+        let is_known = |it: &(u32, u32)| known.iter().any(|all| all.0 <= it.0 && it.1 <= all.1);
+        if !left.is_empty() && (self.reports_unused() || !left.iter().all(is_known)) {
             // The check of an earlier file that refers to this one may still resolve what's left.
             (self.task).wait_for_earlier_files(self.files().module(file).is_closed());
         }
@@ -2032,6 +2037,17 @@ impl<'s> Checker<'_, 's> {
         let hir = self.hir(file);
         loop {
             if e.is_none() || self.is_stack_low() {
+                return;
+            }
+            if self
+                .base_type_of_literal_expression(file, hir[e].kind)
+                .is_some()
+                && !self.is_rechecking()
+            {
+                if !self.is_passed_over(file, e) && self.cached_type_of_expr(file, e).is_none() {
+                    self.prepare_query_for_expr(file, e);
+                    self.pass_over_literal(e);
+                }
                 return;
             }
             let ty = self.type_of_expr(file, e);

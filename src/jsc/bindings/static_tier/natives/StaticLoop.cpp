@@ -306,14 +306,15 @@ static void unlockAndWake(std::unique_lock<std::mutex>& locker)
     locker.unlock(), sleeper->notify_one();
 }
 
+static bool isFileJob(Arguments job) { return nameOf(job[1].as<unsigned>()) == "fileJob"; }
 // With smaller ones, the pauses cost a third more CPU time.
-static bool isLargeFile(unsigned function, const Value& result)
+static bool isLargeFile(Arguments job, const Value& result)
 {
     auto* reply = std::get_if<List>(&result.held);
     if (!reply || reply->empty())
         return false;
     auto* text = std::get_if<String>(&reply->front().held);
-    return (text ? text->length() : reply->front().bytes().value_or(Bytes()).size()) >= 384 << 10 && nameOf(function) == "fileJob";
+    return (text ? text->length() : reply->front().bytes().value_or(Bytes()).size()) >= 384 << 10 && isFileJob(job);
 }
 
 static void runNextJob(std::unique_lock<std::mutex>& locker)
@@ -332,7 +333,7 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
         if (job.suspended && Bun__StaticFiles__park(job.suspended, &job))
             return locker.lock();
     } while (job.suspended);
-    bool isLarge = isLargeFile(job[1].as<unsigned>(), result[1]);
+    bool isLarge = isLargeFile(job, result[1]);
     locker.lock();
     if (isComputation(job)) {
         // This thread goes on with the next.
@@ -426,7 +427,9 @@ static Value startJob(Arguments job)
         pool().computations++;
     }
     pool().isOfServer = isServing();
-    pool().waiting.emplace_back(job.begin(), job.end());
+    // Or a lookup or a hash would wait for the pause of each file ahead of it.
+    auto place = pool().paused && !isFileJob(job) ? std::ranges::find_if(pool().waiting, [](auto& other) { return isFileJob(other); }) : pool().waiting.end();
+    pool().waiting.emplace(place, job.begin(), job.end());
     findThread(locker);
     return {};
 }

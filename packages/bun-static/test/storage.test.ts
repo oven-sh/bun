@@ -413,6 +413,28 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     expect(await run([output])).toMatchObject({ stdout: "true 200\n", stderr: "", exitCode: 0 });
   });
 
+  testOfThreads("other jobs pass the files that paused threads have yet to read", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `import { pbkdf2 } from "node:crypto";
+        import fs from "node:fs";
+        ${IN_TMPFS}
+        using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+        fs.writeFileSync("file", Buffer.alloc(2 ** 19));
+        let passed = 0;
+        for (let round = 0; round < 30 && passed < 50; round++) {
+          let left = 200;
+          const reads = Array.from({ length: left }, () => new Promise(done => fs.readFile("file", () => done(left--))));
+          Bun.sleepSync(10 + round);
+          passed = await new Promise(done => pbkdf2("a", "b", 1, 8, "sha1", () => done(left)));
+          await Promise.all(reads);
+        }
+        console.log(passed >= 50);`,
+    });
+    const output = `${directory}/main`;
+    await build(`${output}.mjs`, output);
+    expect(await run([output])).toMatchObject({ stdout: "true\n", stderr: "", exitCode: 0 });
+  });
+
   testOfMemory("a closed server does not keep the files that it has read", async () => {
     using directory = tempDir("bun-static-storage", {
       "main.mjs": `import fs from "node:fs";

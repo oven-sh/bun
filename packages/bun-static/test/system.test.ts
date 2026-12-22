@@ -137,6 +137,7 @@ test.concurrent.skipIf(!hasTier)("the classes of the web at their extremes", asy
   for (const [scene, line, variables] of [
     ["lists", "RangeError", { BUN_STATIC_STATS: "requests" }],
     ["deflate", "ZlibError,ZlibError,,", { BUN_STATIC_STATS: "requests" }],
+    ["whole", "ZlibError,ZlibError,,", { BUN_STATIC_STATS: "requests" }],
     ["damage", "InvalidHTTPResponse,ZlibError", { BUN_STATIC_STATS: "requests" }],
     ["join", "RangeError", { BUN_STATIC_STATS: "requests" }],
     ["imported", "true,true", {}],

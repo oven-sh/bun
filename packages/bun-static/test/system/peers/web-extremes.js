@@ -51,8 +51,9 @@ const scenes = {
     for (const step of steps) (seen.push(await step()), await new Promise(setImmediate));
     return [...new Set(seen)];
   },
-  async deflate() {
-    const head = "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nConnection: close\r\n\r\n";
+  whole: () => scenes.deflate("Content-Length: 1\r\n"),
+  async deflate(length = "") {
+    const head = `HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nConnection: close\r\n${length}\r\n`;
     const server = net.createServer(socket =>
       socket.once("data", request => socket.end(head + String.fromCharCode(/\d+/.exec(request)))),
     );

@@ -786,6 +786,7 @@ class Exchange {
     this.unreadSize = 0;
     try {
       bytes = this.decode(bytes);
+      this.decoder.checkRest();
     } catch {
       return (this.fail(this.decodingError()), false);
     }

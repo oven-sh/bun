@@ -161,6 +161,7 @@ fn collect_workspace_yaml_strings(log: &bun_ast::Log, field: &[u8], out: &mut St
         log,
         &arena,
         bun_parsers::yaml::CyclicAliases::Reject,
+        bun_parsers::yaml::DuplicateKeys::Allow,
     ) {
         Ok(root) => collect_strings(&root.get(field).unwrap_or_default(), out),
         Err(_) => {}
@@ -411,6 +412,7 @@ pub(crate) fn migrate_pnpm_lockfile(
             log,
             &yaml_arena,
             bun_parsers::yaml::CyclicAliases::Reject,
+            bun_parsers::yaml::DuplicateKeys::Allow,
         )
     };
     let Ok(mut root) = parsed else {
@@ -1824,6 +1826,7 @@ fn update_package_json_after_migration(
                 log,
                 &bump,
                 bun_parsers::yaml::CyclicAliases::Reject,
+                bun_parsers::yaml::DuplicateKeys::Allow,
             ) {
                 Ok(ws_root) => ws_root,
                 Err(err) => {

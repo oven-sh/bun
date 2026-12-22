@@ -871,6 +871,7 @@ pub mod parse_worker {
                         &temp_log,
                         bump,
                         bun_parsers::yaml::CyclicAliases::Reject,
+                        bun_parsers::yaml::DuplicateKeys::Reject,
                     )?;
                     Ok(JSAst::init(
                         js_parser::new_lazy_export_ast(

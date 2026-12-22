@@ -1393,6 +1393,45 @@ catalogs:
     await expectFrozenInstall(dir);
   });
 
+  // yarn takes the last one. `Bun.YAML.parse` refuses the file, but the migration reads it as it always has, and takes the first.
+  test.concurrent("a key that .yarnrc.yml has twice", async () => {
+    const { packageDir: dir } = await testRegistry.createTestDir({
+      bunfigOpts: { linker: "hoisted" },
+      files: {
+        "package.json": JSON.stringify({ name: "berry-catalog-twice", dependencies: { "no-deps": "catalog:" } }),
+        ".yarnrc.yml": `catalog:\n  no-deps: "npm:^1.0.0"\n\ncatalog:\n  no-deps: "npm:^2.0.0"\n`,
+        "yarn.lock": `__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"berry-catalog-twice@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "berry-catalog-twice@workspace:."
+  dependencies:
+    no-deps: "catalog:"
+  languageName: unknown
+  linkType: soft
+
+"no-deps@npm:^1.0.0":
+  version: 1.0.1
+  resolution: "no-deps@npm:1.0.1"
+  languageName: node
+  linkType: hard
+`,
+      },
+    });
+
+    const { stderr, exitCode } = await run(dir, "install");
+    expect(stderr).toContain("migrated lockfile from yarn.lock");
+    expect(stderr).not.toContain("error:");
+    expect(exitCode).toBe(0);
+
+    expect((await Bun.file(join(dir, "package.json")).json()).workspaces).toEqual({
+      catalog: { "no-deps": "^1.0.0" },
+    });
+    expect(lockedVersions(await bunLockOf(dir))).toEqual(["no-deps@1.0.1"]);
+  });
+
   // If yarn.lock pins something that Bun can't keep, the migration fails and nothing is written.
   const rootEntry = (deps: string[]) => [`resolution: "berry-reject@workspace:."`, `dependencies:`, ...deps];
   const noDeps100 = { "no-deps@npm:^1.0.0": [`resolution: "no-deps@npm:1.0.0"`] };

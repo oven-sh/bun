@@ -1510,6 +1510,28 @@ declare module "bun" {
    * YAML related APIs
    */
   namespace YAML {
+    interface ParseOptions {
+      /**
+       * Whether a mapping that has the same key twice is a `SyntaxError`. Two keys are the same when they name
+       * the same property of the result, so `1` and `"1"` are. A key that is a sequence or a mapping is the
+       * same key only as an alias of itself. A key that a merge key (`<<`) copies is not a duplicate: a key
+       * that the mapping has itself takes its place.
+       *
+       * With `false` the document is parsed as Bun parsed it before this check, and the last value wins.
+       *
+       * @default true
+       *
+       * @example
+       * ```ts
+       * import { YAML } from "bun";
+       *
+       * YAML.parse("a: 1\na: 2"); // SyntaxError: YAML Parse error: Duplicate mapping key "a"
+       * YAML.parse("a: 1\na: 2", { uniqueKeys: false }); // { a: 2 }
+       * ```
+       */
+      uniqueKeys?: boolean | undefined;
+    }
+
     /**
      * Parse a YAML string into a JavaScript value. Every alias (`*name`) of an anchored collection yields the
      * same object, and an alias may refer to a collection that contains it, so the result can be cyclic.
@@ -1518,6 +1540,7 @@ declare module "bun" {
      *
      * @param input The YAML document to parse, as a string or UTF-8 bytes. A `Blob` that is backed by a file, such
      * as `Bun.file()`, throws: pass `await file.text()`.
+     * @param options See {@link ParseOptions}. A value that is not an object is ignored, and a function throws.
      * @returns A JavaScript value, or an array of them for a multi-document stream
      *
      * @example
@@ -1534,6 +1557,7 @@ declare module "bun" {
      */
     export function parse(
       input: string | NodeJS.TypedArray | DataView<ArrayBufferLike> | ArrayBufferLike | Blob,
+      options?: ParseOptions,
     ): unknown;
 
     /**

@@ -549,16 +549,42 @@ test("{test_name}", () => {{
 '''
         return test
 
+    if test_name == "yaml-test-suite/2JQS":
+        # 2JQS is tagged duplicate-key: YAML.parse rejects it unless uniqueKeys is false
+        test = f'''
+test("{test_name}", () => {{
+    // {description} (using test.event for expected values)
+    // Special case: both keys are empty, so the mapping has one key twice
+    const input: string = {format_js_string(yaml_content)};
+
+    expect(() => {{
+        return YAML.parse(input);
+    }}).toThrow("YAML Parse error: Duplicate mapping key");
+
+    const parsed = YAML.parse(input, {{ uniqueKeys: false }});
+
+    const expected: any = {{ null: "b" }};
+
+    expect(parsed).toEqual(expected);
+}});
+'''
+        return test
+
     if test_name == "yaml-test-suite/X38W":
         # X38W has alias key that creates duplicate - yaml package doesn't handle this correctly
-        # The correct output is just one key "a,b" with value ["c", "b", "d"]
+        # YAML.parse rejects it unless uniqueKeys is false
+        # The last-wins output is just one key "a,b" with value ["c", "b", "d"]
         test = f'''
 test("{test_name}", () => {{
     // {description}
     // Special case: *a references the same array as first key, creating duplicate key
     const input: string = {format_js_string(yaml_content)};
 
-    const parsed = YAML.parse(input);
+    expect(() => {{
+        return YAML.parse(input);
+    }}).toThrow("YAML Parse error: Duplicate mapping key");
+
+    const parsed = YAML.parse(input, {{ uniqueKeys: false }});
 
     const expected: any = {{
         "a,b": ["c", "b", "d"]

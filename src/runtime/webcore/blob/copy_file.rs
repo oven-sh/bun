@@ -116,8 +116,10 @@ impl CopyFile {
                 if bun_sys::S::ISDIR(stat.st_mode as u32) {
                     return Err(unsupported_directory_error());
                 }
-                // Not for a part: a clone has the mode and the flags of the source, which may not let it be cut.
-                if bun_sys::S::ISREG(stat.st_mode as u32) && self.max_length >= size_of_file(&stat)
+                // A clone has the mode and the flags of the source, which may not let it be cut.
+                let can_be_cut = stat.st_mode & libc::S_IWUSR != 0 && stat.st_flags == 0;
+                if bun_sys::S::ISREG(stat.st_mode as u32)
+                    && (can_be_cut || self.max_length >= size_of_file(&stat))
                 {
                     let to = &Path::from(to.slice());
                     // The destination may exist or be on a network volume: then go on to fcopyfile.
@@ -254,11 +256,15 @@ impl CopyFile {
 
     #[cfg(target_os = "macos")]
     fn finish_clone(&self, to: &bun_core::ZStr, stat: &Stat) -> bun_sys::Result<SizeType> {
+        if self.max_length < size_of_file(stat) {
+            bun_sys::truncate(to, self.max_length as i64)
+                .inspect_err(|_| _ = bun_sys::unlink(to))?;
+        }
         // clonefile() copies the permissions of the source.
         if let Some(mode) = self.new_mode {
             bun_sys::chmod(to, mode)?;
         }
-        Ok(size_of_file(stat))
+        Ok(size_of_file(stat).min(self.max_length))
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]

@@ -8390,7 +8390,7 @@ fn is_device(mode: Mode) -> bool {
     sys::S::ISCHR(mode) || sys::S::ISBLK(mode)
 }
 
-/// For a destination that was opened without `O_TRUNC`: cuts it to what was written, however the copy has ended.
+/// For a destination that was opened without `O_TRUNC`: cuts it to what was written, unless the copy failed to start.
 #[cfg(unix)]
 fn finish_copy(
     copied: Maybe<()>,
@@ -8399,6 +8399,9 @@ fn finish_copy(
     source: &sys::Stat,
     wrote: u64,
 ) -> Maybe<()> {
+    if wrote == 0 && copied.is_err() {
+        return copied;
+    }
     let cut = sys::cut_to_length(file.fd(), wrote);
     let _ = sys::fchmod(file.fd(), source.st_mode as Mode);
     copied?;

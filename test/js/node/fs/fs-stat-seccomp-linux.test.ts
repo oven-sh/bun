@@ -254,6 +254,20 @@ describe.skipIf(!isLinux)("replacing a file when ftruncate fails", () => {
   });
 });
 
+describe.skipIf(!isLinux)("a copy that fails before its first byte", () => {
+  const helperBin = tryBuildHelper("__NR_copy_file_range");
+
+  test.concurrent.skipIf(!helperBin).each(["copyFileSync", "cpSync"])("%s keeps the destination", async copy => {
+    using dir = tempDir("copy-fails-at-once", { "new.txt": "new", "old.txt": "old and long" });
+    const script = `try { fs.${copy}("new.txt", "old.txt") } catch (error) { console.log(error.code) }`;
+    const out = await runBunUnderSeccomp(helperBin!, EIO, ["-e", script], { cwd: String(dir) });
+    // A file system that clones does not get that far.
+    if (out == null || out.stdout === "") return;
+    expect(out).toEqual({ stdout: "EIO\n", stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "old.txt"), "utf8")).toBe("old and long");
+  });
+});
+
 describe.skipIf(!isLinux)("replacing a file with nothing when truncate is missing", () => {
   const helperBin = tryBuildHelper("__NR_truncate");
 

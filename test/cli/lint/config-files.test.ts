@@ -40,6 +40,7 @@ type Options = {
   cwd?: string;
   env?: Record<string, string | undefined>;
   before?: (dir: string) => void;
+  after?: (dir: string) => void;
   /** Extra arguments that depend on the temporary directory's path. */
   args?: (dir: string) => string[];
 };
@@ -60,6 +61,7 @@ async function lint(files: Record<string, string>, args: string[] = ["."], optio
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  options.after?.(String(dir));
   // If a run fails or crashes, the assertion that fails is often about something else, so print the real cause.
   if (exitCode !== 0 && exitCode !== 1) console.error(`bun lint ${args.join(" ")}: exit code ${exitCode}\n${stderr}`);
   type Result = { filePath: string; messages: { ruleId: string | null; line?: number; column?: number }[] };
@@ -84,6 +86,12 @@ const code = "var x = 1;\nif (x == 2) debugger;\n";
 const prelude = (path: string, argument: object | "" = "") =>
   `const given = ${JSON.stringify({ path, marker: "<marker>", argument: argument && JSON.stringify(argument), commandLine: [] })};\n`;
 const rc = (config: object) => JSON.stringify({ root: true, ...config });
+const unusedExports = (options: object) =>
+  rc({
+    parserOptions: { sourceType: "module", ecmaVersion: 2022 },
+    plugins: ["import"],
+    rules: { "import/no-unused-modules": ["error", { unusedExports: true, ...options }] },
+  });
 const eqeqeq = { rules: { eqeqeq: "error" } };
 const noVar = { rules: { "no-var": "error" } };
 const yaml = (rule: string) => `root: true\nrules:\n  ${rule}: error\n`;
@@ -4359,6 +4367,25 @@ describe.concurrent("ESLint 8 config files", () => {
   });
 
   test.each([
+    [{ src: ["src", "lib"] }, 'No files matching the pattern "lib" were found.'],
+    [{ src: ["src"], ignoreExports: ["**/*.d.js"] }, 'No files matching the pattern "**/*.d.js" were found.'],
+    [{ src: ["src", "b.js"] }, "No ESLint configuration found in <dir>."],
+  ])("import/no-unused-modules warns if it can't list the files: %j", async (options, why) => {
+    const files = { "src/.eslintrc.json": unusedExports(options), "src/a.js": "export const a = 1;\n", "b.js": "" };
+    const { problems, stderr, exitCode } = await lint(files, ["src"]);
+    expect(stderr).toContain(`warn: import/no-unused-modules is off: ${why}`);
+    expect({ problems, exitCode }).toEqual({ problems: [], exitCode: 0 });
+  });
+
+  test("a malformed package.json is an error if `eslintIgnore` could be in it", async () => {
+    const files = { ".eslintrc.json": rc(eqeqeq), "package.json": '{ "eslintIgnore": [', "a.js": code };
+    const { problems, stderr, exitCode } = await lint(files);
+    expect(stderr).toContain("Cannot read config file: <dir>/package.json");
+    expect({ problems, exitCode }).toEqual({ problems: [], exitCode: 2 });
+    expect((await lint({ ...files, ".eslintignore": "" })).problems).toEqual(["a.js:2:7 eqeqeq"]);
+  });
+
+  test.each([
     [{ nonsense: 1 }, 'Unexpected top-level property "nonsense"'],
     [
       { overrides: [{ files: ["*.js"], ignorePatterns: ["a"] }] },
@@ -7542,6 +7569,95 @@ describe.skipIf(isWindows || process.getuid?.() === 0).concurrent("a file that c
     const { problems, stderr, exitCode } = await lint({ ...files, [name]: text }, ["."], { before });
     expect(stderr).toContain("Cannot read <dir>/locked.js: EACCES: ");
     expect({ problems, exitCode }).toEqual({ problems: [], exitCode: 2 });
+  });
+
+  const locking = (name: string) => (dir: string) => chmodSync(join(dir, name), 0);
+
+  // These runs fail with ESLint 8.57.1 too.
+  test.each([
+    ["sub/package.json", { eslintConfig: eqeqeq }],
+    ["package.json", { eslintIgnore: ["a.js"] }],
+  ])("ends the run if it can have ESLint 8's settings: %s", async (name, json) => {
+    const all = { ...files, ".eslintrc.json": rc(noVar), [name]: JSON.stringify(json) };
+    const { problems, stderr, exitCode } = await lint(all, ["."], { before: locking(name) });
+    expect(stderr).toContain(`Cannot read config file: <dir>/${name}\nError: EACCES: `);
+    expect({ problems, exitCode }).toEqual({ problems: [], exitCode: 2 });
+  });
+
+  test.each([
+    ["package.json", "sub"],
+    ["package.json", "."],
+    ["sub/package.json", "."],
+  ])("doesn't count as a config in a project without an .eslintrc file: %s from %j", async (name, cwd) => {
+    const all = { [name]: "{}", "sub/b.js": "export {};\n" };
+    const { stderr, exitCode } = await lint(all, ["."], { before: locking(name), cwd });
+    expect({ stderr, exitCode }).toEqual({ stderr: "✓ No problems in 1 file", exitCode: 0 });
+  });
+
+  test("takes no longer for each package.json above it that can't be read either", async () => {
+    const names = Array.from({ length: 40 }, (_, depth) => "a/".repeat(depth) + "package.json");
+    const all = { ...Object.fromEntries(names.map(name => [name, "{}"])), "b.js": "export {};\n" };
+    const { exitCode } = await lint(all, ["."], { before: dir => names.forEach(name => locking(name)(dir)) });
+    expect(exitCode).toBe(0);
+  });
+});
+
+describe.skipIf(isWindows || process.getuid?.() === 0).concurrent("a directory that can't be listed", () => {
+  const files = { "a.js": code, "locked/b.js": code };
+  const withMode = (mode: number) => ({
+    before: (dir: string) => chmodSync(join(dir, "locked"), mode),
+    after: (dir: string) => chmodSync(join(dir, "locked"), 0o755),
+  });
+  const refused = "EACCES: permission denied, scandir '<dir>/locked'";
+  const oxlintrc = JSON.stringify({ ...noVar, categories: { correctness: "off" } });
+
+  // ESLint 10.12.0 and 8.57.1 throw the same error.
+  test.each([
+    ["eslint.config.js", `export default [${JSON.stringify(noVar)}];`],
+    [".eslintrc.json", rc(noVar)],
+  ])("ends the run unless it's ignored: %s", async (name, text) => {
+    const all = { ...files, [name]: text };
+    const { problems, stderr, exitCode } = await lint(all, ["."], withMode(0));
+    expect(stderr).toBe(`error: ${refused}`);
+    expect({ problems, exitCode }).toEqual({ problems: [], exitCode: 2 });
+    const ignored = await lint(all, ["--ignore-pattern", "locked/", "."], withMode(0));
+    expect(ignored.stderr).not.toContain("EACCES");
+    expect(ignored.problems).toContain("a.js:1:1 no-var");
+  });
+
+  // oxlint 1.87.0 skips it without a word.
+  test.each([
+    [".oxlintrc.json", oxlintrc],
+    ["bunfig.toml", `[lint.rules]\n"no-var" = "error"\n`],
+  ])("is skipped with a warning: %s", async (name, text) => {
+    const { problems, stderr, exitCode } = await lint({ ...files, [name]: text }, ["."], withMode(0));
+    expect(stderr).toContain(`warn: Skipped a directory: ${refused}`);
+    expect(problems).toContain("a.js:1:1 no-var");
+    expect(exitCode).toBe(1);
+  });
+
+  test("has its name escaped", async () => {
+    const name = "b\n::error::c";
+    const { stderr } = await lint({ "a.js": "export {};\n", [`${name}/b.js`]: code }, ["."], {
+      before: dir => chmodSync(join(dir, name), 0),
+      after: dir => chmodSync(join(dir, name), 0o755),
+    });
+    // The helper turns the `\` into a `/`.
+    expect(stderr).toContain("scandir '<dir>/b/n::error::c'");
+  });
+
+  test("is skipped with a warning by import/no-unused-modules", async () => {
+    const all = { ...files, ".eslintrc.json": unusedExports({}), "c.js": "export const c = 1;\n" };
+    const { problems, stderr } = await lint(all, ["c.js"], withMode(0));
+    expect(stderr).toContain(`warn: Skipped a directory: ${refused}`);
+    expect(problems).toEqual(["c.js:1:1 import/no-unused-modules"]);
+  });
+
+  test("like oxlint, reports the files of one that can be listed but not searched", async () => {
+    const all = { "locked/b.js": code, ".oxlintrc.json": oxlintrc };
+    const { stdout, exitCode } = await lint(all, ["."], withMode(0o444));
+    expect(stdout).toContain("Failed to open file <dir>/locked/b.js with error ");
+    expect(exitCode).toBe(1);
   });
 });
 

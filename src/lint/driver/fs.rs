@@ -249,12 +249,51 @@ impl Listing {
     }
 }
 
-/// Lists the directory at `path`. `None` if it can't be listed.
-pub(crate) fn list(path: &[u8]) -> Option<Listing> {
-    let directory = bun_sys::Dir::from_fd(bun_sys::open_dir_absolute(path).ok()?);
+/// Why [`list`] failed, with the message that Node's `readdir` throws.
+pub(crate) enum Unlisted {
+    /// It was removed after it was found.
+    Gone,
+    /// The process ran out of file descriptors or memory, which says nothing about the directory.
+    OutOfResources(Vec<u8>),
+    Refused(Refused),
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Refused {
+    pub(crate) directory: Vec<u8>,
+    pub(crate) message: Vec<u8>,
+}
+
+impl Refused {
+    pub(crate) fn warning(&self) -> Vec<u8> {
+        [b"Skipped a directory: ", &self.message[..]].concat()
+    }
+}
+
+impl Unlisted {
+    pub(crate) fn of(error: &bun_sys::Error, path: &[u8]) -> Unlisted {
+        use bun_sys::E;
+        let (code, label) = (error.uv_code_label()).unwrap_or(("UNKNOWN", "unknown error"));
+        let (code, label) = (code.as_bytes(), label.as_bytes());
+        let shown = paths::escaped(&paths::to_native(path.to_vec()));
+        let message = [code, b": ", label, b", scandir '", &shown, b"'"].concat();
+        match error.get_errno() {
+            E::ENOENT | E::ENOTDIR => Unlisted::Gone,
+            E::EMFILE | E::ENFILE | E::ENOMEM => Unlisted::OutOfResources(message),
+            _ => Unlisted::Refused(Refused {
+                directory: path.to_vec(),
+                message,
+            }),
+        }
+    }
+}
+
+/// Lists the directory at `path`.
+pub(crate) fn list(path: &[u8]) -> bun_sys::Result<Listing> {
+    let directory = bun_sys::Dir::from_fd(bun_sys::open_dir_absolute(path)?);
     let mut found = Vec::new();
     let mut entries = bun_sys::iterate_dir(directory.fd());
-    while let Ok(Some(entry)) = entries.next() {
+    while let Some(entry) = entries.next()? {
         let name = entry.name.slice_u8();
         let kind = match entry.kind() {
             // This file system doesn't report the kind along with the name.
@@ -273,10 +312,23 @@ pub(crate) fn list(path: &[u8]) -> Option<Listing> {
             kind,
         });
     }
-    Some(Listing {
+    Ok(Listing {
         directory,
         entries: found,
     })
+}
+
+/// The entries of the directory at `path` that have one of `names`.
+pub(crate) fn entries_named<'n>(
+    path: &[u8],
+    names: impl Iterator<Item = &'n &'n [u8]>,
+) -> Vec<Entry> {
+    let found = names.filter_map(|name| {
+        let (kind, _) = link_kind_and_size(&paths::join(path, name))?;
+        let name = name.to_vec();
+        Some(Entry { name, kind })
+    });
+    found.collect()
 }
 
 /// Returns `path` with symlinks resolved and every name spelled as its directory stores it.

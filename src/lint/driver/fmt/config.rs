@@ -64,6 +64,9 @@ const NAMES: [&[u8]; 24] = [
     b".prettierrc.toml",
 ];
 
+/// What else [`Configs::scope`] looks for.
+const OTHER_NAMES: [&[u8]; 3] = [b".git", b".hg", b".editorconfig"];
+
 /// The number of leading [`NAMES`] that are oxfmt's.
 const OXFMT_NAME_COUNT: usize = 4;
 
@@ -469,17 +472,13 @@ fn settings(json: &Json, flavor: Flavor) -> Settings {
             Json::Object(_)
                 if name == b"sortPackageJson" || name == b"experimentalSortPackageJson" =>
             {
-                let name = &b"sortPackageJson".to_vec();
-                let sorts_scripts = value.get(b"sortScripts").and_then(Json::as_bool) == Some(true);
-                settings.push((name.clone(), b"true".to_vec()));
-                settings.push((
-                    b"sortPackageJson.sortScripts".to_vec(),
-                    if sorts_scripts {
-                        b"true".to_vec()
-                    } else {
-                        b"false".to_vec()
-                    },
-                ));
+                let mut sorts_scripts = Vec::new();
+                match value.get(b"sortScripts") {
+                    None | Some(Json::Null) => sorts_scripts.extend_from_slice(b"false"),
+                    Some(value) => write_json(&mut sorts_scripts, value),
+                }
+                settings.push((b"sortPackageJson".to_vec(), b"true".to_vec()));
+                settings.push((b"sortPackageJson.sortScripts".to_vec(), sorts_scripts));
                 continue;
             }
             // Turn it on, and store each of its properties separately.
@@ -554,12 +553,15 @@ enum Origin {
     Flag,
 }
 
-/// Prettier's error message for a `printWidth` or `tabWidth` that isn't an integer. With [`Origin::Flag`], `value`
-/// is text that Prettier converts to a number.
+/// Prettier's error message for a width or an offset that isn't an integer. With [`Origin::Flag`], `value` is text
+/// that Prettier converts to a number.
 fn not_an_integer(name: &[u8], value: &[u8], origin: Origin) -> Option<Vec<u8>> {
     let flag: &[u8] = match name {
         b"printWidth" => b"--print-width",
         b"tabWidth" => b"--tab-width",
+        b"rangeStart" => b"--range-start",
+        b"rangeEnd" => b"--range-end",
+        b"cursorOffset" => b"--cursor-offset",
         _ => return None,
     };
     let number = bun_core::fmt::js_string_to_number(value);
@@ -583,6 +585,10 @@ fn not_an_integer(name: &[u8], value: &[u8], origin: Origin) -> Option<Vec<u8>> 
         ]
         .concat(),
     )
+}
+
+fn invalid_value(name: &[u8], value: &[u8]) -> Fatal {
+    Fatal([b"Invalid ", name, b" value: ", value, b"."].concat())
 }
 
 /// Parses `prettier-plugin-packagejson`'s `packageSortOrder` from its value in [`Settings`]. Returns Prettier's error
@@ -1734,7 +1740,11 @@ impl<'c> Configs<'c> {
             }
         }
         for directory in missing.into_iter().rev() {
-            let entries = fs::list(directory).map_or_else(Vec::new, |it| it.entries);
+            let entries = fs::list(directory).map_or_else(
+                // Its files can be opened by name if it only lacks the permission to read.
+                |_| fs::entries_named(directory, NAMES.iter().chain(&OTHER_NAMES)),
+                |it| it.entries,
+            );
             let found = match &above {
                 Some(Ok(above)) => self.scope(directory, &entries, Some(above), &|| true),
                 None => self.scope(directory, &entries, None, &|| true),
@@ -2088,9 +2098,14 @@ impl<'c> Configs<'c> {
             for it in config.overrides.iter().filter(matches_file) {
                 from_config.extend(it.settings.iter().map(|it| (&it.0[..], &it.1[..])));
             }
-            // oxfmt has no such option.
+            // oxfmt has no such options.
             if config.flavor == Flavor::Oxfmt {
-                from_config.retain(|it| it.0 != b"parser");
+                from_config.retain(|it| {
+                    !matches!(
+                        it.0,
+                        b"parser" | b"rangeStart" | b"rangeEnd" | b"cursorOffset"
+                    )
+                });
             }
         }
         let mut from_files: Vec<(&[u8], &[u8])> = Vec::new();
@@ -2140,10 +2155,9 @@ impl<'c> Configs<'c> {
         // Prettier validates the flags first, even one that a file overrides.
         let mut flags = self.options.format.iter();
         if !is_oxfmt
-            && let Some(width_error) =
-                flags.find_map(|it| not_an_integer(it.0, &it.1, Origin::Flag))
+            && let Some(error) = flags.find_map(|it| not_an_integer(it.0, &it.1, Origin::Flag))
         {
-            return Err(Fatal(width_error));
+            return Err(Fatal(error));
         }
         if is_oxfmt {
             check_widths(|name| all.iter().rfind(|it| it.0 == name).map(|it| it.1))?;
@@ -2211,9 +2225,14 @@ impl<'c> Configs<'c> {
                     sort_imports = Some(merged);
                 }
                 name if sort.set(name, value) => {}
+                b"insertFinalNewline" if is_oxfmt && !matches!(value, b"true" | b"false") => {
+                    return Err(invalid_value(name, value));
+                }
                 b"insertFinalNewline" if is_known(name) => omits_final_newline = value == b"false",
                 b"sortPackageJson" | b"sortPackageJson.sortScripts" if is_known(name) => {
-                    let _ = resolved.options.set(name, value);
+                    if resolved.options.set(name, value).is_err() && is_oxfmt {
+                        return Err(invalid_value(name, value));
+                    }
                     sets_package_json_sorting = true;
                 }
                 b"packageSortOrder" if package_json.is_some() => {
@@ -2224,7 +2243,15 @@ impl<'c> Configs<'c> {
                     });
                 }
                 b"experimentalSortPackageJson" if is_oxfmt => {
-                    let _ = resolved.options.set(b"sortPackageJson", value);
+                    if resolved.options.set(b"sortPackageJson", value).is_err() {
+                        return Err(invalid_value(name, value));
+                    }
+                }
+                name if (name == b"svelte" || is_tailwind(name))
+                    && is_oxfmt
+                    && !matches!(value, b"true" | b"false" | [b'{' | b'[', ..]) =>
+                {
+                    return Err(invalid_value(name, value));
                 }
                 b"svelteSortOrder"
                 | b"svelteAllowShorthand"
@@ -2235,9 +2262,7 @@ impl<'c> Configs<'c> {
                     if resolved.options.svelte.is_on =>
                 {
                     if resolved.options.set(name, value).is_err() {
-                        return Err(Fatal(
-                            [b"Invalid ", name, b" value: ", value, b"."].concat(),
-                        ));
+                        return Err(invalid_value(name, value));
                     }
                 }
                 // The plugin's remaining option, and all of its options where Svelte is off, are accepted and ignored.
@@ -2250,9 +2275,7 @@ impl<'c> Configs<'c> {
                 name if (name == b"svelte" || name.starts_with(b"svelte.")) && is_known(name) => {}
                 name if name == b"jsdoc" || name.starts_with(b"jsdoc.") => {
                     if resolved.options.set(name, value).is_err() {
-                        return Err(Fatal(
-                            [b"Invalid ", name, b" value: ", value, b"."].concat(),
-                        ));
+                        return Err(invalid_value(name, value));
                     }
                 }
                 // An override only changes the keys it sets.
@@ -2280,12 +2303,10 @@ impl<'c> Configs<'c> {
                     }
                 }
                 name if OPTIONS.contains(&name) && resolved.options.set(name, value).is_err() => {
-                    return Err(Fatal(
-                        match not_an_integer(name, value, Origin::ConfigFile) {
-                            Some(width_error) if !is_oxfmt => width_error,
-                            _ => [b"Invalid ", name, b" value: ", value, b"."].concat(),
-                        },
-                    ));
+                    return Err(match not_an_integer(name, value, Origin::ConfigFile) {
+                        Some(error) if !is_oxfmt => Fatal(error),
+                        _ => invalid_value(name, value),
+                    });
                 }
                 name if knows_all_options
                     && !OPTIONS.contains(&name)

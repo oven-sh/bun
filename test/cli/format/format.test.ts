@@ -9,6 +9,7 @@ import {
   isLinux,
   isMacOS,
   isMusl,
+  isRoot,
   isWindows,
   normalizeBunSnapshot,
   tempDir,
@@ -78,6 +79,8 @@ type Options = {
   reads?: string[];
   /** Called with the directory before the command runs. */
   before?: (dir: string) => void;
+  /** Called with the directory after the command has run. */
+  after?: (dir: string) => void;
   env?: Record<string, string>;
 };
 
@@ -93,6 +96,7 @@ async function format(files: Record<string, string>, args: string[], options: Op
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  options.after?.(String(dir));
   const read = (name: string) =>
     existsSync(join(String(dir), name)) ? readFileSync(join(String(dir), name), "utf8") : null;
   return {
@@ -380,6 +384,43 @@ describe.concurrent("bun fmt", () => {
       expect(result.stdout).toBe("Checking formatting...");
       expect(result.stderr).toBe("error: Invalid printWidth value. Expected an integer, but received 1.5.");
       expect(result.exitCode).toBe(1);
+    });
+  });
+
+  // Taken from runs of Prettier 3.9.9 and oxfmt 0.72.0.
+  describe("rangeStart, rangeEnd and cursorOffset", () => {
+    test.each<[Record<string, string>, string[], string, string]>([
+      [{}, ["--range-start=x"], "--range-start", "null"],
+      [{}, ["--range-end=x"], "--range-end", "null"],
+      [{}, ["--range-end=1.5"], "--range-end", "1.5"],
+      [{}, ["--cursor-offset=x"], "--cursor-offset", "null"],
+      [{ ".prettierrc": '{"rangeStart": "x"}' }, [], "rangeStart", '"x"'],
+      [{ ".prettierrc": '{"rangeEnd": "5"}' }, [], "rangeEnd", '"5"'],
+      [{ ".prettierrc": '{"rangeEnd": null}' }, [], "rangeEnd", "null"],
+      [{ ".prettierrc": '{"cursorOffset": 1.5}' }, [], "cursorOffset", "1.5"],
+    ])("reject a value that isn't an integer: %j %j", async (configuration, args, name, received) => {
+      const result = await format(configuration, [...args, "--stdin-filepath", "a.js"], { stdin: ugly });
+      expect({ stdout: result.raw, stderr: result.stderr.split("\n")[0], exitCode: result.exitCode }).toEqual({
+        stdout: "",
+        stderr: `error: Invalid ${name} value. Expected an integer, but received ${received}.`,
+        exitCode: 1,
+      });
+    });
+
+    test.each<[Record<string, string>, string[]]>([
+      [{}, ["--range-start=-1", "--range-end=-1", "--cursor-offset=-1"]],
+      [{}, ["--range-start=Infinity", "--range-end=Infinity"]],
+      [{}, ["--range-start=0.0", "--range-end=1e3"]],
+      [{ ".prettierrc": '{"rangeStart": -1, "rangeEnd": -1, "cursorOffset": -2}' }, []],
+      [{ "prettier.config.mjs": "export default { rangeStart: Infinity, cursorOffset: -Infinity };" }, []],
+      [{ ".oxfmtrc.json": '{"rangeStart": 30, "rangeEnd": "x", "cursorOffset": 1}' }, []],
+    ])("leave the whole text to format: %j %j", async (configuration, args) => {
+      const result = await format(configuration, [...args, "--stdin-filepath", "a.js"], { stdin: ugly });
+      expect({ stdout: result.raw, stderr: result.stderr, exitCode: result.exitCode }).toEqual({
+        stdout: formatted,
+        stderr: "",
+        exitCode: 0,
+      });
     });
   });
 
@@ -6021,6 +6062,65 @@ exports.format = async text => "by Prettier";
     expect(result.files["a.js"]).toBe(ugly);
     expect(result.stderr).toContain(message);
     expect(result.exitCode).toBe(2);
+  });
+
+  test.each([
+    ['{ "insertFinalNewline": "no" }', "Invalid insertFinalNewline value: no."],
+    ['{ "sortPackageJson": "no" }', "Invalid sortPackageJson value: no."],
+    ['{ "sortPackageJson": { "sortScripts": 1 } }', "Invalid sortPackageJson.sortScripts value: 1."],
+    ['{ "experimentalSortPackageJson": 0 }', "Invalid experimentalSortPackageJson value: 0."],
+    ['{ "sortTailwindcss": "yes" }', "Invalid sortTailwindcss value: yes."],
+    ['{ "svelte": 1 }', "Invalid svelte value: 1."],
+  ])("an .oxfmtrc.json that oxfmt rejects is an error: %s", async (config, message) => {
+    const result = await format({ ".oxfmtrc.json": config, "a.js": ugly }, ["a.js"], { reads: ["a.js"] });
+    expect(result.files["a.js"]).toBe(ugly);
+    expect(result.stderr).toContain(message);
+    expect(result.exitCode).toBe(2);
+  });
+
+  describe.skipIf(isWindows || isRoot)("without permission to read", () => {
+    const files = { "a.js": ugly, "locked/b.js": ugly };
+    const options = {
+      before: (dir: string) => chmodSync(join(dir, "locked"), 0),
+      after: (dir: string) => chmodSync(join(dir, "locked"), 0o755),
+      reads: Object.keys(files),
+    };
+    const refused = "EACCES: permission denied, scandir '<dir>/locked'";
+
+    // Prettier 3.9.9 exits with 2, and oxfmt 0.72.0 skips it without a word.
+    test.each<[Record<string, string>, string, number]>([
+      [{ ".prettierrc": "{}\n" }, `error: ${refused}`, 2],
+      [{ ".prettierrc": "{}\n", ".prettierignore": "locked\n" }, "", 0],
+      [{ ".oxfmtrc.json": "{}\n" }, `warn: Skipped a directory: ${refused}`, 0],
+      [{ ".oxfmtrc.json": '{ "ignorePatterns": ["locked"] }\n' }, "", 0],
+      [{}, `warn: Skipped a directory: ${refused}`, 0],
+    ])("a directory: %j", async (configuration, stderr, exitCode) => {
+      const result = await format({ ...files, ...configuration }, ["--log-level=warn"], options);
+      expect(result.stderr).toBe(stderr);
+      expect(result.files).toEqual({ "a.js": formatted, "locked/b.js": ugly });
+      expect(result.exitCode).toBe(exitCode);
+    });
+
+    test.each(["--list-files", "--doctor"])("a directory, with %s", async flag => {
+      const result = await format({ ...files, ".prettierrc": "{}\n" }, [flag], options);
+      expect([result.stderr, result.exitCode]).toEqual([`warn: Skipped a directory: ${refused}`, 0]);
+    });
+
+    test.each([
+      [".prettierrc", '{ "useTabs": true }\n'],
+      [".editorconfig", "[*]\nindent_style = tab\n"],
+    ])("the directory that has %s", async (name, text) => {
+      const all = { [`locked/${name}`]: text, "locked/b.js": "{a}\n" };
+      const before = (dir: string) => chmodSync(join(dir, "locked"), 0o311);
+      const result = await format(all, ["b.js"], { ...options, before, cwd: "locked", reads: ["locked/b.js"] });
+      expect([result.files, result.exitCode]).toEqual([{ "locked/b.js": "{\n\ta;\n}\n" }, 0]);
+    });
+  });
+
+  test("a flag replaces a value of an option that Prettier ignores, whatever it is", async () => {
+    const files = { ".prettierrc": '{ "sortPackageJson": "no" }', "a.js": ugly };
+    const result = await format(files, ["--sort-package-json", "a.js"], { reads: ["a.js"] });
+    expect([result.files, result.exitCode]).toEqual([{ "a.js": formatted }, 0]);
   });
 
   // The file is entirely sparse. Node fails with "Cannot create a string longer than 0x1fffffe8 characters".

@@ -7,6 +7,7 @@
 use crate::configs::{Flavor, Loaded, Loader, inherit_frameworks, read_frameworks};
 use crate::embedded::Framework;
 use crate::fmt::Exclusions;
+use crate::fs::{Refused, Unlisted};
 use crate::gitignore::{self, Files};
 use crate::run::{Environment, Fatal, Pool};
 use crate::walk::{AwaitTurn, walk};
@@ -240,7 +241,7 @@ If you do want to lint these files, explicitly list one or more of the files fro
 fn matches_any_file(base_path: &[u8], matcher: &Matcher) -> bool {
     let mut pending = vec![(base_path.to_vec(), Vec::new())];
     while let Some((path, relative)) = pending.pop() {
-        for entry in fs::list(&path).map_or_else(Vec::new, |it| it.entries) {
+        for entry in fs::list(&path).map_or_else(|_| Vec::new(), |it| it.entries) {
             let relative = if relative.is_empty() {
                 entry.name.clone()
             } else {
@@ -258,6 +259,9 @@ fn matches_any_file(base_path: &[u8], matcher: &Matcher) -> bool {
     false
 }
 
+/// Called after a search with each directory that it couldn't list, and the flavor of the configuration there.
+pub(crate) type OnRefused<'a> = &'a mut dyn FnMut(Refused, Flavor) -> Result<(), Fatal>;
+
 /// ESLint's `globSearch`. Adds the files to `found`. Returns the index of the first pattern that didn't match any file
 /// with a configuration.
 fn search(
@@ -266,6 +270,7 @@ fn search(
     search: &Search,
     exclusions: &Exclusions,
     are_all_in_repositories: &(dyn Fn() -> bool + Sync),
+    on_refused: OnRefused<'_>,
     found: &mut Vec<Target>,
 ) -> Result<Option<usize>, Fatal> {
     let matchers: Vec<Matcher> = (search.patterns.iter())
@@ -307,9 +312,20 @@ fn search(
             });
         }
     }
+    let mut refused = Guarded::new(Vec::new());
     let visit = |directory: &Directory, await_turn: AwaitTurn<'_>| {
-        let Some(mut listing) = fs::list(&directory.path) else {
-            return Ok(Vec::new());
+        let mut listing = match fs::list(&directory.path) {
+            Ok(listing) => listing,
+            Err(error) => {
+                match Unlisted::of(&error, &directory.path) {
+                    Unlisted::OutOfResources(why) => return Err(Fatal(why)),
+                    Unlisted::Refused(it) if !directory.is_hidden => {
+                        refused.lock().push((it, directory.inherited.flavor));
+                    }
+                    Unlisted::Refused(_) | Unlisted::Gone => {}
+                }
+                return Ok(Vec::new());
+            }
         };
         let entries = std::mem::take(&mut listing.entries);
         if loader.collects_tsconfigs() {
@@ -486,6 +502,10 @@ fn search(
     let walked = first.map_or(Ok(()), |first| walk(pool, first, &visit));
     *found = std::mem::take(all_found.get_mut());
     walked?;
+    bun_lint::utils::sort::sort_by(refused.get_mut(), |a, b| a.0.cmp(&b.0));
+    for (it, flavor) in refused.get_mut().drain(..) {
+        on_refused(it, flavor)?;
+    }
     Ok(is_matched.iter().position(|it| !it.load(Ordering::Relaxed)))
 }
 
@@ -497,6 +517,7 @@ pub(crate) fn list_as_eslint_8(
     pool: &Pool,
     patterns: &[&[u8]],
     extensions: &[&[u8]],
+    on_refused: OnRefused<'_>,
 ) -> Result<Vec<Listed>, Vec<u8>> {
     let options = crate::cli::Options {
         ext: Some(extensions.iter().map(|it| it.to_vec()).collect()),
@@ -504,13 +525,15 @@ pub(crate) fn list_as_eslint_8(
     };
     let loader = Loader::for_eslint_8(linter, &options, environment, js_plugins);
     let patterns: Vec<Vec<u8>> = patterns.iter().map(|it| it.to_vec()).collect();
-    let mut targets = find_files(&loader, pool, &patterns, true).map_err(|error| error.0)?;
+    let found = find_files(&loader, pool, &patterns, true, on_refused);
+    let mut targets = found.map_err(|error| error.0)?;
     bun_lint::utils::sort::sort_by(&mut targets, |a, b| a.path.cmp(&b.path));
     // `ConfigurationNotFoundError`
     let mut directories = targets.iter().map(|it| paths::dirname(&it.path));
     let has_none = |it: &&[u8]| !paths::ancestors(it).any(crate::eslintrc::has_eslintrc_file);
     if let Some(directory) = directories.find(has_none) {
-        return Err([b"No ESLint configuration found in ", directory, b"."].concat());
+        let shown = paths::escaped(directory);
+        return Err([b"No ESLint configuration found in ", &shown[..], b"."].concat());
     }
     let listed = targets.into_iter().filter_map(|it| {
         let is_ignored = match it.status {
@@ -563,6 +586,7 @@ pub(crate) fn find_files(
     pool: &Pool,
     patterns: &[Vec<u8>],
     error_on_unmatched_pattern: bool,
+    on_refused: OnRefused<'_>,
 ) -> Result<Vec<Target>, Fatal> {
     let cwd = &loader.environment().cwd;
     let first = patterns.first();
@@ -699,6 +723,7 @@ pub(crate) fn find_files(
             it,
             &exclusions,
             &|| *are_all_in_repositories,
+            on_refused,
             &mut searched,
         )? {
             unmatched.get_or_insert((index, pattern));

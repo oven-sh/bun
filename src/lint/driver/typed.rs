@@ -285,7 +285,7 @@ fn files_matching(mut root: &[u8], pattern: &[u8], ignored: &[&[u8]]) -> Vec<Vec
     let mut pending: Vec<Vec<u8>> = vec![Vec::new()];
     while let Some(directory) = pending.pop() {
         let path = crate::paths::resolve(root, &directory);
-        let Some(listing) = crate::fs::list(&crate::paths::to_native(path)) else {
+        let Ok(listing) = crate::fs::list(&crate::paths::to_native(path)) else {
             continue;
         };
         for entry in listing.entries {

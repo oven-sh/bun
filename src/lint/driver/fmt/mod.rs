@@ -1985,6 +1985,22 @@ impl Run<'_> {
             Ok(expanded) => expanded,
             Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
         };
+        let refused = ignored.refused.get_mut();
+        sort_slice_by(&mut refused[..], Ord::cmp);
+        refused.dedup();
+        for it in refused.drain(..) {
+            let is_needed = match &only {
+                // These print no errors about files.
+                _ if options.list_files || self.modules.is_some() => false,
+                Some(only) => only.has_any_in(&it.directory),
+                // oxfmt goes on without it.
+                None => configs.conventions() == Conventions::Prettier,
+            };
+            match is_needed {
+                true => expanded.push(Expanded::Error(it.message)),
+                false => self.warn(&it.warning()),
+            }
+        }
         if let Some(only) = &only {
             expanded.retain(|it| match it {
                 Expanded::File(target) => only.has(&target.path),

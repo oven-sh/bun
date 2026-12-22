@@ -58,7 +58,7 @@ impl Rule for NoJasmineGlobals {
 
 impl NoJasmineGlobals {
     fn assign<'a>(&self, expr: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        if let ExprKind::Assign { target, value, .. } = expr.kind()
+        if let ExprKind::Assign { op, target, value } = expr.kind()
             && let Some((span, property_name)) = get_jasmine_property_name(target)
             && !expr.is_assignment_target()
         {
@@ -68,7 +68,10 @@ impl NoJasmineGlobals {
                 && let ExprKind::Number(number) = value.kind()
                 && !value.is_parenthesized()
             {
-                report.fix(|fixer| fixer.replace(expr, format!("jest.setTimeout({number})")));
+                report.fix_where_safe(
+                    || op.is_none(),
+                    |fixer| fixer.replace(expr, format!("jest.setTimeout({number})")),
+                );
             }
         }
     }

@@ -4712,6 +4712,45 @@ after/src/reader.ts(2,14): error TS2322: Type '"second"' is not assignable to ty
       expect(results[10].stderr).not.toMatch(/TS17004|TS5097|TS6142/);
     });
 
+    test("path arguments: reports the missing projects of a solution that has none for the file", async () => {
+      const files = {
+        "console.d.ts": "",
+        "src/a.ts": `export const a = 1;\n`,
+        "lib/tsconfig.json": JSON.stringify({ compilerOptions: options }),
+        "lib/b.ts": `export const b = 1;\n`,
+      };
+      const solution = (...paths: string[]) =>
+        project({
+          ...files,
+          "tsconfig.json": JSON.stringify({ files: [], references: paths.map(path => ({ path })) }),
+        });
+      using beside = solution("./tsconfig.app.json", "./lib");
+      using elsewhere = solution("./gone", "./lib");
+      using pruned = solution("./gone");
+      const results = await Promise.all([
+        check(beside, ["src"]),
+        check(beside, ["src/a.ts"]),
+        check(beside, [".", "src/a.ts"]),
+        check(beside, ["lib"]),
+        check(elsewhere, ["src"]),
+        check(pruned, ["src"]),
+        run(String(beside), ["--check", "src/a.ts"]),
+        run(String(beside), ["build", "--check", "--minify", "src/a.ts"]),
+      ]);
+      const missing = [`error TS6053: File '<dir>/tsconfig.app.json' not found.`, 1];
+      const gone = [`warning TS6053: File '<dir>/gone/tsconfig.json' not found.`, 0];
+      expect(results.map(it => [it.stdout, it.exitCode])).toEqual([
+        missing,
+        missing,
+        missing,
+        ["", 0],
+        gone,
+        gone,
+        ["", 0],
+        [expect.stringContaining("=1"), 0],
+      ]);
+    });
+
     test("path arguments: checks each file with its own project's compiler options", async () => {
       using dir = project({
         "console.d.ts": "",

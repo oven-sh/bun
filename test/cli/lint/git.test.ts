@@ -1,6 +1,6 @@
 // Tests for `--staged` and `--changed` in `bun lint` and `bun fmt`.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, pathWithGit, tempDir, testsAtOnce } from "harness";
+import { bunEnv, bunExe, isRoot, isWindows, pathWithGit, tempDir, testsAtOnce } from "harness";
 import {
   chmodSync,
   cpSync,
@@ -353,6 +353,28 @@ describe.concurrent.each(commands)("bun %s", command => {
       expect(await git(root, "diff", "--name-only")).toBe("b.js\nsrc/partly.js\n");
     },
   );
+
+  test.skipIf(isWindows || isRoot)("a directory that can't be listed is an error if it has a staged file", async () => {
+    using repo = await repository({});
+    const { root } = repo;
+    for (const name of ["a.js", "locked/b.js"]) write(root, name, tidy);
+    const refused = `EACCES: permission denied, scandir '${join(root, "locked")}'`;
+    const staging = async (name: string) => {
+      await git(root, "add", name);
+      chmodSync(join(root, "locked"), 0o311);
+      const { stderr, exitCode } = await bun(root, [command, "--staged"]);
+      chmodSync(join(root, "locked"), 0o755);
+      return { stderr, exitCode };
+    };
+    expect(await staging("a.js")).toEqual({
+      stderr: expect.stringContaining(`warn: Skipped a directory: ${refused}`),
+      exitCode: 0,
+    });
+    expect(await staging("locked/b.js")).toEqual({
+      stderr: expect.stringContaining(`error: ${refused}`),
+      exitCode: 2,
+    });
+  });
 
   test("a fully staged file is staged again after it's rewritten", async () => {
     using repo = await repository({ "a.js": tidy, "sub/b.js": tidy, "c.js": tidy });

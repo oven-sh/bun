@@ -379,6 +379,13 @@ impl<'e> Files<'e> {
             && matches!(fs::link_kind_and_size(path), Some((fs::LinkKind::File, _)))
     }
 
+    /// True if git listed a file in or below `directory` (absolute).
+    pub(crate) fn has_any_in(&self, directory: &[u8]) -> bool {
+        let real = fs::real_path(directory);
+        let directory = real.as_deref().unwrap_or(directory);
+        (self.listed_paths.iter()).any(|it| paths::is_at_or_inside(directory, it))
+    }
+
     /// Returns the staged files that exist only in the index, not on disk: absolute paths, each with the size of its
     /// text.
     pub(crate) fn not_on_disk(&self) -> impl Iterator<Item = (&[u8], u64)> {

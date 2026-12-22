@@ -87,7 +87,9 @@ fn has_name(static_member: Expr, name: &str) -> bool {
 fn report<'a>(at: Expr<'a>, method: &'a [u8], object: Expr<'a>, full_span: Span, argument: &[u8], cx: &Context<'a>) {
     let report = cx.report(at, PREFER_AT).data("method", method);
     if !get_inner_expression(object).is_ident("arguments") {
-        report.fix(|fixer| {
+        // `a?.[a.length - 1]` doesn't throw if there's no `a`, and `a.at(-1)` does.
+        let is_safe = || !matches!(object.parent(), Node::Expr(member) if member.is_optional());
+        report.fix_where_safe(is_safe, |fixer| {
             fixer.replace(full_span, [fixer.file().slice(object.outer_span()), b".at(", argument, b")"].concat())
         });
     }
@@ -197,7 +199,8 @@ impl PreferAt {
         }
         let report = cx.report(e, PREFER_AT).data("method", [name.bytes(), b".last()"].concat());
         if !get_inner_expression(arg).is_ident("arguments") {
-            report.fix(|fixer| {
+            let is_safe = || !e.is_optional() && !call_expr.callee().is_optional();
+            report.fix_where_safe(is_safe, |fixer| {
                 let arg_text = fixer.file().slice(arg.outer_span());
                 let (open, close): (&[u8], &[u8]) = match get_precedence(arg).is_some_and(|it| it < PRECEDENCE_MEMBER) {
                     true => (b"(", b").at(-1)"),

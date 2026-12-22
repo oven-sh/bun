@@ -1296,6 +1296,41 @@ export function Timer({ ms, cb }) {
     expect(dangerous.texts["b.jsx"]).toBe(files["b.jsx"].replace("[ms]", "[cb, ms]"));
   });
 
+  test("unicorn/prefer-at: --fix leaves an access whose `?.` it would drop", async () => {
+    const files = {
+      "bunfig.toml": '[lint.rules]\n"unicorn/prefer-at" = "error"\n',
+      "kept.js":
+        "export const a = b => [b?.slice(-1)[0]];\nexport const c = d => d?.[d.length - 1];\nexport const e = f => f?.charAt(f.length - 1);\nexport const g = (_, h) => [_?.last(h), _.last?.(h)];\n",
+      "fixed.js":
+        "export const a = b => [b?.c.slice(-1)[0]];\nexport const d = e => e[e.length - 1];\nexport const f = (_, g) => _.last(g);\n",
+    };
+    const [safe, dangerous] = await Promise.all([lint(files, ["--fix"]), lint(files, ["--fix-dangerously"])]);
+    expect(safe.texts).toEqual({
+      ...files,
+      "fixed.js":
+        "export const a = b => [b?.c.at(-1)];\nexport const d = e => e.at(-1);\nexport const f = (_, g) => g.at(-1);\n",
+    });
+    expect([...new Set(safe.reports)]).toEqual([
+      "kept.js:1:24 error unicorn/prefer-at",
+      "kept.js:2:23 error unicorn/prefer-at",
+      "kept.js:3:23 error unicorn/prefer-at",
+      "kept.js:4:29 error unicorn/prefer-at",
+      "kept.js:4:41 error unicorn/prefer-at",
+    ]);
+    expect(dangerous.texts["kept.js"]).toBe(
+      "export const a = b => [b.at(-1)];\nexport const c = d => d.at(-1);\nexport const e = f => f.at(-1);\nexport const g = (_, h) => [h.at(-1), h.at(-1)];\n",
+    );
+  });
+
+  test("jest/no-jasmine-globals: --fix leaves an assignment with an operator", async () => {
+    const files = {
+      ".oxlintrc.json": JSON.stringify({ plugins: ["jest"], rules: { "jest/no-jasmine-globals": "error" } }),
+      "a.test.js": "jasmine.DEFAULT_TIMEOUT_INTERVAL += 5;\njasmine.DEFAULT_TIMEOUT_INTERVAL = 6;\n",
+    };
+    const { texts } = await lint(files, ["--fix"]);
+    expect(texts["a.test.js"]).toBe("jasmine.DEFAULT_TIMEOUT_INTERVAL += 5;\njest.setTimeout(6);\n");
+  });
+
   // ESLint's --fix applies all of these. The project type checks before those fixes and fails after them.
   test("--fix skips fixes that would cause type errors", async () => {
     const kept = {

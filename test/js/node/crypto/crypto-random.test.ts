@@ -551,10 +551,13 @@ describe.concurrent.skipIf(!isLinux || isMusl || !cc)(
       // 4 times. Fewer means the interposer does not see the reseeds, or that
       // more than 256 bytes came from the cache.
       expect(Object.entries(control).filter(([, reseeds]) => reseeds < 4)).toEqual([]);
-      // One RAND_bytes call per iteration reseeds 16 times. The 256-byte row
-      // refills the cache every 8 calls, which is 2 reseeds. A thread that
-      // starts during a loop seeds its own DRBG, so allow a few.
-      expect(Object.entries(cached).filter(([, reseeds]) => reseeds >= 8)).toEqual([]);
+      // A cached row runs 4 times as many iterations as a control. With one
+      // RAND_bytes call per iteration it makes 4 times as many getrandom calls.
+      // From the cache, the 256-byte row makes an eighth of that and the
+      // 16-byte rows make less. The limit is relative because BoringSSL calls
+      // getrandom on each RAND_bytes call where it has no fork detection.
+      const limit = (control.randomUUID * 4) / 2;
+      expect(Object.entries(cached).filter(([, reseeds]) => reseeds >= limit)).toEqual([]);
     });
   },
 );

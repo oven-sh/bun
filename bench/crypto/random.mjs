@@ -13,7 +13,7 @@ bench("randomInt - async", async () => {
   await promise;
 });
 
-for (const size of [16, 32, 256, 257, 1024, 65536]) {
+for (const size of [16, 32, 64, 128, 256, 257, 1024, 65536]) {
   bench(`randomBytes - ${size}`, () => {
     crypto.randomBytes(size);
   });
@@ -42,7 +42,7 @@ bench("randomFillSync - 16 (whole buffer)", () => {
   crypto.randomFillSync(buf16);
 });
 
-for (const size of [16, 32, 256, 257, 1024, 65536]) {
+for (const size of [16, 32, 64, 128, 256, 257, 1024, 65536]) {
   bench(`randomFillSync - ${size}`, () => {
     crypto.randomFillSync(buf, 0, size);
   });

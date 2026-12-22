@@ -8218,7 +8218,7 @@ pub fn write_all_to_stdio(fd: Fd, bytes: &[u8]) -> Maybe<()> {
     write_all_to_stdio_or_give_up(fd, bytes, || false)
 }
 
-/// Once `is_in_a_hurry`, it gives up on a reader that takes nothing for 100 ms from a stream that does not block.
+/// Once `is_in_a_hurry`, it does not wait for the reader of a stream that does not block.
 #[cfg_attr(windows, allow(unused_variables))]
 pub fn write_all_to_stdio_or_give_up(
     fd: Fd,
@@ -8237,7 +8237,7 @@ pub fn write_all_to_stdio_or_give_up(
                     events: posix::POLL_OUT,
                     revents: 0,
                 }];
-                posix::poll(&mut pfd, 100)?;
+                posix::poll(&mut pfd, if is_in_a_hurry() { 0 } else { 100 })?;
                 if pfd[0].revents & (libc::POLLOUT | libc::POLLHUP) != 0 {
                     continue;
                 }

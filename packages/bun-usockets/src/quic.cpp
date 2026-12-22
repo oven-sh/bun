@@ -1180,9 +1180,26 @@ static void us_quic_release_pending_port(struct us_loop_t *loop, int port) {
     }
 }
 
+/* One socket holds the packets of every connection of a Bun.serve listener or of fetch() while JavaScript runs. */
+static const int US_QUIC_RECV_BUFFER = 1 << 20;
+
+/* Best effort. It never lowers the buffer. */
+static void us_quic_raise_recv_buffer(struct us_udp_socket_t *udp, int family, int size) {
+    int current = 0, granted = size;
+    if (us_udp_socket_buffer_size(udp, 1, 0, &current)) return;
+#if defined(__linux__)
+    /* Linux applies what rmem_max allows, also when rmem_default gave the socket more. A second socket shows the result first. */
+    us_fd_t probe{bsd_create_socket(family, SOCK_DGRAM, 0, NULL)};
+    if (!probe || bsd_socket_buffer_size(probe.get(), 1, size, &granted) || bsd_socket_buffer_size(probe.get(), 1, 0, &granted)) return;
+#else
+    (void) family;
+#endif
+    if (granted > current) us_udp_socket_buffer_size(udp, 1, size, &granted);
+}
+
 us_quic_udp_t *us_quic_udp_create(us_quic_driver_t *d, const char *host, int port, int flags, int *error, int *dns_error,
     void (*on_data)(struct us_udp_socket_t *, void *, int),
-    void (*on_recv_error)(struct us_udp_socket_t *, int, int))
+    void (*on_recv_error)(struct us_udp_socket_t *, int, int), int recv_buffer)
 {
     auto qu = us_quic_new<us_quic_udp_t>();
     if (!qu) return NULL;
@@ -1195,6 +1212,8 @@ us_quic_udp_t *us_quic_udp_create(us_quic_driver_t *d, const char *host, int por
     /* Record actual bound address — packet_in needs sa_local. */
     socklen_t sl = sizeof(qu->local);
     getsockname(us_poll_fd((struct us_poll_t *) qu->udp), (struct sockaddr *) &qu->local, &sl);
+
+    if (recv_buffer > 0) us_quic_raise_recv_buffer(qu->udp, qu->local.ss_family, recv_buffer);
 
     qu->next = std::move(d->udps);
     d->udps = std::move(qu);
@@ -1231,7 +1250,7 @@ us_quic_udp_t *us_quic_socket_context_listen(
     ctx->stream_ext_size = stream_ext_size;
     ctx->shares_port = (flags & LIBUS_LISTEN_REUSE_PORT) != 0;
     us_quic_release_pending_port(ctx->driver->loop, port);
-    return us_quic_udp_create(ctx->driver, host, port, flags, error, dns_error, us_quic_udp_on_data, NULL);
+    return us_quic_udp_create(ctx->driver, host, port, flags, error, dns_error, us_quic_udp_on_data, NULL, US_QUIC_RECV_BUFFER);
 }
 
 void us_quic_listen_socket_close(us_quic_udp_t *ls) {
@@ -1600,9 +1619,9 @@ static us_quic_udp_t *us_quic_client_endpoint(us_quic_socket_context_t *ctx) {
     int error = 0, dns_error = 0;
     /* Windows lets another socket bind one address of a wildcard's port, and take what is sent there. */
     const int flags = LIBUS_LISTEN_EXCLUSIVE_PORT;
-    ctx->client_udp = us_quic_udp_create(ctx->driver, "::", 0, flags, &error, &dns_error, us_quic_udp_on_data, NULL);
+    ctx->client_udp = us_quic_udp_create(ctx->driver, "::", 0, flags, &error, &dns_error, us_quic_udp_on_data, NULL, US_QUIC_RECV_BUFFER);
     if (!ctx->client_udp)
-        ctx->client_udp = us_quic_udp_create(ctx->driver, "0.0.0.0", 0, flags, &error, &dns_error, us_quic_udp_on_data, NULL);
+        ctx->client_udp = us_quic_udp_create(ctx->driver, "0.0.0.0", 0, flags, &error, &dns_error, us_quic_udp_on_data, NULL, US_QUIC_RECV_BUFFER);
     return ctx->client_udp;
 }
 

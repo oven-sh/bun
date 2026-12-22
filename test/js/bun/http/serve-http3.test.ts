@@ -3,7 +3,7 @@ import { socketFaultInjection } from "bun:internal-for-testing";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, createPrivateKey, randomBytes, X509Certificate } from "crypto";
 import { readFileSync } from "fs";
-import { bunEnv, bunExe, isASAN, isLinux, isMacOS, tempDir, tls } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, isMacOS, isWindows, tempDir, tls } from "harness";
 import { once } from "node:events";
 import type { SocketAddress } from "node:net";
 import { connect, QuicEndpoint, type SessionOptions } from "node:quic";
@@ -12,6 +12,7 @@ import { getSystemErrorName } from "node:util";
 import { join } from "path";
 import { isRefused } from "../../../_util/until-refused";
 import { frames, tamperingRelay } from "../../node/quic/tampering-relay";
+import { getsockopt, receiveBufferSizes, SO_RCVBUF, SOL_SOCKET, udpSocketFd } from "../../node/quic/udp-socket-options";
 
 // Native HTTP/3 fetch wrapper. Every request in this file forces
 // `protocol: "http3"` so a regression that silently falls back to TCP
@@ -542,6 +543,13 @@ describe.concurrent("Bun.serve HTTP/3", () => {
       expect(raw.length).toBe(200 * 1024);
       expect(md5(raw)).toBe(md5(BIG_FILE_BYTES));
     });
+  });
+
+  // One socket holds the packets of every connection while a handler runs.
+  test.skipIf(isWindows)("the UDP socket has a receive buffer of 1 MiB when the OS allows it", () => {
+    using server = Bun.serve({ port: 0, tls, http3: true, fetch: () => new Response() });
+    const fd = udpSocketFd({ port: server.port! });
+    expect(getsockopt(fd, SOL_SOCKET, SO_RCVBUF)).toBe(receiveBufferSizes(1 << 20).raised);
   });
 
   test("a taken UDP port throws the error of the bind", async () => {

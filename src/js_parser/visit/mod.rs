@@ -355,6 +355,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let can_replace_exports =
             IS_POSSIBLY_DECL_TO_REMOVE && self.enclosing_namespace_arg_ref.is_none();
         let mut j: usize = 0;
+        // See `is_bound_again`. Made for the first declarator that asks.
+        let mut last_bound: Option<Vec<(u32, usize)>> = None;
         // Iterate by index so kept entries can be written back through `decls[j]`
         // while scanning ahead.
         'outer: for i in 0..decls.len() {
@@ -407,7 +409,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         && !kind.is_using()
                         && !(is_export && self.enclosing_namespace_arg_ref.is_some())
                         && !(self.leaves_out_var_require && self.is_var_require(id.r#ref))
-                        && !(kind == LocalKind::KVar && self.is_bound_again(id.r#ref, later))
+                        && !(kind == LocalKind::KVar
+                            && !later.is_empty()
+                            && self.is_bound_again(id.r#ref, i, later, &mut last_bound))
                     {
                         self.react_compiler_candidate_name = Some(id.r#ref);
                         self.react_compiler_candidate_parent = CandidateParent::SignedDeclarator;
@@ -687,19 +691,35 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         j
     }
 
-    /// `var a = 1, a = 2`: whether one of `later`, the declarators after that of `binding`, gives it a value again.
+    /// `var a = 1, a = 2`: whether a declarator after the one at `index`, which binds `binding`, gives it a value again.
     /// Each declaration of a `var` has a symbol of its own, linked to the one that stands for all of them.
-    fn is_bound_again(&self, binding: Ref, later: &[G::Decl]) -> bool {
-        let binding = js_ast::symbol::follow_symbols(&self.symbols, binding);
-        later.iter().any(|decl| {
-            let mut binds = false;
-            if decl.value.is_some() {
-                decl.binding.for_each_identifier(|name| {
-                    binds |= js_ast::symbol::follow_symbols(&self.symbols, name.ref_).eql(binding);
-                });
+    ///
+    /// `last_bound` has, for each name that the declarators of `later` give a value, the index of the last one that
+    /// does. `later` is those after `index`, and one walk of them answers for the rest of the statement.
+    fn is_bound_again(
+        &self,
+        binding: Ref,
+        index: usize,
+        later: &[G::Decl],
+        last_bound: &mut Option<Vec<(u32, usize)>>,
+    ) -> bool {
+        let name_of = |r: Ref| js_ast::symbol::follow_symbols(&self.symbols, r).inner_index();
+        let last_bound = last_bound.get_or_insert_with(|| {
+            let mut bound = Vec::new();
+            for (offset, decl) in later.iter().enumerate() {
+                if decl.value.is_some() {
+                    decl.binding.for_each_identifier(|name| {
+                        bound.push((name_of(name.ref_), index + 1 + offset))
+                    });
+                }
             }
-            binds
-        })
+            bound.sort_unstable_by_key(|&(name, at)| (name, core::cmp::Reverse(at)));
+            bound.dedup_by_key(|&mut (name, _)| name);
+            bound
+        });
+        last_bound
+            .binary_search_by_key(&name_of(binding), |&(name, _)| name)
+            .is_ok_and(|found| last_bound[found].1 > index)
     }
 
     /// The result of a macro is inlined for a "let" too. An assignment that comes later is an error.

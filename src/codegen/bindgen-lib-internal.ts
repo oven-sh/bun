@@ -3636,6 +3636,8 @@ export interface ClassOptions extends ClassTableColumns {
   errorCodeIfCalled?: string;
   /** With `webIDL`: the prototype of the prototype cannot be changed. */
   immutablePrototype?: boolean;
+  /** For a class that was written by hand in C++: JavaScript finds what it had. See "asHandWritten" in the docs. */
+  asHandWritten?: boolean;
   /** Code that `--trim` leaves makes instances, so only the constructor goes, and the methods of the prototype that the table of built-ins gives a feature. */
   outlivesFeature?: boolean;
   /** The class inherits from this one, which has `final: false`, as one WebIDL interface does from another. See "extends" in the docs. */
@@ -3674,8 +3676,8 @@ export interface ClassOptions extends ClassTableColumns {
   estimatedSize?: boolean;
   /** Absent: JavaScript cannot construct one, and there is no constructor object. `"illegal"`: there is one, and `new` on it throws `Illegal constructor`. With `webIDL`, several are overloads. */
   construct?: ConstructOptions | readonly ConstructOptions[] | "illegal";
-  /** `Name(..)` without `new`, which otherwise throws. The Rust function is `call`. */
-  call?: Omit<SignatureOptions, "rustPath">;
+  /** `Name(..)` without `new`, which otherwise throws. The Rust function is `call`. With `invalidThis: "accept"` it gets `this`. */
+  call?: Omit<SignatureOptions, "rustPath"> & { invalidThis?: "accept" };
   /** `instance(..)`, which makes `typeof instance` `"function"`. The Rust function is `call_instance`. */
   callInstance?: Omit<SignatureOptions, "rustPath">;
   /**
@@ -4067,6 +4069,7 @@ export class ClassType extends NamedType {
   readonly #className: string | undefined;
   readonly errorCodeIfCalled: string | undefined;
   readonly immutablePrototype: boolean;
+  readonly asHandWritten: boolean;
   readonly outlivesFeature: boolean;
   readonly refCounted: boolean;
   /** No member has `mutates`, so every member takes `&self`. */
@@ -4128,6 +4131,7 @@ export class ClassType extends NamedType {
       "className",
       "errorCodeIfCalled",
       "immutablePrototype",
+      "asHandWritten",
       "outlivesFeature",
       "extends",
       "refCounted",
@@ -4199,7 +4203,7 @@ export class ClassType extends NamedType {
       );
     }
     for (const key of this.webIDL
-      ? (["refCounted", "forBind", "protoCaller", "call", "callInstance"] as const)
+      ? (["refCounted", "forBind", "protoCaller", "call", "callInstance", "asHandWritten"] as const)
       : (["errorCodeIfCalled", "immutablePrototype"] as const))
       assert(
         options[key] === undefined,
@@ -4226,6 +4230,7 @@ export class ClassType extends NamedType {
     this.#className = options.className;
     this.errorCodeIfCalled = options.errorCodeIfCalled;
     this.immutablePrototype = options.immutablePrototype ?? false;
+    this.asHandWritten = options.asHandWritten ?? false;
     this.outlivesFeature = options.outlivesFeature ?? false;
     assert(this.webIDL || !Array.isArray(options.construct), "construct: overloads are for a webIDL class");
     assert(this.base || options.rustPath !== undefined, "a class has a rustPath");

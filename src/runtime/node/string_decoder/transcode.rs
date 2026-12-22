@@ -1,0 +1,323 @@
+//! Writes both parts of a split into one flat string. A rope would be copied once more by whatever reads it.
+
+use bun_alloc::AllocError;
+use bun_base64::Alphabet;
+use bun_core::string::wtf::append_mapped;
+use bun_core::vec::BorrowedCursor;
+use bun_core::{WTFString, strings};
+use bun_jsc::bindgen::JsHeap;
+use bun_simdutf_sys::simdutf::convert::utf8::to as utf8_to;
+use bun_simdutf_sys::simdutf::{WithUtf16Len, base64};
+
+use super::splitter::Tail;
+use super::{Encoding, Text};
+
+type Result<T> = core::result::Result<T, AllocError>;
+
+const MAX_HEAD: usize = 4;
+/// Up to here a loop is faster than a call of simdutf.
+const MAX_SHORT: usize = 32;
+/// The kernels of Highway take a byte at a time of what is shorter than their widest vector.
+const VECTOR: usize = 64;
+const BLOCK: usize = 1024;
+/// Up to here a copy costs less than the second allocation of a string that adopts its characters.
+const MAX_COPIED: usize = 2048;
+const ASCII_RUN: usize = size_of::<u128>();
+
+#[inline(always)]
+pub(super) fn to_js<'a>(
+    heap: &JsHeap<'a>,
+    encoding: Encoding,
+    head: &[u8],
+    body: &[u8],
+) -> Result<Text<'a>> {
+    let string = match (encoding, head, body) {
+        (_, [], []) => return Ok(heap.empty_string()),
+        (Encoding::Utf8 | Encoding::Ascii, [], &[byte @ ..0x80])
+        | (Encoding::Latin1, [], &[byte]) => {
+            return Ok(heap.create_latin1_string(&[byte]));
+        }
+        (Encoding::Utf8, ..) => utf8(head, body),
+        (Encoding::Utf16le, ..) => utf16le(head, body),
+        (Encoding::Base64, ..) => base64(head, body, Alphabet::Standard),
+        (Encoding::Base64url, ..) => base64(head, body, Alphabet::UrlSafe),
+        (Encoding::Latin1, ..) => WTFString::try_from_latin1(body),
+        (Encoding::Ascii, ..) => ascii(body),
+        (Encoding::Hex, ..) => hex(body),
+    };
+    Ok(heap.adopt_string(string?))
+}
+
+#[inline(never)]
+fn ascii(body: &[u8]) -> Result<WTFString> {
+    WTFString::try_latin1_with(body.len(), |mut to| {
+        let copied = if body.len() < VECTOR {
+            0
+        } else {
+            bun_highway::copy_ascii_prefix(body, to.reborrow())
+        };
+        append_mapped(to, &body[copied..], |byte| byte & 0x7F);
+    })
+}
+
+#[inline(never)]
+fn hex(body: &[u8]) -> Result<WTFString> {
+    let (vectors, rest) = body.as_chunks::<VECTOR>();
+    WTFString::try_latin1_with(body.len() * 2, |mut to| {
+        bun_highway::encode_hex_lower(vectors.as_flattened(), to.reborrow());
+        let (words, rest) = rest.as_chunks();
+        for &word in words {
+            to.append(&hex_of_word(word));
+        }
+        for &byte in rest {
+            to.append(&bun_core::fmt::hex_byte_lower(byte));
+        }
+    })
+}
+
+#[inline(always)]
+fn hex_of_word(bytes: [u8; 4]) -> [u8; 8] {
+    let each = |byte: u8| u64::from_le_bytes([byte; 8]);
+    let spread = u64::from(u32::from_le_bytes(bytes));
+    let spread = (spread | (spread << 16)) & 0x0000_FFFF_0000_FFFF;
+    let spread = (spread | (spread << 8)) & 0x00FF_00FF_00FF_00FF;
+    let nibbles = ((spread >> 4) | (spread << 8)) & each(0x0F);
+    let is_letter = ((nibbles + each(16 - 10)) >> 4) & each(1);
+    (nibbles + each(b'0') + is_letter * u64::from(b'a' - b'0' - 10)).to_le_bytes()
+}
+
+#[inline(never)]
+fn utf16le(head: &[u8], body: &[u8]) -> Result<WTFString> {
+    let ((head, _), (body, _)) = (head.as_chunks(), body.as_chunks());
+    WTFString::try_utf16_with(head.len() + body.len(), |mut to| {
+        for &unit in head {
+            to.append(&[u16::from_le_bytes(unit)]);
+        }
+        append_mapped(to, body, u16::from_le_bytes);
+    })
+}
+
+#[inline(never)]
+fn base64(head: &[u8], body: &[u8], alphabet: Alphabet) -> Result<WTFString> {
+    WTFString::try_latin1_with(
+        base64::encode_len(head.len() + body.len(), alphabet),
+        |mut to| {
+            for part in [head, body] {
+                if !part.is_empty() {
+                    base64::encode(part, to.reborrow(), alphabet);
+                }
+            }
+        },
+    )
+}
+
+#[inline(always)]
+fn utf8(head: &[u8], body: &[u8]) -> Result<WTFString> {
+    if body.len() > MAX_SHORT {
+        return long_utf8(head, body);
+    }
+    if head.is_empty() && strings::is_all_ascii(body) {
+        return WTFString::try_from_latin1(body);
+    }
+    short_utf8(head, body)
+}
+
+#[inline(never)]
+fn short_utf8(head: &[u8], body: &[u8]) -> Result<WTFString> {
+    let mut units = [0; MAX_HEAD + MAX_SHORT];
+    let mut len = decode_replacing(head, &mut units);
+    len += decode_replacing(body, &mut units[len..]);
+    join(&[], &[], &units[..len])
+}
+
+#[inline(never)]
+fn long_utf8(head: &[u8], body: &[u8]) -> Result<WTFString> {
+    let ascii_len = match body.first() {
+        Some(0x80..) => 0,
+        _ => strings::first_non_ascii(body).map_or(body.len(), |at| at as usize),
+    };
+    let (ascii, rest) = body.split_at(ascii_len);
+    if head.is_empty() && rest.is_empty() {
+        return WTFString::try_from_latin1(ascii);
+    }
+    let mut units = [0; MAX_HEAD];
+    let len = decode_replacing(head, &mut units);
+    let head = &units[..len];
+    if rest.len() <= MAX_SHORT {
+        let mut units = [0; MAX_SHORT];
+        let len = decode_replacing(rest, &mut units);
+        return join(head, ascii, &units[..len]);
+    }
+    match well_formed_utf8(head, ascii, rest)? {
+        Some(string) => Ok(string),
+        None => ill_formed_utf8(head, ascii, rest),
+    }
+}
+
+/// `None` if `rest`, which does not begin with ASCII, is ill-formed.
+#[inline(always)]
+fn well_formed_utf8(head: &[u16], ascii: &[u8], rest: &[u8]) -> Result<Option<WTFString>> {
+    // With a lead byte `rest` takes up room, so the string is only filled if simdutf succeeds.
+    let [lead @ 0xC2..=0xF4, 0x80..=0xBF, ..] = *rest else {
+        return Ok(None);
+    };
+    let measured = WithUtf16Len::utf8(rest);
+    let length = head.len() + ascii.len() + measured.utf16_len();
+    if matches!(lead, 0xC2 | 0xC3) && is_latin1(head) && strings::utf8_fits_latin1(rest) {
+        return WTFString::try_latin1_if_filled(length, |mut to| {
+            begin_latin1(to.reborrow(), head, ascii);
+            utf8_to::latin1_with_errors(measured, to);
+        });
+    }
+    WTFString::try_utf16_if_filled(length, |mut to| {
+        begin_utf16(to.reborrow(), head, ascii);
+        utf8_to::utf16::with_errors::le(measured, to);
+    })
+}
+
+#[inline(never)]
+fn ill_formed_utf8(head: &[u16], ascii: &[u8], rest: &[u8]) -> Result<WTFString> {
+    let is_adopted = rest.len() > MAX_COPIED;
+    let before = if is_adopted {
+        head.len() + ascii.len()
+    } else {
+        0
+    };
+    let mut units = Vec::new();
+    units
+        .try_reserve_exact(before + rest.len())
+        .map_err(|_| AllocError)?;
+    if !is_adopted {
+        append_in_blocks(&mut units, rest);
+        return join_utf16(head, ascii, &units);
+    }
+    bun_core::vec::append_with(&mut units, before, |to| begin_utf16(to, head, ascii));
+    append_in_blocks(&mut units, rest);
+    WTFString::try_from_string(bun_core::String::create_external_globally_allocated_utf16(
+        units,
+    ))
+}
+
+/// An invalid byte only keeps its own block from simdutf. `units` has room for a unit per byte.
+fn append_in_blocks(units: &mut Vec<u16>, mut rest: &[u8]) {
+    let mut tries_simdutf = rest.len() > BLOCK;
+    while !rest.is_empty() {
+        let len = match rest.get(..BLOCK) {
+            Some(block) => BLOCK - Tail::of(Encoding::Utf8, block).map_or(0, |tail| tail.len),
+            None => rest.len(),
+        };
+        let block;
+        (block, rest) = rest.split_at(len);
+        let is_converted = tries_simdutf
+            && bun_core::vec::append_with(units, len, |to| {
+                WithUtf16Len::utf8_worst_case(block, to.capacity())
+                    .is_some_and(|block| utf8_to::utf16::with_errors::le(block, to).is_successful())
+            });
+        if !is_converted {
+            let start = units.len();
+            units.resize(start + len, 0);
+            let written = decode_replacing(block, &mut units[start..]);
+            units.truncate(start + written);
+            // Text in an encoding of single bytes would fail in the next block too.
+            tries_simdutf = written < len;
+        }
+    }
+}
+
+/// What is ill-formed becomes U+FFFD. `to` has a unit for each byte. Returns how many are the result.
+#[inline(always)]
+fn decode_replacing(mut utf8: &[u8], to: &mut [u16]) -> usize {
+    let bits = |continuation: u8| u16::from(continuation & 0x3F);
+    let mut written = 0;
+    loop {
+        let (unit, len) = match *utf8 {
+            [] => return written,
+            [..0x80, ..0x80, ..] if utf8.len() >= ASCII_RUN => {
+                let len = widen_ascii_runs(utf8, &mut to[written..]);
+                written += len;
+                utf8 = &utf8[len..];
+                continue;
+            }
+            [a @ ..0x80, ..] => (u16::from(a), 1),
+            [a @ 0xC2..=0xDF, b @ 0x80..=0xBF, ..] => ((u16::from(a & 0x1F) << 6) | bits(b), 2),
+            [
+                a @ (0xE1..=0xEC | 0xEE..=0xEF),
+                b @ 0x80..=0xBF,
+                c @ 0x80..=0xBF,
+                ..,
+            ] => ((u16::from(a) << 12) | (bits(b) << 6) | bits(c), 3),
+            [0xE0..=0xF4, 0x80..=0xBF, ..] => {
+                let decoded = strings::utf8_codepoint_with_fffd(utf8);
+                let unit = u16::try_from(decoded.code_point).unwrap_or_else(|_| {
+                    to[written] = strings::u16_lead(decoded.code_point);
+                    written += 1;
+                    strings::u16_trail(decoded.code_point)
+                });
+                (unit, usize::from(decoded.len))
+            }
+            _ => (char::REPLACEMENT_CHARACTER as u16, 1),
+        };
+        to[written] = unit;
+        written += 1;
+        utf8 = &utf8[len..];
+    }
+}
+
+/// Writes whole runs, up to the first with a byte that is not ASCII. Returns how many bytes were ASCII.
+#[inline(always)]
+fn widen_ascii_runs(utf8: &[u8], to: &mut [u16]) -> usize {
+    let mut len = 0;
+    for (run, to) in utf8
+        .as_chunks::<ASCII_RUN>()
+        .0
+        .iter()
+        .zip(to.as_chunks_mut::<ASCII_RUN>().0)
+    {
+        // Not `run.map(..)`, which is not vectorized here.
+        strings::copy_u8_into_u16(to, run);
+        let non_ascii = u128::from_le_bytes(*run) & u128::from_le_bytes([0x80; ASCII_RUN]);
+        if non_ascii != 0 {
+            return len + non_ascii.trailing_zeros() as usize / 8;
+        }
+        len += ASCII_RUN;
+    }
+    len
+}
+
+#[inline(always)]
+fn join(head: &[u16], ascii: &[u8], rest: &[u16]) -> Result<WTFString> {
+    if !(is_latin1(head) && is_latin1(rest)) {
+        return join_utf16(head, ascii, rest);
+    }
+    WTFString::try_latin1_with(head.len() + ascii.len() + rest.len(), |mut to| {
+        begin_latin1(to.reborrow(), head, ascii);
+        append_mapped(to, rest, |unit| unit as u8);
+    })
+}
+
+#[inline(always)]
+fn join_utf16(head: &[u16], ascii: &[u8], rest: &[u16]) -> Result<WTFString> {
+    WTFString::try_utf16_with(head.len() + ascii.len() + rest.len(), |mut to| {
+        begin_utf16(to.reborrow(), head, ascii);
+        to.append(rest);
+    })
+}
+
+#[inline(always)]
+fn begin_latin1(mut to: BorrowedCursor<'_, u8>, head: &[u16], ascii: &[u8]) {
+    append_mapped(to.reborrow(), head, |unit| unit as u8);
+    to.append(ascii);
+}
+
+#[inline(always)]
+fn begin_utf16(mut to: BorrowedCursor<'_, u16>, head: &[u16], ascii: &[u8]) {
+    for &unit in head {
+        to.append(&[unit]);
+    }
+    append_mapped(to, ascii, u16::from);
+}
+
+#[inline(always)]
+fn is_latin1(units: &[u16]) -> bool {
+    units.iter().fold(0, |all, &unit| all | unit) <= 0xFF
+}

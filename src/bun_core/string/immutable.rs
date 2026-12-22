@@ -84,8 +84,8 @@ pub use unicode_draft::{
     copy_latin1_into_ascii, copy_latin1_into_utf16, copy_u8_into_u16, copy_u16_into_u8,
     copy_utf16_into_utf8_impl, decode_utf8_alloc_maybe_buffered, element_length_cp1252_into_utf16,
     element_length_utf8_into_utf16, push_codepoint_wtf8, to_utf8_list_with_type_bun, u16_is_lead,
-    u16_is_trail, utf8_codepoint_with_fffd, utf16_codepoint, utf16_codepoint_with_fffd,
-    wtf8_sequence,
+    u16_is_trail, utf8_codepoint_with_fffd, utf8_fits_latin1, utf16_codepoint,
+    utf16_codepoint_with_fffd, wtf8_sequence,
 };
 
 /// `bun.strings.visible` — terminal-visible-width helpers. The implementation
@@ -1460,7 +1460,10 @@ pub fn encode_bytes_to_hex(destination: &mut [u8], source: &[u8]) -> usize {
     // the scalar LUT loop wins below this size because of the dispatch overhead.
     const HIGHWAY_MIN_LEN: usize = 64;
     if to_read >= HIGHWAY_MIN_LEN {
-        highway::encode_hex_lower(&source[..to_read], &mut destination[..to_write]);
+        highway::encode_hex_lower(
+            &source[..to_read],
+            BorrowedBuf::from(destination).unfilled(),
+        );
         return to_write;
     }
 

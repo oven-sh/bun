@@ -98,6 +98,23 @@ JSObject* createClassPrototype(VM& vm, JSGlobalObject* globalObject, JSObject* p
     return prototype;
 }
 
+JSObject* createNonFinalClassPrototype(VM& vm, JSGlobalObject* globalObject, JSObject* prototypeBase, const ClassInfo* info, std::span<const HashTableValue> tableValues)
+{
+    struct Prototype final : JSNonFinalObject {
+        Prototype(VM& vm, Structure* structure)
+            : JSNonFinalObject(vm, structure)
+        {
+        }
+        using JSNonFinalObject::finishCreation;
+    };
+    auto* structure = Bun::createClassStructure(vm, globalObject, prototypeBase, TypeInfo(ObjectType, Prototype::StructureFlags), Prototype::info());
+    structure->setMayBePrototype(true);
+    auto* prototype = new (NotNull, Bun::allocatePlainObjectCell(vm, sizeof(Prototype))) Prototype(vm, structure);
+    prototype->finishCreation(vm);
+    Bun::reifyStaticPropertyTable(vm, info, tableValues, *prototype);
+    return prototype;
+}
+
 Structure* structureForClass(JSGlobalObject* globalObject, unsigned classIndex)
 {
     auto* global = defaultGlobalObject(globalObject);

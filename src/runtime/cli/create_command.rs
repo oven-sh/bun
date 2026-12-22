@@ -3,11 +3,12 @@ use std::io::Write as _;
 
 use crate::api::bun_process::Status;
 use crate::api::bun_process::sync as spawn_sync;
+use bun_archive::extract::folded;
 use bun_archive::{Archiver, archiver};
 use bun_clap as clap;
 use bun_core::Progress::{NodeId, Progress};
 use bun_core::{Global, Output, pretty_error, pretty_errorln};
-use bun_core::{MutableString, strings};
+use bun_core::{MutableString, ZBox, strings};
 use bun_dotenv as DotEnv;
 use bun_http as HTTP;
 use bun_js_printer as JSPrinter;
@@ -50,6 +51,14 @@ const SKIP_FILES: &[&OSPathSlice] = &[
 ];
 
 const NEVER_CONFLICT: &[&[u8]] = &[b"README.md", b"gitignore"];
+
+/// git does not read them through a link.
+const NEVER_LINK: &[&[u8]] = &[
+    b".gitignore",
+    b".gitattributes",
+    b".gitmodules",
+    b".mailmap",
+];
 
 /// Runs one `bun-create` task like a package.json script. A non-zero exit ends the process.
 fn exec_task(
@@ -199,6 +208,10 @@ struct Obstacles<'a> {
     to_remove: Vec<Path>,
     /// What `overwrite` does not replace, relative to `destination`.
     to_move: bun_collections::StringArrayHashMap<()>,
+    /// The files in the place of a link, with `overwrite`, relative to `destination`.
+    to_link: bun_collections::StringArrayHashMap<()>,
+    /// `folded`.
+    template_files: bun_collections::StringArrayHashMap<()>,
 }
 
 impl<'a> Obstacles<'a> {
@@ -209,6 +222,8 @@ impl<'a> Obstacles<'a> {
             progress,
             to_remove: Vec::new(),
             to_move: Default::default(),
+            to_link: Default::default(),
+            template_files: Default::default(),
         }
     }
 
@@ -223,6 +238,9 @@ impl<'a> Obstacles<'a> {
     fn is_conflict(&mut self, path: &[u8], kind: FileKind) -> bun_sys::Result<bool> {
         use FileKind::{Directory, File, SymLink};
         let never_conflicts = NEVER_CONFLICT.contains(&path);
+        if kind == File {
+            self.template_files.insert(&folded(path), ());
+        }
         let mut component = Path::from(self.destination);
         let mut names = bun_paths::components(path).peekable();
         while let Some(name) = names.next() {
@@ -244,7 +262,12 @@ impl<'a> Obstacles<'a> {
                 {
                     return Ok(false);
                 }
-                (File, SymLink) if !self.overwrite => return Ok(!never_conflicts),
+                (File, SymLink) if self.overwrite => {
+                    self.exit_unless_folder_is_writable(&component);
+                    self.to_link.insert(path, ());
+                    return Ok(false);
+                }
+                (File, SymLink) => return Ok(!never_conflicts),
                 (Directory, _) | (File, Directory) => {
                     let relative = Path::relative(self.destination, &component);
                     self.to_move.insert(&relative, ());
@@ -252,10 +275,7 @@ impl<'a> Obstacles<'a> {
                 }
                 _ if self.overwrite => {
                     self.exit_unless_folder_is_writable(&component);
-                    // Links are made last, and not everywhere. What is there stays until then.
-                    if wanted != SymLink {
-                        self.to_remove.push(component);
-                    }
+                    self.to_remove.push(component);
                     return Ok(false);
                 }
                 _ => return Ok(true),
@@ -264,8 +284,15 @@ impl<'a> Obstacles<'a> {
         Ok(false)
     }
 
+    fn gives_way_to_link(&self, path: &[u8]) -> bool {
+        let folded = folded(path);
+        self.to_link.contains(path)
+            && !self.template_files.contains(&folded)
+            && !NEVER_LINK.contains(&bun_paths::basename(&folded))
+    }
+
     /// Once it is known that nothing conflicts.
-    fn remove(self) {
+    fn remove(&self) {
         for path in &self.to_remove {
             let removed = bun_sys::unlink(path);
             #[cfg(windows)]
@@ -310,39 +337,31 @@ fn local_template_conflicts(
     Ok(conflicts)
 }
 
-struct TemplateLinks<'a> {
-    progress: &'a Progress,
-    paths: &'a mut Vec<Path>,
+fn warn_about_skipped_link(path: &[u8], target: &[u8], progress: &Progress) {
+    progress.end();
+    progress.refresh();
+    bun_core::warn!(
+        "could not create the link {} -\\> {}",
+        bun_core::fmt::escape_control_chars(path),
+        bun_core::fmt::escape_control_chars(target),
+    );
 }
 
-impl bun_archive::ArchiveAppender for TemplateLinks<'_> {
-    fn on_symlink(&mut self, path: &[bun_paths::OSPathChar]) {
-        self.paths.push(Path::from(path));
-    }
+struct SkippedLinks<'a> {
+    obstacles: &'a Obstacles<'a>,
+    /// Paths and targets, for when it shows where they lead.
+    over_files: &'a mut Vec<(ZBox, ZBox)>,
+}
 
+impl bun_archive::ArchiveAppender for SkippedLinks<'_> {
     fn on_skipped_symlink(&mut self, path: &[bun_paths::OSPathChar], target: &[u8]) {
-        self.progress.end();
-        self.progress.refresh();
-        bun_core::warn!(
-            "could not create the link {} -\\> {}",
-            bun_core::fmt::escape_control_chars(&Path::from(path)),
-            bun_core::fmt::escape_control_chars(target),
-        );
+        let path = Path::from(path);
+        if self.obstacles.gives_way_to_link(&path) {
+            (self.over_files).push((path.to_zbox(), ZBox::from_bytes(target)));
+        } else {
+            warn_about_skipped_link(&path, target, self.obstacles.progress);
+        }
     }
-}
-
-fn has_link_to(dir: &bun_sys::Dir, links: &[Path], name: &bun_core::ZStr) -> bool {
-    let identity = |path: &bun_core::ZStr| {
-        let stat = bun_sys::lstatat(dir, path).ok()?;
-        Some((stat.st_dev, stat.st_ino))
-    };
-    let mut buf = bun_paths::path_buffer_pool::get();
-    identity(name).is_some_and(|file| {
-        links.iter().any(|link| {
-            bun_sys::readlinkat(dir, link, &mut buf[..])
-                .is_ok_and(|len| identity(&Path::join(&[link, b"..", &buf[..len]])) == Some(file))
-        })
-    })
 }
 
 fn exit_with_conflicts<'a>(obstacles: &Obstacles<'_>, paths: impl Iterator<Item = &'a [u8]>) -> ! {
@@ -453,14 +472,15 @@ impl CreateCommand {
             match bun_sys::Dir::open(destination) {
                 Ok(dir) => (
                     bun_sys::exists_at(&dir, bun_core::zstr!("gitignore")),
-                    bun_sys::exists_at(&dir, bun_core::zstr!(".gitignore")),
+                    !bun_sys::lstatat(&dir, bun_core::zstr!(".gitignore"))
+                        .is_err_and(|err| err.get_errno() == bun_sys::E::ENOENT),
                     bun_sys::exists_at(&dir, bun_core::zstr!(".npmignore")),
                     bun_sys::exists_at_type(dir.fd(), bun_core::zstr!(".git")).is_ok(),
                 ),
                 Err(_) => (false, false, false, false),
             };
-        let mut template_has_dot_gitignore = false;
-        let mut links: Vec<Path> = Vec::new();
+        let mut obstacles;
+        let mut links_over_files = Vec::new();
 
         if example_tag != ExampleTag::LocalFolder && create_options.verbose {
             pretty_errorln!("Downloading as {}\n", <&'static str>::from(example_tag),);
@@ -583,16 +603,12 @@ impl CreateCommand {
                 };
 
                 {
-                    let mut obstacles =
-                        Obstacles::new(destination, create_options.overwrite, &progress);
+                    obstacles = Obstacles::new(destination, create_options.overwrite, &progress);
                     Archiver::get_overwriting_file_list::<1>(
                         &tarball_buf_list,
                         destination,
                         &mut archive_context,
-                        &mut |path: &[u8], kind: FileKind| {
-                            template_has_dot_gitignore |= path == b".gitignore";
-                            obstacles.is_conflict(path, kind)
-                        },
+                        &mut |path: &[u8], kind: FileKind| obstacles.is_conflict(path, kind),
                     )?;
 
                     if archive_context.overwrite_list.count() > 0 {
@@ -610,13 +626,12 @@ impl CreateCommand {
                     &tarball_buf_list,
                     destination,
                     Some(&mut archive_context),
-                    &mut TemplateLinks {
-                        progress: &progress,
-                        paths: &mut links,
+                    &mut SkippedLinks {
+                        obstacles: &obstacles,
+                        over_files: &mut links_over_files,
                     },
                     archiver::ExtractOptions {
                         depth_to_skip: 1,
-                        symlinks_replace_files: create_options.overwrite,
                         ..Default::default()
                     },
                 );
@@ -671,8 +686,7 @@ impl CreateCommand {
                     Global::exit(1);
                 }
 
-                let mut obstacles =
-                    Obstacles::new(destination, create_options.overwrite, &progress);
+                obstacles = Obstacles::new(destination, create_options.overwrite, &progress);
                 let conflicts = local_template_conflicts(abs_template_path, &mut obstacles)?;
                 if !conflicts.is_empty() {
                     progress.end();
@@ -712,8 +726,6 @@ impl CreateCommand {
                     bun_paths::OSPath::from(abs_template_path),
                 )?;
 
-                template_has_dot_gitignore =
-                    bun_sys::exists_at(&template_dir, bun_core::zstr!(".gitignore"));
                 // Only a regular file has been copied.
                 if !create_options.skip_package_json
                     && let Ok(stat) =
@@ -745,39 +757,36 @@ impl CreateCommand {
 
         {
             let parent_dir = bun_sys::Dir::open(destination)?;
-            // First, since either of the two can be a link to the other.
-            if !had_npmignore && !has_link_to(&parent_dir, &links, bun_core::zstr!(".npmignore")) {
-                let _ = bun_sys::unlinkat(&parent_dir, bun_core::zstr!(".npmignore"));
-            }
             if !had_gitignore {
-                let is_linked = has_link_to(&parent_dir, &links, bun_core::zstr!("gitignore"));
+                let is_file = |name| {
+                    bun_sys::lstatat(&parent_dir, name)
+                        .is_ok_and(|stat| bun_sys::is_regular_file(stat.st_mode as _))
+                };
                 // The template's `gitignore` does not replace a `.gitignore` that the template also
-                // ships. It only replaces the user's existing `.gitignore` with `--force`.
-                let replaces_the_users =
-                    create_options.overwrite && had_dot_gitignore && !template_has_dot_gitignore;
-                if !replaces_the_users
+                // ships, unless that is a link. It only replaces the user's with `--force`.
+                let gives_way = if had_dot_gitignore {
+                    create_options.overwrite && !obstacles.template_files.contains(b".gitignore")
+                } else {
+                    !is_file(bun_core::zstr!(".gitignore"))
+                };
+                if !(gives_way && is_file(bun_core::zstr!("gitignore")))
                     && matches!(
                         bun_sys::exists_at_type(parent_dir.fd(), bun_core::zstr!(".gitignore")),
                         Ok(bun_sys::ExistsAtType::File)
                     )
                 {
-                    if !is_linked {
-                        let _ = bun_sys::unlinkat(&parent_dir, bun_core::zstr!("gitignore"));
+                    let removed = bun_sys::unlinkat(&parent_dir, bun_core::zstr!("gitignore"));
+                    if gives_way && removed.is_ok() {
+                        bun_core::warn!(
+                            "kept .gitignore: the template's gitignore is a link, which git does not read"
+                        );
                     }
                 } else if let Err(err) = bun_sys::renameat(
                     &parent_dir,
                     bun_core::zstr!("gitignore"),
                     &parent_dir,
                     bun_core::zstr!(".gitignore"),
-                )
-                .and_then(|()| match is_linked {
-                    true => bun_sys::symlinkat(
-                        bun_core::zstr!(".gitignore"),
-                        &parent_dir,
-                        bun_core::zstr!("gitignore"),
-                    ),
-                    false => Ok(()),
-                }) && err.get_errno() != bun_sys::E::ENOENT
+                ) && err.get_errno() != bun_sys::E::ENOENT
                 {
                     pretty_errorln!(
                         "<r><red>error<r><d>:<r> could not rename gitignore to .gitignore: {}",
@@ -785,6 +794,9 @@ impl CreateCommand {
                     );
                     Global::exit(1);
                 }
+            }
+            if !had_npmignore {
+                let _ = bun_sys::unlinkat(&parent_dir, bun_core::zstr!(".npmignore"));
             }
         }
 
@@ -988,6 +1000,22 @@ impl CreateCommand {
                     exit_could_not("write", b"package.json", err.name(), &progress);
                 }
             }
+        }
+
+        // One can lead through another.
+        #[cfg(unix)]
+        loop {
+            let left = links_over_files.len();
+            links_over_files.retain(|(path, target)| {
+                !bun_archive::extract::replace_file_with_symlink(destination, path, target)
+                    .unwrap_or_else(|err| exit_could_not("replace", path, err.name(), &progress))
+            });
+            if links_over_files.len() == left {
+                break;
+            }
+        }
+        for (path, target) in &links_over_files {
+            warn_about_skipped_link(path, target, &progress);
         }
 
         if create_options.verbose {

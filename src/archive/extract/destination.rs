@@ -430,25 +430,25 @@ impl Destination {
     /// With the directory that `path` is in, its path without symlinks, and a name that is not taken there.
     #[optimize(size)]
     fn beside(
-        root: Fd,
+        &self,
         path: &[u8],
         then: &dyn Fn(Fd, &[u8], &ZStr) -> bun_sys::Result<()>,
     ) -> bun_sys::Result<()> {
-        let real = beneath::real_path(root, bun_paths::dirname(path).unwrap_or(b"."))?;
-        let parent = beneath::open_dir(root, &Path::from(&*real), Symlinks::Refuse)?;
+        let real = beneath::real_path(self.0.fd(), bun_paths::dirname(path).unwrap_or(b"."))?;
+        let parent = beneath::open_dir(self.0.fd(), &Path::from(&*real), Symlinks::Refuse)?;
         let mut buffer = [0; 64];
         let draft = FileSystem::tmpname(b"tmp", &mut buffer, bun_core::fast_random());
         then(parent.fd(), &real, draft.expect("it is shorter"))
     }
 
     /// What is there stays if that fails.
-    pub(crate) fn replace_with_symlink(
-        root: Fd,
+    fn replace_with_symlink(
+        &self,
         path: &[u8],
         target: &ZStr,
         is_safe: &dyn Fn(&[u8]) -> bool,
     ) -> bun_sys::Result<()> {
-        Self::beside(root, path, &|parent, real, draft| {
+        self.beside(path, &|parent, real, draft| {
             let name = Path::from(bun_paths::basename(path));
             if !is_safe(&Path::join(&[real, &name])) {
                 return Err(bun_sys::Error::from_code(E::EXDEV, Tag::symlink));
@@ -459,10 +459,48 @@ impl Destination {
     }
 
     fn takes_files_beside(&self, path: &[u8]) -> bool {
-        (Self::beside(self.0.fd(), path, &|parent, _, draft| {
+        (self.beside(path, &|parent, _, draft| {
             Tmpfile::open(parent, draft, CREATE, 0o600).map(drop)
         }))
         .is_ok()
+    }
+
+    /// Otherwise the symlink has no place at `path`, or the file system has none, which each says in its own way.
+    fn is_about_disk(&self, err: &bun_sys::Error, path: &[u8]) -> bool {
+        match err.get_errno() {
+            E::EACCES | E::EPERM | E::EROFS => !self.takes_files_beside(path),
+            errno => is_resource_failure(errno),
+        }
+    }
+}
+
+/// `false` if the file stays: the symlink can't be made, or would not lead to something else in `root`.
+#[cfg(unix)]
+pub fn replace_file_with_symlink(root: &[u8], path: &[u8], target: &ZStr) -> bun_sys::Result<bool> {
+    let destination = Destination::make(root)?;
+    let replaced = destination.beside(path, &|parent, real, draft| {
+        let name = Path::from(bun_paths::basename(path));
+        let refused = || Err(bun_sys::Error::from_code(E::EXDEV, Tag::symlink));
+        if !is_symlink_target_safe(&Path::join(&[real, &name]), target.as_bytes()) {
+            return refused();
+        }
+        bun_sys::symlinkat(target, parent, draft)?;
+        let unlink = UnlinkOnDrop::new(parent, draft);
+        beneath::real_path(destination.0.fd(), &Path::join(&[real, draft]))?;
+        let (file, other) = (
+            bun_sys::lstatat(parent, &name)?,
+            bun_sys::fstatat(parent, draft)?,
+        );
+        if !S::ISREG(file.st_mode as _)
+            || (file.st_dev, file.st_ino) == (other.st_dev, other.st_ino)
+        {
+            return refused();
+        }
+        unlink.rename_to(parent, &name)
+    });
+    match replaced {
+        Err(err) if err.syscall == Tag::rename || destination.is_about_disk(&err, path) => Err(err),
+        replaced => Ok(replaced.is_ok()),
     }
 }
 
@@ -595,12 +633,7 @@ impl DeferredSymlinks {
             let Err(err) = result else {
                 return Ok(true);
             };
-            // Otherwise it has no place there, or the file system has none, which each says in its own way.
-            let is_about_disk = match err.get_errno() {
-                E::EACCES | E::EPERM | E::EROFS => !destination.takes_files_beside(path.as_bytes()),
-                errno => is_resource_failure(errno),
-            };
-            match is_about_disk {
+            match destination.is_about_disk(&err, path.as_bytes()) {
                 true => Err(err.with_path(path)),
                 false => Ok(false),
             }
@@ -617,7 +650,7 @@ impl DeferredSymlinks {
             let create = || beneath::symlinkat_where_safe(target, root, path.as_bytes(), &is_safe);
             let created = create().or_else(|err| match err.get_errno() {
                 E::EEXIST if may_replace(path) => {
-                    Destination::replace_with_symlink(root, path, target, &is_safe)
+                    destination.replace_with_symlink(path, target, &is_safe)
                 }
                 _ => Err(err),
             });

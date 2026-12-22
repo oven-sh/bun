@@ -338,8 +338,6 @@ fn only_resource_failure(result: bun_sys::Result<()>) -> bun_sys::Result<()> {
 pub fn create_deferred_symlinks(
     dir_fd: Fd,
     symlinks: &[DeferredSymlink],
-    // If it is given, a symlink takes the place of any other file.
-    mut extracted: Option<Vec<extract::Identity>>,
     on_skipped: &mut dyn FnMut(&[u8], &[u8]),
 ) -> bun_sys::Result<u32> {
     for symlink in symlinks {
@@ -353,24 +351,9 @@ pub fn create_deferred_symlinks(
     for symlink in symlinks {
         let (target, path) = (symlink.target.as_zstr(), symlink.path.as_bytes());
         let is_safe = |path: &[u8]| is_symlink_target_safe(path, target.as_bytes());
-        let identity = || {
-            let stat = bun_sys::lstatat(dir_fd, symlink.path.as_zstr()).ok()?;
-            extract::identity(&stat).filter(|_| !bun_sys::S::ISDIR(stat.st_mode as _))
-        };
-        let mut result = beneath::symlinkat_where_safe(target, dir_fd, path, &is_safe);
-        if let Some(extracted) = &mut extracted {
-            // Where case is ignored, `readme.md -> README.md` has the place of what it leads to.
-            if matches!(&result, Err(err) if err.get_errno() == bun_sys::E::EEXIST)
-                && identity().is_some_and(|it| !extracted.contains(&it))
-            {
-                result = extract::Destination::replace_with_symlink(dir_fd, path, target, &is_safe);
-            }
-            extracted.extend(identity().filter(|_| result.is_ok()));
-        }
-        match result {
+        match beneath::symlinkat_where_safe(target, dir_fd, path, &is_safe) {
             Ok(()) => created += 1,
             Err(err) if is_resource_failure(err.get_errno()) => return Err(err),
-            Err(err) if err.syscall == bun_sys::Tag::rename => return Err(err),
             Err(_) => on_skipped(path, target.as_bytes()),
         }
     }
@@ -422,8 +405,6 @@ pub mod archiver {
         pub log: bool,
         pub npm: bool,
         pub skip_symlinks: bool,
-        /// A symlink takes the place of a file that was in the destination.
-        pub symlinks_replace_files: bool,
         /// Only this call writes to the destination, so it holds no symlink until the last entry is out.
         pub new_destination: bool,
     }
@@ -442,9 +423,6 @@ pub trait ArchiveAppender {
 
     /// See [`tar::Reader::skipped_header`].
     fn on_skipped_header(&mut self) {}
-
-    /// It can still be skipped.
-    fn on_symlink(&mut self, _path: &[OSPathChar]) {}
 
     fn on_skipped_symlink(&mut self, _path: &[OSPathChar], _target: &[u8]) {}
 }
@@ -519,8 +497,6 @@ impl Archiver {
 
         #[cfg(unix)]
         let mut deferred_symlinks: Vec<DeferredSymlink> = Vec::new();
-        #[cfg(unix)]
-        let mut extracted = options.symlinks_replace_files.then(Vec::new);
 
         #[cfg(unix)]
         let symlinks = if options.new_destination {
@@ -657,7 +633,6 @@ impl Archiver {
                             appender.on_skipped_symlink(path_slice, link_target);
                             continue;
                         }
-                        appender.on_symlink(path_slice);
                         deferred_symlinks.push(DeferredSymlink::new(path_slice, link_target));
                     }
                     #[cfg(not(unix))]
@@ -712,16 +687,7 @@ impl Archiver {
                         }
                     };
 
-                    let mut output = File::from_fd(file_handle_native);
-                    // On FAT a file gets its number with its first byte.
-                    #[cfg_attr(windows, allow(unused_mut, unused_variables))]
-                    let mut note_written = |file: &File| -> bun_sys::Result<()> {
-                        #[cfg(unix)]
-                        if let Some(extracted) = &mut extracted {
-                            extracted.extend(extract::identity(&file.stat()?));
-                        }
-                        Ok(())
-                    };
+                    let output = File::from_fd(file_handle_native);
 
                     let size = usize::lossless_from(entry.size().max(0).unsigned_abs());
 
@@ -745,21 +711,19 @@ impl Archiver {
                                         return Err(err.into());
                                     }
                                     output.write_all(&plucker_.contents.list)?;
-                                    note_written(&output)?;
                                     plucker_.file =
                                         (!plucker_.contents.list.is_empty()).then_some(output);
                                     continue 'loop_;
                                 }
                             }
                         }
-                        output = read_data_into(&mut reader, output, &mut write_strategy)
-                            .inspect_err(|err| {
-                                if options.log {
-                                    log_archive_error(path_slice, err);
-                                }
-                            })?;
+                        if let Err(err) = read_data_into(&mut reader, output, &mut write_strategy) {
+                            if options.log {
+                                log_archive_error(path_slice, &err);
+                            }
+                            return Err(err.into());
+                        }
                     }
-                    note_written(&output)?;
                 }
                 _ => {}
             }
@@ -770,7 +734,7 @@ impl Archiver {
         }
 
         #[cfg(unix)]
-        let mut on_skipped = |path: &[u8], target: &[u8]| {
+        create_deferred_symlinks(dir_fd, &deferred_symlinks, &mut |path, target| {
             if options.log {
                 bun_core::warn!(
                     "Skipping symlink that could not be created: {} -> {}\n",
@@ -779,9 +743,7 @@ impl Archiver {
                 );
             }
             appender.on_skipped_symlink(path, target);
-        };
-        #[cfg(unix)]
-        create_deferred_symlinks(dir_fd, &deferred_symlinks, extracted, &mut on_skipped)?;
+        })?;
 
         Ok(count)
     }

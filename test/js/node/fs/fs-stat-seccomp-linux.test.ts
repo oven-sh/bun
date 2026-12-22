@@ -379,15 +379,17 @@ describe.skipIf(!isLinux)("bun create when a link of the template cannot be made
   const mkdirFails = tryBuildHelper("__NR_mkdirat");
   const renameFails = tryBuildHelper("__NR_renameat");
   const diskFull = /^error: could not write the template into .*\/dest: ENOSPC$/m;
-  const refused = /^error: could not write the template into .*\/dest: EPERM$/m;
+  const refused = /^error: could not replace bin\/link: EPERM$/m;
   const notMade = /^warn: .* link bin\/link -> \.\.\/a\.txt$/m;
+  // With `gitignore`, nothing else is renamed.
+  const mine = { "bin/link": "mine", "gitignore": "mine" };
 
   test.concurrent.skipIf(!symlinkFails).each([
     ["fails on a full disk", symlinkFails!, ENOSPC, diskFull, 1, {}],
     ["fails if the disk has no room for its folder", mkdirFails!, ENOSPC, diskFull, 1, {}],
     ["warns where the file system has no links", symlinkFails!, EPERM, notMade, 0, {}],
-    ["--force keeps your file where it has none", symlinkFails!, EPERM, notMade, 0, { "bin/link": "mine" }],
-    ["--force fails if your file can't be replaced", renameFails!, EPERM, refused, 1, { "bin/link": "mine" }],
+    ["--force keeps your file where it has none", symlinkFails!, EPERM, notMade, 0, mine],
+    ["--force fails if your file can't be replaced", renameFails!, EPERM, refused, 1, mine],
   ])("%s", async (title, helperBin, errno, stderr, exitCode, dest) => {
     using dir = tempDir("create-symlinkat-fails", { "template/a.txt": "template", "template/bin": {}, dest });
     const cwd = String(dir);

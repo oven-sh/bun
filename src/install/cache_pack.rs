@@ -745,7 +745,7 @@ fn unpack_package(
     }
 
     #[cfg(unix)]
-    if bun_archive::create_deferred_symlinks(dir.fd(), &links, None, &mut |_, _| {})? as usize
+    if bun_archive::create_deferred_symlinks(dir.fd(), &links, &mut |_, _| {})? as usize
         != links.len()
     {
         return Err(r.refuse("symlink collides with another entry", name.as_bytes()));

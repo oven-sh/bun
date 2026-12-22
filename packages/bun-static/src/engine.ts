@@ -397,6 +397,15 @@ function unfaithful(plan: Plan): [Instr, string][] {
       out.push([i, "changing a prototype at run time"]);
     if (!fn.prelude && /,definePropert(y|ies)$/.test(callee) && i.args[2]?.type.only === realm.process)
       out.push([i, "changing a built-in object at run time"]);
+    // For data of the host, the engine would get a store of the accessor.
+    if (
+      !fn.prelude &&
+      callee.endsWith(",defineProperty") &&
+      snapshot.standIns.has(i.args[2]?.type.only) &&
+      typeof i.node.arguments?.[1]?.value === "string" &&
+      i.args[4]?.type.cls.some(c => c.has("get") || c.has("set"))
+    )
+      out.push([i, "changing a built-in object at run time"]);
     if (keepsObjectOfEngine(i)) out.push([i, KEPT_OBJECT]);
     if (changesEnvironment && fn.prelude && /^(zoneOffset|parseDate|timeOf)$/.test(fn.name))
       out.push([i, "a date, in a program that changes process.env"]);

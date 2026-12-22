@@ -195,6 +195,13 @@ describe.skipIf(!hasTier)("found by the tests of Bun", () => {
       ...flags,
     );
   }
+  agrees("an accessor that takes the place of a host API's data at run time", {
+    "main.cjs": `const http = require("node:http");
+      const size = process.argv.length;
+      Object.defineProperty(http, "maxHeaderSize", { get: () => size });
+      Object.defineProperty(http.ServerResponse.prototype, "headersSent", { get: () => size });
+      console.log(http.maxHeaderSize, http.ServerResponse.prototype.headersSent);`,
+  });
   for (const flags of [[], ["--sealed"]])
     agrees(
       "an import that is first read behind a store, or on a full stack",

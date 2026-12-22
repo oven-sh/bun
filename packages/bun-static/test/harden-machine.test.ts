@@ -17,6 +17,15 @@ const build = (cwd: string, path: string, ...flags: string[]) =>
 const MODES = { "with inference": [], "in parts": ["--without", "inference"] };
 
 describe.concurrent.skipIf(!described.includes("INTERFACE"))("machine code", () => {
+  test("random procedures do what an interpreter of their lines does", async () => {
+    using cwd = tempDir("bun-static-lines", {});
+    const cmd = [bunExe(), join(import.meta.dir, "harden/machine/child.ts"), "lines", process.arch, "ci"];
+    for (let n = 0; n < 40; n++) {
+      const { totals } = JSON.parse(await run(cwd, [...cmd, `${n}`], { BUN_STATIC_VERIFY: "1" }));
+      expect(totals.calls).toBeGreaterThan(0);
+    }
+  });
+
   test("a procedure starts with its entry, even if that is cold", async () => {
     const { Leanings } = await import("../src/parts/leanings");
     const [cold, hot, filler, branch, stop] =

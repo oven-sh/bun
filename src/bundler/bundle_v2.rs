@@ -6431,16 +6431,16 @@ pub mod bv2_impl {
                 let resolve_result: _resolver::Result<'a> = 'inner: loop {
                     // The module that an onResolve callback named stands in for the resolver's answer.
                     // For a key of `files` over a file on disk, the resolver has answered already.
-                    let resolved = match (&mut ctx.plugin_answer, key_on_disk.take()) {
+                    let resolved = match (&mut ctx.plugin_answer, &mut key_on_disk) {
                         (PluginAnswer::Path(answer), _) => Ok(core::mem::take(&mut **answer)),
-                        (_, Some(mut on_disk)) => {
+                        (_, Some(on_disk)) => {
                             let options = &self.transpiler_for_target(target).options;
                             crate::resolve_import::load_required_program_as_javascript(
                                 options,
                                 import_record,
-                                &mut on_disk,
+                                on_disk,
                             );
-                            Ok(on_disk)
+                            Ok(core::mem::take(on_disk))
                         }
                         (_, None) => crate::resolve_import::resolve_import(
                             self.transpiler_for_target(target),
@@ -6449,6 +6449,7 @@ pub mod bv2_impl {
                             import_record,
                         ),
                     };
+
                     match resolved {
                         Ok(r) => break r,
                         Err(err) => {

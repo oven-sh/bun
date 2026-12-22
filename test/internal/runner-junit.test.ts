@@ -5,9 +5,10 @@
  * annotation. parseJunitFileSuites() in scripts/buildkite.ts is that parsing step.
  */
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
-import { parseJunitFileSuites } from "../../scripts/buildkite.ts";
+import { parseCrashedWorker, parseJunitFileSuites } from "../../scripts/buildkite.ts";
+import { withoutCoreDump } from "../aot/harness/without-core-dump";
 
 const parse = (xml: string) => Object.fromEntries(parseJunitFileSuites(xml));
 
@@ -155,4 +156,43 @@ test("parseJunitFileSuites reads the report bun test --parallel --reporter=junit
     },
   });
   expect(exitCode).toBe(1);
+});
+
+describe("parseCrashedWorker", () => {
+  test.each([
+    [
+      "..\n\x1b[31merror\x1b[0m: a test worker process crashed with \x1b[1mSIGSEGV\x1b[0m while running \x1b[1mtest/a b.test.ts\x1b[0m.\n",
+      { status: "SIGSEGV", file: "test/a b.test.ts" },
+    ],
+    [
+      "error: a test worker process crashed with exit code 0xC0000005 while running test\\a.test.ts.\r\n",
+      { status: "exit code 0xC0000005", file: "test\\a.test.ts" },
+    ],
+    ["error: a test worker process crashed with SIGILL during startup.\n", { status: "SIGILL" }],
+    [
+      "error: a test worker process crashed with SIGABRT while it was not running a test file.\n",
+      { status: "SIGABRT" },
+    ],
+    ["\u2717 test/a.test.ts (worker crashed: SIGKILL)\n", undefined],
+    ['+ "error: a test worker process crashed with SIGSEGV during startup."\n', undefined],
+  ])("%j", (output, expected) => {
+    expect(parseCrashedWorker(output)).toEqual(expected);
+  });
+
+  test.skipIf(isWindows)("reads what bun prints", async () => {
+    using dir = tempDir("runner-crashed-worker", {
+      "a.test.ts": `import { test } from "bun:test"; test("ends", () => { process.kill(process.pid, "SIGSYS"); return new Promise(() => {}); });`,
+      "b.test.ts": `import { test } from "bun:test"; test("passes", () => {});`,
+    });
+    await using proc = Bun.spawn({
+      cmd: withoutCoreDump([bunExe(), "test", "--parallel=2"]),
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(parseCrashedWorker(stderr)).toEqual({ status: "SIGSYS", file: "a.test.ts" });
+    expect(exitCode).toBe(1);
+  });
 });

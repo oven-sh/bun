@@ -150,7 +150,7 @@ JSObject* moduleLoaderModuleSource(JSGlobalObject* globalObject, JSModuleLoader*
     else
         message.append(StringView(key.impl()));
     message.append('\'');
-    throwError(globalObject, scope, ErrorCode::ERR_SOURCE_PHASE_NOT_DEFINED, message);
+    throwException(globalObject, scope, createErrorInRealm(globalObject, ErrorCode::ERR_SOURCE_PHASE_NOT_DEFINED, message.tryToString()));
     return nullptr;
 }
 

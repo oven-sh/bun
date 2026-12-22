@@ -4614,8 +4614,8 @@
     "asan": 1200
   },
   "aot/what-is-laid-above-the-messages-of-a-server-is-honored-in-a-test-run.test.ts": {
-    "default": 196700,
-    "asan": 203600
+    "default": 16000,
+    "asan": 40000
   },
   "aot/what-is-laid-on-a-prototype-is-honored-where-a-server-is-not-listened-to.test.ts": {
     "default": 5500,
@@ -7483,6 +7483,9 @@
     "musl": 4800,
     "windows": 5800,
     "windows-aarch64": 8500
+  },
+  "bake/dev/harness-cases-that-fail.test.ts": {
+    "default": 2700
   },
   "bake/dev/harness.test.ts": {
     "default": 2200,
@@ -10569,11 +10572,11 @@
     "windows-aarch64": 400
   },
   "js/bun/cron/in-process-cron.test.ts": {
-    "default": 40600,
-    "asan": 76700,
-    "musl": 10500,
-    "windows": 22000,
-    "windows-aarch64": 35200
+    "default": 1500,
+    "asan": 5000,
+    "musl": 1500,
+    "windows": 3000,
+    "windows-aarch64": 3000
   },
   "js/bun/crypto/cipheriv-decipheriv.test.ts": {
     "default": 100,

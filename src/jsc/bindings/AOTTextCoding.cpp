@@ -2,6 +2,7 @@
 
 #if ENABLE(AOT)
 
+#include "ConvertUTF8.h"
 #include "GeneratedTextDecoder.h"
 #include "GeneratedTextEncoder.h"
 #include <JavaScriptCore/JSCInlines.h>
@@ -220,6 +221,16 @@ static bool hasLeadByteAboveLatin1(std::span<const uint8_t> bytes)
     return false;
 }
 
+template<typename CharacterType>
+static JSC::JSString* tryDecodeValidUTF8(JSC::VM& vm, std::span<const uint8_t> bytes)
+{
+    std::span<CharacterType> characters;
+    RefPtr<StringImpl> impl = StringImpl::tryCreateUninitialized(simdutf::utf16_length_from_utf8(bytes), characters);
+    if (!impl || !convertUTF8Exactly(bytes, characters)) [[unlikely]]
+        return nullptr;
+    return JSC::jsString(vm, impl.releaseNonNull());
+}
+
 static JSC::JSString* tryDecodeUTF8(JSC::VM& vm, std::span<const uint8_t> bytes, bool replacesInvalidBytes)
 {
     constexpr size_t maxStackDecodedBytes = 256;
@@ -230,9 +241,12 @@ static JSC::JSString* tryDecodeUTF8(JSC::VM& vm, std::span<const uint8_t> bytes,
     if (WTF::charactersAreAllASCII(byteCast<Latin1Character>(bytes)))
         return tryCreateString(vm, byteCast<Latin1Character>(bytes));
     if (bytes.size() <= maxStackDecodedBytes) {
+        // decodeWithReplacement reads bytes more than once.
+        std::array<uint8_t, maxStackDecodedBytes> copy;
+        memcpy(copy.data(), bytes.data(), bytes.size());
         std::array<char16_t, maxStackDecodedBytes> output;
         bool hasInvalidByte = false;
-        size_t length = decodeWithReplacement(bytes, output, hasInvalidByte);
+        size_t length = decodeWithReplacement(std::span { copy }.first(bytes.size()), output, hasInvalidByte);
         if (hasInvalidByte && !replacesInvalidBytes)
             return nullptr;
         auto decoded = std::span<const char16_t> { output }.first(length);
@@ -245,26 +259,7 @@ static JSC::JSString* tryDecodeUTF8(JSC::VM& vm, std::span<const uint8_t> bytes,
         StringImpl::copyCharacters(narrow, decoded);
         return JSC::jsString(vm, impl.releaseNonNull());
     }
-    auto* characters = reinterpret_cast<const char*>(bytes.data());
-    if (!simdutf::validate_utf8(characters, bytes.size()))
-        return nullptr;
-    size_t length = simdutf::utf16_length_from_utf8(characters, bytes.size());
-    if (!hasLeadByteAboveLatin1(bytes)) {
-        std::span<Latin1Character> narrow;
-        RefPtr<StringImpl> impl = StringImpl::tryCreateUninitialized(length, narrow);
-        if (!impl) [[unlikely]]
-            return nullptr;
-        size_t written = simdutf::convert_valid_utf8_to_latin1(characters, bytes.size(), reinterpret_cast<char*>(narrow.data()));
-        RELEASE_ASSERT(written == narrow.size());
-        return JSC::jsString(vm, impl.releaseNonNull());
-    }
-    std::span<char16_t> units;
-    RefPtr<StringImpl> impl = StringImpl::tryCreateUninitialized(length, units);
-    if (!impl) [[unlikely]]
-        return nullptr;
-    size_t written = simdutf::convert_valid_utf8_to_utf16le(characters, bytes.size(), units.data());
-    RELEASE_ASSERT(written == units.size());
-    return JSC::jsString(vm, impl.releaseNonNull());
+    return hasLeadByteAboveLatin1(bytes) ? tryDecodeValidUTF8<char16_t>(vm, bytes) : tryDecodeValidUTF8<Latin1Character>(vm, bytes);
 }
 
 } // namespace Bun

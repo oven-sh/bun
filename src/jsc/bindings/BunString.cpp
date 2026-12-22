@@ -1,6 +1,7 @@
 
 
 #include "BunString.h"
+#include "ConvertUTF8.h"
 #include "helpers.h"
 #include "root.h"
 #include "headers-handwritten.h"
@@ -24,6 +25,7 @@
 #include <JavaScriptCore/JSONObject.h>
 #include <wtf/text/AtomString.h>
 #include <wtf/text/WTFString.h>
+#include <wtf/unicode/UTF8Conversion.h>
 
 #include "JSDOMWrapperCache.h"
 #include "JSDOMAttribute.h"
@@ -78,6 +80,48 @@ extern "C" [[ZIG_EXPORT(nothrow)]] BunString BunString__tryCreateAtom(const char
     return { BunStringTag::Dead, {} };
 }
 
+template<typename CharacterType>
+static WTF::String tryCopyToString(std::span<const CharacterType> characters)
+{
+    std::span<CharacterType> copy;
+    auto impl = WTF::StringImpl::tryCreateUninitialized(characters.size(), copy);
+    if (!impl) [[unlikely]]
+        return {};
+    memcpySpan(copy, characters);
+    return WTF::String(WTF::move(impl));
+}
+
+// Unlike String::fromUTF8ReplacingInvalidSequences, this reads each sequence once and returns null if an allocation fails.
+static NEVER_INLINE WTF::String convertInvalidUTF8ToString(std::span<const unsigned char> bytes)
+{
+    WTF::Vector<char16_t, 1024> units;
+    if (!units.tryGrow(bytes.size())) [[unlikely]]
+        return {};
+    return tryCopyToString<char16_t>(WTF::Unicode::convertReplacingInvalidSequences(byteCast<char8_t>(bytes), units.mutableSpan()).buffer);
+}
+
+static WTF::String convertNonASCIIUTF8ToString(std::span<const unsigned char> bytes)
+{
+    {
+        std::span<char16_t> units;
+        auto impl = WTF::StringImpl::tryCreateUninitialized(simdutf::utf16_length_from_utf8(bytes), units);
+        if (!impl) [[unlikely]]
+            return {};
+        if (Bun::convertUTF8Exactly(bytes, units)) [[likely]]
+            return WTF::String(WTF::move(impl));
+    }
+    return convertInvalidUTF8ToString(bytes);
+}
+
+WTF::String Zig::convertUTF8ToString(std::span<const unsigned char> bytes)
+{
+    if (bytes.empty())
+        return bytes.data() ? WTF::emptyString() : WTF::String();
+    if (simdutf::validate_ascii(bytes))
+        return tryCopyToString(byteCast<Latin1Character>(bytes));
+    return convertNonASCIIUTF8ToString(bytes);
+}
+
 extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue BunString__createUTF8ForJS(JSC::JSGlobalObject* globalObject, [[ZIG_NONNULL]] const char* ptr, size_t length)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -100,12 +144,7 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue BunString__createUT
         return JSValue::encode(jsString(vm, impl.releaseNonNull()));
     }
 
-    std::span bytes { reinterpret_cast<const unsigned char*>(ptr), length };
-    // convertUTF8ToString crashes if the allocation fails, so only use it for small or invalid input.
-    constexpr size_t minFallibleLength = 64 * 1024;
-    auto str = length >= minFallibleLength && simdutf::validate_utf8(ptr, length)
-        ? Zig::tryConvertValidUTF8ToString(bytes)
-        : Zig::convertUTF8ToString(bytes);
+    auto str = convertNonASCIIUTF8ToString({ reinterpret_cast<const unsigned char*>(ptr), length });
     if (str.isNull()) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
         return {};
@@ -422,19 +461,10 @@ extern "C" [[ZIG_EXPORT(nothrow)]] BunString BunString__fromLatin1Unitialized(si
 extern "C" BunString BunString__fromUTF8(const char* bytes, size_t length)
 {
     ASSERT(length > 0);
-    if (simdutf::validate_utf8(bytes, length)) {
-        size_t u16Length = simdutf::utf16_length_from_utf8(bytes, length);
-        std::span<char16_t> ptr;
-        auto impl = WTF::StringImpl::tryCreateUninitialized(u16Length, ptr);
-        if (!impl) [[unlikely]] {
-            return uninitializedStringFailure<char16_t>(u16Length);
-        }
-        RELEASE_ASSERT(simdutf::convert_utf8_to_utf16(bytes, length, ptr.data()) == u16Length);
-        return { BunStringTag::WTFStringImpl, { .wtf = impl.leakRef() } };
-    }
-
-    auto str = Zig::convertUTF8ToString(std::span { reinterpret_cast<const unsigned char*>(bytes), length });
+    auto str = convertNonASCIIUTF8ToString({ reinterpret_cast<const unsigned char*>(bytes), length });
     if (str.isNull()) [[unlikely]] {
+        if (simdutf::validate_utf8(bytes, length))
+            return uninitializedStringFailure<char16_t>(simdutf::utf16_length_from_utf8(bytes, length));
         return { .tag = BunStringTag::Dead };
     }
     auto impl = str.releaseImpl();

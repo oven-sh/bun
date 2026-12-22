@@ -1,3 +1,4 @@
+// Runs alone: it judges by a clock.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";

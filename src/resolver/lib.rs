@@ -533,8 +533,7 @@ pub mod fs {
             let ext = name.ext;
 
             let result =
-                Loader::from_file_extension(name.filename, |ext| loaders.get(ext).copied())
-                    .or_else(|| Loader::from_string(ext));
+                Loader::from_file_name(name.filename, loaders).or_else(|| Loader::from_string(ext));
             if result.is_none() || result == Some(Loader::Json) {
                 let str = name.filename;
                 if str == b"package.json" || str == b"bun.lock" {

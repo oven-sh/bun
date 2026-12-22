@@ -2503,10 +2503,9 @@ impl<'a> Transpiler<'a> {
         let file_path_text: &'static [u8] = crate::linker::dupe(file_path_ref.text);
 
         // Step 1. Parse & scan
-        let loader = options::Loader::from_file_extension(file_path_ref.name().filename, |ext| {
-            self.options.loaders.get(ext).copied()
-        })
-        .unwrap_or(options::Loader::File);
+        let loader =
+            options::Loader::from_file_name(file_path_ref.name().filename, &self.options.loaders)
+                .unwrap_or(options::Loader::File);
 
         let top_level_dir = Fs::FileSystem::get().top_level_dir();
         let pretty =

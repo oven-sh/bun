@@ -198,15 +198,18 @@ pub fn find_longest_registered_extension<'a>(
     vm: &'a VirtualMachine,
     filename: &[u8],
 ) -> Option<&'a CustomLoader> {
+    let extensions = vm.commonjs_custom_extensions.get();
     let basename = bun_paths::basename(filename);
-    let mut next: usize = 0;
+    let mut next = basename
+        .len()
+        .saturating_sub(bun_ast::loader::longest_length(extensions.keys()));
     while let Some(i) = strings::index_of_char_pos(basename, b'.', next) {
         next = i + 1;
         if i == 0 {
             continue;
         }
         let ext = &basename[i..];
-        if let Some(value) = vm.commonjs_custom_extensions.get().get(ext) {
+        if let Some(value) = extensions.get(ext) {
             return Some(value);
         }
     }

@@ -3236,7 +3236,7 @@ pub(crate) fn loader_for_path(
     }
     let name = path.name();
     let ext = name.ext;
-    let result = Loader::from_file_extension(name.filename, |ext| loaders.get(ext).copied())
+    let result = Loader::from_file_name(name.filename, loaders)
         // The bundler leaves such a file to the runtime.
         .filter(|&loader| loader != Loader::Copy)
         .or_else(|| Loader::from_string(ext));

@@ -328,9 +328,13 @@ impl Argv {
         let seed = seed.unwrap_or(0);
         argv.option(
             "--test-after-global-setup",
-            Some(core::fmt::from_fn(|f| match hands_on_env_files {
-                true => write!(f, "{seed},env"),
-                false => write!(f, "{seed}"),
+            Some(core::fmt::from_fn(|f| {
+                write!(f, "{seed}")?;
+                if hands_on_env_files {
+                    f.write_str(",env")?;
+                }
+                // A process that Bun starts ignores no signal, so that one has to be told which this one ignores.
+                (global_setup::ignored_signals()).try_for_each(|signal| write!(f, ",{signal}"))
             })),
         );
         for argument in (bun_core::argv().into_iter()).skip(1 + bun_core::bun_options_argc()) {

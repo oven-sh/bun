@@ -910,6 +910,31 @@ mod signals {
     }
 }
 
+/// Of the signals that ask a process to end, those that this process was started to ignore, as with `nohup`.
+pub(crate) fn ignored_signals() -> impl Iterator<Item = i32> {
+    #[cfg(unix)]
+    return signals::PASSED_ON.into_iter().filter(|signal| {
+        let mut action: libc::sigaction = bun_core::ffi::zeroed();
+        // SAFETY: only reads the action of a valid signal into `action`.
+        unsafe { libc::sigaction(*signal, core::ptr::null(), &raw mut action) };
+        action.sa_sigaction == libc::SIG_IGN
+    });
+    #[cfg(not(unix))]
+    core::iter::empty()
+}
+
+/// In the process that `supervise` started: ignores the signals that the process with the setup modules ignores. With
+/// `nohup`, a run without setup modules goes on when the terminal closes, and so does this one.
+pub(crate) fn ignore_signals(signals: u32) {
+    #[cfg(unix)]
+    for signal in (1..32).filter(|signal| signals & (1 << signal) != 0) {
+        // SAFETY: `SIG_IGN` is a valid action for any signal number, and an invalid number only fails.
+        unsafe { libc::signal(signal, libc::SIG_IGN) };
+    }
+    #[cfg(not(unix))]
+    let _ = signals;
+}
+
 /// How long `supervise` waits at most before it looks for a signal to pass on. A signal interrupts the wait only if the
 /// kernel delivers it to this thread.
 const MS_BETWEEN_SIGNAL_CHECKS_OF_SUPERVISOR: i64 = 100;
@@ -935,7 +960,6 @@ pub(crate) fn supervise(
         bun_spawn::ctrl_c::Child::enter()
     };
     let started = vm.run_with_api_lock(|| process.start(spawn));
-    // After the start: the other process has the signal actions that this one was started with.
     #[cfg(unix)]
     let passing_on = signals::install();
     let status = vm.run_with_api_lock(|| {

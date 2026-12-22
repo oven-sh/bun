@@ -2604,6 +2604,9 @@ impl TestCommand {
         if ctx.test_options.test_worker || ctx.test_options.after_global_setup {
             ctx.test_options.global_setup.clear();
         }
+        if ctx.test_options.after_global_setup {
+            GlobalSetup::ignore_signals(ctx.test_options.signals_ignored_by_global_setup);
+        }
         // The modules of test files load in other processes, so the one that runs the setup modules has nothing to watch.
         // A reload would also start the setup modules again without their teardown.
         if !ctx.test_options.global_setup.is_empty()

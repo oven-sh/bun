@@ -1037,6 +1037,36 @@ describe.concurrent("--global-setup", () => {
       return { stderr, log, exitCode, signalCode: proc.signalCode };
     }
 
+    // As with nohup. A process that Bun starts ignores no signal by itself.
+    test("a signal that bun test was started to ignore is ignored by the process that runs the files", async () => {
+      using dir = tempDir("global-setup-ignored-signal", {
+        "setup.ts": setup,
+        "a.test.ts": `
+          import { test } from "bun:test";
+          test("gets SIGHUP", async () => {
+            process.kill(process.pid, "SIGHUP");
+            await Bun.sleep(1);
+          });
+        `,
+      });
+      await using proc = Bun.spawn({
+        cmd: ["sh", "-c", `trap "" HUP; exec "$0" "$@"`, bunExe(), "test", "--global-setup", "./setup.ts"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr).toContain(" 1 pass\n 0 fail");
+      expect({
+        log: readFileSync(join(String(dir), "log"), "utf8")
+          .trim()
+          .split("\n"),
+        exitCode,
+        signalCode: proc.signalCode,
+      }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 0, signalCode: null });
+    });
+
     test("a test file that handles the signal ends the run itself, and teardown runs", async () => {
       const { stderr, log, exitCode } = await runUntilAsked(
         {

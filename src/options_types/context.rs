@@ -379,6 +379,9 @@ pub struct TestOptions {
     /// Internal, with `after_global_setup`: the environment has the variables of the env files, which only that process
     /// could read.
     pub has_env_files_of_global_setup: bool,
+    /// Internal, with `after_global_setup`: the signals that the process with the `--global-setup` modules was started
+    /// to ignore, as with `nohup`. A bit per signal number. A process that Bun starts ignores none by itself.
+    pub signals_ignored_by_global_setup: u32,
     /// `bun test --changed[=<since>]`. When set, only test files whose
     /// module graph reaches a file changed according to git are run.
     /// None = flag not passed. "" = compare against uncommitted changes.
@@ -528,6 +531,7 @@ impl Default for TestOptions {
             global_setup: Vec::new(),
             after_global_setup: false,
             has_env_files_of_global_setup: false,
+            signals_ignored_by_global_setup: 0,
             changed: None,
             shard: None,
             timings_files: Vec::new(),

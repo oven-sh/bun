@@ -81,8 +81,10 @@ function presentExports(module) {
 function presentExport(o, key) {
   const value = o[key];
   if (o !== process || typeof value !== "function" || $hasOwn(o, key)) return value;
-  return ((o.$$imports ??= $create(null))[key] = value.bind(o));
+  if (BOUND_EXPORTS[key]?.[0] !== value) BOUND_EXPORTS[key] = [value, value.bind(o)];
+  return ((o.$$imports ??= $create(null))[key] = BOUND_EXPORTS[key][1]);
 }
+const BOUND_EXPORTS = Object.create(null);
 /** It would bring in the prelude's versions of the modules that the library replaces. */
 const spelledModule = name => undefined;
 __native(__module, name => {
@@ -124,6 +126,22 @@ function namespaceOf(name) {
   }
   $c_dyn_put(namespace, Symbol.toStringTag, "Module", UNLISTED | READ_ONLY | PERMANENT);
   return ($c_dyn_close(namespace, 0), namespace);
+}
+/** Each sets the variable of a named import. */
+const importers = [];
+const addImporter = f => ($runtimeOnly(), $push(importers, f), void f());
+function syncExports() {
+  for (const id in IS_IMPORTED) {
+    const module = knownModule(id) ?? knownModule(`node:${id}`);
+    if (!module) continue;
+    module.$$imports = isBuiltin(module) ? undefined : presentExports(objectOnly(module));
+    const namespace = NAMESPACES[id];
+    if (namespace)
+      for (const key of $c_dyn_keys(objectOnly(namespace), WITH_NAMES))
+        if (key !== "default" && $c_dyn_flags(objectOnly(namespace), key) < ACCESSOR)
+          $c_dyn_put(objectOnly(namespace), key, imported(module, key), READ_ONLY | PERMANENT);
+  }
+  for (let n = 0; n < importers.length; n++) $call(importers[n], undefined);
 }
 /** The engine's version of a module gets what the program stores in these members. It is no twin otherwise. */
 function mirror(o, module, keys) {
@@ -880,6 +898,8 @@ const SYSTEM = {
   hooks: SYSTEM_HOOKS,
   /** For a module that is also a member of another, as `fs.promises`. */
   keepExports: module => keepExports(objectOnly(module)),
+  syncExports,
+  sizeOfBuffers: () => 32768 * $c_dyn_buffer_pages(),
   /** A program may replace it before the library reads it. */
   promiseThen: Promise.prototype.then,
   plainClone(x) {

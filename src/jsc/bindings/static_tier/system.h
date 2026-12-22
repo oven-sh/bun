@@ -155,9 +155,10 @@ INLINE StringView view_of(P s) { return flatten(s), IS_WIDE(s) ? StringView(std:
 // `part` has a character for each byte.
 static i64 bytes_find(P bytes, P part, u64 from, B backward) {
   flatten(part);
-  if (u64 end = std::min<u64>(from + LEN(part), LEN(bytes)); from <= LEN(bytes) && !IS_WIDE(part) && (HAS_PARTS || is_bulk(LEN(bytes)))) {
+  if (u64 end = std::min<u64>(from + LEN(part), LEN(bytes)); from <= LEN(bytes) && !IS_WIDE(part) && (HAS_PARTS || LEN(part) == 1 || is_bulk(LEN(bytes)))) {
+    if (LEN(part) == 1) return find_byte((u8*)DATA(bytes), backward ? 0 : from, backward ? end : LEN(bytes), *DATA(part), backward);
     if (backward) return highway_memrmem((u8*)DATA(bytes), end, (u8*)DATA(part), LEN(part));
-    P start = DATA(bytes) + from, found = LEN(part) == 1 ? (P)memchr(start, *DATA(part), LEN(bytes) - from) : (P)memmem(start, LEN(bytes) - from, DATA(part), LEN(part));
+    P found = (P)memmem(DATA(bytes) + from, LEN(bytes) - from, DATA(part), LEN(part));
     return found ? found - DATA(bytes) : -1;
   }
   StringView all(std::span((const Latin1Character*)DATA(bytes), LEN(bytes)));

@@ -355,8 +355,18 @@ PURE i64 array_find(P list, P item) {
   return found ? found - items : -1;
 }
 
+// Another thread may be filling a buffer. glibc's SSE2 memchr reads twice, and may then return a place that never had the byte.
+static i64 find_byte(const u8* bytes, u64 from, u64 to, u8 wanted, B is_last) {
+  auto* found = (const volatile u8*)(is_last ? memrchr(bytes + from, wanted, to - from) : memchr(bytes + from, wanted, to - from));
+  if (!found) return -1;
+  if (LIKELY(found >= bytes + from && found < bytes + to && *found == wanted)) return found - bytes;
+  for (u64 n = from; n < to; n++)
+    if (u64 at = is_last ? to - 1 - (n - from) : n; ((const volatile u8*)bytes)[at] == wanted) return at;
+  return -1;
+}
 PURE i64 array_find_integer(P list, i64 item, u64 size) {
-  P found = size == 1 ? (u64)item > 255 ? 0 : (P)memchr(DATA(list), item, LEN(list)) : (P)wmemchr((wchar_t*)DATA(list), item, LEN(list));
+  if (size == 1) return (u64)item > 255 ? -1 : find_byte((u8*)DATA(list), 0, LEN(list), item, false);
+  P found = (P)wmemchr((wchar_t*)DATA(list), item, LEN(list));
   return found ? (found - DATA(list)) >> size / 2 : -1;
 }
 // For elements that have no single owner. It leaves a range with a `hole` alone, unless that is 0.

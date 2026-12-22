@@ -84,6 +84,7 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_sealed: pure("", VOID),
   dyn_drop_unheld: runs("a", VOID),
   dyn_used_pages: pure("", () => T.LENGTH),
+  dyn_buffer_pages: pure("", () => T.LENGTH),
   dyn_private_fields: pure("o", ({ dynamic }) => T.instanceOf(dynamic.array)),
   dyn_close: runs("oi", VOID),
   dyn_compare_data: pure("vvvo", () => T.int(-1, 1)),

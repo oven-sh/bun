@@ -154,8 +154,7 @@ static i64 typed_find(P view, u64 format, f64 x, i64 from, i64 step) {
     T wanted = std::is_floating_point_v<T> ? (T)x : (T)(fabs(x) < 0x1p32 ? (i64)x : 0);
     if (wanted != x || (u64)from >= LEN(view)) return -1;
     if (sizeof(T) > 1) return find_element(items, LEN(view), from, step, [=](T item) { return item == wanted; });
-    T* found = (T*)(step > 0 ? memchr(items + from, wanted, LEN(view) - from) : memrchr(items, wanted, from + 1));
-    return found ? found - items : -1;
+    return step > 0 ? find_byte((u8*)items, from, LEN(view), wanted, false) : find_byte((u8*)items, 0, from + 1, wanted, true);
   });
 }
 // For a value that equals nothing with other bits.

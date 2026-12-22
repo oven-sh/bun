@@ -39,8 +39,10 @@ function memoryUsage() {
   const usage = $prelude.engineLeads()
     ? { ...$leaveToEngine("process.memoryUsage") }
     : { rss: $sys.processFact(Fact.RSS), heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 };
-  const heap = $sys.processFact(Fact.HEAP);
-  return ((usage.heapTotal += heap), (usage.heapUsed += heap), usage);
+  const [heap, buffers] = [$sys.processFact(Fact.HEAP), $prelude.sizeOfBuffers()];
+  // The collector has four tables beside the heap, each with a byte for 128.
+  usage.external += buffers + heap / 32;
+  return ((usage.heapTotal += heap), (usage.heapUsed += heap), (usage.arrayBuffers += buffers), usage);
 }
 $provide("process.memoryUsage", Object.assign(memoryUsage, { rss: fact(Fact.RSS) }));
 const isTime = x => typeof x === "number" && x >= 0 && x <= Number.MAX_SAFE_INTEGER;

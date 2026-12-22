@@ -637,7 +637,7 @@ static void prune_modules(void) {
 static void shut_out_world(void) {
   auto is_outside = [](std::string_view name) {
     return name.starts_with("sys_") || name.starts_with("host_") || name.starts_with("native_") || name == "bytes_random" || name == "str_collate"
-      || name == "assume_unset" || name == "dyn_may_evaluate" || name == "dyn_used_pages" || name == "dyn_frames";
+      || name == "assume_unset" || name == "dyn_may_evaluate" || name == "dyn_used_pages" || name == "dyn_buffer_pages" || name == "dyn_frames";
   };
   void** function = state.functions;
 #define X(name, effects) if constexpr (function++; is_outside(#name)) function[-1] = (void*)+[] { leave_step(#name, 0); };

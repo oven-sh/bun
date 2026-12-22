@@ -1794,6 +1794,12 @@ static B dyn_define_all(P o, V all, P fields) {
 
 // In units of 32 KB.
 static i64 dyn_used_pages(void) { return (HAS_PARTS ? state.used_pages * PAGE : marked_bytes) >> 15; }
+// Likewise, of the buffers that are too large to share a page.
+static i64 dyn_buffer_pages(void) {
+  u64 pages = 0;
+  for (u64 n = first_own_page; n < page_top; n++) pages += page_state[n] == USED && !state.pages[n].size && state.pages[state.pages[n].head].is_bytes;
+  return pages * PAGE >> 15;
+}
 // For each, a number that stands for its key and is negative for a brand, then its value.
 static P dyn_private_fields(P o) {
   P out = dyn_array(2 * shape_of(o)->count);

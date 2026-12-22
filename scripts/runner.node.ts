@@ -4307,6 +4307,21 @@ function printEnvironmentInChild(): Promise<void> {
   });
 }
 
+/** The disk of the system is on the network. Azure hands a machine its local disk unformatted. */
+async function moveTemporaryFilesToLocalDisk(): Promise<void> {
+  const folder = "T:\\Temp";
+  const script = `
+    $ErrorActionPreference = "Stop"
+    Get-Disk -FriendlyName "*NVMe Direct Disk*" | Where-Object PartitionStyle -eq RAW | Select-Object -First 1 |
+      Initialize-Disk -PassThru | New-Partition -UseMaximumSize -DriveLetter T |
+      Format-Volume -FileSystem NTFS -ShortFileNameSupport $true
+    New-Item -ItemType Directory ${folder}
+    Get-Acl ${tmpdir()} | Set-Acl ${folder}`;
+  const { ok, error } = await spawnWithTimeout({ command: "pwsh", args: ["-NoProfile", "-Command", script] });
+  if (ok) process.env.TEMP = process.env.TMP = folder;
+  else console.warn(`Temporary files stay in ${tmpdir()}: ${error}`);
+}
+
 async function main(): Promise<void> {
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     process.on(signal, () => onExit(signal));
@@ -4340,6 +4355,8 @@ async function main(): Promise<void> {
       "Set-DnsClientServerAddress -InterfaceAlias 'Ethernet 4' -ServerAddresses ('8.8.8.8','8.8.4.4')",
     ]);
   }
+
+  if (doRunTests && isWindows && isBuildkite) await moveTemporaryFilesToLocalDisk();
 
   let ok = true;
   if (doRunTests) {

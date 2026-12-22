@@ -6216,6 +6216,28 @@ describe.each(["isolated", "hoisted"] as const)("lifecycle scripts of a link: de
     expect(exitCode).toBe(0);
   });
 
+  test.concurrent(
+    "a package.json that does not parse fails --production, and the scripts run once it does",
+    async () => {
+      const { packageDir } = await registry.createTestDir({
+        bunfigOpts: { linker },
+        files: { "package.json": root(trusted), "vendor/x/package.json": linked() },
+      });
+      expect(await installCounted(packageDir, { args: ["--lockfile-only"] })).toMatchObject({ exitCode: 0 });
+
+      const results = [];
+      for (const manifest of ["{", linked()]) {
+        await write(join(packageDir, "vendor", "x", "package.json"), manifest);
+        const { exitCode } = await installCounted(packageDir, { args: ["--production"], pass: true });
+        results.push({ runs: scriptRuns(packageDir), exitCode });
+      }
+      expect(results).toEqual([
+        { runs: [], exitCode: 1 },
+        { runs: ["x"], exitCode: 0 },
+      ]);
+    },
+  );
+
   test.concurrent("a trusted folder without a package.json has none", async () => {
     const { packageDir } = await registry.createTestDir({
       bunfigOpts: { linker },
@@ -6446,7 +6468,7 @@ describe.concurrent("bin links of a failed optional dependency (hoisted)", () =>
   });
 
   // The first package in name order links a bin name that two packages declare.
-  test.concurrent("a bin name that two packages declare stays with the package that linked it", async () => {
+  test.concurrent("a bin name that two packages declare goes to the package that is left", async () => {
     const { packageDir } = await registry.createTestDir({
       bunfigOpts: { linker: "hoisted" },
       files: {
@@ -6471,11 +6493,37 @@ describe.concurrent("bin links of a failed optional dependency (hoisted)", () =>
     const { stderr, exitCode } = await installCounted(packageDir);
 
     expect(stderr).not.toContain("error:");
-    // `one` is the link of a1, so the failure of z1 leaves it. `two` was the link of a2. It is not
-    // linked again for z2, which is a gap: z2 declares it. npm leaves the same state.
-    expect(await linkedBins(join(nodeModules, ".bin"))).toEqual(["one", "z2-own"]);
-    expect(binOwner(nodeModules, "one")).toBe("a1");
+    // `one` is the link of a1, so the failure of z1 leaves it. `two` was the link of a2.
+    expect(await linkedBins(join(nodeModules, ".bin"))).toEqual(["one", "two", "z2-own"]);
+    expect([binOwner(nodeModules, "one"), binOwner(nodeModules, "two")]).toEqual(["a1", "z2"]);
     expect(exitCode).toBe(0);
+  });
+
+  // One of the two scripts that list the bins runs after the failure.
+  test.concurrent("a script does not find another package's file under the name that was freed", async () => {
+    const lists = (name: string) => JSON.stringify({ name, scripts: { postinstall: "ls ../.bin > bins.txt" } });
+    const { packageDir } = await registry.createTestDir({
+      bunfigOpts: { linker: "hoisted" },
+      files: {
+        "package.json": JSON.stringify({
+          name: "optional-bin-handover",
+          dependencies: { a: "file:./a", other: "file:./other", z: "file:./z" },
+          optionalDependencies: { fails: "file:./fails" },
+          trustedDependencies: ["a", "fails", "z"],
+        }),
+        "a/package.json": lists("a"),
+        "z/package.json": lists("z"),
+        "fails/package.json": failing("fails", { bin: { tool: "cli.js" } }),
+        "fails/cli.js": cli,
+        "other/package.json": JSON.stringify({ name: "other", bin: { tool: "cli.js" } }),
+        "other/cli.js": cli,
+      },
+    });
+    const nodeModules = join(packageDir, "node_modules");
+
+    expect(await installCounted(packageDir, { args: ["--concurrent-scripts", "1"] })).toMatchObject({ exitCode: 0 });
+    expect(["a", "z"].map(name => readFileSync(join(nodeModules, name, "bins.txt"), "utf8"))).toContain("");
+    expect(binOwner(nodeModules, "tool")).toBe("other");
   });
 
   // The folder that is removed has the name of the dependency, not the name of the package.
@@ -6614,8 +6662,8 @@ describe.concurrent("bin links of a failed optional dependency (hoisted)", () =>
     expect(exitCode).toBe(7);
   });
 
-  // A native dependency links its bin into its platform package. That link is removed together with the platform
-  // package, which doesn't declare a bin itself.
+  // A native dependency links its bin into its platform package, which doesn't declare a bin itself. Without that
+  // package, the bin is the dependency's own file.
   test.concurrent("the bin of a native dependency that links into the removed platform package", async () => {
     const packages: Record<string, object> = {
       m: { bin: { mcmd: "cli.js" }, optionalDependencies: { p: "1.0.0" } },
@@ -6668,7 +6716,8 @@ describe.concurrent("bin links of a failed optional dependency (hoisted)", () =>
     expect({
       installed: ["m", "p"].filter(name => existsSync(join(nodeModules, name))),
       bins: await linkedBins(join(nodeModules, ".bin")),
-    }).toEqual({ installed: ["m"], bins: [] });
+    }).toEqual({ installed: ["m"], bins: ["mcmd"] });
+    expect(binOwner(nodeModules, "mcmd")).toBe("m");
     expect(exitCode).toBe(0);
   });
 });

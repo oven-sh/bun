@@ -481,6 +481,11 @@ impl<'a> Installer<'a> {
         }
         Output::flush();
 
+        // bun.lock is still saved, so the next install would not see the trust as new.
+        if self.is_newly_trusted(entry_id) && self.runs_scripts(entry_id) {
+            self.delete_store_copy(entry_id);
+        }
+
         // Clean up the staging directory so a half-built global-store entry
         // doesn't leak in the cache (it would never be reused — the suffix is
         // random — but it's wasted disk).
@@ -497,15 +502,15 @@ impl<'a> Installer<'a> {
                 .and_then(|staging| Fd::cwd().delete_tree(&staging));
         }
 
-        // Like the hoisted linker, exit without saving the lockfile when a patch does not apply.
-        if self.manager().options.enable.fail_early() || matches!(err, TaskError::Patching(_)) {
-            Global::exit(1);
-        }
-
         // Remove the symlinks to this `link:` dependency. Otherwise `start_link_task` in the next
         // install would consider it already linked and never run its scripts.
         if pkg_res.tag == ResolutionTag::Symlink && self.is_trusted(entry_id) {
             self.left_out_entries.push(entry_id);
+        }
+
+        // Like the hoisted linker, exit without saving the lockfile when a patch does not apply.
+        if self.manager().options.enable.fail_early() || matches!(err, TaskError::Patching(_)) {
+            self.exit_early();
         }
 
         self.summary.fail += 1;
@@ -763,16 +768,18 @@ impl<'a> Installer<'a> {
 
     /// Called on the main thread. An entry that stays at its final path counts as installed, so its
     /// scripts would never run.
-    pub(crate) fn discard_entries_with_unfinished_scripts(&mut self, failed: StoreEntryId) {
+    pub(crate) fn discard_entries_with_unfinished_scripts(&mut self, failed: Option<StoreEntryId>) {
         // A task that still runs would put its entry in place after this has looked at it.
         self.tasks_in_flight.wait();
         let store = self.store;
         for (entry_id, step) in store.entries.items_step().iter_enumerated() {
             // Every unfinished trusted entry is discarded, because it is not known yet whether it
             // has scripts: a bun.lock written by an older Bun does not record that.
-            if entry_id == failed
-                || (step.load(Ordering::Acquire) != Step::Done as u32 && self.is_trusted(entry_id))
-            {
+            let step = Step::from_u32(step.load(Ordering::Acquire));
+            let is_unfinished = !matches!(step, Step::LinkPackage | Step::Done)
+                && (self.tasks[entry_id.index()].relink == Relink::Off
+                    || self.is_newly_trusted(entry_id));
+            if Some(entry_id) == failed || (is_unfinished && self.runs_scripts(entry_id)) {
                 self.delete_store_copy(entry_id);
                 // Also remove the symlinks to a `link:` dependency, because `start_link_task` takes
                 // them to mean that its scripts already ran.
@@ -782,6 +789,17 @@ impl<'a> Installer<'a> {
             }
         }
         self.unlink_left_out_entries();
+    }
+
+    /// Main thread, after the error is printed.
+    pub(crate) fn exit_early(&mut self) -> ! {
+        Output::flush();
+        self.discard_entries_with_unfinished_scripts(None);
+        Global::exit(1);
+    }
+
+    fn runs_scripts(&self, entry_id: StoreEntryId) -> bool {
+        self.manager().options.do_.run_scripts() && self.is_trusted(entry_id)
     }
 
     /// Returns true if the scripts of a dependency's entry may run. Called on the main thread and
@@ -1358,6 +1376,13 @@ impl Task {
             Ok(Result::None) => return,
             Ok(result) => result,
             Err(err) => {
+                // The package is at its final path, so the next install would not run its scripts.
+                if entry_step.load(Ordering::Relaxed) != Step::LinkPackage as u32
+                    && this.relink == Relink::Off
+                    && installer.runs_scripts(this.entry_id)
+                {
+                    installer.delete_store_copy(this.entry_id);
+                }
                 entry_step.store(Step::Done as u32, Ordering::Release);
                 Result::Err(err)
             }

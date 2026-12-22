@@ -71,7 +71,11 @@ fn fork_for_each(builds: &[Words], files_checked: u64, root_dir: Fd, name: &ZBox
         let child = unsafe { libc::fork() };
         if child == 0 {
             // It says what it is still compiling, as any build that is asked to end.
-            prctl(PrctlOp::SET_PDEATHSIG, libc::SIGTERM as _);
+            if prctl(PrctlOp::SET_PDEATHSIG, libc::SIGTERM as _) != 0 {
+                bun_core::print_errorln!("PR_SET_PDEATHSIG: errno {}", bun_sys::last_errno());
+                Output::flush();
+                Global::_exit(1);
+            }
             if std::os::unix::process::parent_id() != parent {
                 Global::_exit(1);
             }

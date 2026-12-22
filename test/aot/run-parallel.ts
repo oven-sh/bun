@@ -135,7 +135,7 @@
 // An executable is as large as Bun. What is built is run before more is built, and an executable goes when its program is judged.
 // However the driver ends, nothing that it started runs on and its temporary folder is gone.
 // Its last line, on stderr, says where the time went.
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism, constants, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { measureHere, openInstructionCounter } from "./analysis-scaling/measure-here";
@@ -1394,7 +1394,7 @@ function buildAndFork(first: Program) {
   return withSlotsOfBuild(expectedTimeOf(first) * (1 + later.length), asksFor, async () => {
     const executable = executableOf(first);
     const hashOf = ({ executable, output }: Build) =>
-      output.exitCode === 0 && !output.overLimit ? Bun.hash(readFileSync(executable)) : undefined;
+      output.exitCode !== 0 || output.overLimit ? undefined : existsSync(executable) && Bun.hash(readFileSync(executable));
     const apart = new Map<Program, { build: Build; hash: ReturnType<typeof hashOf> }>();
     for (const program of first.isBuiltApartToo ? [first, ...later] : []) {
       // Under the same name, which is among the bytes.
@@ -1505,6 +1505,7 @@ async function run(program: Program): Promise<void> {
         findErrorInProgram(build.output.stderr, program) ?? `the build ended with ${describeEnd(build.output)}`,
         build.output,
       );
+    if (!existsSync(executable)) return fail(program, "compile", "the build wrote no executable", build.output);
     if (keepsStatistics && program.way === "compiled")
       statisticsKept.set(
         program.file,

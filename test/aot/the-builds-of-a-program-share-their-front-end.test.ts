@@ -75,7 +75,7 @@ function drive(root: string, files: string[], numberOfBuild: number, ...words: s
     stdio: ["ignore", "pipe", "pipe"],
   });
 }
-async function outcomeOf(driver: ReturnType<typeof drive>, root: string) {
+async function outcomeOf(driver: ReturnType<typeof drive>, root: string, more = (_stderr: string) => ({})) {
   const [stdout, stderr, exitCode] = await Promise.all([driver.stdout.text(), driver.stderr.text(), driver.exited]);
   const lines = stdout
     .split("\n")
@@ -85,6 +85,7 @@ async function outcomeOf(driver: ReturnType<typeof drive>, root: string) {
   const of = (said: (line: any) => unknown) =>
     Object.fromEntries(lines.map(line => [line.file.slice(root.length + 1), said(line)]));
   return {
+    ...more(stderr),
     ways: of(({ ways }) => ways),
     messages: of(({ message }) => message),
     forks: /^.* builds in forks .*$/m.exec(stderr)?.[0],
@@ -217,6 +218,7 @@ describe.skipIf(!isLinux || isASAN)("builds that share their front end", () => {
       },
       messages: expect.objectContaining({
         "proofs-fail.ts": "under --aot-harden=proof-checks: the build ended with exit code 1",
+        "writes-nothing.mjs": "the build wrote no executable",
       }),
       forks: "8 of 14 builds in forks of the first | 3 held against a build apart",
       exitCode: 1,
@@ -231,6 +233,15 @@ describe.skipIf(!isLinux || isASAN)("builds that share their front end", () => {
       ways: { "holds-what-changes.mjs": ways("fail", "no types to erase", "fail", "fail") },
       messages: { "holds-what-changes.mjs": "built apart it has other bytes than where it shares the front end" },
       forks: "2 of 2 builds in forks of the first | 3 held against a build apart",
+      exitCode: 1,
+    });
+  });
+
+  test("run-parallel.ts fails what writes no file where it is built apart too", async () => {
+    using folder = tempDir("shared-front-end", programs);
+    await using driver = drive(String(folder), ["writes-nothing.mjs"], 0, "--jobs=1");
+    expect(await outcomeOf(driver, String(folder))).toMatchObject({
+      messages: { "writes-nothing.mjs": "the build wrote no executable" },
       exitCode: 1,
     });
   });
@@ -251,22 +262,23 @@ describe.skipIf(!isLinux || isASAN)("builds that share their front end", () => {
 
   test("run-parallel.ts gives each build its own time limit", async () => {
     using folder = tempDir("shared-front-end", programs);
-    const began = performance.now();
     await using driver = drive(String(folder), ["waits.mjs"], 1, "--jobs=1", "--seconds-of-a-build=7");
-    const outcome = outcomeOf(driver, String(folder));
+    // A build is asked to end three seconds before its limit.
+    const outcome = outcomeOf(driver, String(folder), stderr => ({
+      outlivedOneLimitByTheWait: Number(/ 1 builds: ([\d.]+) s/.exec(stderr)?.[1]) > 4 + 1.4,
+    }));
     const { fork } = await forkInEngine(driver);
-    // A clock is what is tested. The bound below is a lower one, which a busy machine can't miss.
+    // A clock is what is tested: this is time of the fork, which the first build is not charged.
     await Bun.sleep(1500);
     process.kill(fork, "SIGKILL");
     process.kill((await forkInEngine(driver, fork)).fork, "SIGKILL");
     expect(await outcome).toEqual({
+      outlivedOneLimitByTheWait: true,
       ways: { "waits.mjs": ways("fail", "no types to erase", "fail", "fail") },
       messages: { "waits.mjs": expect.stringMatching(/^the build ended with SIGTERM: it ran over 7 s /) },
       forks: "2 of 2 builds in forks of the first | 0 held against a build apart",
       exitCode: 1,
     });
-    // A build is asked to end three seconds before its limit, and the time of the fork is not that of the first build.
-    expect(performance.now() - began).toBeGreaterThan(4000 + 1400);
   });
 
   test("run-parallel.ts builds all apart where it has slots to spare", async () => {

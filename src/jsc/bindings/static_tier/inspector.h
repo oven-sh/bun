@@ -423,7 +423,8 @@ public:
         if (word < first_own() || word == UNTYPED(R, shadow + at - IMAGE / 2) || next == (OWNS_DATA | SHIFTED)) continue;
         // The low half of a number of ordinary size.
         if ((next >> 20 & 0x7ff) - 0x380 < 0x100) continue;
-        if ((HAS_PARTS && at == parts.thrown) || at - program.results < program.results_size) continue;
+        // Only inferred code keeps integers of any size without a tag.
+        if ((HAS_PARTS ? at == parts.thrown : is_number(R_P(at))) || at - program.results < program.results_size) continue;
         B is_sure = HAS_PARTS && (next < 1 << 16 || is_in_image(next) || is_in_pages(next));
         const char* lack = is_value(word) ? lack_of_card(at, word) : 0;
         if (lack && (is_sure || (suspect && suspect != word))) report(lack, word, at);

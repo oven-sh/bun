@@ -49,6 +49,23 @@ describe.concurrent.skipIf(!hasTier)("stale words", () => {
       expect(await run("env", `BUN_STATIC_STRESS=${seed}`, "./main", "100")).toEqual(["done", ""]);
   }, 600_000);
 
+  test.each([
+    ["counter.mjs", "--without=parts"],
+  ])(
+    "and numbers are no roots for the inspector, %s",
+    async (name, flag) => {
+      using cwd = tempDir("bun-static-stale", {});
+      const { RUNTIME } = await import("../src/runtime");
+      const run = (seed: number, ...cmd: string[]) =>
+        runIn(String(cwd), "env", "BUN_STATIC_LAYOUT=0", "BUN_STATIC_INSPECT=" + seed, ...cmd);
+      const source = join(import.meta.dir, "stale", name);
+      await run(1, bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", "main", flag);
+      for (const seed of [1, 3, 4, 15, 21, 27])
+        expect(await run(seed, "./main", String(RUNTIME.HEAP))).toEqual(["done", ""]);
+    },
+    600_000,
+  );
+
   test("are not left by deep tail calls", async () => {
     using cwd = tempDir("bun-static-stale", {});
     const run = (...cmd: string[]) => runIn(`${cwd}`, "env", "BUN_STATIC_INSPECT=1", ...cmd);

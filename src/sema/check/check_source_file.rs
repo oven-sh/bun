@@ -903,7 +903,7 @@ impl<'s> Checker<'_, 's> {
         }
         if exits || self.is_binding_pattern_in_ambient_or_type_node(file, name) {
             self.leave_unvisited(file, initializer);
-            if exits && !self.is_checking_in_flow_loop {
+            if exits && self.is_walking(file) {
                 self.unvisited_initializers.push(initializer);
             }
         } else {
@@ -925,9 +925,15 @@ impl<'s> Checker<'_, 's> {
             && hir.is_in_ambient_or_type_node(hir.node(name))
     }
 
+    /// Whether what a check finds in `file` goes on the lists of `check_source_file`. A query can check a type node of
+    /// another file, which has its own walk.
+    fn is_walking(&self, file: FileId) -> bool {
+        self.task.file == Some(file) && !self.is_checking_in_flow_loop
+    }
+
     /// Records that the check of `e`'s parent returns before it checks `e`.
     pub(super) fn leave_unvisited(&mut self, file: FileId, e: ExprId) {
-        if e.is_some() && !self.is_checking_in_flow_loop {
+        if e.is_some() && self.is_walking(file) {
             let start = self.start_of(file, e);
             self.unvisited_exprs.push((start, e));
         }
@@ -978,7 +984,7 @@ impl<'s> Checker<'_, 's> {
                         self.grammar_error_at((file, prop.key_pos, end), 18064, &[]);
                     }
                     if is_bodiless && self.is_renamed_binding_element(file, p) {
-                        if !self.is_checking_in_flow_loop {
+                        if self.is_walking(file) {
                             self.renamed_binding_elements_in_types.push(p);
                             if let PropKey::Computed(key) = prop.key {
                                 self.unvisited_exprs.push((prop.key_pos, key));

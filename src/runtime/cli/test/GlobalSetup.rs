@@ -887,6 +887,8 @@ fn has_flags(name: &[u8]) -> bool {
 /// descriptor that the process it starts does not get, or a path that is gone since `env` read variables from it. That
 /// process then gets the variables that this one has read. A value is a list, as the loader reads it, and a path that
 /// never led anywhere gives no variable to hand over.
+///
+/// Asked after the setup functions, just before that process starts: they can take minutes, and can remove the file.
 pub(crate) fn is_env_file_of_this_process_alone<'p>(
     values: impl IntoIterator<Item = &'p [u8]>,
     env: &bun_dotenv::Loader,
@@ -896,7 +898,6 @@ pub(crate) fn is_env_file_of_this_process_alone<'p>(
             .iter()
             .any(|prefix| path.starts_with(prefix))
     };
-    #[cfg(unix)]
     let gave_variable = |path: &[u8]| {
         let path = bun_paths::Path::resolve(&[bun_core::top_level_dir(), path]).to_vec();
         (env.map.map.keys().iter())
@@ -904,19 +905,15 @@ pub(crate) fn is_env_file_of_this_process_alone<'p>(
             .any(|file| **file == *path)
     };
     let is_read_once = |path: &[u8]| {
+        // Only POSIX has a pipe with a path.
         #[cfg(unix)]
-        return match bun_sys::stat(&bun_core::ZBox::from_bytes(path)) {
-            Ok(stat) => !matches!(
+        if let Ok(stat) = bun_sys::stat(&bun_core::ZBox::from_bytes(path)) {
+            return !matches!(
                 bun_sys::kind_from_mode(stat.st_mode as _),
                 bun_sys::FileKind::File | bun_sys::FileKind::Directory
-            ),
-            Err(_) => gave_variable(path),
-        };
-        #[cfg(not(unix))]
-        {
-            let _ = (path, env);
-            false
+            );
         }
+        !bun_sys::exists(path) && gave_variable(path)
     };
     values
         .into_iter()
@@ -967,7 +964,10 @@ mod signals {
         TO_PASS_ON[index].store(true, Ordering::SeqCst);
         // It is passed on at once: the wait of `supervise` ends, as it does for a signal that has a listener.
         if let Some(vm) = bun_jsc::virtual_machine::VirtualMachine::get_main_thread_vm() {
-            // SAFETY: the VM and its event loop live as long as the process. Waking the loop is one write to a descriptor.
+            // SAFETY: the VM and its event loop live as long as the process, and this reads only the loop pointer, which
+            // is written once. Waking the loop is what `Bun__onPosixSignal` does in a handler: an atomic add, then one
+            // system call that takes no lock of this process. That call is `write` to an eventfd on Linux, `mach_msg`
+            // with a zero timeout on macOS, and `kevent64` with `NOTE_TRIGGER` on FreeBSD.
             unsafe { (*vm).event_loop() }.wakeup();
         }
     }
@@ -983,7 +983,8 @@ mod signals {
             act.sa_sigaction = note as *const () as usize;
             act.sa_flags = libc::SA_SIGINFO;
             let mut before: libc::sigaction = bun_core::ffi::zeroed();
-            // SAFETY: `note` has the signature that `SA_SIGINFO` asks for, and only stores to atomics.
+            // SAFETY: `note` has the signature that `SA_SIGINFO` asks for. It stores to atomics and wakes the event loop,
+            // which is safe in a signal handler: see there.
             unsafe {
                 libc::sigaction(signal, core::ptr::null(), &raw mut before);
                 if before.sa_sigaction == libc::SIG_IGN {
@@ -1125,9 +1126,9 @@ pub(crate) fn supervise(
         }
         Some(Status::Err(_) | Status::Running) | None => exit_code.set(1),
     }
-    // A signal that reached this process too ends the run as it does without setup modules. Anything else ended that
-    // process alone, and it could not say so.
-    let was_stopped_from_outside = match &status {
+    // A signal that reached this process too ends the run as it does without setup modules. A signal that reached that
+    // process alone, or a wait for it that failed, is a crash that it could not report.
+    let crashed_alone = match &status {
         Some(Status::Signaled(signal)) => {
             #[cfg(unix)]
             let reached_this_process = signals::was_received((*signal).into());
@@ -1136,12 +1137,12 @@ pub(crate) fn supervise(
                 let _ = signal;
                 false
             };
-            reached_this_process
+            !reached_this_process
         }
-        Some(Status::Err(_)) => false,
-        _ => true,
+        Some(Status::Err(_)) => true,
+        _ => false,
     };
-    if let Some(status) = status.as_ref().filter(|_| !was_stopped_from_outside) {
+    if crashed_alone && let Some(status) = &status {
         bun_core::pretty_errorln!(
             "<r><red>error<r>: the process that runs the test files crashed: {}",
             super::parallel::coordinator::describe_status(status),

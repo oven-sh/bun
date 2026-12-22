@@ -87,15 +87,18 @@ pub(crate) fn run_as_coordinator(
         if has_global_setup {
             // No `ensure_debugger` here: the process that runs the tests gets the same flags and environment, and the
             // debugger is for it.
+            // Ahead of the setup modules: after them, nothing stands between the run and their teardown.
+            let exe = bun_core::self_exe_path().map_err(|_| crate::Error::SelfExePathFailed)?;
+            vm.run_with_api_lock(|| global_setup.run(vm, setup_modules, cwd));
+            // SAFETY: as above. Nothing runs user code until `supervise`, which gets no reference to the loader.
+            let env = unsafe { &*vm.transpiler.get().env };
             // That process reads the env files itself, as it does without setup modules. If it cannot read one of them,
             // it gets what this process has read, as a worker does. This process decides, and tells it.
             let env_files = ctx.args.env_files.iter().map(|path| &**path);
             let hands_on_env_files =
                 global_setup::is_env_file_of_this_process_alone(env_files, env);
-            let mut argv = Argv::of_same_run(ctx.test_options.seed, hands_on_env_files)?;
-            vm.run_with_api_lock(|| global_setup.run(vm, setup_modules, cwd));
-            // SAFETY: as above. Nothing runs user code until `supervise`, which gets no reference to the loader.
-            let env = unsafe { &*vm.transpiler.get().env };
+            let mut argv =
+                Argv::of_same_run(exe.as_bytes(), ctx.test_options.seed, hands_on_env_files);
             let with_env_files = hands_on_env_files.then_some(&env.map);
             let environment = global_setup.environment_of_test_process(with_env_files);
             let start = global_setup.start_frame(files, with_env_files);
@@ -326,10 +329,9 @@ impl Argv {
     /// For the `bun test` that runs the files after this process has run the `--global-setup` modules: what this one was
     /// started with, behind the flag that says so. `BUN_OPTIONS` is in its environment as this process got it.
     /// `process.execArgv` leaves the flag out.
-    fn of_same_run(seed: Option<u32>, hands_on_env_files: bool) -> crate::Result<Argv> {
+    fn of_same_run(exe: &[u8], seed: Option<u32>, hands_on_env_files: bool) -> Argv {
         let mut argv = Argv::default();
-        let exe = bun_core::self_exe_path().map_err(|_| crate::Error::SelfExePathFailed)?;
-        argv.push(exe.as_bytes());
+        argv.push(exe);
         let seed = seed.unwrap_or(0);
         argv.option(
             "--test-after-global-setup",
@@ -346,7 +348,7 @@ impl Argv {
             let argument = crate::cli::run_compiled::argument_for_process_of_same_run(argument);
             argv.push(&argument);
         }
-        Ok(argv)
+        argv
     }
 
     fn flag(&mut self, name: &str, is_set: bool) {

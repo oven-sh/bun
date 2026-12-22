@@ -395,6 +395,25 @@ describe.concurrent("--global-setup", () => {
     expect({ printed: printed(out), exitCode }).toEqual({ printed: ["--test-name-pattern=other"], exitCode: 0 });
   });
 
+  // A wrapper may write secrets to a file and remove it while setup runs.
+  test.each(eachWay)("an env file that is removed while setup runs: %j", async flags => {
+    const reads = `console.log("OUT=" + JSON.stringify(process.env.FROM_REMOVED_FILE ?? null));`;
+    const { out, exitCode } = await run(
+      {
+        "secrets.env": "FROM_REMOVED_FILE=from the file\n",
+        "setup.ts": `export default () => require("node:fs").rmSync("secrets.env");`,
+        "a.test.ts": reads,
+        "b.test.ts": reads,
+      },
+      ["--env-file=secrets.env", "--global-setup", "./setup.ts", ...flags],
+      allWorkersStart,
+    );
+    expect({ printed: printed(out), exitCode }).toEqual({
+      printed: ["from the file", "from the file"],
+      exitCode: 0,
+    });
+  });
+
   test.each(eachWay)("--files-from names the files: %j", async flags => {
     const { out, log, exitCode } = await run(
       {

@@ -325,6 +325,50 @@ describe.concurrent("--global-setup", () => {
     });
   });
 
+  // /dev/stdin is a descriptor, so the first process hands on what it has read from the env files.
+  test.each([
+    [[], "delete process.env.BUN_OPTIONS;", null],
+    [[], `process.env.BUN_OPTIONS = "--test-name-pattern=other";`, "--test-name-pattern=other"],
+    ...(isPosix ? [[["--env-file=/dev/stdin"], "delete process.env.BUN_OPTIONS;", null]] : []),
+    [["--parallel=2"], "delete process.env.BUN_OPTIONS;", null],
+  ] as [string[], string, string | null][])(
+    "the flags of BUN_OPTIONS stay, whatever setup does to the variable: %j %s",
+    async (flags, setupBody, seenByTestFiles) => {
+      const file = `
+        import { test } from "bun:test";
+        test("named in BUN_OPTIONS", () => console.log("OUT=" + JSON.stringify(process.env.BUN_OPTIONS ?? null)));
+        test("other", () => console.log("OUT=" + JSON.stringify("the flag of BUN_OPTIONS is lost")));
+      `;
+      const { out, exitCode } = await run(
+        { "setup.ts": `export default function () { ${setupBody} }`, "a.test.ts": file, "b.test.ts": file },
+        ["--global-setup", "./setup.ts", ...flags],
+        { ...allWorkersStart, BUN_OPTIONS: "--test-name-pattern=BUN_OPTIONS" },
+      );
+      expect({ printed: printed(out), exitCode }).toEqual({
+        printed: [seenByTestFiles, seenByTestFiles],
+        exitCode: 0,
+      });
+    },
+  );
+
+  // With --parallel a worker starts after setup, and reads the variable as setup left it.
+  test("without --parallel, a setup module that sets BUN_OPTIONS gives the run no flag", async () => {
+    const { out, exitCode } = await run(
+      {
+        "setup.ts": `export default function () { process.env.BUN_OPTIONS = "--test-name-pattern=other"; }`,
+        "a.test.ts": `
+          import { test } from "bun:test";
+          test("a", () => console.log("OUT=" + JSON.stringify(process.env.BUN_OPTIONS)));
+          test("other", () => {});
+        `,
+      },
+      ["--global-setup", "./setup.ts"],
+      { BUN_OPTIONS: undefined },
+    );
+    expect(out).toContain(" 2 pass\n 0 fail");
+    expect({ printed: printed(out), exitCode }).toEqual({ printed: ["--test-name-pattern=other"], exitCode: 0 });
+  });
+
   test.each(eachWay)("--files-from names the files: %j", async flags => {
     const { out, log, exitCode } = await run(
       {
@@ -623,6 +667,28 @@ describe.concurrent("--global-setup", () => {
     },
   );
 
+  test("inject() in a setup module gives the value that was provided last", async () => {
+    const { out, exitCode } = await run(
+      {
+        "setup.ts": `
+          import { inject } from "vitest";
+          export default function ({ provide }) {
+            provide("count", 0);
+            const first = inject("count");
+            provide("count", first + 1);
+            provide("seen by setup", [first, inject("count")]);
+          }
+        `,
+        "a.test.ts": `
+          import { inject } from "vitest";
+          console.log("OUT=" + JSON.stringify([inject("seen by setup"), inject("count")]));
+        `,
+      },
+      ["--global-setup", "./setup.ts"],
+    );
+    expect({ printed: printed(out), exitCode }).toEqual({ printed: [[[0, 1], 1]], exitCode: 0 });
+  });
+
   // One process runs the files as it does without --global-setup: it has the terminal, the flags and the report.
   describe("without --parallel, a setup module that does nothing changes nothing", () => {
     const noop = { "noop.ts": `export default function () {}` };
@@ -715,6 +781,24 @@ describe.concurrent("--global-setup", () => {
         });
       },
     );
+
+    // Bun reads FORCE_COLOR when it starts, and an env file comes too late for that.
+    test("env files in a list, and one that does not exist", async () => {
+      const [without, withSetup] = await both(
+        {
+          ".env.a": "FORCE_COLOR=1\nFROM_A=a\n",
+          ".env.b": "FROM_B=b\n",
+          "a.test.ts": `
+            import { test } from "bun:test";
+            test("a", () => console.log(process.env.FROM_A, process.env.FROM_B));
+          `,
+        },
+        ["--env-file=.env.a,.env.b", "--env-file=.env.missing"],
+      );
+      expect(without.stdout).toContain("a b\n");
+      expect(withSetup).toEqual(without);
+      expect(without.exitCode).toBe(0);
+    });
 
     test("a timer that a test file leaves behind runs where it does without setup modules", async () => {
       const leaves = `
@@ -1009,8 +1093,8 @@ describe.concurrent("--global-setup", () => {
   });
 
   describe.skipIf(!isPosix)("signals", () => {
-    type Signal = "SIGTERM" | "SIGINT" | "SIGHUP";
-    const numberOf = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 };
+    type Signal = "SIGTERM" | "SIGINT" | "SIGHUP" | "SIGQUIT";
+    const numberOf = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGTERM: 15 };
     async function runUntilAsked(files: Record<string, string>, flags: string[], signal: Signal) {
       const { promise: asked, resolve: onAsked } = Promise.withResolvers<void>();
       await using server = Bun.serve({
@@ -1067,25 +1151,90 @@ describe.concurrent("--global-setup", () => {
       }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 0, signalCode: null });
     });
 
-    test("a test file that handles the signal ends the run itself, and teardown runs", async () => {
-      const { stderr, log, exitCode } = await runUntilAsked(
-        {
-          "setup.ts": setup,
-          "a.test.ts": `
-            import { test } from "bun:test";
-            test("handles SIGTERM", async () => {
-              const { promise, resolve } = Promise.withResolvers();
-              process.once("SIGTERM", resolve);
-              await fetch(process.env.ASK_URL);
-              await promise;
-            }, 60_000);
-          `,
+    // The signal names the first process alone, and each one that is passed on has a row here. What SIGQUIT does to a
+    // process that does not handle it is a core file.
+    test.each(["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"] as Signal[])(
+      "a test file that handles %s ends the run itself, and teardown runs",
+      async signal => {
+        const { stderr, log, exitCode } = await runUntilAsked(
+          {
+            "setup.ts": setup,
+            "a.test.ts": `
+              import { test } from "bun:test";
+              test("handles ${signal}", async () => {
+                const { promise, resolve } = Promise.withResolvers();
+                process.once("${signal}", resolve);
+                await fetch(process.env.ASK_URL);
+                await promise;
+              }, 60_000);
+            `,
+          },
+          [],
+          signal,
+        );
+        expect(stderr).toContain(" 1 pass\n 0 fail");
+        expect({ log, exitCode }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 0 });
+      },
+    );
+
+    // The kernel sends the hangup to the leader of the session alone, which is the first process.
+    test.skipIf(!isLinux)("a terminal that closes ends a run that it started", async () => {
+      const { promise: asked, resolve: onAsked } = Promise.withResolvers<void>();
+      await using server = Bun.serve({
+        port: 0,
+        fetch() {
+          onAsked();
+          return new Response("ok");
         },
-        [],
-        "SIGTERM",
-      );
-      expect(stderr).toContain(" 1 pass\n 0 fail");
-      expect({ log, exitCode }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 0 });
+      });
+      using dir = tempDir("global-setup-hangup", {
+        "setup.ts": `
+          ${defineLog}
+          export default function () {
+            log("setup");
+            process.on("exit", code => log("exit listener with " + code));
+            return () => log("teardown");
+          }
+        `,
+        "a.test.ts": `
+          import { test } from "bun:test";
+          test("waits", async () => {
+            require("node:fs").writeFileSync("pid", String(process.pid));
+            await fetch(process.env.ASK_URL);
+            await new Promise(() => {});
+          }, 60_000);
+        `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "test", "--global-setup", "./setup.ts"],
+        env: { ...bunEnv, ASK_URL: server.url.href },
+        cwd: String(dir),
+        terminal: { cols: 80, rows: 24, data() {} },
+      });
+      await Promise.race([
+        asked,
+        proc.exited.then(code => {
+          throw new Error(`bun test exited with ${code} before the event`);
+        }),
+      ]);
+      const pid = Number(readFileSync(join(String(dir), "pid"), "utf8"));
+      proc.terminal!.close();
+      await proc.exited;
+      const isAlive = () => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      while (isAlive()) await Bun.sleep(5);
+      expect({
+        log: readFileSync(join(String(dir), "log"), "utf8")
+          .trim()
+          .split("\n"),
+        signalCode: proc.signalCode,
+      }).toEqual({ log: ["setup", "exit listener with 129"], signalCode: "SIGHUP" });
     });
 
     // Linux ends it with the other process. Elsewhere it ends when it next asks that process.

@@ -92,10 +92,8 @@ pub(crate) fn run_as_coordinator(
             let hands_on_env_files = global_setup::is_env_file_of_this_process_alone(env_files);
             let mut argv = Argv::of_same_run(ctx.test_options.seed, hands_on_env_files)?;
             vm.run_with_api_lock(|| global_setup.run(vm, setup_modules, cwd, env));
-            let environment = match hands_on_env_files {
-                true => env.map.to_envp(),
-                false => global_setup.environment_of_test_process(),
-            };
+            let with_env_files = hands_on_env_files.then_some(&env.map);
+            let environment = global_setup.environment_of_test_process(with_env_files);
             let spawn = SpawnContext {
                 vm,
                 // It reads `--cwd` again, from where this process read it.
@@ -108,7 +106,7 @@ pub(crate) fn run_as_coordinator(
                 #[cfg(windows)]
                 windows_job: None,
             };
-            global_setup::supervise(reporter, vm, &spawn, files);
+            global_setup::supervise(reporter, vm, &spawn, files, with_env_files);
         }
         // Jest sets JEST_WORKER_ID=1 even with --maxWorkers=1; match that so
         // tests can rely on the var whenever --parallel is passed.
@@ -319,8 +317,8 @@ impl Argv {
     }
 
     /// For the `bun test` that runs the files after this process has run the `--global-setup` modules: what this one was
-    /// started with, behind the flag that says so. `BUN_OPTIONS` is in its environment. `process.execArgv` leaves the
-    /// flag out.
+    /// started with, behind the flag that says so. `BUN_OPTIONS` is in its environment as this process got it.
+    /// `process.execArgv` leaves the flag out.
     fn of_same_run(seed: Option<u32>, hands_on_env_files: bool) -> crate::Result<Argv> {
         let mut argv = Argv::default();
         let exe = bun_core::self_exe_path().map_err(|_| crate::Error::SelfExePathFailed)?;

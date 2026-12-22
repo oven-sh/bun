@@ -107,6 +107,8 @@ impl GlobalSetup {
         }
         *entries = kept;
         self.generation.update(|n| n.wrapping_add(1).max(1));
+        // `inject()` in this process gives the new value.
+        self.forget_injected();
         Ok(())
     }
 
@@ -189,7 +191,8 @@ impl GlobalSetup {
     /// The process that `supervise` started: takes its end of the channel, which is descriptor 3, and returns the test
     /// files that it is to run. The process that ran the setup modules chose them, and what the setup functions did
     /// does not change the choice. The variables that they deleted from `process.env` leave the environment here: an
-    /// env file that this process has read may have set one again.
+    /// env file that this process has read may have set one again. `BUN_OPTIONS` gets the value that the setup functions
+    /// gave it: this process started with the flags that the other one started with.
     pub(crate) fn adopt_supervisor(&'static self, vm: &VirtualMachine) -> Vec<Interned> {
         let link = self.supervisor.get_or_init(SupervisorLink::default);
         let start = vm.run_with_api_lock(|| {
@@ -202,6 +205,9 @@ impl GlobalSetup {
         let env = unsafe { &mut *vm.transpiler.get().env };
         for _ in 0..rd.u32() {
             env.map.remove(rd.str());
+        }
+        if rd.u32() != 0 {
+            env.map.put(BUN_OPTIONS, rd.str());
         }
         let mut files = Vec::new();
         while !rd.p.is_empty() {
@@ -227,14 +233,30 @@ impl GlobalSetup {
         }
     }
 
-    /// Supervisor: the first frame for the process that runs `files`.
-    fn write_start(&self, frame: &mut Frame, files: &[Interned]) {
+    /// Supervisor: the first frame for the process that runs `files`. `with_env_files` is as for
+    /// `environment_of_test_process`, which leaves out what this frame sets.
+    fn write_start(
+        &self,
+        frame: &mut Frame,
+        files: &[Interned],
+        with_env_files: Option<&bun_dotenv::Map>,
+    ) {
         let changes = self.environment_changes.borrow();
         let deleted = || changes.iter().filter(|(_, value)| value.is_none());
+        let flags_after_start: Option<&[u8]> = match with_env_files {
+            Some(map) => map.get(BUN_OPTIONS),
+            None => (changes.iter())
+                .find(|(name, _)| has_flags(name))
+                .and_then(|(_, value)| value.as_deref()),
+        };
         frame.begin(frame::Kind::TestFiles);
         frame.u32(deleted().count() as u32);
         for (name, _) in deleted() {
             frame.str(name);
+        }
+        frame.u32(flags_after_start.is_some() as u32);
+        if let Some(flags) = flags_after_start {
+            frame.str(flags);
         }
         for file in files {
             frame.str(file.as_bytes());
@@ -307,30 +329,59 @@ impl GlobalSetup {
 
     /// The environment for the process that `supervise` starts: that of this process as it was started, with what the
     /// setup functions did to `process.env`. That process reads the env files itself, as it does without setup modules.
-    pub(crate) fn environment_of_test_process(&self) -> bun_core::CStringList {
+    /// If it cannot, `with_env_files` has what this process has read, and that is its environment.
+    ///
+    /// `BUN_OPTIONS` is as this process got it: that process is to start with the same flags. What the setup functions
+    /// did to the variable reaches it with the test files.
+    pub(crate) fn environment_of_test_process(
+        &self,
+        with_env_files: Option<&bun_dotenv::Map>,
+    ) -> bun_core::CStringList {
         let changes = self.environment_changes.borrow();
         let is_changed = |name: &[u8]| {
-            (changes.iter()).any(|(changed, _)| match cfg!(windows) {
-                true => changed.eq_ignore_ascii_case(name),
-                false => changed == name,
-            })
+            changes
+                .iter()
+                .any(|(changed, _)| is_same_name(changed, name))
+        };
+        let name_of = |entry: &'static [u8]| {
+            bun_core::strings::split_once_char(entry, b'=').map_or(entry, |it| it.0)
         };
         // SAFETY: nothing changes the environment while this process waits for the one that it starts with the copy.
-        let inherited = unsafe { bun_sys::environ() }
-            .iter()
-            .map(|entry| entry.to_cstr().to_bytes())
-            .filter(|entry| {
-                let name =
-                    bun_core::strings::split_once_char(entry, b'=').map_or(*entry, |it| it.0);
-                // Descriptor 3 of that process is the channel to this one.
-                !is_changed(name) && !bun_dotenv::env_loader::is_ipc_channel_key(name)
-            })
+        let inherited = || {
+            unsafe { bun_sys::environ() }
+                .iter()
+                .map(|entry| entry.to_cstr().to_bytes())
+        };
+        let at_start = inherited()
+            .filter(|entry| has_flags(name_of(entry)))
             .map(|entry| [entry, b"", b""]);
-        let set =
-            (changes.iter()).filter_map(|(name, value)| Some([&**name, b"=", &**value.as_ref()?]));
         // The list is made in two passes, and wants to know how many there are.
-        let mut entries: Vec<[&[u8]; 3]> = inherited.collect();
-        entries.extend(set);
+        let mut entries: Vec<[&[u8]; 3]> = at_start.collect();
+        match with_env_files {
+            Some(map) => entries.extend(
+                (map.map.iter())
+                    .filter(|(name, _)| !has_flags(name))
+                    .map(|(name, value)| [&**name, b"=", &*value.value]),
+            ),
+            None => {
+                entries.extend(
+                    inherited()
+                        .filter(|entry| {
+                            let name = name_of(entry);
+                            // Descriptor 3 of that process is the channel to this one.
+                            !has_flags(name)
+                                && !is_changed(name)
+                                && !bun_dotenv::env_loader::is_ipc_channel_key(name)
+                        })
+                        .map(|entry| [entry, b"", b""]),
+                );
+                entries.extend(
+                    (changes.iter())
+                        .filter(|(name, _)| !has_flags(name))
+                        .filter_map(|(name, value)| Some([&**name, b"=", &**value.as_ref()?])),
+                );
+            }
+        }
         bun_core::CStringList::from_parts(entries.iter().copied())
     }
 
@@ -807,18 +858,50 @@ fn settle(vm: &VirtualMachine, what: &str, called: JsResult<JSValue>) -> Result<
     }
 }
 
-/// Whether one of the `--env-file` paths can be read by this process alone: a pipe, which can be read once, or a
+/// Names of environment variables are the same in any case on Windows.
+fn is_same_name(a: &[u8], b: &[u8]) -> bool {
+    match cfg!(windows) {
+        true => a.eq_ignore_ascii_case(b),
+        false => a == b,
+    }
+}
+
+/// The variable has flags, which Bun reads when it starts.
+const BUN_OPTIONS: &[u8] = b"BUN_OPTIONS";
+
+fn has_flags(name: &[u8]) -> bool {
+    is_same_name(name, BUN_OPTIONS)
+}
+
+/// Whether one of the `--env-file` values names what this process alone can read: a pipe, which can be read once, or a
 /// descriptor that the process it starts does not get. That process then gets the variables that this one has read.
+/// A value is a list, as the loader reads it, and a path that leads nowhere gives no variable to hand over.
 pub(crate) fn is_env_file_of_this_process_alone<'p>(
-    paths: impl IntoIterator<Item = &'p [u8]> + Clone,
+    values: impl IntoIterator<Item = &'p [u8]>,
 ) -> bool {
     let names_descriptor = |path: &[u8]| {
         [&b"/dev/fd/"[..], b"/proc/self/fd/", b"/dev/std"]
             .iter()
             .any(|prefix| path.starts_with(prefix))
     };
-    paths.clone().into_iter().any(names_descriptor)
-        || crate::cli::run_compiled::names_environment_file_that_is_no_file(paths)
+    let is_read_once = |path: &[u8]| {
+        #[cfg(unix)]
+        return bun_sys::stat(&bun_core::ZBox::from_bytes(path)).is_ok_and(|stat| {
+            !matches!(
+                bun_sys::kind_from_mode(stat.st_mode as _),
+                bun_sys::FileKind::File | bun_sys::FileKind::Directory
+            )
+        });
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            false
+        }
+    };
+    values
+        .into_iter()
+        .flat_map(|value| bun_core::strings::split(bun_core::strings::trim(value, b" "), b","))
+        .any(|path| names_descriptor(path) || is_read_once(path))
 }
 
 /// What a setup module left running failed while the test files ran. It counts like an error between tests.
@@ -850,9 +933,10 @@ mod signals {
             return;
         };
         RECEIVED[index].store(true, Ordering::SeqCst);
-        // From the terminal (Ctrl+C, Ctrl+\, a hangup): the other process has it too. Only Linux says who sent a signal.
+        // From the terminal (Ctrl+C, Ctrl+\): the other process has it too. Only Linux says who sent a signal. A hangup
+        // of the terminal is passed on: the kernel sends it to the leader of the session alone.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if !info.is_null() {
+        if signal != libc::SIGHUP && !info.is_null() {
             // SAFETY: with `SA_SIGINFO` the kernel passes a valid `siginfo_t`.
             let code = unsafe { (*info).si_code };
             if code == libc::SI_KERNEL {
@@ -942,13 +1026,14 @@ const MS_BETWEEN_SIGNAL_CHECKS_OF_SUPERVISOR: i64 = 100;
 /// `--global-setup` where one process runs every test file: without `--parallel`, or where that has nothing to share out.
 /// This process has run the setup modules and has chosen `files`. It starts `bun test` again with the same arguments, on its
 /// own terminal, and that process runs the files and reports as it does without `--global-setup`. This one answers what that
-/// one asks, waits for it, and ends as that one ended.
+/// one asks, waits for it, and ends as that one ended. `with_env_files` is as for `environment_of_test_process`.
 #[optimize(size)]
 pub(crate) fn supervise(
     reporter: &CommandLineReporter,
     vm: &VirtualMachine,
     spawn: &SpawnContext<'_>,
     files: &[Interned],
+    with_env_files: Option<&bun_dotenv::Map>,
 ) -> ! {
     let global_setup = &reporter.jest.global_setup;
     let mut process = Worker::new(vm, 0);
@@ -969,11 +1054,14 @@ pub(crate) fn supervise(
             return None;
         }
         let mut frame = Frame::default();
-        global_setup.write_start(&mut frame, files);
+        global_setup.write_start(&mut frame, files, with_env_files);
         process.ipc.send(frame.finish());
         loop {
             // Only while it has not been reaped: its pid may be another process's afterwards.
             if let Some(status) = process.process.as_ref().and_then(|child| child.status()) {
+                // A signal from before now was for the run, and that has ended by itself.
+                #[cfg(unix)]
+                signals::take_to_pass_on().for_each(drop);
                 break Some(status.clone());
             }
             #[cfg(unix)]

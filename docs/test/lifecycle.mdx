@@ -287,8 +287,10 @@ How it works:
 Limits:
 
 - `Ctrl+C` (`SIGINT`) and `SIGTERM` end the run without teardown, as in Vitest and Jest. If the signal arrives while the test files run, the `process.on("exit")` listeners of a setup module still run. A signal during setup or teardown ends the process at once, so it also ends a teardown function that doesn't return: teardown has no time limit.
-- Without `--parallel`, a `SIGINT`, `SIGTERM`, `SIGHUP` or `SIGQUIT` for `bun test` is passed on to the process that runs the tests. If a test file handles the signal and the run goes on, teardown runs as usual. A signal that is sent to the whole process group, as GNU `timeout` sends it, reaches that process twice, so a listener in a test file can run twice. So can a `SIGINT` listener for one `Ctrl+C` on macOS.
+- Without `--parallel`, a `SIGINT`, `SIGTERM`, `SIGHUP` or `SIGQUIT` for `bun test` is passed on to the process that runs the tests. If a test file handles the signal and the run goes on, teardown runs as usual. A signal that is sent to the whole process group, as GNU `timeout` sends it, reaches that process twice, so a listener in a test file can run twice. So can a `SIGINT` listener for one `Ctrl+C` on macOS, and a `SIGHUP` listener when the terminal closes.
 - Without `--parallel`, the process that runs the tests reads your env files after setup. A variable there that refers to another one, such as `DATABASE_URL=postgres://localhost/$DB`, is expanded with what setup did to `DB`. With `--parallel` it keeps the value that setup saw.
+- Without `--parallel`, the process that runs the tests starts with the flags that `bun test` was started with, whatever setup does to `BUN_OPTIONS`. The test files see what setup did. With `--parallel`, a worker starts after setup, so it also reads the flags of a `BUN_OPTIONS` that setup sets.
+- Without `--parallel`, the process that runs the tests starts after setup. If setup deletes `BUN_INSPECT` or another variable of the debugger, the debugger doesn't attach to the tests.
 - A `process.on("SIGINT")` or `process.on("SIGTERM")` listener of a setup module doesn't run while the test files run.
 - `--watch` and `--hot` are refused with `globalSetup`.
 - `test()`, `describe()` and hooks can't be called in a `globalSetup` module. Preload scripts don't run in its process, so their plugins and module mocks don't apply to it.

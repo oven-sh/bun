@@ -5,9 +5,20 @@ import { createRequire, isBuiltin } from "node:module";
 import { dirname, join } from "node:path";
 import type { Contents } from "../computed";
 import { nearest, virtualPath } from "../loader";
-import { awaitsIn, type Node } from "../scope";
+import { awaitsIn, type Node, type Var } from "../scope";
 import type { Undeclared } from "../sloppy";
-import { compilerOptionsFor, File, isBlankData, loaderFor, NeedsBundler, PARSERS, typeIn, type Request } from "./file";
+import {
+  compilerOptionsFor,
+  constantOf,
+  File,
+  isBlankData,
+  isTarget,
+  loaderFor,
+  NeedsBundler,
+  PARSERS,
+  typeIn,
+  type Request,
+} from "./file";
 
 export interface Host {
   entry: string;
@@ -40,6 +51,18 @@ export function reach<T>(from: Iterable<T>, next: (x: T) => Iterable<T>) {
   const found = new Set(from);
   for (const x of found) for (const other of next(x)) found.add(other);
   return found;
+}
+/** "fs" and "node:fs" are two files. */
+export const hostName = ({ path }: File) => path.replace(/^node:/, "");
+/** The keys that are assigned in the result of a call, or that follow it among arguments, as in `wrap(fs, "open", f)`. */
+function keysStoredIn(call: Node): string[] {
+  const refs: Var["refs"] = (call.parent.init === call && call.parent.id.v?.refs) || [];
+  return [call, ...refs.map(ref => ref.node)].flatMap(n => {
+    const { parent: p } = n;
+    if (p.object === n && p.property && isTarget(p))
+      return (p.computed ? constantOf(p.property) : p.property.name) ?? [];
+    return (p.arguments?.[0] === n && p.arguments[2] && constantOf(p.arguments[1])) || [];
+  });
 }
 export const withDependencies = (files: Iterable<File>) => reach(files, file => file.dependencies);
 export function inOrder(files: Iterable<File>, seen = new Set<File>(), order: File[] = []) {
@@ -210,6 +233,26 @@ export class Graph {
   targetsOf(file: File, ...kinds: Request["kind"][]) {
     const requests = [...file.requests, ...(this.guesses.get(file) ?? [])];
     return requests.flatMap(({ kind, target }) => (kinds.includes(kind) && target.format !== "host" ? target : []));
+  }
+  /** By built-in module, the members that the program's own files may replace before its first import copies them. */
+  findReplaced() {
+    const replaced = new Map<string, Set<string>>();
+    if (this.spells(/syncBuiltinESMExports/)) return replaced;
+    const [{ files }, eager] = [this, withDependencies([this.entry])];
+    // These run when a later load has its built-in modules already.
+    const late = reach(
+      files.flatMap(file => (eager.has(file) ? [] : file.dependencies.filter(other => other.format === "cjs"))),
+      file => this.targetsOf(file, "require"),
+    );
+    for (const file of files.filter(file => file.isOwn && !late.has(file)))
+      for (const { kind, target, node } of file.requests)
+        if (kind === "require" && node && target.format === "host" && isBuiltin(`node:${hostName(target)}`))
+          for (const key of keysStoredIn(node))
+            if (key !== "default") replaced.getOrInsert(hostName(target), new Set()).add(key);
+    for (const file of replaced.size ? files : [])
+      for (const { kind, target } of file.requests)
+        if (kind === "import" || (kind === "statement" && eager.has(file))) replaced.delete(hostName(target));
+    return replaced;
   }
   /** The data of which statements only take members. The rest is not for the executable, so no computed name finds it. */
   findPartial() {

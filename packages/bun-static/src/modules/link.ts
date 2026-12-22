@@ -29,7 +29,7 @@ import {
   type Import,
   type Request,
 } from "./file";
-import { Graph, inOrder, PLUGIN, reach, type Host } from "./graph";
+import { Graph, hostName, inOrder, PLUGIN, reach, type Host } from "./graph";
 import { loaderDeclarations, Output } from "./output";
 
 const STATES = { NEW: 0, FETCHING: 1, FETCHED: 2, LOADED: 3, LINKED: 4, EVALUATING: 5, EVALUATED: 6 };
@@ -134,6 +134,7 @@ class ModuleLinker {
   #flat: Set<File>;
   #stepped: Map<File, Node[]>;
   #partial: Set<File>;
+  #replaced: Map<string, Set<string>>;
   #names: Bindings;
   #numbers: Map<File, number>;
   #entryPath: string;
@@ -170,6 +171,7 @@ class ModuleLinker {
     this.#flat = graph.findFlat(this.#twins);
     this.#stepped = graph.findStepped();
     this.#partial = graph.findPartial();
+    this.#replaced = graph.findReplaced();
     const redeclares =
       entry.variables.has("exports") ||
       entry.variables.has("module") ||
@@ -249,7 +251,8 @@ class ModuleLinker {
     let [found, written] = [this.#names.follow(imported, n.name), n.name];
     for (let key; found.candidates[0]?.isNamespace && (key = memberOf(n)) !== undefined; n = n.parent) {
       const { file: of } = found.candidates[0];
-      if (found.candidates.length > 1 || of.format === "host" || key === "__esModule") break;
+      if (found.candidates.length > 1 || key === "__esModule") break;
+      if (of.format === "host" && !this.#isReplaced(of, key)) break;
       const member = this.#names.resolve(of, key);
       const mayUseThis = (b: Binding) =>
         /\bthis\b/.test(b.v?.value && !b.v.reassigned ? b.file.textOf(b.v.value) : b.file.text);
@@ -763,10 +766,26 @@ class ModuleLinker {
       else if (!first.includes(s)) out.copy(file, s).add("\n");
     if (file.awaits && file !== this.graph.entry) out.add("await 0;\n");
   }
+  #isReplaced(host: File, key: string) {
+    return this.#replaced.get(hostName(host))?.has(key);
+  }
+  /** Such members are read when the first file that imports their module is linked, and not at the start. */
+  #copyReplaced(host: File) {
+    const members = this.#names.members.get(host) ?? new Map<string, Binding>();
+    const late = [...members].filter(([key]) => this.#isReplaced(host, key));
+    if (!late.length) return;
+    const isCopied = this.#declare(this.#names.nameFor(host, "copied"));
+    const copies = late.map(([key, { name }]) => `${this.#declare(name)} = __module(${quote(host.path)}).${key};`);
+    for (const [key] of late) members.delete(key);
+    for (const file of this.#files)
+      if (file.requests.some(r => r.kind === "statement" && hostName(r.target) === hostName(host)))
+        this.#atLink(file, `if (!${isCopied}) { ${isCopied} = true; ${copies.join(" ")} }`);
+  }
   #emitHostImports() {
     const { members, namespaces } = this.#names;
     for (const file of new Set(inOrder(this.#live).flatMap(file => file.requests.map(request => request.target)))) {
       if (file.format !== "host") continue;
+      this.#copyReplaced(file);
       const clauses = Array.from(members.get(file) ?? [], ([key, { name }]) =>
         key === "default" ? name : `{ ${key} as ${name} }`,
       );

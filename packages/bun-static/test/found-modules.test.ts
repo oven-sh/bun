@@ -158,6 +158,43 @@ describe.skipIf(!hasTier)("found by the tests of Bun", () => {
       },
       ...flags,
     );
+  for (const flags of [[], PARTS, ["--sealed"]]) {
+    agrees(
+      "a built-in module that is changed before anything imports it",
+      {
+        "main.cjs": `const os = require("os");
+          os.hostname = os.release = () => "first";
+          require("node:fs").existsSync = () => "replaced";
+          Object.defineProperty(os, "homedir", { value: () => "defined" });
+          require("./app.mjs").show();
+          os.hostname = os.release = () => "second";
+          import("./later.mjs");`,
+        "app.mjs": `import { hostname, homedir, EOL } from "node:os";
+          import * as fs from "fs";
+          export const show = () => console.log(hostname(), homedir(), EOL.length, fs.existsSync("/"), typeof fs.rm);`,
+        "later.mjs": `import { hostname } from "os";
+          import { release } from "./barrel.mjs";
+          console.log(hostname(), release());`,
+        "barrel.mjs": `export * from "node:os";`,
+      },
+      ...flags,
+    );
+    agrees(
+      "a built-in module that is changed once it has been imported",
+      {
+        "main.mjs": `import "node:path";
+          import "./early.cjs";
+          await import("./app.mjs");`,
+        "early.cjs": `require("path").sep = "!";`,
+        "app.mjs": `import { hostname } from "node:os";
+          import { sep } from "node:path";
+          import "./late.cjs";
+          console.log(hostname() === "!", sep);`,
+        "late.cjs": `require("os").hostname = () => "!";`,
+      },
+      ...flags,
+    );
+  }
   for (const flags of [[], ["--sealed"]])
     agrees(
       "an import that is first read behind a store, or on a full stack",

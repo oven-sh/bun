@@ -4386,6 +4386,30 @@ it("assignSocket() accepts serverless-http's socket stand-in, which has on() but
   expect(out).toEndWith("\r\n\r\nhello");
 });
 
+it("end(chunk, callback) reports no error when the socket completes the write synchronously", () => {
+  const socket = new Writable();
+  socket.write = (_data, _encoding, cb?) => {
+    cb?.();
+    return true;
+  };
+  const res = new ServerResponse(http11Req());
+  res.assignSocket(socket as any);
+  const calls: unknown[][] = [];
+  res.end("hello", (...args) => calls.push(args));
+  expect(calls).toEqual([[null]]);
+});
+
+it("end(chunk, callback) drops the callback when it throws", async () => {
+  const res = new ServerResponse(http11Req());
+  res.assignSocket(new Writable({ write: (_chunk, _encoding, cb) => cb() }) as any);
+  const calls: string[] = [];
+  const finished = once(res, "finish");
+  expect(() => res.end("abc", "bogus" as any, () => calls.push("first"))).toThrow("Unknown encoding: bogus");
+  res.end("abc", () => calls.push("second"));
+  await finished;
+  expect(calls).toEqual(["second"]);
+});
+
 it("standalone ServerResponse buffers writes made before assignSocket and flushes them on assignment", async () => {
   // Node.js buffers pre-assignSocket output in outputData (OutgoingMessage
   // _writeRaw with a null socket) and assignSocket() ends with _flush().

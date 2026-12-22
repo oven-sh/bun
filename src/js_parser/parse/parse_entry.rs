@@ -1856,7 +1856,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                             || p.has_es_module_syntax
                         {
                             if needs_decl_count == export_names_len {
-                                p.use_exports_for_undeclared_names(&mut parts);
                                 force_esm = true;
                                 break 'break_optimize;
                             }

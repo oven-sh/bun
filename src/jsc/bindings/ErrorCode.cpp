@@ -312,6 +312,13 @@ JSObject* createError(Zig::JSGlobalObject* globalObject, ErrorCode code, JSC::JS
     return createError(vm, globalObject, code, message);
 }
 
+JSObject* createErrorInRealm(JSC::JSGlobalObject* realm, ErrorCode code, const String& message)
+{
+    if (message.isNull()) [[unlikely]]
+        return JSC::createOutOfMemoryError(realm);
+    return createError(realm->vm(), realm, code, JSValue(jsString(realm->vm(), message)));
+}
+
 WTF::String MessageBuilder::finish(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope)
 {
     auto message = tryToString();

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/http.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4272f5064ff2d471b68093bddafbd42d233f77a6c45b3a6cb31457ca74411842.
+// Written against that file with the SHA-256 1ca0ac9f0975b414154cc131edc1795aae7cfc0bc64447aa16d25ec925f71693.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 const { isIPv4 } = require("internal/net/isIP");
@@ -692,6 +692,20 @@ function loadAllOfNodeHttp() {
 
 const nop = () => {};
 
+// For a value that is already on its way out, where nobody expects a throw. A space is what RFC 9110 5.5 puts in their place.
+function replaceInvalidHeaderChars(text: string, lenient: boolean, isUTF8: boolean): string {
+  let result = "";
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    let isValid: boolean;
+    if (char > "\xff") isValid = isUTF8;
+    else if (lenient) isValid = char !== "\0" && char !== "\n" && char !== "\r";
+    else isValid = char === "\t" || (char >= " " && char !== "\x7f");
+    result += isValid ? char : " ";
+  }
+  return result;
+}
+
 export {
   METHODS,
   RE_CONN_CLOSE,
@@ -748,6 +762,7 @@ export {
   parseProxyConfigFromEnv,
   parseProxyUrl,
   redactInvalidProxyUrl,
+  replaceInvalidHeaderChars,
   requestRoad,
   responseRoad,
   serverSymbol,

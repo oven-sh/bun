@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 f721e2feda199d16715b022cb35b8498c8e5e3613f92366f5f5ad6e4562e9fb1.
+// Written against that file with the SHA-256 55177517c26c043a1e3f9768da4fcab7a5e33ac15fa52a13c58d23047999529f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -85,6 +85,7 @@ function onCreateConnection(this: $Node.ClientRequest, err: unknown, socket?: $N
   }
 }
 
+const RegExpPrototypeExec = RegExp.prototype.exec;
 const INVALID_PATH_REGEX = /[^\u0021-\u00ff]/;
 let perRequestCheckServerIdentityIndex = 0;
 const kPath = Symbol("kPath");
@@ -699,13 +700,13 @@ function ClientRequest(
       }
 
       rewriteForProxiedHttp(this, optsWithoutSignal, proxyAuthority, userHostHeader);
-      this._storeHeader(this.method + " " + this.path + " HTTP/1.1\r\n", this[kOutHeaders]);
+      this._storeHeader(requestLine(this), this[kOutHeaders]);
     } else {
       rewriteForProxiedHttp(this, optsWithoutSignal, proxyAuthority, userHostHeader);
     }
   } else {
     rewriteForProxiedHttp(this, optsWithoutSignal, proxyAuthority, undefined, optionsHeaders);
-    this._storeHeader(this.method + " " + this.path + " HTTP/1.1\r\n", optionsHeaders);
+    this._storeHeader(requestLine(this), optionsHeaders);
   }
 
   this[kUniqueHeaders] = parseUniqueHeadersOption(options.uniqueHeaders);
@@ -796,11 +797,20 @@ ClientRequest.prototype._finish = function _finish(this: $Node.ClientRequest) {
   }
 };
 
+// The method and the path can have changed since the constructor checked them.
+function requestLine(req: $Node.ClientRequest): string {
+  const method = "" + req.method;
+  if (!checkIsHttpToken(method)) throw $ERR_INVALID_HTTP_TOKEN("Method", method);
+  const path = "" + req.path;
+  if (RegExpPrototypeExec.$call(INVALID_PATH_REGEX, path) !== null) throw $ERR_UNESCAPED_CHARACTERS("Request path");
+  return method + " " + path + " HTTP/1.1\r\n";
+}
+
 ClientRequest.prototype._implicitHeader = function _implicitHeader(this: $Node.ClientRequest) {
   if (this._header) {
     throw $ERR_HTTP_HEADERS_SENT("render");
   }
-  this._storeHeader(this.method + " " + this.path + " HTTP/1.1\r\n", this[kOutHeaders]);
+  this._storeHeader(requestLine(this), this[kOutHeaders]);
 };
 
 ClientRequest.prototype.abort = function abort(this: $Node.ClientRequest) {

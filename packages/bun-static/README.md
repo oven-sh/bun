@@ -160,7 +160,7 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
   Once the engine runs, a client in the same process may see a connection close before the server's listeners do.
   `NODE_UNIQUE_ID` stays in `process.env` until the worker loads `node:cluster` itself, and for good unless it is in parts. The primary does not call a replaced `net.Server.prototype.listen`.
 - As with `bun compile`, nothing is published on the `console.*` and `module.*` channels of `node:diagnostics_channel`. `url.parse` gives no warning of its deprecation.
-- The marks and measures that code in the engine makes only reach an observer whose callback is there too. A clone of the histogram of `monitorEventLoopDelay` is an empty object.
+- The marks and measures that code in the engine makes only reach an observer whose callback is there too. The histogram of `monitorEventLoopDelay` is a `RecordableHistogram` to the engine, and so is a clone, which follows the original but cannot change it. Properties that are added to it or replaced stay on their side.
 - Reading `process.stdin` and `Bun.stdin.stream()` at once shares the input, where Bun throws. After `process.stdin.unref()`, the process may end before a read of that stream gets input that is already there, where Bun may have read ahead.
 - A response copies what it cannot send at once, where Bun keeps a large buffer from being detached.
 - A static `Bun.serve` leaves a `Response` its headers once it is sent. Its error page has no lines of source. Its `error` handler and the source of a body see the `AsyncLocalStorage` stores that the handler of the request has entered. After 4096 tiny chunks, the stream of a request joins those that arrive together.

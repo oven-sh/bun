@@ -7,13 +7,32 @@ class ELDHistogram {
   #resolution;
   constructor(resolution) {
     this.#resolution = resolution;
+    $prelude.crossesAs(this, this.#makeReal);
+  }
+  /** The engine's own kind cannot be given the delays so far. A clone shares the counts of this one. */
+  #makeReal() {
+    const real = this.#inEngine();
+    for (const key of ["enable", "disable", "reset", Symbol.dispose])
+      Object.defineProperty(real, key, {
+        __proto__: null,
+        value: () => this[key](),
+        writable: true,
+        configurable: true,
+      });
+    return real;
+  }
+  #tellReal(name, delay) {
+    const real = $prelude.crossed(this);
+    if (real) Reflect.apply(Object.getPrototypeOf(real)[name], real, [delay]);
   }
   enable() {
     if (this.#timer) return false;
     let last;
     this.#timer = setInterval(() => {
       const delay = +(-1e6 * (last - (last = performance.now()))).toPrecision(3);
-      if (delay > 0) this.#counts.set(delay, (this.#counts.get(delay) ?? 0) + 1);
+      if (!(delay > 0)) return;
+      this.#counts.set(delay, (this.#counts.get(delay) ?? 0) + 1);
+      this.#tellReal("record", Math.ceil(delay));
     }, this.#resolution).unref();
     return true;
   }
@@ -25,6 +44,7 @@ class ELDHistogram {
   }
   reset() {
     this.#counts.clear();
+    this.#tellReal("reset");
   }
   #sum(f) {
     return [...this.#counts].reduce((sum, [delay, count]) => sum + count * f(delay), 0);

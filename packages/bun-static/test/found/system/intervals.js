@@ -1,4 +1,5 @@
-// Intervals whose members the program changes.
+// Intervals whose members the program changes, and the histogram that one fills.
+const { monitorEventLoopDelay } = require("node:perf_hooks");
 
 const showToEngine = x => new Function("/* bun:jsc */")(x);
 const CASES = {
@@ -29,6 +30,23 @@ const CASES = {
       (console.log(starts[2] > starts[1]), clearInterval(timer));
     }, 10);
     showToEngine(timer);
+  },
+  async clonedHistogram() {
+    const histogram = monitorEventLoopDelay({ resolution: 1 });
+    async function sample() {
+      histogram.enable();
+      for (const { count } = histogram; histogram.count === count;) await Bun.sleep(2);
+      histogram.disable();
+    }
+    await sample();
+    const clone = structuredClone(histogram);
+    const report = () => console.log(clone.count === histogram.count, clone.max > 0, "enable" in clone);
+    report();
+    (await sample(), report());
+    (histogram.reset(), report());
+    await sample();
+    console.log(new Function("x", "/* bun:jsc */ return [x.enable(), x.disable(), x.reset()].join()")(histogram));
+    report();
   },
 };
 process.argv[2] ? CASES[process.argv[2]]() : console.log(Object.keys(CASES).join());

@@ -1109,6 +1109,8 @@ describe("bundler files option", () => {
   // it. A key with no file on disk is compiled with the options of the build.
   describe.concurrent("a key that is the path of a file on disk", () => {
     // Everything that a build gives: the logs, the name of each module, and the name and the text of each output.
+    // The name of an output is without its directory: an entry point that is a key still has the working
+    // directory for its root, whether a file is at the key or not.
     async function build(config: Bun.BuildConfig) {
       const result = await Bun.build({
         external: ["*/jsx-runtime", "*/jsx-dev-runtime"],

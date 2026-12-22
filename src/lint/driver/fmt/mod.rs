@@ -1658,8 +1658,9 @@ impl Run<'_> {
             }
             // For a `ConfigError`, such as a parser that no plugin provides, Prettier's `handleError` prints only
             // `error.message`.
-            Err(Unformatted::Thrown(why)) if why.starts_with(b"ConfigError: ") => {
-                let message = &why[b"ConfigError: ".len()..];
+            Err(Unformatted::Thrown(ref why))
+                if let Some(message) = why.strip_prefix(b"ConfigError: ") =>
+            {
                 let end = strings::index_of(message, b"\n    at ").unwrap_or(message.len());
                 self.error(&message[..end]);
                 self.out.exit_code = 1;

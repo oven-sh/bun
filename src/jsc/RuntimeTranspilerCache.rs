@@ -105,8 +105,14 @@ bun_core::declare_scope!(cache, visible);
 /// Version 66: A field or an accessor that moves into the constructor does not read the constructor's variables.
 /// Version 67: A string from a define, a macro, a path or a regular expression is folded by its UTF-16 code units,
 /// and bytes that are not UTF-8 are printed as U+FFFD.
-/// Version 68: A file that a test imports loads what it imports after a hoisted mock without waiting, where it can.
-const EXPECTED_VERSION: u32 = 68;
+/// Version 68: Fixes to the parser of version 61.
+/// Version 69: The computed key of a member with an experimental decorator is evaluated once.
+/// `var arguments` is printed in a function with a block function of that name beside parameters that are not simple.
+/// Version 70: A block-level function stays in its block next to an enum or an unreachable `let` of its name.
+/// Version 71: Of an unreachable `let` that stays for that, only the name is printed.
+/// Version 72: `module.require()` is printed as it is written in a file that gives its own `module` a value.
+/// Version 73: A file that a test imports loads what it imports after a hoisted mock without waiting, where it can.
+const EXPECTED_VERSION: u32 = 73;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

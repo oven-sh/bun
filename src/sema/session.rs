@@ -243,8 +243,12 @@ impl Session {
         stop_keeping_free_pages();
         let (runs, count) = (kept.len(), kept.len() + arenas.len());
         let (kept, arenas) = (Guarded::new(kept), Guarded::new(arenas));
-        in_parallel(count, &|index| {
-            if index < runs {
+        in_parallel(usize::from(count > 0) + count, &|index| {
+            // Only one thread at a time can return the pages that are free already, so that begins first.
+            if index == 0 {
+                return bun_alloc::mimalloc::mi_collect(true);
+            }
+            if index <= runs {
                 let run = kept.lock().pop();
                 return drop(run);
             }

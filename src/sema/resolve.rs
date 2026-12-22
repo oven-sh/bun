@@ -213,6 +213,12 @@ pub trait Host: Sync {
     fn content_mapper_processes(&self) -> Option<&crate::content_mapper::Processes> {
         None
     }
+    /// True if the extensions of `contentMappers` are registered, as they always are in `tsc`. Without
+    /// `content_mapper_processes` a mapped file is then loaded as an empty file. False for a caller that can't be
+    /// given `--runExternalCode`, like `bun lint`: a `.vue` file keeps the types of `declare module "*.vue"`.
+    fn registers_content_mappers(&self) -> bool {
+        false
+    }
     /// `ExtendedConfigCache`, for a host that reads many configuration files. Returns what
     /// `cache_extended_config` stored for the file at `path`.
     fn extended_config(&self, _path: &[u8]) -> Option<CachedConfig> {
@@ -470,14 +476,6 @@ pub enum ModuleDetection {
 }
 
 impl Options {
-    /// TS6307, TS6059 and the error about a changed common source directory hold the files of the program against the root
-    /// files.
-    pub fn reports_files_outside_its_roots(&self) -> bool {
-        self.composite
-            || !self.root_dir.is_empty()
-            || (!self.no_emit && !(self.out_dir.is_empty() && self.declaration_dir.is_empty()))
-    }
-
     /// `getParseFileRedirect`: if the file at `path` is a source of a referenced project, returns
     /// the `OutputDts` that's read instead.
     pub fn parse_file_redirect(&self, path: &[u8]) -> Option<&[u8]> {
@@ -488,6 +486,27 @@ impl Options {
     /// `GetProjectReferenceFromSource(path) != nil`
     pub fn is_source_of_referenced_project(&self, path: &[u8]) -> bool {
         self.referenced_source(path).is_some()
+    }
+
+    /// `getContentMapperConfigForSource`: the options of the referenced project that has the file at `path` as a source,
+    /// or else these.
+    pub(crate) fn config_for_source(&self, path: &[u8]) -> &Options {
+        self.referenced_source(path).map_or(self, |file| {
+            &self.referenced_options[self.referenced_projects[&file.project] as usize]
+        })
+    }
+
+    /// `isMappedProjectReferenceSource`: true if a content mapper of any referenced project that has the file called
+    /// `name` as a source reads it.
+    fn is_mapped_source_of_referenced_project(&self, name: &[u8]) -> bool {
+        let files = self.project_files.as_ref();
+        let per_project = files.and_then(|it| self.with_path(name, |path| it.sources.get(path)));
+        per_project.into_iter().flatten().any(|file| {
+            let project = self.referenced_projects.get(&file.project);
+            project.is_some_and(|&at| {
+                self.referenced_options[at as usize].is_content_mapped(&file.source)
+            })
+        })
     }
 
     /// `GetProjectReferenceFromOutputDts(path).Resolved.CompilerOptions()`
@@ -558,6 +577,19 @@ pub struct ProjectFiles {
     pub sources: FxHashMap<Vec<u8>, Vec<ProjectFile>>,
     /// By the `tspath.Path` of `OutputDts`: the keys of `sources`.
     pub outputs: FxHashMap<Vec<u8>, Vec<Vec<u8>>>,
+}
+
+impl ProjectFiles {
+    /// What `ParseInputOutputNames` does for each file.
+    pub fn add(&mut self, file: ProjectFile, case_sensitivity: CaseSensitivity) {
+        let path = to_path(&file.source, case_sensitivity).into_owned();
+        if !file.output_dts.is_empty() {
+            let output_path = to_path(&file.output_dts, case_sensitivity).into_owned();
+            let sources = self.outputs.entry(output_path).or_default();
+            sources.push(path.clone());
+        }
+        self.sources.entry(path).or_default().push(file);
+    }
 }
 
 /// `core.ScriptKind`, of source code.
@@ -927,9 +959,6 @@ pub struct Options {
     /// and the files only they bring in, aren't the project's sources: nothing is emitted for them, so `rootDir` and
     /// `composite` don't apply to them. `None`: all of them belong to it.
     pub own_roots: Option<usize>,
-    /// Root files that nothing outside them can see unless it names them. They keep their numbers and are read when a file
-    /// names them.
-    pub roots_read_when_named: FxHashSet<Vec<u8>>,
     /// Whoever checks a leaf calls `Files::parse_leaf` first, if it `awaits_parse`.
     pub parses_leaves_when_checked: bool,
     /// A root file, a script, whose global declarations and ambient modules count only where no other file declares the name.
@@ -1048,8 +1077,8 @@ pub struct Options {
     pub jsx_factory: Vec<u8>,
     pub jsx_fragment_factory: Vec<u8>,
     pub react_namespace: Vec<u8>,
-    /// `ParsedOptions.ContentMappers`: the entries of `contentMappers` that are in use. Empty unless the host allows
-    /// content mappers to run.
+    /// `ParsedOptions.ContentMappers`: the entries of `contentMappers` that are in use. Empty unless
+    /// `Host::registers_content_mappers`.
     pub content_mappers: Vec<crate::content_mapper::Mapper>,
     /// `ContentMapperExtensionRewrites`
     pub content_mapper_extension_rewrites: Vec<crate::content_mapper::ExtensionRewrite>,
@@ -2493,8 +2522,10 @@ struct Caches<'h> {
     dirs: Memo<&'h [u8], bool>,
     files: Memo<&'h [u8], bool>,
     /// The results of `resolve_module_name`. The key is `Resolver::redirect`, the directory, `//`, the mode as a digit, and
-    /// the specifier. No directory contains `//`.
+    /// the specifier. No directory contains `//`. For a non-relative specifier it's `first_directory_to_search`.
     resolved: Memo<&'h [u8], CachedResolution<'h>>,
+    /// The length of each directory's `first_directory_to_search`.
+    first_to_search: Memo<&'h [u8], usize>,
     /// `knownSymlinks.Directories`: the symlink target of a package directory in `node_modules`.
     /// `None`: it isn't a symlink.
     linked_packages: Memo<&'h [u8], Option<&'h [u8]>>,
@@ -2509,6 +2540,7 @@ impl Caches<'_> {
             dirs: Memo::new(memo_kind),
             files: Memo::new(memo_kind),
             resolved: Memo::new(memo_kind),
+            first_to_search: Memo::new(memo_kind),
             linked_packages: Memo::new(memo_kind),
             manifest_texts: None,
         }
@@ -2537,6 +2569,38 @@ pub struct Resolver<'h> {
     redirect: u32,
     /// `Some` in a compile build: what the code question needs. See `code.rs`.
     code: Option<Box<CodeState<'h>>>,
+    /// The same in a resolver and its `redirected` resolvers.
+    content_mappers: ContentMapperResolution<'h>,
+}
+
+/// `module.ContentMapperResolution`
+#[derive(Clone)]
+struct ContentMapperResolution<'h> {
+    /// The options of the program, which have its `ProjectReferenceSources`.
+    program: &'h Options,
+    /// `allContentMapperExtensions`
+    all_extensions: Vec<&'h [u8]>,
+}
+
+impl<'h> ContentMapperResolution<'h> {
+    fn new(program: &'h Options) -> Self {
+        let mut all_extensions = Vec::new();
+        for extension in program.all_content_mapper_extensions() {
+            if !all_extensions.contains(&extension) {
+                all_extensions.push(extension);
+            }
+        }
+        ContentMapperResolution {
+            program,
+            all_extensions,
+        }
+    }
+
+    /// The longest of `all_extensions` that `path` ends with. Empty if there's none.
+    fn longest_extension<'p>(&self, path: &'p [u8]) -> &'p [u8] {
+        let extensions = self.all_extensions.iter().copied();
+        crate::content_mapper::longest_extension(path, extensions, CaseSensitivity::Sensitive)
+    }
 }
 
 /// `guessDirectorySymlinkFromFilePaths`: the real path of the symlinked directory and the path of the symlink,
@@ -2917,6 +2981,7 @@ impl<'h> Resolver<'h> {
             redirected: redirected.collect(),
             redirect: 0,
             code: None,
+            content_mappers: ContentMapperResolution::new(options),
         }
     }
 
@@ -2972,6 +3037,7 @@ impl<'h> Resolver<'h> {
             redirected: Vec::new(),
             redirect: 1 + project as u32,
             code: None,
+            content_mappers: self.content_mappers.clone(),
         });
         (redirected, source)
     }
@@ -2998,7 +3064,8 @@ impl<'h> Resolver<'h> {
             return found.to_vec();
         };
         look.outcome.has_original_path.set(true);
-        self.links.lock().push((self.keep(found), self.keep(&real)));
+        let link = (self.keep(found), self.keep(&real));
+        self.links.lock().push(link);
         real
     }
 
@@ -3232,7 +3299,7 @@ impl<'h> Resolver<'h> {
         from: &[u8],
         mode: ResolutionMode,
     ) -> Option<ResolvedModule<'h>> {
-        let key = resolution_key(self.redirect, spec, from, mode);
+        let key = self.resolution_key(spec, from, mode);
         if let Some(&known) = self.caches.resolved.get_ref(key.as_slice()) {
             return known.module();
         }
@@ -3245,6 +3312,50 @@ impl<'h> Resolver<'h> {
         };
         let known = self.caches.resolved.insert_ref(self.keep(&key), found);
         known.module()
+    }
+
+    /// The key of `Caches::resolved`. Only the directory of `from` is used.
+    fn resolution_key(
+        &self,
+        spec: &[u8],
+        from: &[u8],
+        mode: ResolutionMode,
+    ) -> smallvec::SmallVec<[u8; 256]> {
+        let mut dir = parent_directory(from);
+        if !is_relative(spec)
+            && self.options.removed_module_resolution != Some(RemovedModuleResolution::Classic)
+        {
+            dir = self.first_directory_to_search(dir);
+        }
+        let mode = match mode {
+            ResolutionMode::None => b"//0",
+            ResolutionMode::Import => b"//1",
+            ResolutionMode::Require => b"//2",
+        };
+        let mut key = smallvec::SmallVec::new();
+        for part in [&self.redirect.to_le_bytes()[..], dir, mode, spec] {
+            key.extend_from_slice(part);
+        }
+        key
+    }
+
+    /// The nearest of `dir` and its ancestors that has a `package.json` or a `node_modules`, or is directly in a
+    /// `node_modules`. The search for a non-relative name sees nothing below it, so it has the same result from both.
+    fn first_directory_to_search<'d>(&self, dir: &'d [u8]) -> &'d [u8] {
+        let memo = &self.caches.first_to_search;
+        if let Some(&len) = memo.get_ref(dir) {
+            return &dir[..len];
+        }
+        let first = ancestors(dir).find_map(|it| {
+            if let Some(&len) = memo.get_ref(it) {
+                return Some(len);
+            }
+            let is_first = parent_directory(it).ends_with(b"/node_modules")
+                || self.is_file(&inside(it, b"package.json"))
+                || self.is_dir(&inside(it, b"node_modules"));
+            is_first.then_some(it.len())
+        });
+        &dir[..*memo.insert_ref(self.keep(dir), first.unwrap_or(dir.len()))]
     }
 
     /// Records in `tracer` every step of `resolve_module_name`, also of a name whose result is cached.
@@ -3317,7 +3428,7 @@ impl<'h> Resolver<'h> {
         if self.options.content_mappers.is_empty() {
             return None;
         }
-        let key = resolution_key(self.redirect, spec, from, mode);
+        let key = self.resolution_key(spec, from, mode);
         match *self.caches.resolved.get_ref(key.as_slice())? {
             CachedResolution::Found(_) => None,
             CachedResolution::NotFound { unclaimed } => unclaimed,
@@ -4147,9 +4258,12 @@ impl<'h> Resolver<'h> {
             let exists =
                 self.is_file(path) || self.source_of_project_reference_redirect(path).is_some();
             if exists && let Some(unclaimed) = self.unclaimed_content_mapper_file(path, look) {
-                look.trace(18140, &[Arg::Path(&unclaimed)]);
-                let mut first = look.outcome.unclaimed_candidate.borrow_mut();
-                first.get_or_insert(unclaimed);
+                // Otherwise only another project registers the extension.
+                if (self.options.content_mapper_file_matcher).has_registered_extension(&unclaimed) {
+                    look.trace(18140, &[Arg::Path(&unclaimed)]);
+                    let mut first = look.outcome.unclaimed_candidate.borrow_mut();
+                    first.get_or_insert(unclaimed);
+                }
                 return false;
             }
             look.trace(if exists { 6097 } else { 6096 }, &[Arg::Path(path)]);
@@ -4158,8 +4272,7 @@ impl<'h> Resolver<'h> {
         let found = if self.options.module_suffixes.is_empty() {
             lookup(path).then(|| path.to_vec())
         } else {
-            let mut extra = crate::content_mapper::extensions_of(&self.options.content_mappers);
-            let extension = match extra.any(|it| it == extension) {
+            let extension = match self.content_mappers.all_extensions.contains(&extension) {
                 true => extension,
                 false => known_extension(path),
             };
@@ -4177,18 +4290,54 @@ impl<'h> Resolver<'h> {
     }
 
     /// `unclaimedContentMapperFile`: returns the name that the existing file at `path` would be loaded with, if it has
-    /// a content mapper's extension and no mapper reads it. An `include` matches the name a file is loaded with, which
-    /// is the real path of a file that a package name resolves to.
+    /// a content mapper's extension and no mapper of the importing project or of a referenced project reads it.
     fn unclaimed_content_mapper_file(&self, path: &[u8], look: Look) -> Option<Vec<u8>> {
-        let mapper_files = &self.options.content_mapper_file_matcher;
-        if !mapper_files.has_registered_extension(path) {
+        if self.content_mappers.longest_extension(path).is_empty() {
             return None;
         }
-        let loaded = match look.resolves_symlinks && strings::contains(path, b"/node_modules/") {
+        let loaded = self.loaded_path(path, look);
+        let is_claimed = self.options.is_content_mapped(&loaded)
+            || (self.content_mappers.program).is_mapped_source_of_referenced_project(&loaded);
+        (!is_claimed).then_some(loaded)
+    }
+
+    /// `loadedPath`: the name that the file at `path` is loaded with, which is the real path of a file that a package
+    /// name resolves to. A mapper's `include` and the sources of referenced projects match that name.
+    fn loaded_path(&self, path: &[u8], look: Look) -> Vec<u8> {
+        match look.resolves_symlinks && strings::contains(path, b"/node_modules/") {
             true => self.real_path(path, look),
             false => path.to_vec(),
+        }
+    }
+
+    /// `tryMappedProjectReferenceSource`, if only a referenced project registers the extension of `path`. Only its mapped
+    /// sources resolve with that extension. Other files resolve as if it weren't registered.
+    fn try_mapped_project_reference_source(&self, path: &[u8], look: Look) -> Option<Vec<u8>> {
+        let extension = self.content_mappers.longest_extension(path);
+        let mut own = crate::content_mapper::extensions_of(&self.options.content_mappers);
+        if extension.is_empty() || !look.resolves_typescript || own.any(|it| it == extension) {
+            return None;
+        }
+        let stem = &path[..path.len() - extension.len()];
+        let suffixes = match self.options.module_suffixes.as_slice() {
+            [] => &[Vec::new()],
+            suffixes => suffixes,
         };
-        mapper_files.is_unclaimed(&loaded).then_some(loaded)
+        let mut candidates = suffixes.iter().map(|it| [stem, it, extension].concat());
+        let found = candidates.find(|path| {
+            if !self.is_file(path) {
+                look.trace(6096, &[Arg::Path(path)]);
+                return false;
+            }
+            let loaded = self.loaded_path(path, look);
+            (self.content_mappers.program).is_mapped_source_of_referenced_project(&loaded)
+        })?;
+        look.trace(6097, &[Arg::Path(&found)]);
+        // As in `try_file`.
+        look.outcome.package_id.replace(None);
+        look.outcome.has_original_path.set(false);
+        look.outcome.using_extra_extension.set(true);
+        Some(found)
     }
 
     /// `projectReferenceDtsFakingVfs.FileExists`: the source file from which a referenced project
@@ -4318,6 +4467,9 @@ impl<'h> Resolver<'h> {
         let path = strings::without_trailing_slash(candidate);
         let base = strings::last_index_of_char(path, b'/').map_or(0, |i| i + 1);
         let dot = base + strings::last_index_of_char(&path[base..], b'.')?;
+        if let Some(found) = self.try_mapped_project_reference_source(path, look) {
+            return Some(found);
+        }
         // `SplitExtension`. `RemoveFileExtension` removes `.d.ts` as a whole.
         let extra_extension = || {
             let extra = crate::content_mapper::extensions_of(&self.options.content_mappers);
@@ -5520,21 +5672,6 @@ pub(crate) fn paths_of_types_versions(json: &Json) -> Option<Paths> {
     )
 }
 
-/// The key of `Caches::resolved`. Only the directory of `from` is used.
-fn resolution_key(redirect: u32, spec: &[u8], from: &[u8], mode: ResolutionMode) -> Vec<u8> {
-    [
-        &redirect.to_le_bytes()[..],
-        parent_directory(from),
-        match mode {
-            ResolutionMode::None => b"//0",
-            ResolutionMode::Import => b"//1",
-            ResolutionMode::Require => b"//2",
-        },
-        spec,
-    ]
-    .concat()
-}
-
 /// `MatchPatternOrExact`: finds the entry of `table` for `name`. That's an exact match, or else the
 /// matching pattern with the longest prefix (the first one on a tie). Returns the pattern, the
 /// value and the text matched by the `*`.
@@ -5636,11 +5773,11 @@ pub fn mangle_scoped(name: &[u8]) -> Vec<u8> {
 const TYPESCRIPT_VERSION: Version<'static> = Version {
     major: 7,
     minor: 1,
-    patch: 1,
-    prerelease: b"rc",
+    patch: 2,
+    prerelease: b"",
 };
 /// `core.Version`
-pub const VERSION_C: &core::ffi::CStr = c"7.1.1-rc";
+pub const VERSION_C: &core::ffi::CStr = c"7.1.2";
 const VERSION: &[u8] = VERSION_C.to_bytes();
 /// `core.VersionMajorMinor`
 const VERSION_MAJOR_MINOR: &[u8] = b"7.1";

@@ -16,6 +16,7 @@
 #include "ZigGlobalObject.h"
 #include "headers-handwritten.h"
 #include "IsolatedModuleCache.h"
+#include "JSCommonJSModule.h"
 
 // ref: JSModuleLoader.cpp
 // ref: ModuleAnalyzer.cpp
@@ -215,6 +216,27 @@ extern "C" void JSC_JSModuleRecord__addImportEntrySource(JSModuleRecord* moduleR
 extern "C" JSModuleRecord* Bun__createPrelinkedModuleRecordForPipeline(Zig::GlobalObject*, JSModuleLoader*, const Identifier& key, const SourceCode&);
 
 static EncodedJSValue fallbackParse(JSGlobalObject* globalObject, JSModuleLoader*, const Identifier& moduleKey, const SourceCode& sourceCode, JSPromise* promise, JSModuleRecord* resultValue = nullptr);
+
+// False too if the text has an error. The file may have been written anew since the require().
+static bool exportsAndImportsNothing(JSGlobalObject* globalObject, JSModuleLoader* moduleLoader, const Identifier& moduleKey, const SourceCode& sourceCode)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    ParserError error;
+    std::unique_ptr<ModuleProgramNode> moduleProgramNode = parseRootNode<ModuleProgramNode>(
+        vm, sourceCode, ImplementationVisibility::Public, JSParserBuiltinMode::NotBuiltin,
+        StrictModeLexicallyScopedFeature, JSParserScriptMode::Module, SourceParseMode::ModuleAnalyzeMode, error);
+    if (error.isValid())
+        return false;
+    ModuleAnalyzer moduleAnalyzer(globalObject, moduleLoader, moduleKey, sourceCode, moduleProgramNode->features());
+    RETURN_IF_EXCEPTION(scope, false);
+    auto result = moduleAnalyzer.analyze(*moduleProgramNode);
+    if (!result)
+        return false;
+    JSModuleRecord* record = result.value();
+    return !record->hasTLA() && record->requestedModules().isEmpty() && record->exportEntries().isEmpty() && record->starExportEntries().isEmpty();
+}
+
 extern "C" EncodedJSValue Bun__analyzeTranspiledModule(JSGlobalObject* globalObject, JSModuleLoader* moduleLoader, const Identifier& moduleKey, const SourceCode& sourceCode, JSPromise* promise)
 {
     VM& vm = globalObject->vm();
@@ -225,7 +247,19 @@ extern "C" EncodedJSValue Bun__analyzeTranspiledModule(JSGlobalObject* globalObj
         return promise;
     };
 
+    bool hasRun = Bun::hasRunAsCommonJS(uncheckedDowncast<Zig::GlobalObject>(globalObject), moduleLoader, moduleKey);
+    RETURN_IF_EXCEPTION(scope, JSValue::encode(promise->rejectWithCaughtException(vm, scope)));
+    if (hasRun) [[unlikely]] {
+        bool hasNothingElse = exportsAndImportsNothing(globalObject, moduleLoader, moduleKey, sourceCode);
+        RETURN_IF_EXCEPTION(scope, JSValue::encode(promise->rejectWithCaughtException(vm, scope)));
+        if (hasNothingElse) {
+            SourceCode empty = makeSource(emptyString(), sourceCode.provider()->sourceOrigin(), SourceTaintedOrigin::Untainted, String { sourceCode.provider()->sourceURL() }, TextPosition(), SourceProviderSourceType::Module, SourceProvenance::Static);
+            RELEASE_AND_RETURN(scope, fallbackParse(globalObject, moduleLoader, moduleKey, empty, promise));
+        }
+    }
+
     auto provider = static_cast<Zig::SourceProvider*>(sourceCode.provider());
+    Zig::willRunModuleText(uncheckedDowncast<Zig::GlobalObject>(globalObject), *provider);
 
     if (provider->m_moduleInfo == nullptr) {
         // A module of the executable's pre-resolved graph carries no module_info of its own: the graph is its record.
@@ -270,8 +304,14 @@ static EncodedJSValue fallbackParse(JSGlobalObject* globalObject, JSModuleLoader
     std::unique_ptr<ModuleProgramNode> moduleProgramNode = parseRootNode<ModuleProgramNode>(
         vm, sourceCode, ImplementationVisibility::Public, JSParserBuiltinMode::NotBuiltin,
         StrictModeLexicallyScopedFeature, JSParserScriptMode::Module, SourceParseMode::ModuleAnalyzeMode, error);
+    // As JSModuleLoader::makeModule() does for a module that is parsed there.
+    auto rejectWithErrorOfModule = [&](JSValue error) {
+        if (auto* instance = dynamicDowncast<ErrorInstance>(error))
+            JSModuleLoader::attachErrorInfo(globalObject, instance, nullptr, moduleKey, ScriptFetchParameters::JavaScript, JSModuleLoader::ModuleFailure::Kind::Evaluation);
+        return rejectWithError(error);
+    };
     if (error.isValid())
-        RELEASE_AND_RETURN(scope, JSValue::encode(rejectWithError(error.toErrorObject(globalObject, sourceCode))));
+        RELEASE_AND_RETURN(scope, JSValue::encode(rejectWithErrorOfModule(error.toErrorObject(globalObject, sourceCode))));
     ASSERT(moduleProgramNode);
 
     ModuleAnalyzer moduleAnalyzer(globalObject, moduleLoader, moduleKey, sourceCode, moduleProgramNode->features());
@@ -280,10 +320,12 @@ static EncodedJSValue fallbackParse(JSGlobalObject* globalObject, JSModuleLoader
     auto result = moduleAnalyzer.analyze(*moduleProgramNode);
     if (!result) {
         auto [errorType, message] = std::move(result.error());
-        RELEASE_AND_RETURN(scope, JSValue::encode(rejectWithError(createError(globalObject, errorType, message))));
+        RELEASE_AND_RETURN(scope, JSValue::encode(rejectWithErrorOfModule(createError(globalObject, errorType, message))));
     }
 
     JSModuleRecord* moduleRecord = result.value();
+    if (!resultValue)
+        vm.heap.reportExtraMemoryAllocated(moduleRecord, moduleRecord->sourceCode().memoryCost());
 
     if (resultValue != nullptr) {
         auto actual = dumpRecordInfo(resultValue);

@@ -129,13 +129,15 @@ pub(crate) mod reader {
 
     #[inline(always)]
     fn addr_from_args(global_object: &JSGlobalObject, arguments: &[JSValue]) -> JsResult<usize> {
-        let base = if !arguments.is_empty() && arguments[0].is_number() {
-            arguments[0].as_ptr_address()
-        } else if !arguments.is_empty()
-            && arguments[0].is_big_int()
-            && arguments[0].is_big_int_in_uint64_range(1, usize::MAX as u64)
+        let base = if let [first, ..] = *arguments
+            && first.is_number()
         {
-            arguments[0].to_uint64_no_truncate() as usize
+            first.as_ptr_address()
+        } else if let [first, ..] = *arguments
+            && first.is_big_int()
+            && first.is_big_int_in_uint64_range(1, usize::MAX as u64)
+        {
+            first.to_uint64_no_truncate() as usize
         } else {
             return Err(global_object.throw_invalid_arguments(format_args!("Expected a pointer")));
         };
@@ -309,10 +311,10 @@ pub(crate) mod reader {
 }
 
 pub(crate) fn ptr(global_this: &JSGlobalObject, _: JSValue, arguments: &[JSValue]) -> JSValue {
-    match arguments.len() {
-        0 => ptr_(global_this, JSValue::ZERO, None),
-        1 => ptr_(global_this, arguments[0], None),
-        _ => ptr_(global_this, arguments[0], Some(arguments[1])),
+    match *arguments {
+        [] => ptr_(global_this, JSValue::UNDEFINED, None),
+        [value] => ptr_(global_this, value, None),
+        [value, byte_offset, ..] => ptr_(global_this, value, Some(byte_offset)),
     }
 }
 

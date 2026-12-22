@@ -975,6 +975,10 @@ pub mod bv2_impl {
             }
 
             /// What a key of `files` is to the entry point or the import that names it.
+            #[expect(
+                clippy::large_enum_variant,
+                reason = "a value is taken apart where it is made"
+            )]
             pub(crate) enum FilesKey<'k> {
                 /// The key is the path of a file on disk. Its module is the one that an import of the file makes:
                 /// this is the resolver's result for the path, with the package.json and tsconfig.json settings of
@@ -1061,7 +1065,12 @@ pub mod bv2_impl {
                     if !self.names_file_on_disk(key, resolver.opts.preserve_symlinks_in_results) {
                         return Some(FilesKey::InMemory(key));
                     }
-                    let found = resolver.resolve(bun_paths::dirname_or_root(key), key, kind);
+                    // As an importer beside the file spells it: a share is not `//host/share`, which is a URL to the resolver.
+                    let path = match bun_paths::to_native(key) {
+                        std::borrow::Cow::Borrowed(_) => key,
+                        std::borrow::Cow::Owned(native) => arena.alloc_slice_copy(&native),
+                    };
+                    let found = resolver.resolve(bun_paths::dirname_or_root(path), path, kind);
                     Some(match found {
                         Ok(result)
                             if !result.flags.is_external()

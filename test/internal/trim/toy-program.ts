@@ -163,23 +163,23 @@ __attribute__((noreturn)) void Bun__abortForRemovedFeature(unsigned short featur
 #define GUARDED_BUILTIN(feature, builtin, function, ...) (__extension__({ if (Bun__removableFeatureState.removal[feature]) Bun__abortForRemovedFeature(feature); RECORD_OF(feature, function, 1, 1, builtin); function(__VA_ARGS__); }))
 `;
 
-function commonSources(count: number): Record<string, string> {
+function commonSources(count: number, attributesOfCaller = ""): Record<string, string> {
   return {
     "guard.h": guardSource,
     "feature_code.c": `
     const char feature_table[62] = "${alphabet}";
     const int feature_numbers[8192] = { 1, 2, 3 };
     ${manyFunctions("feature_code_", count)}
-    int feature_code(int x) { ${callAll("feature_code_", count)} return x + feature_table[x & 31] + feature_numbers[x & 8191]; }
+    ${attributesOfCaller}int feature_code(int x) { ${callAll("feature_code_", count)} return x + feature_table[x & 31] + feature_numbers[x & 8191]; }
   `,
     "entry.c": `int feature_code(int); __attribute__((noinline)) int entered(int x) { return feature_code(x) * 3 + feature_code(x + 1); }\n`,
     "table.c": `const char retained_table[62] = "${alphabet}";`,
   };
 }
 
-export function plainSources(format: ToyFormat, count: number = 1500): Record<string, string> {
+export function plainSources(format: ToyFormat, count: number = 1500, attributesOfCaller?: string): Record<string, string> {
   return {
-    ...commonSources(count),
+    ...commonSources(count, attributesOfCaller),
     "embedder.c": embedderSource(format),
     "main.c": `
     #include "guard.h"
@@ -653,6 +653,33 @@ export async function run(
   const withoutCoreDump = isWindows ? cmd : ["/bin/sh", "-c", `ulimit -c 0 && exec "$@"`, "--", ...cmd];
   const { stdout, stderr, exitCode } = await runCommand(withoutCoreDump, cwd, { ...bunEnv, ...env });
   return { stdout, stderr, exitCode };
+}
+
+const objectsMade = new Map<string, Promise<Buffer | undefined>>();
+
+/** Most cases compile the same few sources. The same command makes the same object of the same files: those that it names, and those that they name. */
+export async function compileOnce(cmd: string[], source: string, output: string, folder: string): Promise<ProcessResult> {
+  const files = [...new Bun.Glob("**").scanSync(folder)].sort();
+  const named = new Map<string, string>();
+  const follow = (text: string) => {
+    for (const name of files) {
+      if (named.has(name) || !text.includes(basename(name))) continue;
+      named.set(name, readFileSync(join(folder, name), "latin1"));
+      follow(named.get(name)!);
+    }
+  };
+  follow([...cmd, source].join(" "));
+  const key = JSON.stringify([cmd, source, ...named]);
+  const earlier = objectsMade.get(key);
+  const object = earlier && (await earlier);
+  if (object) {
+    writeFileSync(join(folder, output), object);
+    return cleanExit;
+  }
+  const compiled = run([...cmd, "-c", source, "-o", output], folder);
+  const read = (result: ProcessResult) => (Bun.deepEquals(result, cleanExit) ? readFileSync(join(folder, output)) : undefined);
+  objectsMade.set(key, compiled.then(read).catch(() => undefined));
+  return compiled;
 }
 
 export async function exitCodeOf(folder: string, name: string, args: string[] = []): Promise<number> {

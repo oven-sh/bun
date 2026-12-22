@@ -6089,6 +6089,18 @@ describe.concurrent("bundler", () => {
     run: { stdout: "1 2 3 4,5" },
   });
   for (const format of ["esm", "cjs", "iife"] as const) {
+    itBundled(`default/CommonJSExportReadInESMKeepsMissingImportError_${format}`, {
+      files: {
+        "/entry.js": `import { missing } from 'reads'; console.log(missing)`,
+        "/node_modules/reads/index.js": `export const es = 1; if (es) console.log(exports.es)`,
+      },
+      format,
+      bundleErrors: {
+        "/entry.js": ['No matching export in "node_modules/reads/index.js" for import "missing"'],
+      },
+    });
+  }
+  for (const format of ["esm", "cjs", "iife"] as const) {
     itBundled(`default/TypeScriptStoresItsOwnExportOnExports_${format}`, {
       files: {
         "/entry.js": `import { a } from './stores.ts'; console.log(a)`,

@@ -4025,7 +4025,8 @@ declare module "bun" {
      *
      * A key that is the absolute path of a file on disk is compiled with the
      * settings of that file: the `"type"` and `"sideEffects"` of its `package.json`,
-     * and the `tsconfig.json` of its directory.
+     * and the `tsconfig.json` of its directory. The key must be the real path of
+     * the file: a path through a symbolic link qualifies only with `preserveSymlinks`.
      *
      * File contents can be provided as:
      * - `string` - The source code as a string

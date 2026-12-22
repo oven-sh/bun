@@ -7,6 +7,7 @@ use core::ffi::{c_int, c_uint};
 #[cfg(not(windows))]
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::borrow::Cow;
 
 use crate::webcore::{self, BlobSizeType};
 use bun_core::vec::{BorrowedBuf, BorrowedCursor, append_with};
@@ -18,7 +19,7 @@ use bun_jsc::debugger::AsyncTaskTracker;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{ArrayBuffer, JSGlobalObject, JSValue, JsResult, PinnedArrayBuffer, StringJsc as _};
 use bun_paths::{self as paths, OSPath, OSPathChar, OSPathSliceZ, Path};
-use bun_standalone_graph::compiled_program::SourcePathKind;
+use bun_standalone_graph::compiled_program::{SourcePathKind, normalize_source_path};
 use bun_sys::FdExt as _;
 use bun_sys::{self as sys, E, Fd as FD, Maybe, Mode, SystemErrno};
 use bun_threading::UnboundedQueue;
@@ -6908,16 +6909,16 @@ impl NodeFS {
             |errno: E| Err(sys::Error::from_code(errno, sys::Tag::rename).with_path_dest(old, new));
         let graph = compiled_program_graph();
         // The working directory may move with `old`.
-        let key = |path| {
-            (graph.and_then(|_| bun_standalone_graph::normalize_source_path(path)))
-                .unwrap_or_default()
+        let resolve = |path| match graph.is_none() || paths::is_fully_qualified(path) {
+            true => Cow::Borrowed(path),
+            false => Cow::Owned(normalize_source_path(path).unwrap_or_default().into_vec()),
         };
-        let old_key = key(old);
+        let old_key = resolve(old);
         let near_old = graph.filter(|graph| graph.may_answer_for(&old_key));
         if near_old.is_some_and(|graph| holds_more_than_disk(graph, old)) {
             return refused(E::EROFS);
         }
-        let new_key = key(new);
+        let new_key = resolve(new);
         let near_new = graph.filter(|graph| graph.may_answer_for(&new_key));
         if near_new.is_some_and(|graph| refuses_rename_over(graph, new)) && sys::exists(old) {
             return refused(E::ENOTEMPTY);
@@ -6925,7 +6926,7 @@ impl NodeFS {
         let from = args.old_path.slice_z(&mut self.sync_error_buf);
         sys::rename(from, to).map_err(|err| err.with_path_dest(old, new))?;
         // Two names of one file are both left as they are.
-        if near_old.or(near_new).is_some() && (!sys::exists(old) || key(old) != old_key) {
+        if near_old.or(near_new).is_some() && (!sys::exists(old) || resolve(old) != old_key) {
             if let Some(graph) = near_old {
                 graph.forget_source_path(&old_key);
             }

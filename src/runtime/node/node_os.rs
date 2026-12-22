@@ -3,6 +3,7 @@ use core::ffi::{c_char, c_uint};
 
 use bun_core::String as BunString;
 use bun_jsc::bindgen::JsScope;
+#[cfg(not(windows))]
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{JSGlobalObject, JSValue, JsResult};
 
@@ -37,10 +38,13 @@ pub(crate) extern "C" fn freemem() -> u64 {
 
 mod _impl {
     use super::*;
+    use crate::node::types::Encoding;
     use bun_core::env_var;
     #[cfg(not(windows))]
     use bun_core::{fmt as bun_fmt, strings};
-    use bun_jsc::{StringJsc as _, SysErrorJsc as _, SystemError};
+    #[cfg(windows)]
+    use bun_jsc::StringJsc as _;
+    use bun_jsc::{SysErrorJsc as _, SystemError};
 
     #[cfg(not(windows))]
     use bun_sys::c;
@@ -521,12 +525,15 @@ mod _impl {
     }
 
     pub(crate) fn homedir(cx: &mut JsScope<'_>) -> JsResult<BunString> {
-        let global = cx.global();
+        Ok(BunString::clone_utf8(&homedir_bytes(cx.global())?))
+    }
+
+    fn homedir_bytes(global: &JSGlobalObject) -> JsResult<Vec<u8>> {
         // In Node.js, this is a wrapper around uv_os_homedir.
         #[cfg(windows)]
         {
             return match windows::home_directory() {
-                Ok(home) => Ok(BunString::clone_utf16(&home)),
+                Ok(home) => Ok(bun_core::strings::wtf16_to_wtf8(&home)),
                 Err(errno) => Err(global.throw_value(
                     bun_sys::Error::from_code(errno, bun_sys::Tag::uv_os_homedir).to_js(global),
                 )),
@@ -538,17 +545,17 @@ mod _impl {
             // environment variable, then falls back to reading the passwd entry.
             if let Some(home) = env_var::HOME.get() {
                 if !home.is_empty() {
-                    return Ok(BunString::clone_utf8(home));
+                    return Ok(home.to_vec());
                 }
             }
 
-            let found = find_passwd_entry(|entry| c_text(entry.pw_dir));
+            let found = find_passwd_entry(|entry| c_bytes(entry.pw_dir));
             match found {
                 Ok(Some(home)) => Ok(home),
                 // bionic has no passwd entries for app uids; with HOME also unset
                 // (zygote/run-as), return a usable default rather than throwing.
                 #[cfg(target_os = "android")]
-                Ok(None) => Ok(BunString::static_("/data/local/tmp")),
+                Ok(None) => Ok(b"/data/local/tmp".to_vec()),
                 // in uv__getpwuid_r, null result throws UV_ENOENT.
                 #[cfg(not(target_os = "android"))]
                 Ok(None) => Err(global.throw_value(
@@ -595,11 +602,11 @@ mod _impl {
     }
 
     #[cfg(not(windows))]
-    fn c_text(text: *const c_char) -> BunString {
+    fn c_bytes(text: *const c_char) -> Vec<u8> {
         match text.is_null() {
-            true => BunString::EMPTY,
+            true => Vec::new(),
             // SAFETY: the texts of a passwd entry end with NUL.
-            false => BunString::clone_utf8(unsafe { bun_core::ffi::cstr(text) }.to_bytes()),
+            false => unsafe { bun_core::ffi::cstr(text) }.to_bytes().to_vec(),
         }
     }
 
@@ -1002,70 +1009,59 @@ mod _impl {
         }
     }
 
+    /// Node's `ParseEncoding`, which stops at a NUL and doesn't know "utf16-le".
+    fn parse_encoding(name: &BunString) -> Option<Encoding> {
+        let name = name.to_utf8();
+        let name = bun_core::slice_to_nul(&name);
+        Encoding::from(name).filter(|_| !name.eq_ignore_ascii_case(b"utf16-le"))
+    }
+
     pub(crate) fn user_info(
         cx: &mut JsScope<'_>,
-        options: &crate::generated_bindgen::node_os::UserInfoOptions<'_>,
+        options: &crate::generated_bindgen::node_os::UserInfoOptions,
     ) -> JsResult<JSValue> {
-        let _ = options; // TODO:
+        let global_this = cx.global();
+        let encoding = options.encoding.as_ref().and_then(parse_encoding);
+        let encoding = encoding.unwrap_or(Encoding::Utf8);
+        let encode = |text: &[u8]| encoding.encode_with_max_size(global_this, text.len(), text);
 
         // What the passwd file says, whatever HOME, USER and SHELL say. A container may run as a user that the file doesn't list.
         #[cfg(not(windows))]
         if let Ok(Some((username, home, shell, uid, gid))) = find_passwd_entry(|entry| {
             (
-                c_text(entry.pw_name),
-                c_text(entry.pw_dir),
-                c_text(entry.pw_shell),
+                c_bytes(entry.pw_name),
+                c_bytes(entry.pw_dir),
+                c_bytes(entry.pw_shell),
                 entry.pw_uid,
                 entry.pw_gid,
             )
         }) {
-            let global_this = cx.global();
             let result = JSValue::create_empty_object(global_this, 5);
-            result.put(global_this, b"homedir", home.into_js(global_this)?);
-            result.put(global_this, b"username", username.into_js(global_this)?);
-            result.put(global_this, b"shell", shell.into_js(global_this)?);
+            result.put(global_this, b"homedir", encode(&home)?);
+            result.put(global_this, b"username", encode(&username)?);
+            result.put(global_this, b"shell", encode(&shell)?);
             result.put(global_this, b"uid", JSValue::js_number(uid as f64));
             result.put(global_this, b"gid", JSValue::js_number(gid as f64));
             return Ok(result);
         }
 
-        let home = homedir(cx)?;
-        let global_this = cx.global();
+        let home = homedir_bytes(global_this)?;
+        let username = env_var::USER.get().unwrap_or(b"unknown");
         let result = JSValue::create_empty_object(global_this, 5);
 
-        result.put(global_this, b"homedir", home.into_js(global_this)?);
+        result.put(global_this, b"homedir", encode(&home)?);
+        result.put(global_this, b"username", encode(username)?);
 
         #[cfg(windows)]
         {
-            result.put(
-                global_this,
-                b"username",
-                bun_string_jsc::create_utf8_for_js(
-                    global_this,
-                    env_var::USER.get().unwrap_or(b"unknown"),
-                )?,
-            );
             result.put(global_this, b"uid", JSValue::js_number(-1.0));
             result.put(global_this, b"gid", JSValue::js_number(-1.0));
             result.put(global_this, b"shell", JSValue::NULL);
         }
         #[cfg(not(windows))]
         {
-            let username = env_var::USER.get().unwrap_or(b"unknown");
-
-            result.put(
-                global_this,
-                b"username",
-                bun_string_jsc::create_utf8_for_js(global_this, username)?,
-            );
-            result.put(
-                global_this,
-                b"shell",
-                bun_string_jsc::create_utf8_for_js(
-                    global_this,
-                    env_var::SHELL.get().unwrap_or(b"unknown"),
-                )?,
-            );
+            let shell = env_var::SHELL.get().unwrap_or(b"unknown");
+            result.put(global_this, b"shell", encode(shell)?);
             // `bun_sys::c::{getuid,getgid}` are declared `safe fn` (no args, never
             // fail) — discharges the per-site proof the raw `libc` re-export needed.
             result.put(global_this, b"uid", JSValue::js_number(c::getuid() as f64));

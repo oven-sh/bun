@@ -457,6 +457,103 @@ it("userInfo ignores options that are not an object, like Node", () => {
   expect(() => os.userInfo(Object.defineProperty({}, "encoding", encoding))).toThrow("encoding was read");
 });
 
+describe("userInfo with an encoding", () => {
+  const info = os.userInfo();
+  const infoIn = encoding => {
+    const encode = text => (encoding === "buffer" ? Buffer.from(text) : Buffer.from(text).toString(encoding));
+    const shell = isWindows ? null : encode(info.shell);
+    return { ...info, homedir: encode(info.homedir), username: encode(info.username), shell };
+  };
+
+  it.each([
+    ["buffer", "buffer"],
+    ["BUFFER", "buffer"],
+    ["hex", "hex"],
+    ["Hex", "hex"],
+    ["base64", "base64"],
+    ["base64url", "base64url"],
+    ["utf16le", "utf16le"],
+    ["UTF-16LE", "utf16le"],
+    ["ucs2", "utf16le"],
+    ["ucs-2", "utf16le"],
+    ["hex\0ignored", "hex"],
+    ["utf8", "utf8"],
+    ["", "utf8"],
+    ["unknown", "utf8"],
+    ["hex ", "utf8"],
+    ["utf16-le", "utf8"],
+    ["UTF16-LE", "utf8"],
+  ])("%j is %s", (encoding, expected) => {
+    expect(os.userInfo({ encoding })).toStrictEqual(infoIn(expected));
+  });
+
+  it("that is not a string is utf8, and is not converted", () => {
+    const throws = {
+      toString() {
+        throw new Error("encoding was converted");
+      },
+    };
+    for (const encoding of [undefined, null, 5, Symbol("hex"), ["hex"], new String("hex"), throws]) {
+      expect(os.userInfo({ encoding })).toStrictEqual(info);
+    }
+  });
+
+  it("that is inherited, or on an array", () => {
+    expect(os.userInfo(Object.create({ encoding: "hex" }))).toStrictEqual(infoIn("hex"));
+    expect(os.userInfo(Object.assign([], { encoding: "hex" }))).toStrictEqual(infoIn("hex"));
+  });
+
+  // LD_PRELOAD, as in the test of getifaddrs.
+  it.skipIf(!isGlibc || !cc)("takes the bytes as they are", async () => {
+    using dir = tempDir("getpwuid-bytes", {
+      "shim.c": String.raw`
+#include <pwd.h>
+#include <stdlib.h>
+
+__attribute__((constructor)) static void export_user(void) {
+  setenv("HOME", "/\xfa", 1);
+  setenv("USER", "u\xfb", 1);
+  setenv("SHELL", "/\xfc", 1);
+}
+
+int getpwuid_r(uid_t uid, struct passwd *entry, char *texts, size_t length, struct passwd **found) {
+  *entry = (struct passwd){.pw_dir = "/\xfd", .pw_name = "\xc3\xa9\xfe", .pw_shell = ""};
+  *found = getenv("NO_ENTRY") ? 0 : entry;
+  return 0;
+}
+`,
+    });
+    const shim = compileFixture(join(String(dir), "shim.c"));
+    const script = `JSON.stringify([undefined, "unknown", "utf8", "buffer", "hex", "latin1", "ascii"].map(encoding => {
+      const { homedir, username, shell } = require("os").userInfo({ encoding });
+      return [homedir, username, shell];
+    }))`;
+    const LD_PRELOAD = bunEnv.LD_PRELOAD ? `${shim}:${bunEnv.LD_PRELOAD}` : shim;
+    const [entry, noEntry] = await Promise.all([
+      bunRun(["-p", script], { LD_PRELOAD }),
+      bunRun(["-p", script], { LD_PRELOAD, NO_ENTRY: "1" }),
+    ]);
+    expect(entry).toSpawn();
+    expect(noEntry).toSpawn();
+
+    const buffer = (...data) => ({ type: "Buffer", data });
+    expect(JSON.parse(entry.stdout)).toEqual([
+      ...Array(3).fill(["/\ufffd", "\xe9\ufffd", ""]),
+      [buffer(0x2f, 0xfd), buffer(0xc3, 0xa9, 0xfe), buffer()],
+      ["2ffd", "c3a9fe", ""],
+      ["/\xfd", "\xc3\xa9\xfe", ""],
+      ["/}", "C)~", ""],
+    ]);
+    expect(JSON.parse(noEntry.stdout)).toEqual([
+      ...Array(3).fill(["/\ufffd", "u\ufffd", "/\ufffd"]),
+      [buffer(0x2f, 0xfa), buffer(0x75, 0xfb), buffer(0x2f, 0xfc)],
+      ["2ffa", "75fb", "2ffc"],
+      ["/\xfa", "u\xfb", "/\xfc"],
+      ["/z", "u{", "/|"],
+    ]);
+  });
+});
+
 it("setPriority with an undefined priority takes the first argument as the priority", () => {
   expect(() => os.setPriority()).toThrow(
     expect.objectContaining({

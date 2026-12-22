@@ -1,6 +1,7 @@
 // Internal bindings for node:os
 // The entrypoint for node:os is `src/js/node/os.ts`
 import * as b from "../../codegen/bindgen-lib.ts";
+import * as table from "../../codegen/builtins/lib.ts";
 
 export default b.module({ rustPath: "crate::node::os" });
 
@@ -24,14 +25,14 @@ export const totalmem = b.fn({ returns: b.u64 });
 export const uptime = b.fn({ returns: b.f64, throws: true });
 
 export const UserInfoOptions = b.dictionary(
-  { encoding: b.string.loose.utf8.default("") },
+  { encoding: b.string.otherAsNull },
   { allowArray: true, nonObjectAsEmpty: "typeof" },
 );
 export const userInfo = b.fn({
   args: {
     options: UserInfoOptions.nullable.default({}),
   },
-  returns: b.any,
+  returns: b.any.returning(table.anyMadeOf("Object", "Buffer").spec),
   capability: "js",
   throws: true,
 });

@@ -460,7 +460,7 @@ impl<'p, 's> Checker<'p, 's> {
         for (&param, &arg) in params.iter().zip(args).take(actual) {
             pairs.push((param, arg));
         }
-        pairs.push((self.intern(TypeData::ThisParam(class)), this));
+        pairs.push((self.this_param(class), this));
         Some(self.types().mapper_of(&pairs))
     }
 

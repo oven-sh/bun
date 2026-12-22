@@ -443,6 +443,20 @@ function checkShouldUseProxy(proxyConfig: ProxyConfig, reqOptions: any) {
   return proxyConfig.shouldUseProxy(reqOptions.host || "localhost", reqOptions.port);
 }
 
+// For a value that is already on its way out, where nobody expects a throw. A space is what RFC 9110 5.5 puts in their place.
+function replaceInvalidHeaderChars(text: string, lenient: boolean, isUTF8: boolean): string {
+  let result = "";
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    let isValid: boolean;
+    if (char > "\xff") isValid = isUTF8;
+    else if (lenient) isValid = char !== "\0" && char !== "\n" && char !== "\r";
+    else isValid = char === "\t" || (char >= " " && char !== "\x7f");
+    result += isValid ? char : " ";
+  }
+  return result;
+}
+
 export {
   METHODS,
   RE_CONN_CLOSE,
@@ -480,6 +494,7 @@ export {
   parseProxyConfigFromEnv,
   parseProxyUrl,
   redactInvalidProxyUrl,
+  replaceInvalidHeaderChars,
   serverSymbol,
   setMaxHTTPHeaderSize,
   tlsSymbol,

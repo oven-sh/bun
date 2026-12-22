@@ -29,6 +29,12 @@ fn is_type(e: Expr<'_>) -> bool {
                 op: UnOp::Minus,
                 operand,
             } if matches!(operand.tag(), ExprTag::Number | ExprTag::BigInt) => {}
+            // The type ends after the keyword.
+            ExprKind::NonNull(first) | ExprKind::Index { obj: first, .. }
+                if first.is_ident("infer") =>
+            {
+                return false;
+            }
             ExprKind::NonNull(inner) => rest.push(inner),
             ExprKind::Index {
                 obj: left,

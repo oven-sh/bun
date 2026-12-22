@@ -36,7 +36,7 @@ use crate::webcore::streams::{
     SourceHandle, Start, StreamError, StreamResult, Writable, WritablePending,
 };
 use crate::webcore::{self, ByteStream, DrainResult, ReadableStream, Response, SinkHandle};
-use bun_core::{EncodedSlice, String as BunString};
+use bun_core::{EncodedSlice, StackCheck, String as BunString};
 use bun_jsc::EncodedSliceJsc as _;
 use lol_html::errors::{MemoryLimitExceededError, RewritingError};
 use lol_html::html_content::{self as lol, UserData as _};
@@ -170,11 +170,18 @@ impl HTMLRewriter {
         }
         let selector_name = selector.to_js().to_utf8(global)?;
         let selector_source = utf8_or_throw(global, &selector_name)?;
-        if selector_nesting(&selector_name) > MAX_SELECTOR_NESTING {
+        let nesting = selector_nesting(&selector_name);
+        if nesting > MAX_SELECTOR_NESTING {
             return Err(global.throw_value(create_lolhtml_error(
                 global,
                 &"Selector is nested too deeply.",
             )));
+        }
+        if nesting > SELECTOR_NESTING_WITHIN_GUARANTEED_STACK
+            && !StackCheck::init()
+                .is_safe_to_recurse_with_extra(nesting * UNOPTIMIZED_SELECTOR_LEVEL_STACK)
+        {
+            return Err(global.throw_stack_overflow());
         }
         let selector = match selector_source.parse::<lol_html::Selector>() {
             Ok(s) => s,
@@ -1794,8 +1801,19 @@ fn utf8_or_throw<'a>(global: &JSGlobalObject, bytes: &'a [u8]) -> JsResult<&'a s
     core::str::from_utf8(bytes).map_err(|e| global.throw_value(create_lolhtml_error(global, &e)))
 }
 
-/// lol-html's selector parser recurses per nested `(`: about 1,500 levels overflow a Worker's stack.
+/// lol-html's selector parser recurses per nested `(`. So does the selector's `Drop`, which cannot check the stack:
+/// the limit keeps that shallow.
 const MAX_SELECTOR_NESTING: usize = 32;
+
+/// Up to this nesting the parse fits in the stack that JSC guarantees a host function (64 KB), so `on()` does not ask.
+const SELECTOR_NESTING_WITHIN_GUARANTEED_STACK: usize = 2;
+
+/// A level takes 22 KB of stack in a debug build. In an optimized build `StackCheck::THRESHOLD` holds all 32 levels.
+const UNOPTIMIZED_SELECTOR_LEVEL_STACK: usize = if bun_core::env::IS_DEBUG {
+    24 * 1024
+} else {
+    0
+};
 
 /// The deepest nesting of `(`. A `)` in an escape, a string or a comment closes nothing.
 fn selector_nesting(selector: &[u8]) -> usize {

@@ -2980,7 +2980,6 @@ describe("auto-install reads the registries and credentials of .npmrc", () => {
     [false, "packages/member", ["packages/*", "!packages/**"]],
     [false, "packages/.member", ["packages/*"]],
     [false, "packages/.git/member", ["packages/**"]],
-    [false, "packages/member", ["packages/*", 1]],
     [false, "packages/member", []],
   ] as [boolean, string, unknown[]][])("is a member: %p, %s of %j", async (isMember, folder, workspaces) => {
     const result = await autoInstall({
@@ -2994,6 +2993,20 @@ describe("auto-install reads the registries and credentials of .npmrc", () => {
       }),
     });
     expect(result).toEqual(isMember ? fromPrivateRegistry : fromDefaultRegistry);
+  });
+
+  cell("an entry of `workspaces` that is not a string does not change who is a member", async () => {
+    const result = await autoInstall({
+      args: ["x.mjs"],
+      cwd: dir => join(dir, "app", "packages", "member"),
+      files: r => ({
+        "app/.npmrc": scopeAndToken(r),
+        "app/package.json": JSON.stringify({ name: "app", workspaces: ["packages/*", 1] }),
+        "app/packages/member/package.json": JSON.stringify({ name: "member" }),
+        "app/packages/member/x.mjs": importIt,
+      }),
+    });
+    expect(result).toEqual({ ...fromPrivateRegistry, stderr: expect.stringContaining("expects an array of strings") });
   });
 
   cell("a folder that `workspaces` matches is no member without a name", async () => {

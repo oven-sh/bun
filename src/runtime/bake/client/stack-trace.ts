@@ -13,8 +13,8 @@ export interface SourceMapURL {
   id: string;
   url: string;
   /**
-   * Starts at the number of modules in this. As modules are replaced, this is
-   * decremented. When it reaches 0, the blob is eligible for garbage
+   * The number of modules whose code is from this. As modules are replaced,
+   * this is decremented. When it reaches 0, the blob is eligible for garbage
    * collection.
    */
   refs: number;

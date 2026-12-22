@@ -89,7 +89,7 @@ const scriptTags: Map<string, PendingHmrQueue> =
 (globalThis as any)[pendingScriptSymbol] = scriptTags;
 
 const updates: { count: number } = ((globalThis as any)[Symbol.for("bun:hmr:updates")] ??= { count: 0 });
-const lastUpdateOfModule = new Map<string, number>();
+const lastUpdateOfModule = new Map<string, { update: number; map: SourceMapURL }>();
 
 globalThis[Symbol.for("bun:hmr")] = (modules: any, unchanged: any, id: string) => {
   const queue = scriptTags.get(id);
@@ -110,26 +110,23 @@ globalThis[Symbol.for("bun:hmr")] = (modules: any, unchanged: any, id: string) =
   }
 
   const { script, size, url, update } = entry;
+  const map: SourceMapURL = { id, url, refs: 1, size };
+  addMapping(url, map);
   for (const key of Object.keys(modules)) {
-    if (index !== -1 && lastUpdateOfModule.get(key)! > update) {
+    const last = lastUpdateOfModule.get(key);
+    if (last && index !== -1 && last.update > update) {
       // The newer code runs again, and last, because it may have lacked what this update brings.
       delete modules[key];
       modules[key] = unloadedModuleRegistry[key];
     } else {
-      lastUpdateOfModule.set(key, update);
+      if (last) derefMapping(last.map);
+      map.refs++;
+      lastUpdateOfModule.set(key, { update, map });
     }
   }
-
-  const map: SourceMapURL = {
-    id,
-    url,
-    refs: Object.keys(modules).length,
-    size,
-  };
-  addMapping(url, map);
-  if (map.refs === 0) derefMapping(map);
+  derefMapping(map);
   script.remove();
-  replaceModules(modules, map).catch(e => {
+  replaceModules(modules).catch(e => {
     console.error(e);
     fullReload();
   });

@@ -768,16 +768,24 @@ devTest("dev.write resolves only after the new module body has run", {
 
 const accepts = (code: string) => code + "; import.meta.hot.accept();";
 const importsC = (a: number) => accepts(`globalThis.a = await import("./c.ts").then(c => c.c + ${a}, () => "failed")`);
-for (const [title, first, second, early, late] of [
-  ["of the same file", { "a.ts": accepts("globalThis.a = 1") }, accepts("globalThis.a = 2"), [2, 0], [2, 0]],
+for (const [title, first, second, early, late, mapRefs] of [
+  [
+    "of the same file",
+    { "a.ts": accepts("globalThis.a = 1") },
+    accepts("globalThis.a = 2"),
+    [2, 0],
+    [2, 0],
+    ["newer 1"],
+  ],
   [
     "of more files",
     { "a.ts": accepts("globalThis.a = 1"), "b.ts": accepts("globalThis.b = 1") },
     accepts("globalThis.a = 2"),
     [2, 0],
     [2, 1],
+    ["first 1", "newer 1"],
   ],
-  ["with a new module", { "a.ts": importsC(1) }, importsC(2), ["failed", 0], ["c2", 0]],
+  ["with a new module", { "a.ts": importsC(1) }, importsC(2), ["failed", 0], ["c2", 0], ["first 1", "newer 1"]],
 ] as const) {
   devTest(`an update ${title} that loads late does not undo the next one`, {
     files: {
@@ -789,6 +797,7 @@ for (const [title, first, second, early, late] of [
           configurable: true,
           value(script) {
             delete document.head.appendChild;
+            globalThis.firstUrl = script.src;
             globalThis.loadFirst = () => {
               document.head.appendChild(script);
               return new Promise(resolve => import.meta.hot.on("bun:afterUpdate", resolve));
@@ -802,6 +811,7 @@ for (const [title, first, second, early, late] of [
     },
     async test(dev) {
       await using c = await dev.client("/");
+      await c.js`window.internal.configureSourceMapGCSize(0)`;
       {
         await using batch = await dev.batchChanges();
         for (const [name, code] of Object.entries(first)) await dev.write(name, code);
@@ -810,6 +820,15 @@ for (const [title, first, second, early, late] of [
       expect(await c.js`[globalThis.a, globalThis.b]`).toEqual(early);
       await c.js`loadFirst()`;
       expect(await c.js`[globalThis.a, globalThis.b]`).toEqual(late);
+
+      const readMapRefs = () => c.js`
+        [...window.internal.getKnownSourceMaps().blobToSourceMap]
+          .map(([url, map]) => (url === firstUrl ? "first " : "newer ") + map.refs)
+          .sort()
+      `;
+      expect(await readMapRefs()).toEqual(mapRefs);
+      await dev.write("a.ts", second + ";");
+      expect(await readMapRefs()).toEqual(mapRefs);
     },
   });
 }

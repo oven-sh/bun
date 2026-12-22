@@ -489,6 +489,18 @@ pub fn parse_package_json_utf8(
     Ok(parse_classic(source, log, bump, PACKAGE_JSON_OPTS, false)?.root)
 }
 
+/// Before a package.json is printed again: the parsers stop behind the value, so what follows a `}` too many would be lost.
+pub fn expect_end_after_package_json(
+    source: &bun_ast::Source,
+    log: &bun_ast::Log,
+) -> crate::Result<()> {
+    const OPTS: JSONOptions = JSONOptions {
+        json_warn_duplicate_keys: false,
+        ..PACKAGE_JSON_OPTS
+    };
+    parse_to_rows(source, log, OPTS, true).map(drop)
+}
+
 #[derive(Default)]
 pub struct JsonResult {
     pub root: Expr,

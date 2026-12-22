@@ -524,6 +524,8 @@ pub struct Disk {
     pub(crate) script_kinds_by_extension: Vec<(Vec<u8>, ScriptKind)>,
     /// `PlanOptions::parses_as_before_typescript_7_1`
     pub(crate) parses_as_before_typescript_7_1: bool,
+    /// `PlanOptions::script_kinds_only_set_languages`
+    pub(crate) script_kinds_only_set_languages: bool,
     pub before_read: Option<BeforeRead>,
     /// `Host::extended_config`. The projects of a build often extend the same file.
     extended_configs: bun_threading::Guarded<FxHashMap<Vec<u8>, CachedConfig>>,
@@ -850,6 +852,7 @@ impl Disk {
             script_kinds: Vec::new(),
             script_kinds_by_extension: Vec::new(),
             parses_as_before_typescript_7_1: false,
+            script_kinds_only_set_languages: false,
             before_read: None,
             scripts_of_page: None,
             content_mapper_processes: None,
@@ -1910,6 +1913,9 @@ impl Host for Disk {
     }
     fn extra_file_extensions(&self) -> &[(Vec<u8>, ScriptKind)] {
         &self.script_kinds_by_extension
+    }
+    fn imports_script_kinds_by_name(&self) -> bool {
+        !self.script_kinds_only_set_languages
     }
     fn script_kind(&self, path: &[u8]) -> Option<ScriptKind> {
         if self.script_kinds.is_empty() && self.script_kinds_by_extension.is_empty() {

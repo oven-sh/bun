@@ -83,7 +83,6 @@ impl Rule for NoThisInSfc {
             return;
         }
         let node = Node::Expr(member);
-        let binds_this = cx.language().has_no_foreign_config();
         let mut current = cx.state.enclosing_function.find(node, |_, ancestor| ancestor.as_func());
         // Cache the result for every function passed, so many members under deeply nested functions only climb them
         // once.
@@ -98,7 +97,7 @@ impl Rule for NoThisInSfc {
                 break true;
             }
             // Without a config, the `this` of a function that isn't an arrow function is its own.
-            if binds_this && !func.is_arrow() {
+            if !func.is_arrow() && cx.language().has_no_foreign_config() {
                 break false;
             }
             current = func.enclosing();

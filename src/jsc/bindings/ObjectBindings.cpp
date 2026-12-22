@@ -83,6 +83,11 @@ static bool getNonIndexPropertySlotPrototypePollutionMitigation(JSC::VM& vm, JSO
     return false;
 }
 
+JSC_DEFINE_HOST_FUNCTION(jsFunctionIsStaticTierRunning, (JSGlobalObject*, CallFrame*))
+{
+    return JSValue::encode(jsBoolean(Bun__StaticTier__isRunning()));
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsFunctionLikenessOf, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     return JSValue::encode(likenessOf(globalObject, callFrame->argument(0)));

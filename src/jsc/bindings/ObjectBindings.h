@@ -6,6 +6,7 @@
 
 namespace Bun {
 
+JSC_DECLARE_HOST_FUNCTION(jsFunctionIsStaticTierRunning);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionLikenessOf);
 
 /**

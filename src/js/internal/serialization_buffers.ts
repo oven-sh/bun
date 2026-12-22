@@ -11,6 +11,7 @@ const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const ObjectSetPrototypeOf = Object.setPrototypeOf;
 const ObjectPrototypeHasOwnProperty = Object.prototype.hasOwnProperty;
 const SafeSet = Set;
+const isStaticTierRunning: boolean = $newCppFunction("ObjectBindings.cpp", "jsFunctionIsStaticTierRunning", 0)();
 // What the serializer sees of an object of the static tier.
 const likenessOf: (value: unknown) => unknown = $newCppFunction("ObjectBindings.cpp", "jsFunctionLikenessOf", 1);
 
@@ -21,7 +22,7 @@ function tagBuffers(value: unknown): [unknown, unknown[]] | null {
   const stack = [value];
   while (stack.length !== 0) {
     const last = stack[stack.length - 1];
-    const current = typeof last === "object" ? likenessOf(last) : last;
+    const current = isStaticTierRunning && typeof last === "object" ? likenessOf(last) : last;
     stack.length--;
     if (current === null || typeof current !== "object") continue;
     visited ??= new SafeSet();

@@ -218,6 +218,12 @@ export default b.declarations(
   ),
   // src/runtime/node/node_assert.rs, emit(): what printMyersDiff of node_assert_binding.bind.ts answers.
   b.layout("PrintedMyersDiff", { message: b.string, skipped: b.bool }),
+  b.static(cpp("ObjectBindings.cpp", "jsFunctionIsStaticTierRunning"), {
+    returns: b.bool,
+    capability: "none",
+    reads: externalState,
+    implementation: b.hostCall,
+  }),
   // It answers its operand, but for a wrapper of the static tier, which it copies by the code behind that proxy. Only native code without a row makes one.
   b.static(cpp("ObjectBindings.cpp", "jsFunctionLikenessOf"), {
     ...operandCodeOnly,

@@ -8,6 +8,7 @@ use bun_core::strings;
 use bun_lint::formats::{Formatted, FormatterKind, Reason, Request};
 use bun_lint::prelude::*;
 use bun_text_diff::{CharDiff, Hunk};
+use rustc_hash::FxHashMap;
 
 const INSERT: &Message = &Message::new("insert", "Insert `{{ insertText }}`");
 const DELETE: &Message = &Message::new("delete", "Delete `{{ deleteText }}`");
@@ -85,6 +86,101 @@ fn differences(source: &[u8], formatted: &[u8]) -> Vec<Hunk> {
     hunks
 }
 
+/// The letters and digits that `text` consists of, in lower case. Zeros don't count, because a formatter adds and removes
+/// them: `.5`, `5.0`.
+fn letters_of(text: &[u8]) -> impl Iterator<Item = u8> {
+    let counts = |it: &u8| matches!(it, b'1'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | 0x80..);
+    text.iter()
+        .copied()
+        .filter(counts)
+        .map(|it| it.to_ascii_lowercase())
+}
+
+/// What the fix of each of `hunks` replaces, so that no text is lost if only some of the fixes are applied. Text that
+/// moves is deleted by one hunk and inserted by another. The first of them then replaces everything up to the last, and
+/// the others have no fix.
+fn fix_ranges(source: &[u8], formatted: &[u8], hunks: &[Hunk]) -> Vec<Option<Hunk>> {
+    let inserted = |it: &Hunk| letters_of(formatted.get(it.b_lo..it.b_hi).unwrap_or_default());
+    let deleted = |it: &Hunk| letters_of(source.get(it.a_lo..it.a_hi).unwrap_or_default());
+    // Sums of these are the same for the same letters only, with near certainty.
+    let number_of = |letter: u8| {
+        let mixed = u64::from(letter).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (mixed ^ (mixed >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    };
+    // The letters that the hunks up to each one have added to `source`, without it and with it.
+    let mut added = 0u64;
+    let sums: Vec<(u64, u64)> = (hunks.iter())
+        .map(|it| {
+            let before = added;
+            added = inserted(it).fold(added, |sum, it| sum.wrapping_add(number_of(it)));
+            added = deleted(it).fold(added, |sum, it| sum.wrapping_sub(number_of(it)));
+            (before, added)
+        })
+        .collect();
+    if sums.iter().all(|it| it.0 == it.1) {
+        return hunks.iter().copied().map(Some).collect();
+    }
+    // For each hunk, the next one after which the letters are the same as before it.
+    let mut next_with: FxHashMap<u64, usize> = FxHashMap::default();
+    let mut ends: Vec<Option<usize>> = (sums.iter().enumerate().rev())
+        .map(|(at, (before, after))| {
+            next_with.insert(*after, at);
+            next_with.get(before).copied()
+        })
+        .collect();
+    ends.reverse();
+    // The hunks from such a one to its end don't change the letters, so none of them belongs to a later one.
+    let is_closed: Vec<bool> = ends.iter().map(Option::is_some).collect();
+    if ends.contains(&None) {
+        // A formatter may also add or remove letters. Such a hunk only belongs to later ones that do the opposite with one
+        // of its letters.
+        let changes = |it: &Hunk| -> Vec<(usize, bool)> {
+            let mut counts = [0i32; 256];
+            inserted(it).for_each(|letter| counts[usize::from(letter)] += 1);
+            deleted(it).for_each(|letter| counts[usize::from(letter)] -= 1);
+            let letters = inserted(it).chain(deleted(it)).map(usize::from);
+            let changed = letters.filter(|letter| counts[*letter] != 0);
+            changed.map(|letter| (letter, counts[letter] > 0)).collect()
+        };
+        // For each letter, the last hunks that remove and that add it.
+        let mut last = [[0; 2]; 256];
+        for ((at, it), sums) in hunks.iter().enumerate().zip(&sums) {
+            if sums.0 != sums.1 {
+                for (letter, is_added) in changes(it) {
+                    last[letter][usize::from(is_added)] = at;
+                }
+            }
+        }
+        for (it, end) in hunks.iter().zip(&mut ends).filter(|it| it.1.is_none()) {
+            let opposite = changes(it).into_iter();
+            *end = opposite
+                .map(|(letter, is_added)| last[letter][usize::from(!is_added)])
+                .max();
+        }
+    }
+    let mut ranges = Vec::with_capacity(hunks.len());
+    while let Some(first) = hunks.get(ranges.len()) {
+        let (mut at, mut end) = (ranges.len(), ranges.len());
+        while at <= end {
+            let own_end = ends.get(at).copied().flatten().unwrap_or(at);
+            end = end.max(own_end);
+            at = match is_closed.get(at) {
+                Some(true) => own_end + 1,
+                _ => at + 1,
+            };
+        }
+        let last = hunks.get(end).unwrap_or(first);
+        ranges.push(Some(Hunk {
+            a_lo: first.a_lo,
+            a_hi: last.a_hi,
+            b_lo: first.b_lo,
+            b_hi: last.b_hi,
+        }));
+        ranges.resize(end + 1, None);
+    }
+    ranges
+}
+
 /// The options, which are the same for both rules.
 pub(crate) struct Settings {
     options: Option<Json>,
@@ -157,7 +253,8 @@ impl Settings {
                 return;
             }
         };
-        for it in hunks {
+        let ranges = fix_ranges(source, &formatted, &hunks);
+        for (it, range) in hunks.into_iter().zip(ranges) {
             let deleted = source.get(it.a_lo..it.a_hi).unwrap_or_default();
             let inserted = formatted.get(it.b_lo..it.b_hi).unwrap_or_default();
             let span = Span::new((skipped + it.a_lo) as u32, (skipped + it.a_hi) as u32);
@@ -166,10 +263,25 @@ impl Settings {
                 (_, []) => DELETE,
                 _ => REPLACE,
             };
-            cx.report(span, message)
+            let mut report = cx.report(span, message);
+            if let Some(range) = &range
+                && range.a_hi != it.a_hi
+            {
+                report = report.fix_reaches(Span::new(span.start, (skipped + range.a_hi) as u32));
+            }
+            report
                 .data("deleteText", show_invisibles(deleted))
                 .data("insertText", show_invisibles(inserted))
-                .fix(|fixer| fixer.replace(span, inserted));
+                .fix(|fixer| {
+                    let Hunk {
+                        a_lo,
+                        a_hi,
+                        b_lo,
+                        b_hi,
+                    } = range?;
+                    let span = Span::new((skipped + a_lo) as u32, (skipped + a_hi) as u32);
+                    Some(fixer.replace(span, formatted.get(b_lo..b_hi)?))
+                });
         }
     }
 }

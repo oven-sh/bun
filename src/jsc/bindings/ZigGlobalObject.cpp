@@ -352,7 +352,6 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
         // JSC options come from BUN_JSC_* (applied in the callback below), not JSC_*.
         JSC::Config::disableEnvironmentOptions();
 
-        std::set_terminate([]() { Zig__GlobalObject__onCrash(); });
         WTF::initializeMainThread();
 
         // Use JSC::initialize with a callback to set Options during initialization.
@@ -4808,18 +4807,22 @@ static bool isLoadedForPrelinking(AbstractModuleRecord* record)
 // Options::usePrelinkedModuleInfo(): `root` is a freshly created, registered prelinked record. Create and register (as
 // fetched) every graph module statically reachable from it that the registry does not have yet, by module index -- no
 // resolve, no registry lookup per edge -- and wire each record's requested modules by index. Builtins the bundle imports
-// are made synchronously and wired the same way. When that covers every edge of the new subgraph, the records are what
-// a finished LoadRequestedModules leaves (Status::Unlinked, entries loaded), so JSC's graph walk over them is O(1);
-// otherwise they stay New and JSC's walk fetches just the edges left unwired (a typed import, an external file, a module
-// some other load has in flight).
+// are made synchronously and wired the same way. When every edge of the new subgraph leads to a record that is in this
+// batch or has loaded its own requests, the records are what a finished LoadRequestedModules leaves (Status::Unlinked,
+// entries loaded), so JSC's graph walk over them is O(1); otherwise they stay New and JSC's walk fetches just the edges
+// left unwired (a typed import, an external file, a module some other load has in flight), here or in an earlier batch.
 static void registerPrelinkedSubgraph(Zig::GlobalObject* globalObject, JSModuleLoader* loader, PrelinkedModuleGraph& graph, JSModuleRecord* root, ModuleRegistryEntry* rootEntry)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     ASSERT(Options::usePrelinkedModuleInfo() && root->isPrelinked() && root->prelinkedGraph() == &graph);
 
-    Vector<AbstractModuleRecord*, 64> created { root };
-    Vector<ModuleRegistryEntry*, 64> createdEntries { rootEntry }; // null for a root the caller's pipeline registers
+    // Marked, as making a builtin's record can run JavaScript, which can also load modules of this batch.
+    MarkedVector<AbstractModuleRecord*, 64> created;
+    MarkedVector<ModuleRegistryEntry*, 64> createdEntries; // not of a root that the caller's pipeline registers
+    created.append(root);
+    if (rootEntry)
+        createdEntries.append(rootEntry);
     BitVector createdIndices;
     createdIndices.ensureSize(graph.moduleCount());
     createdIndices.quickSet(root->prelinkedIndex());
@@ -4827,46 +4830,47 @@ static void registerPrelinkedSubgraph(Zig::GlobalObject* globalObject, JSModuleL
     bool complete = true;
 
     for (size_t n = 0; n < created.size(); ++n) {
-        AbstractModuleRecord* record = created[n];
+        AbstractModuleRecord* record = created.at(n);
         auto requests = graph.requests(graph.module(record->prelinkedIndex()));
         for (unsigned i = 0; i < requests.size(); ++i) {
-            if (record->prelinkedRequestedModule(i))
-                continue;
             const auto& request = requests[i];
+            // The loader's index table also has the records of earlier batches, which can still be loading.
+            AbstractModuleRecord* wired = loader->prelinkedRecord(request.moduleIndex);
+            bool isInBatch = wired && createdIndices.quickGet(request.moduleIndex);
+            if (!wired)
+                wired = record->prelinkedRequestedModule(i);
+            if (wired) {
+                complete &= isInBatch || isLoadedForPrelinking(wired);
+                continue;
+            }
             AbstractModuleRecord* target = nullptr;
             if (request.moduleIndex != PrelinkedModuleGraph::noModule) {
-                target = loader->prelinkedRecord(request.moduleIndex);
-                if (target) {
-                    if (!createdIndices.quickGet(request.moduleIndex) && !isLoadedForPrelinking(target))
-                        complete = false; // registered by an earlier, incomplete batch JSC is still loading
-                } else {
-                    Identifier key = prelinkedModuleKey(vm, graph, request.moduleIndex);
-                    // Typed probe: graph modules and builtins are registered as JavaScript (here); a same-key entry of
-                    // another type (`with { type: "text" }`) is a different module and gets a JavaScript sibling.
-                    if (auto* entry = loader->getRegisteredMayBeNull(key, ScriptFetchParameters::Type::JavaScript)) {
-                        // Registered some other way (before the graph was set up, or re-imported after a registry delete).
-                        if (!entry->record() || !isLoadedForPrelinking(entry->record())) {
-                            complete = false;
-                            continue;
-                        }
-                        target = entry->record();
-                    } else {
-                        JSSourceCode* source = fetchSourceSync(globalObject, loader, key);
-                        RETURN_IF_EXCEPTION(scope, void());
-                        if (!source || source->sourceCode().provider()->sourceType() != JSC::SourceProviderSourceType::BunTranspiledModule) [[unlikely]] {
-                            complete = false;
-                            continue;
-                        }
-                        JSModuleRecord* dependency = JSModuleRecord::createPrelinked(globalObject, vm, globalObject->moduleRecordStructure(), loader, key, source->sourceCode(), graph, request.moduleIndex);
-                        entry = loader->ensureRegistered(globalObject, key, ScriptFetchParameters::Type::JavaScript);
-                        RETURN_IF_EXCEPTION(scope, void());
-                        entry->provideModule(vm, dependency);
-                        loader->setPrelinkedRecord(vm, request.moduleIndex, dependency);
-                        created.append(dependency);
-                        createdEntries.append(entry);
-                        createdIndices.quickSet(request.moduleIndex);
-                        target = dependency;
+                Identifier key = prelinkedModuleKey(vm, graph, request.moduleIndex);
+                // Typed probe: graph modules and builtins are registered as JavaScript (here); a same-key entry of
+                // another type (`with { type: "text" }`) is a different module and gets a JavaScript sibling.
+                if (auto* entry = loader->getRegisteredMayBeNull(key, ScriptFetchParameters::Type::JavaScript)) {
+                    // Registered some other way (before the graph was set up, or re-imported after a registry delete).
+                    if (!entry->record() || !isLoadedForPrelinking(entry->record())) {
+                        complete = false;
+                        continue;
                     }
+                    target = entry->record();
+                } else {
+                    JSSourceCode* source = fetchSourceSync(globalObject, loader, key);
+                    RETURN_IF_EXCEPTION(scope, void());
+                    if (!source || source->sourceCode().provider()->sourceType() != JSC::SourceProviderSourceType::BunTranspiledModule) [[unlikely]] {
+                        complete = false;
+                        continue;
+                    }
+                    JSModuleRecord* dependency = JSModuleRecord::createPrelinked(globalObject, vm, globalObject->moduleRecordStructure(), loader, key, source->sourceCode(), graph, request.moduleIndex);
+                    entry = loader->ensureRegistered(globalObject, key, ScriptFetchParameters::Type::JavaScript);
+                    RETURN_IF_EXCEPTION(scope, void());
+                    entry->provideModule(vm, dependency);
+                    loader->setPrelinkedRecord(vm, request.moduleIndex, dependency);
+                    created.append(dependency);
+                    createdEntries.append(entry);
+                    createdIndices.quickSet(request.moduleIndex);
+                    target = dependency;
                 }
             } else if (request.fetchKind() == PrelinkedModuleGraph::FetchKind::None || request.fetchKind() == PrelinkedModuleGraph::FetchKind::JavaScript) {
                 // Outside the graph: one of Bun's builtin modules (made synchronously here), or something JSC has to load.
@@ -4904,8 +4908,14 @@ static void registerPrelinkedSubgraph(Zig::GlobalObject* globalObject, JSModuleL
                     }
                     entry = loader->ensureRegistered(globalObject, key, ScriptFetchParameters::Type::JavaScript);
                     RETURN_IF_EXCEPTION(scope, void());
-                    entry->provideModule(vm, builtin);
-                    entry->markLoaded(); // a synthetic record requests nothing
+                    if (entry->status() == ModuleRegistryEntry::Status::New) [[likely]] {
+                        entry->provideModule(vm, builtin);
+                        entry->markLoaded(); // a synthetic record requests nothing
+                    }
+                    if (entry->record() != builtin || record->prelinkedRequestedModule(i)) [[unlikely]] {
+                        --i; // it was loaded meanwhile: look at the request again
+                        continue;
+                    }
                     target = builtin;
                 }
                 while (builtinRecords.size() <= static_cast<unsigned>(alias))
@@ -4925,12 +4935,14 @@ static void registerPrelinkedSubgraph(Zig::GlobalObject* globalObject, JSModuleL
 
     if (!complete)
         return;
-    for (AbstractModuleRecord* record : created)
-        uncheckedDowncast<CyclicModuleRecord>(record)->setStatus(CyclicModuleRecord::Status::Unlinked);
-    for (ModuleRegistryEntry* entry : createdEntries) {
-        if (entry)
-            entry->markLoaded();
+    for (AbstractModuleRecord* record : created.span()) {
+        ASSERT(record->hasAllPrelinkedRequestedModules());
+        auto* cyclic = uncheckedDowncast<CyclicModuleRecord>(record);
+        if (cyclic->status() == CyclicModuleRecord::Status::New) [[likely]]
+            cyclic->setStatus(CyclicModuleRecord::Status::Unlinked);
     }
+    for (ModuleRegistryEntry* entry : createdEntries.span())
+        entry->markLoaded();
 }
 
 // makeModule for a graph module JSC fetched through its own pipeline (a static edge from a module outside the graph):
@@ -5075,7 +5087,10 @@ static void registerStandaloneClosure(Zig::GlobalObject* globalObject, JSModuleL
     for (auto& m : closure.modules) {
         auto* entry = loader->ensureRegistered(globalObject, m.key, ScriptFetchParameters::Type::JavaScript);
         RETURN_IF_EXCEPTION(scope, void());
-        RELEASE_ASSERT(!entry->record()); // nothing between collect and register can register one of these keys
+        if (entry->status() != ModuleRegistryEntry::Status::New) [[unlikely]] {
+            closure.complete = false; // it was loaded meanwhile
+            continue;
+        }
         entry->provideModule(vm, m.record);
         releaseModuleInfo(globalObject, m.source);
     }

@@ -597,3 +597,104 @@ it.if(isWindows)("unref() does not let the process exit before the connect has a
   expect(await proc.stdout.text()).toBe("ENOENT\n");
   expect(await proc.exited).toBe(0);
 });
+
+// On Windows, the second write waits until the first one is reported, and the program exits before that.
+describe.each(["node:net", "node:tls"] as const)("a %s client that exits at 'close'", module => {
+  it("has sent all that it wrote in one turn", async () => {
+    using dir = tempDir("pipe-exit-at-close", {});
+    const path = isWindows ? `\\\\.\\pipe\\test\\${randomUUID()}` : join(String(dir), "s.sock");
+    let connection = Promise.withResolvers<string>();
+    const onConnection = (socket: net.Socket) => {
+      let text = "";
+      socket.on("data", chunk => (text += chunk));
+      // The client may be gone before the handshake's last records.
+      socket.on("error", () => {});
+      socket.on("close", () => connection.resolve(text));
+    };
+    await using server = module === "node:tls" ? createServer(tls, onConnection) : net.createServer(onConnection);
+    await once(server.listen(path), "listening");
+
+    const script = `
+      let callbacks = 0;
+      const socket = require(process.env.MODULE).connect({ path: process.env.PIPE_PATH, rejectUnauthorized: false });
+      socket.once(process.env.MODULE === "node:tls" ? "secureConnect" : "connect", () => {
+        socket.write("first ", () => callbacks++);
+        socket.write("second ", () => callbacks++);
+        socket.write("third", () => callbacks++);
+        socket.destroySoon();
+      });
+      socket.on("close", () => {
+        console.log(callbacks, socket.bytesWritten >= "first second third".length);
+        process.exit();
+      });
+    `;
+    for (let i = 0; i < 10; i++) {
+      connection = Promise.withResolvers<string>();
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", script],
+        env: { ...bunEnv, MODULE: module, PIPE_PATH: path },
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [text, stdout, exitCode] = await Promise.all([connection.promise, proc.stdout.text(), proc.exited]);
+      expect({ text, stdout, exitCode }).toEqual({ text: "first second third", stdout: "3 true\n", exitCode: 0 });
+    }
+  });
+});
+
+// The first write has completed, but the event loop has yet to report it. So closing the socket submits the second one, which fails.
+it.if(isWindows)("a queued write that fails as the socket closes is reported before 'close'", async () => {
+  using dir = tempDir("pipe-write-fails-at-close", {
+    "server.js": `
+      Bun.listen({ unix: process.env.PIPE_PATH, socket: { data() {} } });
+      console.log("listening");
+    `,
+    "client.js": `
+      const events = [];
+      Bun.connect({
+        unix: process.env.PIPE_PATH,
+        socket: {
+          open(socket) {
+            socket.write("first");
+            socket.write("second");
+            // In another process, so that no event of this one runs before the server is gone.
+            Bun.spawnSync([process.execPath, "kill.js", process.env.SERVER_PID]);
+            socket.end();
+          },
+          error: () => events.push("error"),
+          close() {
+            events.push("close");
+            console.log(events.join());
+          },
+          data() {},
+        },
+      });
+    `,
+    "kill.js": `
+      const pid = Number(process.argv[2]);
+      process.kill(pid);
+      try {
+        while (process.kill(pid, 0)) {}
+      } catch {}
+    `,
+  });
+  const env = { ...bunEnv, PIPE_PATH: `\\\\.\\pipe\\test\\${randomUUID()}` };
+  await using server = Bun.spawn({
+    cmd: [bunExe(), "server.js"],
+    cwd: String(dir),
+    env,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const { value } = await server.stdout.getReader().read();
+  expect(new TextDecoder().decode(value)).toBe("listening\n");
+  await using client = Bun.spawn({
+    cmd: [bunExe(), "client.js"],
+    cwd: String(dir),
+    env: { ...env, SERVER_PID: String(server.pid) },
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([client.stdout.text(), client.exited]);
+  expect({ stdout, exitCode }).toEqual({ stdout: "error,close\n", exitCode: 0 });
+});

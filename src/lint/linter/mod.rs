@@ -1247,12 +1247,21 @@ impl<S: RuleSet> Linter<S> {
                 }
             };
         if has_directives {
+            let mut lines = lines_that_fixes_reach(&problems);
+            let has_far_fixes = !lines.is_empty();
+            if has_far_fixes {
+                problems.append(&mut lines);
+                LintMessage::sort(&mut problems);
+            }
             apply_comments(
                 report_unused,
                 wants_fixes,
                 options.wants_suppressions,
                 &mut problems,
             );
+            if has_far_fixes {
+                drop_fixes_over_disabled_lines(&mut problems);
+            }
         }
 
         if file.language().is_oxlint() && !problems.is_sorted_by_key(|it| it.reported) {
@@ -1266,6 +1275,66 @@ impl<S: RuleSet> Linter<S> {
         }
         result.messages = problems;
         result
+    }
+}
+
+/// The lines that a fix which [reaches](crate::context::Report::fix_reaches) other reports changes, each as a message with
+/// [`Severity::Off`], so that comments apply to it. `messages` are sorted by position.
+fn lines_that_fixes_reach(messages: &[LintMessage]) -> Vec<LintMessage> {
+    let mut lines = Vec::new();
+    // Where the last such fix of each rule ends.
+    let mut ends: Vec<(&RuleId, (u32, u32))> = Vec::new();
+    for message in messages {
+        let reached = message.fix_reaches();
+        if reached.is_none() && ends.is_empty() {
+            continue;
+        }
+        let (Some(rule), Some(end)) = (&message.rule_id, message.end) else {
+            continue;
+        };
+        if let Some(reached) = reached {
+            ends.retain(|it| it.0 != rule);
+            ends.push((rule, reached));
+        }
+        let start = (message.line, message.column);
+        if !ends.iter().any(|it| it.0 == rule && start <= it.1) {
+            continue;
+        }
+        // A report that ends at the start of a line doesn't change that line.
+        let last = end.0 - u32::from(end.1 == 1);
+        let place = |line: u32, column: u32| LintMessage {
+            rule_id: Some(rule.clone()),
+            severity: Severity::Off,
+            line,
+            column,
+            end: Some((line, column + 1)),
+            ..LintMessage::default()
+        };
+        lines.push(place(start.0, start.1));
+        lines.extend((start.0 + 1..=last).map(|line| place(line, 1)));
+    }
+    lines
+}
+
+/// `messages` are sorted by position, and have [`lines_that_fixes_reach`], which this removes.
+fn drop_fixes_over_disabled_lines(messages: &mut Vec<LintMessage>) {
+    let disabled: Vec<((u32, u32), Option<RuleId>)> = messages
+        .extract_if(.., |it| it.severity == Severity::Off)
+        .filter(|it| !it.suppressions().is_empty())
+        .map(|it| ((it.line, it.column), it.rule_id))
+        .collect();
+    if disabled.is_empty() {
+        return;
+    }
+    for message in messages {
+        let Some(end) = message.fix_reaches() else {
+            continue;
+        };
+        let first = disabled.partition_point(|it| it.0 < (message.line, message.column));
+        let mut reached = disabled[first..].iter().take_while(|it| it.0 <= end);
+        if reached.any(|it| it.1 == message.rule_id) {
+            message.fix = None;
+        }
     }
 }
 
@@ -1332,6 +1401,8 @@ fn to_message(
                 suppressions: Vec::new(),
                 comments_apply_at: (details.as_deref().and_then(|it| it.comments_apply_at))
                     .map(|it| (position(it.start), position(it.end))),
+                fix_reaches: (details.as_deref().and_then(|it| it.fix_reaches))
+                    .map(|it| position(it.end)),
             }),
         },
         not_numbers: NotNumbers::default(),

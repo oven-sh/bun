@@ -53,6 +53,8 @@ pub struct Details {
     pub end_position: Option<Position>,
     /// [`Report::comments_apply_at`]
     pub comments_apply_at: Option<Span>,
+    /// [`Report::fix_reaches`]
+    pub fix_reaches: Option<Span>,
     /// [`Report::claims`], or [`Report::unless_claimed`]
     pub(crate) claim: Option<Claim>,
     /// [`Report::listened_on`]
@@ -488,6 +490,15 @@ impl<'a> Report<'a> {
     pub fn comments_apply_at(mut self, primary: impl Spanned) -> Self {
         if let Some(details) = self.details() {
             details.comments_apply_at = Some(primary.span());
+        }
+        self
+    }
+
+    /// The fix also changes the places of the rule's later reports, up to the end of `changed`. It isn't applied if a
+    /// comment disables the rule on a line that it changes.
+    pub fn fix_reaches(mut self, changed: Span) -> Self {
+        if let Some(details) = self.details() {
+            details.fix_reaches = Some(changed);
         }
         self
     }

@@ -1,6 +1,13 @@
 FAIL typescript-eslint/prefer-optional-chain#1151 messages differ
 FAIL typescript-eslint/prefer-readonly#87 messages differ
 FAIL react/jsx-newline#60 messages differ
+FAIL prettier/prettier#50 messages differ
+FAIL prettier/prettier#87 messages differ
+FAIL prettier/prettier#91 messages differ
+FAIL prettier/prettier#148 messages differ
+FAIL prettier/prettier#166 messages differ
+FAIL prettier/prettier#170 messages differ
+FAIL prettier/prettier#181 messages differ
 FAIL markdown/no-space-in-emphasis#145 messages differ
 FAIL markdown/no-space-in-emphasis#151 messages differ
 FAIL markdown/no-space-in-emphasis#157 messages differ
@@ -34,5 +41,5 @@ FAIL markdown/no-space-in-emphasis#205 messages differ
 
 38 cases have a fix that --fix holds back
 
-532 rules, 528 without failures, 0 not implemented
-71390 cases passed, 31 failed, 306 skipped
+532 rules, 527 without failures, 0 not implemented
+71383 cases passed, 38 failed, 306 skipped

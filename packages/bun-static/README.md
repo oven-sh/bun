@@ -225,7 +225,7 @@ A store to a member of a top-level variable, as in `theme.color = settings.get("
 A call that replaces an object by an equal one does not count as a change.
 
 The same goes for built-ins. A declaration is left if it uses a built-in module other than by a named import, a member with
-settings (`inspect`), or a global that the program assigns by name (`Date.now = f`).
+settings (`inspect`), a global that the program assigns by name (`Date.now = f`), or `Reflect` other than for a standard member.
 It does not see other changes, such as one to a prototype, nor an asynchronous context.
 
 Code that reads a variable before its declaration may see its value already, which breaks the rule as well. So may code that, around a cycle, reads one
@@ -259,7 +259,7 @@ With `--sealed`, a program cannot replace or delete `Object`, `Array`, `String`,
 `Reflect`, `Map`, `Set`, `WeakMap`, `WeakSet`, `RegExp`, `Date`, `Promise`, `BigInt`, the common typed arrays or global functions such as `parseInt`,
 nor a member that they, their prototypes or those of functions, iterators and generators have. It cannot give these other prototypes, nor add to
 the prototypes or their methods, nor replace `Error`, `TypeError`, `RangeError` or `globalThis`. That throws a TypeError, in dependencies too, or fails the build if a statement at the top level of the bundle plainly does it. [A lint rule](#lint-rules) finds the direct cases, also in a bundle.
-A constructor or a namespace can get a value under a new name, once. A program can also set `Date.now`, and give a prototype other than that of `Object` a new
+A constructor or a namespace can get a value under a new name or a symbol of `Symbol.for`, once. So `reflect-metadata` works, but a second copy of it may throw. A program can also set `Date.now`, and give a prototype other than that of `Object` a new
 method, if it spells that out, as in `BigInt.prototype.toJSON = f`. It can replace the `constructor` of the prototypes of functions, to hide that from guests. It cannot add an accessor, or a name that built-ins call on any object, such as `then`. Subclasses work, and so does a method of the instance itself, though an array, a collection or
 a pattern may have that read after the arguments of its call. So may any other object with the prototype of a collection or a pattern.
 The generators of an inner function that is only ever called share a prototype, which is sealed too.

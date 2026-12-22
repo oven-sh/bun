@@ -125,6 +125,7 @@ const MORE = [
   Symbol.asyncIterator,
   Symbol.dispose,
   Symbol("own"),
+  Symbol.for("own"),
 ];
 const way = WAYS[process.argv[2]];
 const all = Array.from(holders, ([o, name]) => ({

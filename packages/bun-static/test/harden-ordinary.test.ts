@@ -427,3 +427,30 @@ check(
   console.log(String(await new Worker("console.log(1)", { eval: true, stdout: true }).stdout.toArray()));`,
   ["--without", "inference"],
 );
+
+const REGISTRY = 'Symbol.for("registry")';
+check(
+  "a sealed namespace gets a value under a registered symbol, once",
+  `const attempt = (...args) => { try { return !!Object.defineProperty(...args); } catch { return false; } };
+  const read = () => Reflect[${REGISTRY}]?.list[0];
+  function main() {
+    console.log(read(), attempt(Reflect, ${REGISTRY}, { value: { list: [zero] }, writable: true }), read());
+    Reflect[Object.getOwnPropertySymbols(Reflect).at(-1)].list = ["other"];
+    console.log(read(), attempt(Reflect, ${REGISTRY}, { value: 1 }), attempt(Math, ${REGISTRY}, { get() {} }));
+  }
+  main();`,
+  SEALED,
+  "undefined true 0\nother false false\n",
+);
+
+check("a declaration sees what a polyfill has added to Reflect", {
+  "main.mjs": `const define = (o, key, value) => !!Object.defineProperty(o, key, { value });
+    const isAdded = define(Reflect, "metadata", () => "added");
+    const tested = typeof Reflect === "object" && typeof Reflect.metadata === "function" && Reflect.metadata();
+    const optional = globalThis.Reflect.metadata?.();
+    const computed = typeof Reflect["meta".concat("data")];
+    const isIn = "metadata" in Reflect;
+    const passed = (o => typeof o.metadata)(Reflect);
+    const { ownKeys, metadata } = Reflect;
+    console.log(isAdded, tested, optional, computed, isIn, passed, typeof metadata);`,
+});

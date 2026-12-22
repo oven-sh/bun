@@ -802,6 +802,7 @@ export class PartLowering extends OpenLowering {
     const { replaced } = this.part.outline;
     const n = /^(globalThis|global|self)$/.test(id.name) && id.parent?.object === id ? id.parent : id;
     const { name } = n.property ?? n;
+    if (name === "Reflect" && maySeePolyfill(n)) return true;
     return replaced.has(name) || (n.parent?.object === n && replaced.has(`${name}.${n.parent.property.name}`));
   }
   /** A function is an object too. Inside of another, just passing it on is too common to be watched. */
@@ -1210,6 +1211,13 @@ function isOfProcess({ name, parent }: Node) {
     return !(name in globalThis) || (parent?.operator !== "typeof" && OFTEN_REPLACED.test(name));
   if (name === "process") return !/^(platform|arch|versions?)$/.test(key);
   return !/^[A-Z]/.test(key) || !(key in globalThis) || OFTEN_REPLACED.test(key);
+}
+/** Polyfills give Reflect more members at run time, and decorators quietly do without those that they do not find. */
+function maySeePolyfill(reflect: Node) {
+  const p = reflect.parent ?? {};
+  const isStandard = ({ computed, property, key = property }: Node) => !computed && key?.name in Reflect;
+  if (p.object === reflect) return !isStandard(p);
+  return p.operator !== "typeof" && !(p.init === reflect && p.id?.properties?.every(isStandard));
 }
 /** Whether a loop has read the elements of each item before any other code runs, and does not keep the item. */
 function takesApart({ type, left }: Node) {

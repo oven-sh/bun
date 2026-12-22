@@ -710,9 +710,13 @@ const isSealedHolder = o =>
     (isBareFunction(o) && SEALED_HOLDERS.some(holder => functionsIn(objectOnly(holder)).includes(o))));
 /** The engine does not hear of a change to it. */
 const isOnlySealed = o => $hasOwn(objectOnly(o), "$$isOnlySealed");
-/** Whether a new member would go against src/parts/world.ts. */
+/** Whether a new member would go against src/parts/world.ts. No built-in of the language looks for a registered symbol. */
 const isNoticed = (o, key, d) =>
-  isBareFunction(o) || !SEALED_OWNERS.includes(o) || isAccessor(d) || key in o || typeof key === "symbol";
+  isBareFunction(o) ||
+  !SEALED_OWNERS.includes(o) ||
+  isAccessor(d) ||
+  key in o ||
+  (typeof key === "symbol" && Symbol.keyFor(key) === undefined);
 let areBuiltinsSealed = false;
 function watchSealed(o) {
   if (!isWatched(o)) (($any(o).$$isOnlySealed = true), $c_dyn_watch(o));

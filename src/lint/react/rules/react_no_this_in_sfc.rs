@@ -1,6 +1,6 @@
 use bun_lint_oxlint::ast_util::{as_function, as_method_definition, as_property_definition, is_react_component_name};
 use crate::react::{AncestorWalk, get_parent_component as get_parent_class_component, is_jsx};
-use crate::util_components::Components;
+use crate::util_components::{Components, has_own_this};
 use crate::util_components_list::{At, Queue};
 use crate::util_jsx::Branches;
 use bun_lint::prelude::*;
@@ -96,8 +96,8 @@ impl Rule for NoThisInSfc {
             if can_be_component(func, &cx.state.components) {
                 break true;
             }
-            // Without a config, the `this` of a function that isn't an arrow function is its own.
-            if !func.is_arrow() && cx.language().has_no_foreign_config() {
+            // Without a config, a function with a `this` of its own ends the search.
+            if has_own_this(func) && cx.language().has_no_foreign_config() {
                 break false;
             }
             current = func.enclosing();

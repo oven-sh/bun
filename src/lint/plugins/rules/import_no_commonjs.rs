@@ -137,19 +137,43 @@ fn is_property_named_exports(member: Expr) -> bool {
     }
 }
 
-/// True if `scope` or a scope around it declares `name` as something of the file's own. `declare const require: ..`
-/// only gives the one of CommonJS a type. `as_value`: an interface or a type alias doesn't count.
-fn is_own(scope: Scope, name: &str, as_value: bool) -> bool {
-    let is_ambient = |it: Declaration| match it {
-        Declaration::Var(_) => {
-            matches!(it.node(), Some(Node::VarDecl(declarator)) if declarator.flags().contains(Flags::AMBIENT))
+/// `module.exports`, or an assignment to it: `module.exports = {}`.
+fn is_module_exports(mut e: Expr) -> bool {
+    let is_member = |it: Expr| it.object().is_some_and(|object| object.is_ident("module")) && is_property_named_exports(it);
+    loop {
+        match e.kind() {
+            ExprKind::Assign { target, .. } if is_member(target) => return true,
+            ExprKind::Assign { value, .. } => e = value,
+            _ => return is_member(e),
         }
-        Declaration::Fn(func) => !func.has_body(),
+    }
+}
+
+/// True if `scope` or a scope around it declares `name` as something of the file's own. `as_value`: only a declaration
+/// that makes a value at run time counts. `declare const require: ..`, an interface or `declare namespace require {}`
+/// only give the one of CommonJS a type, and `var exports = module.exports = {}` is another name for it.
+fn is_own(scope: Scope, name: &str, as_value: bool) -> bool {
+    let is_ambient = |it: Option<Node>| match it {
+        Some(Node::VarDecl(declarator)) => declarator.flags().contains(Flags::AMBIENT),
+        Some(Node::Class(class)) => class.flags().contains(Flags::AMBIENT),
+        Some(Node::Stmt(statement)) => statement.flags().contains(Flags::AMBIENT),
         _ => false,
     };
-    scope.resolve(name).is_some_and(|symbol| {
-        (!as_value || symbol.is_value_variable()) && symbol.declarations().any(|it| !is_ambient(it))
-    })
+    let makes_a_value = |it: Declaration| match it {
+        Declaration::Var(_) => match it.node() {
+            Some(Node::VarDecl(declarator)) => {
+                !is_ambient(it.node()) && !declarator.init().is_some_and(is_module_exports)
+            }
+            _ => true,
+        },
+        Declaration::Fn(func) => func.has_body(),
+        Declaration::Class(_) | Declaration::Enum(_) | Declaration::Module(_) => !is_ambient(it.node()),
+        Declaration::Interface(_) | Declaration::TypeAlias(_) | Declaration::TypeParam(_) => false,
+        _ => true,
+    };
+    scope
+        .resolve(name)
+        .is_some_and(|symbol| !as_value || symbol.declarations().any(makes_a_value))
 }
 
 /// `scope.variables.some((variable) => variable.name === 'exports')`. upstream only looks at the innermost scope, so it

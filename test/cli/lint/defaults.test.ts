@@ -984,7 +984,8 @@ export const HALF = 9007199254740993.5;
     const files = {
       ...turnedOn(rules),
       // Every `this` here is the one of a function, a method, a field or a static block inside the component.
-      "own.jsx": `import { forwardRef, useImperativeHandle } from "react";
+      "own.jsx": `import { forwardRef, memo, useImperativeHandle } from "react";
+import { createPortal } from "react-dom";
 export const Chart = props => {
   const options = { callback: function (value) { return this.getLabelForValue(value); } };
   const methods = { focus() { this.input.focus(); }, get size() { return this.width; } };
@@ -996,6 +997,21 @@ export const Input = forwardRef((props, ref) => {
   useImperativeHandle(ref, () => ({ focus() { this.blur(); } }));
   return <input {...props} />;
 });
+export const Bound = props => {
+  const unbound = function () { return this.label; }.bind(props);
+  return <ul>{props.items.map(function (item) { return this.prefix + item; }, props)}{unbound()}</ul>;
+};
+export const Portal = memo(() => createPortal({ open() { this.setState({}); } }, document.body));
+`,
+      // An arrow function has the \`this\` around it, here the one of a method or of a function that is no component.
+      "around.jsx": `import { Component } from "react";
+export class Table extends Component {
+  render() { const Row = () => <tr>{this.props.row}</tr>; return <table><Row /></table>; }
+}
+export class Store {
+  cell() { const Cell = () => { this.setState({}); return <td />; }; return Cell; }
+}
+export function plain() { const Cell = () => <td>{this.cell}</td>; return Cell; }
 `,
       // Every `this` here is the one of the component.
       "component.jsx": `import { Component, memo } from "react";
@@ -1008,6 +1024,21 @@ export class Counter extends Component {
   increment() { this.setState({}); this.state.f = 1; }
   render() { return null; }
 }
+`,
+      // A function that is given the component's \`this\`, a component that returns no JSX, a createReactClass mixin.
+      "given.jsx": `import { memo } from "react";
+import { createPortal } from "react-dom";
+import createReactClass from "create-react-class";
+export function List(props) {
+  const label = function () { return this.props.label; }.bind(this);
+  const count = function () { return this.props.count; }.call(this);
+  return <ul>{props.items.map(function (item) { return this.props.prefix + item; }, this)}{label()}{count}</ul>;
+}
+export const Portal = memo(function (props) { this.setState({}); return createPortal(props.children, document.body); });
+export const Legacy = createReactClass({
+  mixins: [{ reset() { this.setState({}); } }],
+  render() { return null; },
+});
 `,
     };
     const { native, eslint } = await inBothModes(files, rules);
@@ -1023,21 +1054,33 @@ export class Counter extends Component {
       "component.jsx:6:59 error react/no-direct-mutation-state",
       "component.jsx:8:17 error react/no-set-state",
       "component.jsx:8:36 error react/no-direct-mutation-state",
+      "given.jsx:5:38 error react/no-this-in-sfc",
+      "given.jsx:6:38 error react/no-this-in-sfc",
+      "given.jsx:7:56 error react/no-this-in-sfc",
+      "given.jsx:9:47 error react/no-set-state",
+      "given.jsx:11:24 error react/no-set-state",
     ];
     expect(native).toEqual(ofComponent);
     expect(eslint).toEqual([
+      "around.jsx:3:37 error react/no-this-in-sfc",
+      "around.jsx:6:33 error react/no-this-in-sfc",
+      "around.jsx:6:33 error react/no-set-state",
+      "around.jsx:8:51 error react/no-this-in-sfc",
       ...ofComponent,
-      "own.jsx:3:57 error react/no-this-in-sfc",
-      "own.jsx:4:31 error react/no-this-in-sfc",
-      "own.jsx:4:74 error react/no-this-in-sfc",
-      "own.jsx:5:24 error react/no-this-in-sfc",
-      "own.jsx:5:24 error react/no-set-state",
-      "own.jsx:5:53 error react/no-this-in-sfc",
-      "own.jsx:5:53 error react/no-direct-mutation-state",
-      "own.jsx:6:25 error react/no-this-in-sfc",
-      "own.jsx:6:47 error react/no-this-in-sfc",
-      "own.jsx:6:81 error react/no-this-in-sfc",
-      "own.jsx:10:47 error react/no-this-in-sfc",
+      "own.jsx:4:57 error react/no-this-in-sfc",
+      "own.jsx:5:31 error react/no-this-in-sfc",
+      "own.jsx:5:74 error react/no-this-in-sfc",
+      "own.jsx:6:24 error react/no-this-in-sfc",
+      "own.jsx:6:24 error react/no-set-state",
+      "own.jsx:6:53 error react/no-this-in-sfc",
+      "own.jsx:6:53 error react/no-direct-mutation-state",
+      "own.jsx:7:25 error react/no-this-in-sfc",
+      "own.jsx:7:47 error react/no-this-in-sfc",
+      "own.jsx:7:81 error react/no-this-in-sfc",
+      "own.jsx:11:47 error react/no-this-in-sfc",
+      "own.jsx:15:40 error react/no-this-in-sfc",
+      "own.jsx:16:56 error react/no-this-in-sfc",
+      "own.jsx:18:58 error react/no-set-state",
     ]);
   });
 
@@ -1077,17 +1120,33 @@ declare var exports: Record<string, unknown>;
 export const os = require("node:os");
 export function assign() { exports.a = 1; }
 `,
+      "merged.ts": `declare function require(id: string): unknown;
+declare namespace require { const main: unknown }
+interface exports { a: number }
+declare var exports: exports;
+export const os = require("node:os");
+export function assign() { exports.a = 1; }
+`,
+      // Another name for the \`exports\` of CommonJS.
+      "alias.js": `var exports = module.exports = {};
+function assign() { exports.a = 1; }
+assign();
+`,
     };
     const { native, eslint } = await inBothModes(files, [rule]);
+    const of = (file: string, positions: string[]) => positions.map(position => `${file}:${position} error ${rule}`);
     const commonjs = [
-      ...["2:28", "3:1", "4:19"].map(position => `commonjs.ts:${position} error ${rule}`),
-      ...["3:19", "4:28"].map(position => `declared.ts:${position} error ${rule}`),
+      ...of("alias.js", ["1:15", "2:21"]),
+      ...of("commonjs.ts", ["2:28", "3:1", "4:19"]),
+      ...of("declared.ts", ["3:19", "4:28"]),
     ];
-    expect(native).toEqual(commonjs);
+    const merged = of("merged.ts", ["5:19", "6:28"]);
+    expect(native).toEqual([...commonjs, ...merged]);
     expect(eslint).toEqual([
       ...commonjs,
-      ...["6:24", "7:16", "11:12", "15:32"].map(position => `local.ts:${position} error ${rule}`),
-      `types.ts:2:35 error ${rule}`,
+      ...of("local.ts", ["6:24", "7:16", "11:12", "15:32"]),
+      ...merged,
+      ...of("types.ts", ["2:35"]),
     ]);
   });
 

@@ -51,6 +51,7 @@ function $start() {
   $firstEnv = process.env;
   $optional("./external");
   if ($hasEngineOptions()) $startWithEngine();
+  if ($sys.startupVariable("NODE_UNIQUE_ID") !== undefined) $optional("./clustered");
 }
 
 /** These two start the engine, the second when its result is called. */

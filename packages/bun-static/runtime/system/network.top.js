@@ -16,7 +16,7 @@ function $lazyMembers(exports, keys, valueOf) {
 }
 /** Its servers are the engine's, which has the channel to the primary. */
 function $isClusterWorker() {
-  return !!process.env.NODE_UNIQUE_ID;
+  return !!($sys.startupVariable("NODE_UNIQUE_ID") || process.env.NODE_UNIQUE_ID);
 }
 /** See sharing.js. */
 function $sharesObjects() {

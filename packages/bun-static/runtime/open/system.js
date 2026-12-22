@@ -12,6 +12,7 @@
  * - loosen() comes before a collection that the program asks for, or that a rest begins with, and afterCollection() after it.
  * - afterDemandedCollection() only comes after the former.
  * - deferred() comes once a turn that has called askForDeferred() has no jobs left, as Bun's deferred tasks do.
+ * - loading(name) comes before the program gets a module.
  * - tick(f, args) comes before a tick is queued.
  * - mail has the queues of mail.js.
  * - handOver() and shareChannels() come when the engine takes the lead.
@@ -61,6 +62,7 @@ function knownModule(name) {
   "use shared";
   if (typeof name !== "string") return;
   const id = SYSTEM_MODULES[name];
+  SYSTEM_HOOKS.loading?.(name);
   if (id === undefined)
     return MODULES[name] ?? MODULES[textOnly(name).startsWith("node:") ? name.slice(5) : `node:${name}`];
   if (LOADED_MODULES[id]) return LOADED_MODULES[id];
@@ -973,6 +975,9 @@ const SYSTEM = {
   keepExports: module => keepExports(objectOnly(module)),
   syncExports,
   sizeOfBuffers: () => 32768 * $c_dyn_buffer_pages(),
+  isImported: id => !!IS_IMPORTED[textOnly(id)],
+  /** Imports then see its present members. */
+  renewExports: (module, id) => void (objectOnly(module).$$imports = EXPORTS[textOnly(id)] = undefined),
   /** A program may replace it before the library reads it. */
   promiseThen: Promise.prototype.then,
   plainClone(x) {

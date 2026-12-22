@@ -162,6 +162,19 @@ describe.skipIf(!hasTier).each(Object.entries(MODES))("%s", (mode, flags) => {
     for (const how of ["port", "server"]) await program.agrees([how], { stdout: "true\n", stderr: "", exitCode: 0 });
   });
 
+  if (mode === "by default")
+    check("a worker of a cluster connects when it loads the module, and has a worker's members", async () => {
+      const source = `const before = process.env.NODE_UNIQUE_ID;
+        const cluster = require("node:cluster");
+        if (before) console.log(before, process.env.NODE_UNIQUE_ID, typeof cluster.fork, typeof cluster._getServer);
+        else {
+          const worker = cluster.fork().on("online", () => worker.disconnect());
+          worker.on("exit", () => console.log(worker.process instanceof require("node:child_process").ChildProcess));
+        }`;
+      using program = await build({ "main.cjs": source }, ["--without", "inference"]);
+      await program.agrees([], { stdout: "1 undefined undefined function\ntrue\n", stderr: "", exitCode: 0 });
+    });
+
   check("a worker of a cluster has HTTP/2 over a TLS socket of its own", async () => {
     const { key, leaf } = require("./system/peers/network.json");
     const source = `import cluster from "node:cluster";

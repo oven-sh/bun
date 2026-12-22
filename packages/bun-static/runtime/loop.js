@@ -237,7 +237,14 @@ function runTimers() {
 /** Equal delays keep their order even if the clock has not moved. */
 const dueIn = delay => (lastDue = $max($c_sys_clock(1), lastDue + 1e-5)) + delay;
 /** Inference cannot tell that a bit is never set, so a path to the engine also has to test "engineLeads". */
-const TimerIs = { WAITING: 1, HELD: 2, FIRING: 4, REPEATING: 8, EXACT: 16, POSTPONED: 32, MOVED: 64, SENT: 128 };
+// prettier-ignore
+const TimerIs = {
+  WAITING: 1, HELD: 2, FIRING: 4, REPEATING: 8, EXACT: 16, POSTPONED: 32, MOVED: 64, SENT: 128,
+  /** Its "_idleTimeout" is -1, so it does not start again. */
+  LAST: 256,
+  /** An interval, by its own callback. */
+  REFRESHED: 512,
+};
 const timerHas = (timer, bit) => (timer.$$timerState & bit) !== 0;
 const markTimer = (timer, bit, isOn) =>
   void (timer.$$timerState = isOn ? timer.$$timerState | bit : timer.$$timerState & ~bit);
@@ -313,8 +320,9 @@ class Timer {
       if (left > 0) return this.$$moveToEngine(left);
     }
     if (!timerHas(this, TimerIs.REPEATING)) this.$$stop(true);
+    else if (timerHas(this, TimerIs.LAST)) this.$$stop(false);
     else if (!timerHas(this, TimerIs.EXACT)) (this.$$stop(false), this.$$start());
-    markTimer(this, TimerIs.FIRING, true);
+    this.$$timerState = (this.$$timerState & ~TimerIs.REFRESHED) | TimerIs.FIRING;
     try {
       callTimer(this);
     } finally {
@@ -391,6 +399,9 @@ function startInOwnContext(timer) {
   runInOwnContext(() => (timer.$$timerContext(), timer.$$start()));
   restore();
 }
+/** An interval starts again before its callback. */
+const hasRestarted = timer =>
+  timerHas(timer, TimerIs.FIRING) && timerHas(timer, TimerIs.REPEATING) && timerHas(timer, TimerIs.WAITING);
 class Timeout extends Timer {
   get _idleStart() {
     return Math.floor(this.$$due - this.$$delay);
@@ -406,17 +417,22 @@ class Timeout extends Timer {
     markTimer(this, TimerIs.EXACT, false);
   }
   get _idleTimeout() {
-    return this.$$delay;
+    return timerHas(this, TimerIs.LAST) ? -1 : this.$$delay;
   }
   set _idleTimeout(delay) {
     beforeNewDelay(this);
-    delay >= 0 ? ((this.$$delay = delayOf(delay)), markTimer(this, TimerIs.EXACT, false)) : this.$$cancel();
+    markTimer(this, TimerIs.LAST, delay === -1);
+    if (delay >= 0) ((this.$$delay = delayOf(delay)), markTimer(this, TimerIs.EXACT, false));
+    else if (delay !== -1) this.$$cancel();
+    else if (hasRestarted(this) && !isHeirOfTimer(this))
+      timerHas(this, TimerIs.REFRESHED) ? this.$$hold(false) : this.$$stop(false);
   }
   get _repeat() {
     return timerHas(this, TimerIs.REPEATING) ? this.$$delay : null;
   }
   set _repeat(delay) {
     markTimer(this, TimerIs.REPEATING, delay != null);
+    if (timerHas(this, TimerIs.LAST)) return;
     if (timerHas(this, TimerIs.REPEATING)) this._idleTimeout = delay;
     if (timerHas(this, TimerIs.REPEATING) && timerHas(this, TimerIs.FIRING) && !timerHas(this, TimerIs.WAITING))
       this.$$start();
@@ -433,6 +449,8 @@ class Timeout extends Timer {
   }
   refresh() {
     if (isHeirOfTimer(this)) return this;
+    if (timerHas(this, TimerIs.LAST | TimerIs.FIRING) && (timerHas(this, TimerIs.LAST) || hasRestarted(this)))
+      return (markTimer(this, TimerIs.REFRESHED, true), this);
     // A watchdog is refreshed far more often than it is due, so the engine only hears of it then.
     if (
       engineLeads &&

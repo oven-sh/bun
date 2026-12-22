@@ -4,6 +4,7 @@
 const { IN_ENGINE, asInterface, callInEngine, constructInEngine, inspectsAs, newInEngine } = require("./interfaces");
 const { messageEvent, defineHandler } = require("./events");
 const { clone } = require("./cloning");
+const { post } = require("./mail");
 
 const { dispatchEvent } = EventTarget.prototype;
 /** Sets of the open channels, by their name. */
@@ -74,7 +75,7 @@ class BroadcastChannel extends EventTarget {
     const others = [...(groups.get(this.#name) ?? [])].filter(other => other !== this);
     let left = others.length;
     const take = () => (--left ? structuredClone(copy[0]) : copy[0]);
-    for (const other of others) (other.#waiting.push(take), $prelude.post(() => other.#receive()));
+    for (const other of others) (other.#waiting.push(take), post(() => other.#receive()));
   }
   close() {
     this.#isClosed = true;

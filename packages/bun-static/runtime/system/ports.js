@@ -4,6 +4,7 @@
 const { IN_ENGINE, OURS, asInterface, callInEngine, constructInEngine, withOwnProperties } = require("./interfaces");
 const { messageEvent, defineHandler } = require("./events");
 const { clone, plainClone, transferList, refusal } = require("./cloning");
+const { post, postOwn, postNextTurn } = require("./mail");
 
 const [MESSAGES_PER_TURN, MIN_MESSAGES_BEFORE_CLOSE] = [1024, 1000];
 const inEngine = (port, key, ...args) => callInEngine("MessagePort", key, port, args);
@@ -71,11 +72,11 @@ class State {
   drainSoon() {
     if (this.#isDrainDue || !this.#canTake) return;
     this.#isDrainDue = true;
-    $prelude.post(() => this.#drain());
+    post(() => this.#drain());
   }
   #drain() {
     this.#dispatch(MESSAGES_PER_TURN);
-    if ((this.#isDrainDue = this.#canTake)) $prelude.postNextTurn(() => this.#drain());
+    if ((this.#isDrainDue = this.#canTake)) postNextTurn(() => this.#drain());
   }
   #fire(event) {
     const outer = $sys.context();
@@ -94,7 +95,7 @@ class State {
     const message = this.end?.messages.shift();
     message?.ports?.map(stateOf).forEach(state => {
       state.#isOnItsWay = false;
-      if (state.end.other.isClosed) $prelude.post(() => state.#hearOfClose());
+      if (state.end.other.isClosed) post(() => state.#hearOfClose());
     });
     return message;
   }
@@ -151,9 +152,9 @@ class State {
     const { end } = this;
     this.isDetached = end.isClosed = true;
     end.messages.splice(0).forEach(discard);
-    $prelude.post(() => end.other.owner.#hearOfClose());
+    post(() => end.other.owner.#hearOfClose());
     this.ref(false);
-    $prelude.post(() => (this.#tellOfClose(), this.#removeListeners()));
+    postOwn(() => (this.#tellOfClose(), this.#removeListeners()));
   }
   move() {
     const { port1, port2 } = constructInEngine(MessageChannel, MessageChannel, []);

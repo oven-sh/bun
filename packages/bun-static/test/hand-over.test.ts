@@ -29,6 +29,16 @@ describe.concurrent.skipIf(!hasTier)("once the engine has started", () => {
     for (let n = 0; n < 200; n++) expect(await run([output, `${n}`, `${n}`])).toMatchObject({ lines: [lines[n]] });
   });
 
+  test("messages between ports keep their place among timers and immediates", async () => {
+    using directory = tempDir("bun-static-turns", {});
+    const [source, output] = await build("port-turns.js", `${directory}`, "--without=inference", "--check");
+    for (const at of ["-1", "0", "3"])
+      for (let seed = 0; seed < 20; seed++) {
+        const { lines } = await run([bunExe(), source, `${seed}`, at]);
+        expect({ at, seed, ...(await run([output, `${seed}`, at])) }).toMatchObject({ at, seed, lines });
+      }
+  });
+
   test("its jobs have no script below them, whatever event they follow", async () => {
     using directory = tempDir("bun-static-callers", {});
     const [source, output] = await build("callers.mjs", `${directory}`, "--without=inference", "--check");

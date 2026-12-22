@@ -3,6 +3,7 @@
 
 #ifdef HAS_STATIC_TIER
 
+#include "GeneratedDomContext.h"
 #include "StaticTierSources.h"
 #include "ZeroStack.h"
 #include "ZigGlobalObject.h"
@@ -555,11 +556,13 @@ static int64_t sendBetween(int fd, StringView before, Bytes bytes, StringView af
     return checked([&] { return isText ? send(fd, pieces->iov_base, pieces->iov_len, MSG_NOSIGNAL) : sendmsg(fd, &message, MSG_NOSIGNAL); });
 }
 static int closeDescriptor(int fd) { return awaitOutbox(fd), close(Network::disownClient(fd)) && errno != EINTR ? -errno : 0; }
+static bool postToEngine(int queue);
 
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
-        STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(countAcceptors), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor) };
+        STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(countAcceptors), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
+        STATIC_NATIVE(postToEngine) };
     return natives;
 }
 
@@ -572,6 +575,7 @@ enum class Turn {
     Timeouts,
     Immediates,
     MoreImmediates,
+    Mail = 8,
 };
 // Added to one of those.
 constexpr int IsIdle = 4;
@@ -730,6 +734,23 @@ extern "C" bool Bun__StaticTier__runImmediates(bool isFirst, bool isAlive)
 }
 
 } // namespace Guest
+
+// For mail.js. Returns whether the program will get a turn for it.
+bool Loop::postToEngine(int queue)
+{
+    constexpr int Own = 0, Sent = 1;
+    if (!Guest::isHere)
+        return false;
+    auto* context = Guest::realm->scriptExecutionContext();
+    auto task = [queue](WebCore::ScriptExecutionContext&) { Guest::give(Guest::Turn::Mail, queue); };
+    if (queue == Own)
+        context->postTask(task);
+    else if (queue == Sent)
+        WebCore::ScriptExecutionContext::postTaskTo(context->identifier(), task);
+    else
+        context->postTaskAfterYield(task);
+    return true;
+}
 
 } // namespace Bun::StaticTier::Natives
 

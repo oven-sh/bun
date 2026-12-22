@@ -112,6 +112,23 @@ test.concurrent.skipIf(!hasTier)("an upload over TLS takes the rest of a descrip
   expect(await run([output, server.url.href], { BUN_STATIC_STATS: "requests" })).toEqual(expected);
 });
 
+test.concurrent.skipIf(!hasTier)("an old timeout fires after the numbers of timers have wrapped around", async () => {
+  using directory = tempDir("bun-static-system", {
+    "main.js": `import { stat } from "node:fs/promises";
+      for (let n = 0; n < 60000; n++) clearImmediate(setImmediate(() => {}));
+      let [hasFired, turns] = [false, 0];
+      setTimeout(() => (hasFired = true), 1);
+      for (let n = 0; n < 6000; n++) clearImmediate(setImmediate(() => {}));
+      Bun.sleepSync(3);
+      while (!hasFired && turns++ < 1000) await stat(".").then(() => new Promise(setImmediate));
+      console.log(hasFired);`,
+  });
+  const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+  const build = [bunExe(), cli, `${output}.js`, "-o", output, "--without", "inference"];
+  expect(await run(build, { BUN_STATIC_ID_BITS: "16" })).toMatchObject({ exitCode: 0 });
+  expect(await run([output], { BUN_STATIC_STATS: "requests" })).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+});
+
 test.concurrent.skipIf(!hasTier)("the options of Bun hold without the engine", async () => {
   using directory = tempDir("bun-static-system", {});
   const [source, ours, theirs] = [join(PROGRAMS, "peers/options.js"), `${directory}/ours`, `${directory}/theirs`];

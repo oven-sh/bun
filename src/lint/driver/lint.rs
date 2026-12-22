@@ -900,7 +900,7 @@ impl Context<'_, '_> {
             Ok(text) => text,
             Err(error) if matches!(target.loaded.flavor, Flavor::Oxlint | Flavor::BuiltIn) => {
                 // The file was deleted after it was found. oxlint skips missing files.
-                if fs::kind(&target.path).is_none() {
+                if matches!(error.get_errno(), bun_sys::E::ENOENT | bun_sys::E::ENOTDIR) {
                     return Ok(None);
                 }
                 let number = format!(" (os error {})", error.errno);

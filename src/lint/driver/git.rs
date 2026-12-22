@@ -373,10 +373,11 @@ impl<'e> Files<'e> {
         }
     }
 
-    /// True if git listed the file at `path` (absolute). A symlink doesn't count, even if it points to a file.
+    /// True if git listed the file at `path` (absolute). A symlink doesn't count, even if it points to a file. What
+    /// can't be examined counts, so that reading it reports why.
     pub(crate) fn has(&self, path: &[u8]) -> bool {
         self.listed_paths.contains(&*self.as_listed(path))
-            && matches!(fs::link_kind_and_size(path), Some((fs::LinkKind::File, _)))
+            && fs::link_kind_and_size(path).is_none_or(|it| it.0 == fs::LinkKind::File)
     }
 
     /// Returns the staged files that exist only in the index, not on disk: absolute paths, each with the size of its

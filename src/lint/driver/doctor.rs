@@ -355,7 +355,7 @@ pub(crate) fn lint(
         [] => &dot[..],
         patterns => patterns,
     };
-    let targets = discover::find_files(loader, pool, patterns, false)?;
+    let targets = discover::find_files(loader, pool, patterns, false, &|it| loader.warn(&[it]))?;
     let (mut rules, mut files) = (Rules::default(), 0usize);
     let (mut by_eslint, mut not_linted) = (Kinds::default(), Kinds::default());
     let mut all_loaded: Vec<&Arc<Loaded>> = vec![&own];

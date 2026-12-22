@@ -1,5 +1,15 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { autoInstallTempDir, bunEnv, bunExe, isASAN, isDebug, isWindows, normalizeBunSnapshot, tempDir } from "harness";
+import {
+  autoInstallTempDir,
+  bunEnv,
+  bunExe,
+  isASAN,
+  isDebug,
+  isLinux,
+  isWindows,
+  normalizeBunSnapshot,
+  tempDir,
+} from "harness";
 import {
   chmodSync,
   existsSync,
@@ -11,7 +21,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { endChildren, spawn } from "../children";
 import { cases as rowsOfESLint8 } from "./oracle/driver/eslintrc-cli-cases.mjs";
@@ -40,6 +50,7 @@ type Options = {
   cwd?: string;
   env?: Record<string, string | undefined>;
   before?: (dir: string) => void;
+  after?: (dir: string) => void;
   /** Extra arguments that depend on the temporary directory's path. */
   args?: (dir: string) => string[];
 };
@@ -59,7 +70,8 @@ async function lint(files: Record<string, string>, args: string[] = ["."], optio
     stdout: "pipe",
     stderr: "pipe",
   });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const ended = Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const [stdout, stderr, exitCode] = await ended.finally(() => options.after?.(String(dir)));
   // If a run fails or crashes, the assertion that fails is often about something else, so print the real cause.
   if (exitCode !== 0 && exitCode !== 1) console.error(`bun lint ${args.join(" ")}: exit code ${exitCode}\n${stderr}`);
   type Result = { filePath: string; messages: { ruleId: string | null; line?: number; column?: number }[] };
@@ -84,6 +96,12 @@ const code = "var x = 1;\nif (x == 2) debugger;\n";
 const prelude = (path: string, argument: object | "" = "") =>
   `const given = ${JSON.stringify({ path, marker: "<marker>", argument: argument && JSON.stringify(argument), commandLine: [] })};\n`;
 const rc = (config: object) => JSON.stringify({ root: true, ...config });
+const unusedExports = (options: object) =>
+  rc({
+    parserOptions: { sourceType: "module", ecmaVersion: 2022 },
+    plugins: ["import"],
+    rules: { "import/no-unused-modules": ["error", { unusedExports: true, ...options }] },
+  });
 const eqeqeq = { rules: { eqeqeq: "error" } };
 const noVar = { rules: { "no-var": "error" } };
 const yaml = (rule: string) => `root: true\nrules:\n  ${rule}: error\n`;
@@ -4359,6 +4377,17 @@ describe.concurrent("ESLint 8 config files", () => {
   });
 
   test.each([
+    [{ src: ["src", "lib"] }, 'No files matching the pattern "lib" were found.'],
+    [{ src: ["src"], ignoreExports: ["**/*.d.js"] }, 'No files matching the pattern "**/*.d.js" were found.'],
+    [{ src: ["src", "b.js"] }, "No ESLint configuration found in <dir>."],
+  ])("import/no-unused-modules warns if it can't list the files: %j", async (options, why) => {
+    const files = { "src/.eslintrc.json": unusedExports(options), "src/a.js": "export const a = 1;\n", "b.js": "" };
+    const { problems, stderr, exitCode } = await lint(files, ["src"]);
+    expect(stderr).toContain(`warn: no-unused-modules is off: ${why}`);
+    expect({ problems, exitCode }).toEqual({ problems: [], exitCode: 0 });
+  });
+
+  test.each([
     [{ nonsense: 1 }, 'Unexpected top-level property "nonsense"'],
     [
       { overrides: [{ files: ["*.js"], ignorePatterns: ["a"] }] },
@@ -7542,6 +7571,151 @@ describe.skipIf(isWindows || process.getuid?.() === 0).concurrent("a file that c
     const { problems, stderr, exitCode } = await lint({ ...files, [name]: text }, ["."], { before });
     expect(stderr).toContain("Cannot read <dir>/locked.js: EACCES: ");
     expect({ problems, exitCode }).toEqual({ problems: [], exitCode: 2 });
+  });
+});
+
+describe.skipIf(isWindows || process.getuid?.() === 0).concurrent("a directory that can't be listed", () => {
+  const files = { "a.js": code, "locked/b.js": code };
+  const withMode = (mode: number) => ({
+    before: (dir: string) => chmodSync(join(dir, "locked"), mode),
+    after: (dir: string) => chmodSync(join(dir, "locked"), 0o755),
+  });
+  const warning = "warn: Skipped a directory: EACCES: permission denied, scandir '<dir>/locked'";
+  const oxlintrc = JSON.stringify({ ...noVar, categories: { correctness: "off" } });
+  const warnings = (stderr: string) => stderr.split("\n").filter(it => it.includes("EACCES"));
+
+  // ESLint 10.12.0 and 8.57.1 throw, and oxlint 1.87.0 skips it without a word.
+  test.each([
+    ["eslint.config.js", `export default [${JSON.stringify(noVar)}];`],
+    [".eslintrc.json", rc(noVar)],
+    [".oxlintrc.json", oxlintrc],
+    ["bunfig.toml", `[lint.rules]\n"no-var" = "error"\n`],
+  ])("is skipped with a warning, unless it's left out: %s", async (name, text) => {
+    const all = { ...files, [name]: text };
+    const runs = await Promise.all(
+      [
+        ["."],
+        ["**/*.js"],
+        ["--no-error-on-unmatched-pattern", ".", "locked"],
+        ["--ignore-pattern", "locked/", "."],
+        [".", "!locked"],
+      ].map(args => lint(all, args, withMode(0))),
+    );
+    expect(runs.map(it => warnings(it.stderr))).toEqual([[warning], [warning], [warning], [], []]);
+    for (const it of runs) expect(it.problems).toContain("a.js:1:1 no-var");
+    expect(runs.map(it => it.exitCode)).toEqual([1, 1, 1, 1, 1]);
+  });
+
+  test("doesn't fail a run that has no problems", async () => {
+    const all = { ...files, "eslint.config.js": "export default [{}];" };
+    const { problems, stderr, exitCode } = await lint(all, ["--max-warnings=0", "."], withMode(0));
+    expect({ problems, warnings: warnings(stderr), exitCode }).toEqual({
+      problems: [],
+      warnings: [warning],
+      exitCode: 0,
+    });
+  });
+
+  test("explains why a pattern matches nothing", async () => {
+    const all = { ...files, "eslint.config.js": "export default [{}];" };
+    const { stderr, exitCode } = await lint(all, ["locked/*.js"], withMode(0o311));
+    expect(warnings(stderr)).toEqual([warning]);
+    expect(stderr).toContain('No files matching the pattern "locked/*.js" were found.');
+    expect(exitCode).toBe(2);
+  });
+
+  test("is reported in order", async () => {
+    const names = ["a", "b/c", "d", "e/f/g", "h"];
+    const all = { "i.js": "export {};\n", ...Object.fromEntries(names.map(it => [`${it}/j.js`, code])) };
+    const { stderr, exitCode } = await lint(all, ["."], {
+      before: dir => names.forEach(it => chmodSync(join(dir, it), 0)),
+      after: dir => names.forEach(it => chmodSync(join(dir, it), 0o755)),
+    });
+    expect(warnings(stderr)).toEqual(names.map(it => warning.replace("locked", it)));
+    expect(exitCode).toBe(0);
+  });
+
+  test("is among the notes of --doctor", async () => {
+    const { stdout, stderr, exitCode } = await lint(files, ["--doctor"], withMode(0));
+    expect(stdout).toContain(warning.slice("warn: ".length));
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  });
+
+  test("has its name escaped", async () => {
+    const name = "b\n::error::c";
+    const { stderr } = await lint({ "a.js": "export {};\n", [`${name}/b.js`]: code }, ["."], {
+      before: dir => chmodSync(join(dir, name), 0),
+      after: dir => chmodSync(join(dir, name), 0o755),
+    });
+    // The helper turns the `\` into a `/`.
+    expect(stderr).toContain("scandir '<dir>/b/n::error::c'");
+  });
+
+  test("is skipped with a warning by import/no-unused-modules", async () => {
+    const all = { ...files, ".eslintrc.json": unusedExports({}), "c.js": "export const c = 1;\n" };
+    const { problems, stderr } = await lint(all, ["c.js"], withMode(0));
+    expect(warnings(stderr)).toEqual([warning]);
+    expect(problems).toEqual(["c.js:1:1 import/no-unused-modules"]);
+  });
+
+  test("like oxlint, reports the files of one that can be listed but not searched", async () => {
+    const all = { "locked/b.js": code, ".oxlintrc.json": oxlintrc };
+    const { stdout, exitCode } = await lint(all, ["."], withMode(0o444));
+    expect(stdout).toContain("Failed to open file <dir>/locked/b.js with error ");
+    expect(exitCode).toBe(1);
+  });
+});
+
+// The shim replaces the `syscall` of Linux's libc.
+describe.skipIf(!isLinux || !Bun.which("cc")).concurrent("a listing that fails", () => {
+  const shim = /* c */ `
+    #define _GNU_SOURCE
+    #include <dlfcn.h>
+    #include <errno.h>
+    #include <stdarg.h>
+    #include <stdlib.h>
+    #include <sys/syscall.h>
+    #include <unistd.h>
+    long syscall(long number, ...) {
+      long a[6];
+      va_list args;
+      va_start(args, number);
+      for (int i = 0; i < 6; i++) a[i] = va_arg(args, long);
+      va_end(args);
+      static int calls;
+      if (number == SYS_getdents64 && faccessat(a[0], "fails.js", F_OK, 0) == 0 && calls++ >= atoi(getenv("AFTER"))) {
+        errno = atoi(getenv("ERRNO"));
+        return -1;
+      }
+      long (*next)(long, ...) = dlsym(RTLD_NEXT, "syscall");
+      return next(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+    }`;
+
+  // Both commands exit with 1 if they get to `fails.js`.
+  test.each([
+    ["lint", "EMFILE", 0, "error: EMFILE: too many open files", 2],
+    ["fmt", "EMFILE", 0, "error: EMFILE: too many open files", 2],
+    ["lint", "ENOMEM", 1, "error: ENOMEM: not enough memory", 2],
+    ["fmt", "ENOMEM", 1, "error: ENOMEM: not enough memory", 2],
+    ["lint", "EIO", 0, "warn: Skipped a directory: EIO: i/o error", 0],
+    ["fmt", "EIO", 0, "warn: Skipped a directory: EIO: i/o error", 0],
+    ["lint", "EIO", 1, "warn: Skipped the rest of a directory: EIO: i/o error", 1],
+    ["fmt", "EIO", 1, "warn: Skipped the rest of a directory: EIO: i/o error", 1],
+  ] as const)("bun %s, with %s after %d reads", async (subcommand, errno, after, message, expected) => {
+    using dir = tempDir("bun-lint-listing", { "shim.c": shim, "a.js": "export {};\n", "sub/fails.js": "debugger\n" });
+    const cwd = String(dir);
+    expect(await spawn({ cmd: ["cc", "-shared", "-fPIC", "-o", "shim.so", "shim.c", "-ldl"], cwd }).exited).toBe(0);
+    const LD_PRELOAD = [join(cwd, "shim.so"), env.LD_PRELOAD].filter(Boolean).join(":");
+    await using proc = spawn({
+      cmd: [bunExe(), subcommand, ...(subcommand === "fmt" ? ["--check"] : [])],
+      env: { ...env, LD_PRELOAD, ERRNO: String(constants.errno[errno]), AFTER: String(after) },
+      cwd,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(normalizeBunSnapshot(stderr, cwd)).toContain(`${message}, scandir '<dir>/sub'`);
+    expect(exitCode).toBe(expected);
   });
 });
 

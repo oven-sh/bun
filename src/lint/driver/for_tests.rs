@@ -62,7 +62,7 @@ impl Host for Tester<'_> {
         let modules = Graph::new(&store);
         modules.list_files_by(Box::new(|patterns: &[&[u8]], extensions: &[&[u8]]| {
             let run_state = (&self.linter, &environment, &self.js_plugins);
-            crate::discover::list_as_eslint_8(run_state, &pool, patterns, extensions)
+            crate::discover::list_as_eslint_8(run_state, &pool, patterns, extensions, &|_| {})
         }));
         let context = Context {
             linter: &self.linter,

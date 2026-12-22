@@ -861,6 +861,7 @@ impl Run<'_> {
             pool,
             patterns,
             self.options.error_on_unmatched_pattern && !is_oxlint,
+            &|it| loader.warn(&[it]),
         )?;
         if let Some(only) = context.only {
             targets.retain(|it| only.has(&it.path));
@@ -1279,7 +1280,9 @@ impl Run<'_> {
         let modules = UntilExit::new(bun_lint_graph::Graph::new(&store));
         modules.list_files_by(Box::new(|patterns: &[&[u8]], extensions: &[&[u8]]| {
             let run_state = (&*linter, environment, &js_plugins);
-            discover::list_as_eslint_8(run_state, &pool, patterns, extensions)
+            let warn = |it: &[u8]| loader.warn(&[it]);
+            discover::list_as_eslint_8(run_state, &pool, patterns, extensions, &warn)
+                .inspect_err(|why| loader.warn(&[b"no-unused-modules is off: ", why]))
         }));
         let format = match self.format(flavor) {
             Ok(format) => format,

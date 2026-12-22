@@ -793,6 +793,22 @@ pub fn write_summary(out: &mut Vec<u8>, report: &Report, style: &Style) {
             "<blue>note<r><d>:<r> tsconfig.json has no files of its own. Checked the projects it references, like <cyan>tsc -b<r>.\n"
         );
     }
+    let mut missing: Vec<&Vec<u8>> = report.missing_projects.iter().collect();
+    missing.shared_sort();
+    missing.dedup();
+    if let [first, rest @ ..] = &missing[..] {
+        let more = match rest.len() {
+            0 => BString::default(),
+            n => alloc_print!(" and {n} more"),
+        };
+        pretty!(
+            out,
+            style.color,
+            "<blue>note<r><d>:<r> Cannot read the referenced project {}{}. Files that no other project includes get the default compiler options.\n",
+            bun_core::fmt::quote(&relative_path(first, style.cwd, style)),
+            more
+        );
+    }
     if report.files_not_checked > 0 {
         pretty!(
             out,

@@ -2127,6 +2127,8 @@ pub struct Report {
     pub has_bun_types_installed: bool,
     /// By `package.json`.
     pub not_installed: Vec<NotInstalled>,
+    /// What a solution references and can't be read, if it left a file with the default options.
+    pub missing_projects: Vec<Vec<u8>>,
     /// The scripts of pages that checked files import, which aren't in those files' program.
     scripts_elsewhere: Vec<Vec<u8>>,
     /// `UseCaseSensitiveFileNames`
@@ -3378,6 +3380,21 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
             b"'",
         ]));
         return report;
+    }
+    // The configuration file of a file that has no project is a solution.
+    let without_project = by_project.iter().filter(|it| it.0.is_none());
+    let solutions: FxHashSet<Vec<u8>> = (without_project.flat_map(|it| &it.2))
+        .filter_map(|file| config_in(parent_directory(file)))
+        .collect();
+    for solution in &solutions {
+        let solution = projects.load(disk, request, solution);
+        let mut references: Vec<Vec<u8>> = (solution.iter().flat_map(|it| &it.references))
+            .map(|it| config::resolve_config_file_name_of_project_reference(&it.path))
+            .collect();
+        // `owner_of` has loaded the ones that exist.
+        references
+            .retain(|it| !disk.is_file(it) || matches!(projects.loaded.get(it), Some(Err(_))));
+        report.missing_projects.append(&mut references);
     }
     let is_single_project = by_project.len() == 1;
     let paths_of = |files: &'_ [Vec<u8>]| -> Vec<Vec<u8>> {

@@ -1,6 +1,6 @@
 // Tests for `--staged` and `--changed` in `bun lint` and `bun fmt`.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, pathWithGit, tempDir, testsAtOnce } from "harness";
+import { bunEnv, bunExe, isRoot, isWindows, pathWithGit, tempDir, testsAtOnce } from "harness";
 import {
   chmodSync,
   cpSync,
@@ -353,6 +353,38 @@ describe.concurrent.each(commands)("bun %s", command => {
       expect(await git(root, "diff", "--name-only")).toBe("b.js\nsrc/partly.js\n");
     },
   );
+
+  test.skipIf(isWindows || isRoot).each([
+    ["--staged", 0, "."],
+    ["--staged", 0o311, "."],
+    ["--staged", 0, "a.js"],
+    ["--changed", 0, "."],
+    ["--changed", 0o311, "."],
+  ])("a directory that can't be listed is skipped with a warning: %s, mode %d, git add %s", async (flag, mode, add) => {
+    using repo = await repository({ "c.js": tidy });
+    const { root } = repo;
+    const locked = join(root, "locked");
+    for (const name of ["a.js", "locked/b.js"]) write(root, name, before);
+    await git(root, "add", add);
+    chmodSync(locked, mode);
+    const { stderr, exitCode } = await bun(root, [...writing[command], flag]).finally(() => chmodSync(locked, 0o755));
+    expect(stderr).toStartWith(`warn: Skipped a directory: EACCES: permission denied, scandir '${locked}'\n`);
+    expect([read(root, "a.js"), read(root, "locked/b.js")]).toEqual([after[command], before]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(isWindows || isRoot)("a staged file in a directory that can't be searched is reported", async () => {
+    using repo = await repository({});
+    const { root } = repo;
+    write(root, "locked/a.js", tidy);
+    await git(root, "add", "locked");
+    chmodSync(join(root, "locked"), 0o444);
+    const { stdout, stderr, exitCode } = await bun(root, [command, "--staged"]).finally(() =>
+      chmodSync(join(root, "locked"), 0o755),
+    );
+    expect(stdout + stderr).toContain("Permission denied");
+    expect(exitCode).toBe(command === "lint" ? 1 : 2);
+  });
 
   test("a fully staged file is staged again after it's rewritten", async () => {
     using repo = await repository({ "a.js": tidy, "sub/b.js": tidy, "c.js": tidy });

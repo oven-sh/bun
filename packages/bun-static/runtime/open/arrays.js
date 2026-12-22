@@ -27,6 +27,8 @@ for (const name of FORMATS) {
 
 function lengthOfAny(o) {
   "use shared";
+  // An iterator asks at each step.
+  stopIfLate();
   const length = $is(o, "indexed") ? $c_dyn_get_for(o, "length", o) : o.length;
   return $min($max(toInteger(length), 0), Number.MAX_SAFE_INTEGER);
 }
@@ -100,8 +102,10 @@ const listCallback = (f, name) =>
 const nth = (args, n) => (n < args.length ? args[n] : undefined);
 const listPosition = (x, length, fallback) => (x === undefined ? fallback : startIn(length, toInteger(x)));
 /** The first position from this one on that may have an element. */
-const pastHoles = (o, i, step) =>
-  $state(o) & IRREGULAR && i >= 0 && i < 4294967295 ? $c_dyn_skip_holes(o, i >>> 0, step) : i;
+function pastHoles(o, i, step) {
+  stopIfLate();
+  return $state(o) & IRREGULAR && i >= 0 && i < 4294967295 ? $c_dyn_skip_holes(o, i >>> 0, step) : i;
+}
 const setListLength = (o, length) =>
   $is(o, "array") && $state(o) & FIXED_LENGTH ? throwReadOnly() : (o.length = length);
 function listOfLength(length) {
@@ -157,6 +161,7 @@ function findInList(x, args, name, step, wantsIndex) {
   const o = listReceiver(x, name);
   const [length, f] = [lengthOfAny(o), listCallback(nth(args, 0), name)];
   for (let i = step > 0 ? 0 : length - 1; i >= 0 && i < length; i += step) {
+    stopIfLate();
     const item = o[i];
     if ($call(f, nth(args, 1), item, i, o)) return wantsIndex ? i : item;
   }
@@ -346,7 +351,7 @@ const ANY_LIST = {
     const o = toObject(x);
     const length = lengthOfAny(o);
     for (let i = listPosition(nth(args, 1), length, 0), end = listPosition(nth(args, 2), length, length); i < end; i++)
-      o[i] = nth(args, 0);
+      (stopIfLate(), (o[i] = nth(args, 0)));
     return o;
   },
   copyWithin(x, args) {

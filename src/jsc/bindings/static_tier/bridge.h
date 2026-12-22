@@ -105,6 +105,8 @@ struct Bridge {
   // The engine may have a wrapper as a weak key, so one that was sent stays until the turn ends or `collect` runs.
   // A context of node:vm is found by such a key. So with several realms, a wrapper stays as long as its object.
   WTF::Vector<JSC::Strong<JSObject>> recently_sent;
+  // See `host_stops_loop`.
+  u64 late_turns { 0 };
   u64 round { 1 }, depth { 0 }, weight { 0 }, limit { 0 }, page_limit { 2 * state.used_pages + SPARE_PAGES };
   Lock lock;
   // The strings and buffers whose bytes the engine uses.
@@ -794,7 +796,7 @@ static void* serve(void) {
 static JSValue await_reply(void* (*start)()) {
   auto* realm = BRIDGE.realm;
   auto scope = DECLARE_THROW_SCOPE(realm->vm());
-  BRIDGE.depth++;
+  BRIDGE.depth++, BRIDGE.late_turns = 0;
   switchStack(&engineStack, start == serve ? nullptr : programStack, start);
   if (!--BRIDGE.depth && realm->microtaskQueue().isEmpty()) {
     if (!BRIDGE.keeps_wrappers && !BRIDGE.may_tie) end_round();
@@ -1255,6 +1257,8 @@ static B begin_setup(void) {
 static void end_setup(void) {
   if (!is_prebuilding && !--setups && defers_termination) BRIDGE.realm->vm().traps().undoDeferTermination(JSC::VMTraps::DeferAction::DeferForAWhile);
 }
+// For each turn of a built-in's loop that may never end. The system library has to go on after a timeout, so this lets very many pass.
+static B host_stops_loop(void) { return UNLIKELY(is_stopping()) && !setups && !state.is_in_message && ++BRIDGE.late_turns % 100000 == 0; }
 static B refuses_arguments(u64 count) { return program.parts && lacks_room_for(count) && (overflow_counted(0), true); }
 // The id of the asynchronous context, or 0.
 static i64 host_context(void) {

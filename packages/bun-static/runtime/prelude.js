@@ -490,6 +490,11 @@ function closeQuietly(iterator) {
     iterator.$$close();
   } catch {}
 }
+/** For a timeout of node:vm, in each turn of a loop that may never end. */
+function stopIfLate() {
+  "use inline";
+  if (__open && __mentions.vm && $c_host_stops_loop()) throw "Script execution was terminated";
+}
 class ProtocolSteps {
   constructor(iterator, ...known) {
     this.$$iterator = iterator;
@@ -497,6 +502,7 @@ class ProtocolSteps {
     this.$$last = undefined;
   }
   $$step() {
+    stopIfLate();
     const result = $call(this.$$next, this.$$iterator);
     if (!$is(result, "object")) return throwTypeError("Iterator result interface is not an object.");
     this.$$last = result;
@@ -955,6 +961,7 @@ const local = (x, wanted) => ($is(x, "host") && wanted && isArray(x) ? arrayFrom
 const spreadable = local;
 function flattenInto(out, list, depth) {
   "use sparse";
+  stopIfLate();
   for (let i = 0; i < list.length; i++) {
     if (!$present(list, i)) continue;
     const item = spreadable($at(list, i), depth > 0);

@@ -301,7 +301,7 @@ OUTLINE V next_of_generator(V g, V) {
   if (is_done && *throwing) TAIL counted<failed_step>(0ul, 0ul);
   return is_done ? HOLE : value;
 }
-INLINE B can_call_next(V steps) { return is_protocol_steps(steps) && can_call(FIELD(steps, STEPS_NEXT)); }
+INLINE B can_call_next(V steps) { return is_protocol_steps(steps) && is_callable(FIELD(steps, STEPS_NEXT)) && !is_at_limit(); }
 OUTLINE V call_next(V steps, V) {
   V result = (release_region(), call<0>(FIELD(steps, STEPS_NEXT), FIELD(steps, STEPS_ITERATOR)));
   if (UNLIKELY(*throwing)) return HOLE;

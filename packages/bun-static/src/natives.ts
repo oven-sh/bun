@@ -138,6 +138,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_collected: native("", T.INT32),
   host_release: native("ii", T.make(T.BOOL)),
   host_is_stopping: native("", T.make(T.BOOL)),
+  host_stops_loop: native("", T.make(T.BOOL)),
   host_cancel_stop: native("", T.make(T.BOOL)),
   host_is_promise: native("i", T.make(T.BOOL)),
   host_has_other_zone: native("", T.make(T.BOOL)),

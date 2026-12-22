@@ -58,6 +58,7 @@ function defineLastIndex(re, d) {
 const toLength = x => $min($max(toInteger(x), 0), Number.MAX_SAFE_INTEGER);
 function executePattern(re, s) {
   "use shared";
+  stopIfLate();
   const { exec } = re;
   const result = $call(typeof exec === "function" ? exec : EXEC, re, s);
   return result === null || $is(result, "object")

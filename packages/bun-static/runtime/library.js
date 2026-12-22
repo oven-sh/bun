@@ -742,6 +742,7 @@ implement(String, {
   raw({ raw }, ...values) {
     const parts = [];
     for (let i = 0, length = indexOf(raw.length); i < length; i++) {
+      stopIfLate();
       if (i && i <= values.length) $push(parts, `${values[i - 1]}`);
       $push(parts, `${raw[i]}`);
     }

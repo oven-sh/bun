@@ -222,6 +222,7 @@ const SPELLINGS = {
   namesCache: /(?<!this\.)\b_cache\b/,
   addsLoader: /\.extensions\[[^\]]+\] = /,
   abortController: /["'\x60]abort-controller["'\x60]/,
+  vm: (text: ProgramText) => text.own.has(/["'\x60](node:)?vm["'\x60]/),
   sharesHashes: (text: ProgramText) => text.own.has(SHARES_HASHES),
 };
 export const SHARES_HASHES = /\bpipe(line)?\(|\.end\(|\.copy\(/;

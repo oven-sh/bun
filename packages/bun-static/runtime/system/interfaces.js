@@ -260,6 +260,23 @@ function compactOwned(chunks) {
   if (total >= 2 ** 20 && total <= 2 ** 21 && sizes.every(size => size < 2 ** 20))
     chunks.push(joinBytes(chunks.splice(-32)));
 }
+const LONG = 1024;
+let mostBytes;
+/** In a large heap, a look for room takes long. */
+let callsToNextLook = 0;
+/** Bun's tests lower that limit, to reach the errors without filling the memory. */
+function lacksRoom(bytes) {
+  const variable = name => $sys.startupVariable(`BUN_${name}`);
+  mostBytes ??=
+    (variable("GARBAGE_COLLECTOR_LEVEL") && +variable("FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT")) || 2 ** 31 - 1;
+  if (bytes > mostBytes || (!callsToNextLook && !$prelude.canGrowTo(2 * bytes))) return true;
+  return ((callsToNextLook = (callsToNextLook - 1) & 15), false);
+}
+/** For a list that grows for as long as the program or its input likes. "size" is that of an entry in Bun, which ours don't exceed. */
+const isListFull = (count, size) => count >= LONG && lacksRoom((count + 1) * size);
+function checkGrowth(count, size) {
+  if (isListFull(count, size)) throw new RangeError("Out of memory");
+}
 function checkSum(chunks) {
   if (chunks.reduce((size, chunk) => size + (ArrayBuffer.isView(chunk) ? chunk.byteLength : 0), 0) >= 2 ** 31)
     throw new RangeError("Out of memory");
@@ -300,4 +317,4 @@ function joinAnyText(chunks) {
 
 // prettier-ignore
 module.exports = { IN_ENGINE, OURS, nothing, newInEngine, amended, constructInEngine, readInEngine, callInEngine, withOwnProperties, asInterface, asBareInterface, addInterfaceTest, isOfInterface, listStatics, inspectsAs, tag, hide,
-  testedPrototypes, codedError, codedTypeError, invalidState, isDictionary, enforcedSize, viewOf, bytesIn, anyBytesIn, piecesOf, decodeText, encodeText, copyOf, ByteBuffer, joinBytes, joinOwned, textOfOwned, compactOwned, joinText };
+  testedPrototypes, codedError, codedTypeError, invalidState, isDictionary, enforcedSize, viewOf, bytesIn, anyBytesIn, piecesOf, decodeText, encodeText, copyOf, ByteBuffer, joinBytes, joinOwned, textOfOwned, compactOwned, joinText, isListFull, checkGrowth };

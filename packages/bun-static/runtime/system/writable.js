@@ -158,7 +158,7 @@ class Sink {
   #add(chunk, weight, request) {
     this.writes.push(request);
     try {
-      this.queue.add(chunk, weight);
+      (this.queue.checkGrowth(), this.queue.add(chunk, weight));
     } catch (error) {
       return this.fail(error);
     }

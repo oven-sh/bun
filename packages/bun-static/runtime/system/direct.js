@@ -2,7 +2,7 @@
 // As JSDirectStreamController.cpp and BunAsyncIterableSource.cpp. What a server or a file makes of them is in drain.js.
 
 // prettier-ignore
-const { constructInEngine, codedTypeError, anyBytesIn, joinText, ByteBuffer } = require("./interfaces");
+const { constructInEngine, codedTypeError, anyBytesIn, joinText, ByteBuffer, checkGrowth } = require("./interfaces");
 // prettier-ignore
 const { OPEN, upon, asPromise, promiseOf, quietly, callIn, attempt, doNothing, Source, Lock, ReadableStream, streamOf } = require("./readable");
 
@@ -58,6 +58,7 @@ class DirectSource extends Source {
   /** "text" or "array", if all the chunks are gathered for one result. */
   #how;
   #gathered;
+  #textLength = 0;
   /** What was left when the source ended, for the next read. */
   #last;
   /** The promise of the writes that have filled the buffer, and their size. */
@@ -107,10 +108,17 @@ class DirectSource extends Source {
     if (this.#buffer?.size) return (this.#unblock(this.#blockedSize), this.#buffer.take());
   }
   #write(chunk) {
-    if (this.#how === "array") return (this.#gathered.push(chunk), chunk.byteLength || chunk.length);
     if (this.#how) {
+      const count = this.#gathered.length;
+      if (!(count & 15)) checkGrowth(count, 8);
+      if (this.#how === "array") return (this.#gathered.push(chunk), chunk.byteLength || chunk.length);
       const valid = typeof chunk === "string" || ArrayBuffer.isView(chunk) ? chunk : anyBytesIn(chunk);
       if (valid === undefined) throw new TypeError("Expected text, ArrayBuffer or ArrayBufferView");
+      if (typeof valid === "string") {
+        const total = this.#textLength + valid.length;
+        if (total > 2 ** 16) checkGrowth(total - 1, 1);
+        this.#textLength = total;
+      }
       return (this.#gathered.push(valid), valid.byteLength ?? valid.length);
     }
     const count = this.#buffer.add(validChunk(chunk));

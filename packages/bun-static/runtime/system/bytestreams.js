@@ -2,7 +2,7 @@
 // Spelled: ReadableByteStreamController|BYOB
 
 // prettier-ignore
-const { OURS, nothing, constructInEngine, asInterface, inspectsAs, invalidState, isDictionary, enforcedSize, anyBytesIn, copyOf } = require("./interfaces");
+const { OURS, nothing, constructInEngine, asInterface, inspectsAs, invalidState, isDictionary, enforcedSize, anyBytesIn, copyOf, isListFull } = require("./interfaces");
 const {
   OPEN,
   CLOSED,
@@ -113,6 +113,10 @@ class ByteSource extends Source {
     super.read(request);
   }
   #add(bytes) {
+    if (isListFull((this.queue.items.length >> 1) + 1, 32)) {
+      const error = new RangeError("Out of memory");
+      throw (this.fail(error), error);
+    }
     if (bytes.length) this.queue.add(bytes, bytes.length);
   }
   #requeueOrphan() {
@@ -164,6 +168,7 @@ class ByteSource extends Source {
   readInto(view, count, request) {
     this.isDisturbed = true;
     if (this.state === ERRORED) return request.reject(this.error);
+    if (this.lock.isCrowded()) return request.reject(new RangeError("Out of memory"));
     const { buffer, byteOffset, byteLength } = view;
     let target;
     try {
@@ -241,10 +246,7 @@ class ByteSource extends Source {
         if (own.state === OPEN) isIntoRequest ? own.respondWith(value) : own.enqueue(value);
         if (copy) other.enqueue(copy);
       } catch (error) {
-        return (
-          branches.forEach(branch => branch.fail(error)),
-          void upon(fork.source.cancel(error), () => fork.settle(), nothing)
-        );
+        return fork.fail(error);
       }
       isReading = false;
       if (again[0] || again[1]) pull(again[0] ? 0 : 1);

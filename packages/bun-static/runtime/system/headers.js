@@ -1,7 +1,8 @@
 // Headers, as src/jsc/webcore/FetchHeaders.rs. Once the engine has seen one, it has its state.
 // Spelled: \b(set)?Headers\b
 
-const { OURS, constructInEngine, callInEngine, readInEngine, asBareInterface, hide } = require("./interfaces");
+// prettier-ignore
+const { OURS, constructInEngine, callInEngine, readInEngine, asBareInterface, hide, checkGrowth } = require("./interfaces");
 const { flatPairs, iteratorClass, forEachEntry } = require("./records");
 
 const KNOWN = $data.knownHeaders;
@@ -81,7 +82,10 @@ class Fields {
   #store(name, text, appends) {
     const [{ key }, list] = [name, this.#list];
     this.#listing = undefined;
-    if (key === COOKIES) return void (appends && this.#cookies ? this.#cookies.push(text) : (this.#cookies = [text]));
+    if (key === COOKIES) {
+      if (!appends || !this.#cookies) return void (this.#cookies = [text]);
+      return (checkGrowth(this.#cookies.length, 8), void this.#cookies.push(text));
+    }
     const at = this.#positionOf(key);
     if (at < 0) (this.#positions?.set(key, list.length), list.push(name, text));
     else list[at + 1] = appends ? `${list[at + 1]}${key === "cookie" ? "; " : ", "}${text}` : text;

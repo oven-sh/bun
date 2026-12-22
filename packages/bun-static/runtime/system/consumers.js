@@ -1,7 +1,8 @@
 // What reads a whole stream, as BunStreamConsumers.cpp. "how" is "text", "json", "bytes", "arrayBuffer", "blob" or "array".
 // Spelled: readableStreamTo|stream/consumers
 
-const { codedError, anyBytesIn, joinBytes, joinOwned, textOfOwned, compactOwned, joinText } = require("./interfaces");
+// prettier-ignore
+const { codedError, anyBytesIn, joinBytes, joinOwned, textOfOwned, compactOwned, joinText, isListFull } = require("./interfaces");
 const { OPEN, ERRORED, DONE, upon, react, Deferred, quietly, refusal, Source, Lock } = require("./readable");
 
 const isFulfilled = promise => $prelude.stateOfPromise(promise)[0] === 1;
@@ -15,7 +16,7 @@ function converted(promise, convert) {
   }
 }
 
-function chunksOf(source, areOwned) {
+function chunksOf(source, how, areOwned) {
   const [chunks, result] = [[], new Deferred()];
   let lock;
   const fail = error => (result.reject(error), lock?.release());
@@ -26,13 +27,14 @@ function chunksOf(source, areOwned) {
       while (source.queue.items.length) source.takeChunks(chunks);
       if (areOwned) compactOwned(chunks);
       if (source.state === ERRORED) return step ? fail(source.error) : result.reject(source.error);
-      if (source.state !== OPEN) return (result.resolve(chunks), lock.release());
-      if (chunks.length > 8 && $prelude.isHeapNearlyFull()) {
+      const isOpen = source.state === OPEN;
+      const isFull = isListFull(chunks.length - 1, how === "text" ? 8 : 16);
+      if (isFull || (isOpen && chunks.length > 8 && $prelude.isHeapNearlyFull())) {
         chunks.length = 0;
         const error = new RangeError("Out of memory");
         throw (quietly(source.cancel(error)), error);
       }
-      react(lock.read(), fill, fail);
+      isOpen ? react(lock.read(), fill, fail) : (result.resolve(chunks), lock.release());
     } catch (error) {
       fail(error);
     }
@@ -73,13 +75,13 @@ function consume(source, how) {
   if (whole) return whole;
   if (how === "json") return converted(consume(source, "text"), $prelude.parseJSON);
   if (how === "blob") return upon(consume(source, "array"), joinBlob);
-  if (how === "array") return chunksOf(source);
+  if (how === "array") return chunksOf(source, how);
   if (source.feed?.ownsChunks)
-    return converted(chunksOf(source, true), chunks => {
+    return converted(chunksOf(source, how, true), chunks => {
       if (how === "text") return textOfOwned(chunks);
       return how === "bytes" ? joinOwned(chunks) : joinOwned(chunks).buffer;
     });
-  return converted(chunksOf(source), how === "text" ? joinText : how === "bytes" ? joinArray : joinBuffer);
+  return converted(chunksOf(source, how), how === "text" ? joinText : how === "bytes" ? joinArray : joinBuffer);
 }
 
 /** The state of a stream of the text of another. */

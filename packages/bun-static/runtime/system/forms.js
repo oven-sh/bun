@@ -2,10 +2,11 @@
 // Spelled: FormData\b
 
 // prettier-ignore
-const { IN_ENGINE, OURS, constructInEngine, withOwnProperties, asInterface, hide, codedTypeError, bytesIn, anyBytesIn, copyOf, decodeText, encodeText, joinBytes } = require("./interfaces");
+const { IN_ENGINE, OURS, constructInEngine, withOwnProperties, asInterface, hide, codedTypeError, bytesIn, anyBytesIn, copyOf, decodeText, encodeText, joinBytes, checkGrowth } = require("./interfaces");
 const { usvString, iteratorClass, forEachEntry } = require("./records");
 const { NO_TYPE, newType, Part, partOfBytes } = require("./contents");
 
+const ENTRY_SIZE = 24;
 /** The value of an entry that is no text. */
 class Upload {
   constructor(part, name, file) {
@@ -70,6 +71,7 @@ class FormData {
     return found;
   }
   #add(name, value) {
+    checkGrowth(this.#list.length >> 1, ENTRY_SIZE);
     const at = this.#list.push(name, value) - 2;
     this.#positions?.get(name)?.push(at) ?? this.#positions?.set(name, [at]);
   }
@@ -219,6 +221,7 @@ function addEntries(list, bytes, boundary, mostCopied) {
     if (n === found.length - 1) return bytes.subarray(to, found[n]);
     const [name, from, size, isFile] = [found[n++], found[n++], found[n++], found[n++]];
     to = from + size;
+    checkGrowth(list.length >> 1, ENTRY_SIZE);
     if (from > nextLook) {
       if ($prelude.isHeapNearlyFull()) throw new RangeError("Out of memory");
       (needRoomToGrow(list.length + PIECE), (nextLook = from + PIECE));

@@ -1124,6 +1124,7 @@ const SYSTEM = {
   isHeapNearlyFull,
   /** When its count changes, clients have been reset. Their memory is only freed once the loop has noticed that. */
   shedLoad: () => $c_shed_load(),
+  canGrowTo: bytes => canGrowTo(numberOnly(bytes)),
   needRoom: bytes => needRoom(numberOnly(bytes)),
   /** As "soon", but before the immediates that are waiting. */
   post: f => ((hasPosted = true), SYSTEM.soon(f)),

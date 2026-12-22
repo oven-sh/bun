@@ -310,6 +310,8 @@ function needRoom(bytes) {
 }
 /** For what gathers pieces for as long as its input likes. No piece is large enough to ask for room itself. */
 const isHeapNearlyFull = () => $c_is_nearly_full();
+/** The same for a list of such pieces, which may need so many bytes next. */
+const canGrowTo = bytes => !isHeapNearlyFull() && bytes < 2 ** 32 && $c_has_room(bytes >>> 0);
 function repeatFar(s, length) {
   "use shared";
   "use rare";

@@ -4,7 +4,7 @@
 
 // prettier-ignore
 const { IN_ENGINE, OURS, nothing, amended, constructInEngine, callInEngine, readInEngine, asInterface, asBareInterface, listStatics, inspectsAs, hide,
-  codedTypeError, invalidState, isDictionary, enforcedSize } = require("./interfaces");
+  codedTypeError, invalidState, isDictionary, enforcedSize, isListFull, checkGrowth } = require("./interfaces");
 
 const upon = (promise, fulfilled, rejected) => $prelude.promiseThen.call(promise, fulfilled, rejected);
 /** The same, if nothing needs the result. */
@@ -104,6 +104,10 @@ class Queue {
     if (!(size >= 0 && size < Infinity))
       throw new RangeError("The queuing strategy's chunk size must be a non-negative, finite number");
     (this.items.push(chunk, size), (this.total += size));
+  }
+  /** Bun keeps two places free. */
+  checkGrowth() {
+    checkGrowth((this.items.length >> 1) + 2, 16);
   }
   take() {
     const chunk = this.items.shift();
@@ -210,6 +214,7 @@ class Source {
     else
       try {
         const { size } = this;
+        this.queue.checkGrowth();
         this.queue.add(chunk, size ? +size(chunk) : 1);
       } catch (error) {
         throw (this.fail(error), error);
@@ -289,8 +294,13 @@ class Lock {
     const { source } = this;
     if (source.queue.items.length)
       return ((source.isDisturbed = true), Promise.resolve({ value: source.takeChunk(), done: false }));
+    if (this.requests.length && this.isCrowded()) return Promise.reject(new RangeError("Out of memory"));
     const request = new Deferred();
     return (source.read(request), request.promise);
+  }
+  /** Bun keeps a place free, but not the first read of a direct stream among the others. */
+  isCrowded() {
+    return isListFull(this.requests.length + (this.source.gather ? 0 : 1), 8);
   }
   /** The result, or a promise of it. */
   readMany() {
@@ -364,6 +374,11 @@ class Fork {
   settle() {
     if (this.#left) this.#cancelled.resolve();
   }
+  /** A branch cannot take a chunk. */
+  fail(error) {
+    this.branches.forEach(branch => branch.fail(error));
+    upon(this.source.cancel(error), () => this.settle(), nothing);
+  }
   /** Of the present lock. */
   passErrorOn() {
     const { lock } = this;
@@ -378,7 +393,11 @@ function teeOfValues(fork) {
     if (done) return linked(() => (branches.forEach(branch => branch.close()), fork.settle()));
     react(DONE, () => {
       readsAgain = false;
-      for (const branch of branches) branch.enqueue(value);
+      try {
+        for (const branch of branches) branch.enqueue(value);
+      } catch (error) {
+        return fork.fail(error);
+      }
       isReading = false;
       if (readsAgain) pull();
     });

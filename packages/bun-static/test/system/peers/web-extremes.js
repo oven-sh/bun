@@ -9,7 +9,48 @@ function attempt(f) {
     return error.name;
   }
 }
+/** Without this, filling the heap would take gigabytes. Nothing touches its pages. */
+const ballast = [];
+function leaveLittleRoom() {
+  attempt(() => {
+    while (ballast.length < 200) ballast.push(new Uint8Array(2 ** 25));
+  });
+  ballast.length -= 2;
+}
+const forever = step =>
+  attempt(() => {
+    for (;;) step();
+  });
+async function drain(stream) {
+  try {
+    for await (const _ of stream);
+  } catch (error) {
+    return error.name;
+  }
+}
 const scenes = {
+  async lists() {
+    leaveLittleRoom();
+    const endless = type => new ReadableStream({ type, pull: it => it.enqueue(new Uint8Array(999)) });
+    const fill = (list, name) => forever(() => list.append(name, "a"));
+    const steps = [
+      () => fill(new FormData(), "a"),
+      () => fill(new Headers(), "set-cookie"),
+      () => drain(new ReadableStream({ start: it => forever(() => it.enqueue(1)) })),
+      () => drain(endless().tee()[0]),
+      () => drain(endless("bytes").tee()[0]),
+      async () => {
+        const writer = new WritableStream().getWriter();
+        while (writer.desiredSize !== null) writer.write(new Uint8Array(9999)).catch(() => {});
+        return writer.closed.catch(error => error.name);
+      },
+      () =>
+        new ReadableStream({ type: "direct", pull: it => it.error(forever(() => it.write(""))) }).text().catch(String),
+    ];
+    const seen = [];
+    for (const step of steps) (seen.push(await step()), await new Promise(setImmediate));
+    return [...new Set(seen)];
+  },
   async deflate() {
     const head = "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nConnection: close\r\n\r\n";
     const server = net.createServer(socket =>

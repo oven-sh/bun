@@ -135,6 +135,7 @@ test.concurrent.skipIf(!hasTier)("the classes of the web at their extremes", asy
   const cli = join(import.meta.dir, "../cli.ts");
   expect(await run([bunExe(), cli, source, "-o", output, "--without", "inference"])).toMatchObject({ exitCode: 0 });
   for (const [scene, line, variables] of [
+    ["lists", "RangeError", { BUN_STATIC_STATS: "requests" }],
     ["deflate", "ZlibError,ZlibError,,", { BUN_STATIC_STATS: "requests" }],
     ["damage", "InvalidHTTPResponse,ZlibError", { BUN_STATIC_STATS: "requests" }],
     ["join", "RangeError", { BUN_STATIC_STATS: "requests" }],

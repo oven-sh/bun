@@ -864,6 +864,8 @@ Specifies the type of sourcemap to generate.
 
 The associated `*.js.map` sourcemap is a JSON file containing an equivalent `debugId` property.
 
+Bun reads the sourcemap of a bundle built with [`target: "bun"`](#target) the first time it needs a stack trace for that bundle. The sourcemap is the file that the `//# sourceMappingURL` comment names: a path relative to the bundle, an absolute path or a `file:` URL. Bun does not fetch other URLs. If the comment names no sourcemap, or a sourcemap whose `debugId` differs from the `//# debugId` comment of the bundle, Bun reads `<bundle>.map`. The `sources` of a sourcemap are relative to the sourcemap file.
+
 A CSS bundle gets a `*.css.map` sourcemap, which maps each rule to its source.
 
 ### inputSourcemaps

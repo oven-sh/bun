@@ -17,6 +17,7 @@ pub mod input_source_map;
 pub mod internal_source_map;
 #[path = "LineOffsetTable.rs"]
 pub mod line_offset_table;
+mod map_file;
 #[path = "Mapping.rs"]
 pub mod mapping;
 #[path = "ParsedSourceMap.rs"]
@@ -78,7 +79,10 @@ pub enum SourceMapLoadHint {
     #[default]
     None,
     IsInlineMap,
+    /// The map is `<file>.map`.
     IsExternalMap,
+    /// The map is the file that the `sourceMappingURL` comment names, and that is not `<file>.map`.
+    IsLinkedMap,
 }
 
 /// Dictates what parse_url/parse_json return.
@@ -468,31 +472,39 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
     //       adjust the size
     let arena = bun_alloc::Arena::new();
 
+    // A map that is known to be `<file>.map` needs no scan for the comment.
+    let source =
+        (load_hint != SourceMapLoadHint::IsExternalMap).then(|| provider.get_source_slice());
+
     let (new_load_hint, mut parsed): (SourceMapLoadHint, ParseUrl) = 'parsed: {
         let mut inline_err: Option<crate::Error> = None;
+        let mut link: Option<map_file::Link<'_>> = None;
 
         // try to get an inline source map
-        if load_hint != SourceMapLoadHint::IsExternalMap {
+        if let Some(source) = &source {
             'try_inline: {
-                let source = provider.get_source_slice();
                 debug_assert!(source.tag() == bun_core::Tag::EncodedSlice);
 
-                let maybe_found_url = if source.is_8bit() {
+                let maybe_found = if source.is_8bit() {
                     find_source_mapping_url_u8(source.latin1())
                 } else {
                     find_source_mapping_url_u16(source.utf16())
                 };
 
-                let Some(found_url) = maybe_found_url else {
+                let Some((line_break, url)) = maybe_found else {
                     break 'try_inline;
                 };
 
-                match parse_url(&arena, found_url.slice(), result) {
-                    Ok(parsed) => break 'parsed (SourceMapLoadHint::IsInlineMap, parsed),
-                    Err(err) => {
-                        inline_err = Some(err);
-                        break 'try_inline;
+                match parse_url(&arena, url.slice(), result) {
+                    Ok(Some(parsed)) => break 'parsed (SourceMapLoadHint::IsInlineMap, parsed),
+                    Ok(None) => {
+                        link = Some(map_file::Link {
+                            source,
+                            line_break,
+                            url,
+                        });
                     }
+                    Err(err) => inline_err = Some(err),
                 }
             }
         }
@@ -538,50 +550,20 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
                                 break 'parsed (SourceMapLoadHint::IsExternalMap, parsed);
                             }
                             Err(err) => {
-                                // Print warning even if this came from non-visible code like
-                                // calling `error.stack`. This message is only printed if
-                                // the sourcemap has been found but is invalid, such as being
-                                // invalid JSON text or corrupt mappings.
-                                bun_core::warn!(
-                                    "Could not decode sourcemap in '{}': {}",
-                                    ::bstr::BStr::new(source_filename),
-                                    ::bstr::BStr::new(err.name()),
-                                );
-                                // Disable the "try using --sourcemap=external" hint
-                                crate::SavedSourceMap::MissingSourceMapNoteInfo::set_seen_invalid(
-                                    true,
-                                );
+                                warn_invalid_source_map(source_filename, err);
                                 return None;
                             }
                         }
                     }
                 }
 
-                let mut load_path = bun_paths::Path::from(source_filename);
-                load_path.extend_from_slice(b".map");
-                let load_path: &bun_core::ZStr = &load_path;
-
-                // `bun_sys::File::read_from` returns an owned `Vec<u8>`,
-                // freed on scope exit by `Vec`'s Drop.
-                let data = match bun_sys::File::read_from(bun_core::Fd::cwd(), load_path) {
-                    Ok(data) => data,
-                    Err(_) => break 'try_external,
-                };
-
-                match parse_json(&data, result) {
-                    Ok(parsed) => break 'parsed (SourceMapLoadHint::IsExternalMap, parsed),
+                // A provider with a table of its own maps does not open a file that its text names.
+                let link = link.as_ref().filter(|_| !P::HAS_EXTERNAL_DATA);
+                match map_file::load(source_filename, link, load_hint, result) {
+                    Ok(Some(loaded)) => break 'parsed loaded,
+                    Ok(None) => break 'try_external,
                     Err(err) => {
-                        // Print warning even if this came from non-visible code like
-                        // calling `error.stack`. This message is only printed if
-                        // the sourcemap has been found but is invalid, such as being
-                        // invalid JSON text or corrupt mappings.
-                        bun_core::warn!(
-                            "Could not decode sourcemap in '{}': {}",
-                            ::bstr::BStr::new(source_filename),
-                            ::bstr::BStr::new(err.name()),
-                        );
-                        // Disable the "try using --sourcemap=external" hint
-                        crate::SavedSourceMap::MissingSourceMapNoteInfo::set_seen_invalid(true);
+                        warn_invalid_source_map(source_filename, err);
                         return None;
                     }
                 }
@@ -589,14 +571,7 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
         }
 
         if let Some(err) = inline_err {
-            bun_core::warn!(
-                "Could not decode sourcemap in '{}': {}",
-                ::bstr::BStr::new(source_filename),
-                ::bstr::BStr::new(err.name()),
-            );
-            // Disable the "try using --sourcemap=external" hint
-            crate::SavedSourceMap::MissingSourceMapNoteInfo::set_seen_invalid(true);
-            return None;
+            warn_invalid_source_map(source_filename, err);
         }
 
         return None;
@@ -613,6 +588,19 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
         }
     }
     Some(parsed)
+}
+
+/// Printed even if this came from non-visible code like calling `error.stack`. Only for a
+/// sourcemap that has been found but is invalid, such as being invalid JSON text or corrupt mappings.
+#[cold]
+fn warn_invalid_source_map(source_filename: &[u8], err: crate::Error) {
+    bun_core::warn!(
+        "Could not decode sourcemap in '{}': {}",
+        ::bstr::BStr::new(source_filename),
+        ::bstr::BStr::new(err.name()),
+    );
+    // Disable the "try using --sourcemap=external" hint
+    crate::SavedSourceMap::MissingSourceMapNoteInfo::set_seen_invalid(true);
 }
 
 // ── SavedSourceMap leaf state ─────────────────────────────────────────────
@@ -836,7 +824,9 @@ impl SourceMapPieces {
 // ── parse entry points ────────────────────────────────────────────────────
 
 /// Parses an inline source map url like `data:application/json,....`
-/// Currently does not handle non-inline source maps.
+///
+/// `Ok(None)`: `source` is not a `data:` URL, so it holds no inline map. It can name a file, which
+/// `map_file::load` reads. `Err`: a `data:` URL that cannot be read or decoded.
 ///
 /// `source` must be in UTF-8 and can be freed after this call.
 /// The mappings are owned by the global allocator.
@@ -846,7 +836,7 @@ pub(crate) fn parse_url(
     arena: &bun_alloc::Arena,
     source: &[u8],
     hint: ParseUrlResultHint,
-) -> crate::Result<ParseUrl> {
+) -> crate::Result<Option<ParseUrl>> {
     let json_bytes: &[u8] = 'json_bytes: {
         const DATA_PREFIX: &[u8] = b"data:application/json";
 
@@ -882,10 +872,13 @@ pub(crate) fn parse_url(
             }
         }
 
+        if !bun_core::strings::has_prefix_case_insensitive(source, b"data:") {
+            return Ok(None);
+        }
         return Err(crate::Error::UnsupportedFormat);
     };
 
-    parse_json(json_bytes, hint)
+    parse_json(json_bytes, hint).map(Some)
 }
 
 /// Parses a JSON source-map
@@ -893,6 +886,16 @@ pub(crate) fn parse_url(
 /// `source` must be in UTF-8 and can be freed after this call.
 /// The mappings are owned by the global allocator.
 pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Result<ParseUrl> {
+    parse_json_of(source, hint, None)
+}
+
+/// [`parse_json`] for a map that may belong to another file: `Error::DebugIdMismatch` if the map
+/// has a `debugId` and it is not `file_debug_id`.
+pub(crate) fn parse_json_of(
+    source: &[u8],
+    hint: ParseUrlResultHint,
+    file_debug_id: Option<&[u8]>,
+) -> crate::Result<ParseUrl> {
     use crate::mapping::SourceMap as SourceMapLog;
     use bun_ast::StoreResetGuard as DataStoreScope;
     use std::sync::Arc;
@@ -913,6 +916,15 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
         Err(_) => return Err(crate::Error::InvalidJSON),
     };
     let json = parsed.root;
+
+    if let Some(file_id) = file_debug_id
+        && let Some(map_id) = json.get(b"debugId")
+        && let Some(map_id) = map_id.as_utf8_string_literal()
+        && !map_id.is_empty()
+        && !map_file::is_same_debug_id(file_id, map_id)
+    {
+        return Err(crate::Error::DebugIdMismatch);
+    }
 
     if let Some(version) = json.get(b"version") {
         match version.data.as_e_number() {
@@ -1156,17 +1168,18 @@ pub fn append_null_mapping(
     j.push_owned(mapping.into_boxed_slice());
 }
 
-/// Always returns UTF-8.
-fn find_source_mapping_url_u8(source: &[u8]) -> Option<bun_core::Utf8Bytes<'_>> {
+/// The index of the line break before the last `sourceMappingURL` comment, and the URL of the comment.
+fn find_source_mapping_url_u8(source: &[u8]) -> Option<(usize, bun_core::Utf8Bytes<'_>)> {
     const NEEDLE: &[u8] = b"\n//# sourceMappingURL=";
     let found = bun_core::strings::last_index_of(source, NEEDLE)?;
     let start = found + NEEDLE.len();
     let end = bun_core::strings::index_of_char_pos(source, b'\n', start).unwrap_or(source.len());
     let url = bun_core::strings::trim_right(&source[start..end], b" \r");
-    Some(bun_core::Utf8Bytes::Borrowed(url))
+    Some((found, bun_core::Utf8Bytes::Borrowed(url)))
 }
 
-fn find_source_mapping_url_u16(source: &[u16]) -> Option<bun_core::Utf8Bytes<'static>> {
+/// [`find_source_mapping_url_u8`], with the URL in UTF-8.
+fn find_source_mapping_url_u16(source: &[u16]) -> Option<(usize, bun_core::Utf8Bytes<'static>)> {
     let needle: &[u16] = bun_core::w!("\n//# sourceMappingURL=");
     let found = bun_core::strings::last_index_of_utf16(source, needle)?;
     let start = found + needle.len();
@@ -1181,7 +1194,8 @@ fn find_source_mapping_url_u16(source: &[u16]) -> Option<bun_core::Utf8Bytes<'st
             break;
         }
     }
-    Some(bun_core::Utf8Bytes::Owned(
-        bun_core::strings::to_utf8_alloc(url),
+    Some((
+        found,
+        bun_core::Utf8Bytes::Owned(bun_core::strings::to_utf8_alloc(url)),
     ))
 }

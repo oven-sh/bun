@@ -28,6 +28,9 @@ pub enum Error {
     UnsupportedVersion,
     #[error("InvalidSourceMap")]
     InvalidSourceMap,
+    /// The map has the debug id of another file. `map_file::load` gives no map for it.
+    #[error("DebugIdMismatch")]
+    DebugIdMismatch,
     #[error("SourceMapTooLarge")]
     SourceMapTooLarge,
     #[error(transparent)]
@@ -54,6 +57,7 @@ impl Error {
             Self::InvalidJSON => "Invalid source map JSON",
             Self::UnsupportedVersion => "Unsupported source map version",
             Self::InvalidSourceMap => "Invalid source map",
+            Self::DebugIdMismatch => "Source map is from another build",
             Self::SourceMapTooLarge => "Source map is too large",
             Self::Alloc(_) => "Out of memory",
             Self::Core(e) => e.name(),
@@ -77,6 +81,7 @@ impl Error {
             Self::InvalidJSON => "InvalidJSON",
             Self::UnsupportedVersion => "UnsupportedVersion",
             Self::InvalidSourceMap => "InvalidSourceMap",
+            Self::DebugIdMismatch => "DebugIdMismatch",
             Self::SourceMapTooLarge => "SourceMapTooLarge",
             Self::Alloc(_) => "OutOfMemory",
             Self::Core(e) => e.name(),

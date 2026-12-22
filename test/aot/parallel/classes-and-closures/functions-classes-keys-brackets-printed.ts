@@ -109,7 +109,8 @@ showMembers("methods", {
   ["__proto__"]() {
     fail();
   },
-  ["p"]() {
+  // prettier-ignore
+  [("p")]() {
     fail();
   },
   ["s" as string]() {

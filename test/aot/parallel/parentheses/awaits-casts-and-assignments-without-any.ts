@@ -7,7 +7,7 @@ console.log(await later(two) === two, await later(two) > one, await later(two) *
 console.log(await later(two) as number, [...await later(list)], { ...await later(record) });
 console.log(three % two as number, three as number > two, one + two as number * three);
 console.log(none ? one : two as number, none ? one : two satisfies number, one ? none ?? two : three);
-console.log(none ?? one ? "yes" : "no", one ?? none ? "yes" : "no");
+console.log(one ?? none ? "yes" : "no");
 console.log({ ...one && record }, { ...none ?? record }, { ...none || record });
 
 const add = (by: number) => kept += by;

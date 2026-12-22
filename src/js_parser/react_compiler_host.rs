@@ -30,18 +30,13 @@ pub(crate) struct ReactCompilerCandidate {
     pub(crate) prev_may_replace_body: bool,
     /// `Some` if the function is handed to the compiler once its body has been visited.
     pub(crate) taken: Option<Taken>,
-    binding: Option<js_ast::Ref>,
-    parent: CandidateParent,
+    /// The binding of a [`CandidateParent::SignedDeclarator`], or `Ref::NONE`.
+    signed_declarator: js_ast::Ref,
 }
 
 impl ReactCompilerCandidate {
-    /// The binding of a [`CandidateParent::SignedDeclarator`].
     pub(crate) fn signed_declarator(&self) -> Option<js_ast::Ref> {
-        if self.parent == CandidateParent::SignedDeclarator {
-            self.binding
-        } else {
-            None
-        }
+        self.signed_declarator.to_nullable()
     }
 }
 
@@ -307,8 +302,10 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         ReactCompilerCandidate {
             prev_may_replace_body,
             taken,
-            binding,
-            parent,
+            signed_declarator: match binding {
+                Some(binding) if parent == CandidateParent::SignedDeclarator => binding,
+                _ => js_ast::Ref::NONE,
+            },
         }
     }
 

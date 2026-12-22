@@ -253,7 +253,7 @@ describe.skipIf(!!unsupported)("compile/aot/builds-on-one-thread-and-on-several-
     return counts;
   }
 
-  async function hashBuilds(folder: string, entry: string, threadCounts: number[]) {
+  async function hashBuilds(folder: string, entry: string, threadCounts: number[], env = bunEnv) {
     const executable = join(folder, isWindows ? "compiled.exe" : "compiled");
     const wire = join(folder, "compiled.ir");
     const hashes: string[] = [];
@@ -273,7 +273,7 @@ describe.skipIf(!!unsupported)("compile/aot/builds-on-one-thread-and-on-several-
             executable,
           ],
           folder,
-          bunEnv,
+          env,
         ),
       );
       hashes.push(`${Bun.hash(readFileSync(wire)).toString(16)} ${Bun.hash(readFileSync(executable)).toString(16)}`);
@@ -289,6 +289,19 @@ describe.skipIf(!!unsupported)("compile/aot/builds-on-one-thread-and-on-several-
       expect(hashes).toEqual(hashes.map(() => hashes[0]));
     });
   }, 600_000);
+
+  // Without the option, as users build, the engine may run all lanes of a small program on one thread.
+  test("builds on eight threads are equal with and without verifyAOTProgram", async () => {
+    await slot(async () => {
+      using dir = tempDir("aot-same-bytes-as-users-build", {
+        "entry.mjs": `import { createServer } from "node:http";\ncreateServer().listen(0).close();`,
+      });
+      // In front: BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING sets the option too, and the earlier variable wins.
+      const hashWith = (value: string) =>
+        hashBuilds(String(dir), "./entry.mjs", [8], { BUN_JSC_verifyAOTProgram: value, ...bunEnv });
+      expect(await hashWith("0")).toEqual(await hashWith("1"));
+    });
+  });
 
   test("builds of methods laid under a list of names are equal on one, two and eight threads", async () => {
     await slot(async () => {

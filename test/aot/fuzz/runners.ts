@@ -636,7 +636,10 @@ export class ProductRunner implements Runner {
       ],
       from,
       this.options.buildSeconds,
-      flags.includes(withoutVerifiersFlag) ? { BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: undefined } : undefined,
+      // The option keeps the lanes of Link on several threads, so that a race between them is not blamed on the verifiers.
+      flags.includes(withoutVerifiersFlag)
+        ? { BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: undefined, BUN_JSC_verifyAOTProgram: "1" }
+        : undefined,
       this.options.memory,
     );
   }

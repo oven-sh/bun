@@ -331,8 +331,10 @@ const { BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: __, BUN_GARBAGE_COLLECTOR_LEVEL: 
 // On Linux alone: nothing starts such a file on Windows, and nobody has seen one start on macOS.
 const environmentOfBuilds = {
   ...environmentOfUser,
-  ...(process.platform === "linux" &&
-    !process.env.AOT_REAL_EXECUTABLES && { BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: "1", BUN_AOT_WRITES_PROGRAM_ALONE: "1" }),
+  // The flag implies verifyAOTProgram, which keeps the lanes of Link on several threads in a small program.
+  ...(process.platform === "linux" && !process.env.AOT_REAL_EXECUTABLES
+    ? { BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: "1", BUN_AOT_WRITES_PROGRAM_ALONE: "1" }
+    : { BUN_JSC_verifyAOTProgram: "1" }),
 };
 let hasFailed = false;
 

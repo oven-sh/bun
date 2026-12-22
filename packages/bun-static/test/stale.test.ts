@@ -303,6 +303,15 @@ describe.concurrent.skipIf(!hasTier).each(["parts", "closed,parts", "inference"]
     expect(await outputOf(source)).toBe("string true true empty a,a");
   }, 600_000);
 
+  test("a CString is a string however it is constructed", async () => {
+    const source = `import { CString } from "bun:ffi";
+      const given = [ptr(make(2, 97)), 0, 2];
+      function Wrapper() { return new CString(...given); }
+      const all = [new (CString.bind(null, ...given))(), new CString(...given), new Wrapper()];
+      console.log(all.map(x => typeof x).join(), new Map([["aa", 1]]).get(new CString(given[0], 0, 2)));`;
+    expect(await outputOf(source)).toBe("string,string,object 1");
+  }, 600_000);
+
   const REUSE = `async function reuse() {
     for (let round = 0; round < 4; round++) {
       await new Promise(resolve => setImmediate(resolve));

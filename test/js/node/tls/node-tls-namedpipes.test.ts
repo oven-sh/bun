@@ -641,3 +641,60 @@ describe.each(["node:net", "node:tls"] as const)("a %s client that exits at 'clo
     }
   });
 });
+
+// The first write has completed, but the event loop has yet to report it. So closing the socket submits the second one, which fails.
+it.if(isWindows)("a queued write that fails as the socket closes is reported before 'close'", async () => {
+  using dir = tempDir("pipe-write-fails-at-close", {
+    "server.js": `
+      Bun.listen({ unix: process.env.PIPE_PATH, socket: { data() {} } });
+      console.log("listening");
+    `,
+    "client.js": `
+      const events = [];
+      Bun.connect({
+        unix: process.env.PIPE_PATH,
+        socket: {
+          open(socket) {
+            socket.write("first");
+            socket.write("second");
+            // In another process, so that no event of this one runs before the server is gone.
+            Bun.spawnSync([process.execPath, "kill.js", process.env.SERVER_PID]);
+            socket.end();
+          },
+          error: () => events.push("error"),
+          close() {
+            events.push("close");
+            console.log(events.join());
+          },
+          data() {},
+        },
+      });
+    `,
+    "kill.js": `
+      const pid = Number(process.argv[2]);
+      process.kill(pid);
+      try {
+        while (process.kill(pid, 0)) {}
+      } catch {}
+    `,
+  });
+  const env = { ...bunEnv, PIPE_PATH: `\\\\.\\pipe\\test\\${randomUUID()}` };
+  await using server = Bun.spawn({
+    cmd: [bunExe(), "server.js"],
+    cwd: String(dir),
+    env,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const { value } = await server.stdout.getReader().read();
+  expect(new TextDecoder().decode(value)).toBe("listening\n");
+  await using client = Bun.spawn({
+    cmd: [bunExe(), "client.js"],
+    cwd: String(dir),
+    env: { ...env, SERVER_PID: String(server.pid) },
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([client.stdout.text(), client.exited]);
+  expect({ stdout, exitCode }).toEqual({ stdout: "error,close\n", exitCode: 0 });
+});

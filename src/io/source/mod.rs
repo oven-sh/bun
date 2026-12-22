@@ -259,11 +259,19 @@ impl WriteSource {
         }
     }
 
-    /// For a write to a pipe that completed synchronously but is not reported yet: returns its buffer, and reports no event. `None` changes nothing.
-    pub(crate) fn finish_sync_write(&self) -> sys::Result<Option<Vec<u8>>> {
+    /// For a write to a pipe that completed synchronously but is not reported yet: returns its buffer, and reports no event. After `None` the event is yet to come.
+    pub(crate) fn finish_sync_write(&self) -> Option<Vec<u8>> {
         match &self.0 {
             Source::Pipe(pipe) => pipe.finish_sync_write(),
-            Source::Console(_) | Source::File(_) => Ok(None),
+            Source::Console(_) | Source::File(_) => None,
+        }
+    }
+
+    /// Like `write`, but the event also comes for a write that fails at once. For a source whose `finish_sync_write` returned a buffer.
+    pub(crate) fn write_reporting_errors_later(&self, payload: Payload) {
+        match &self.0 {
+            Source::Pipe(pipe) => pipe.write_reporting_errors_later(payload),
+            Source::Console(_) | Source::File(_) => unreachable!("only for pipes"),
         }
     }
 

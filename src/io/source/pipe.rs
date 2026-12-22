@@ -340,35 +340,43 @@ impl Pipe {
         Ok(None)
     }
 
-    /// Takes back a write that completed synchronously, so it is not reported, and returns its buffer. `None` if a write is still under way, which may be that of the bytes that the first one left.
-    pub(super) fn finish_sync_write(&self) -> sys::Result<Option<Vec<u8>>> {
+    /// Takes back a write that completed synchronously, so it is not reported, and returns its buffer. `None` if an event is yet to come: for a write that is still under way, which may be that of the bytes that the first one left, or for one that failed.
+    pub(super) fn finish_sync_write(&self) -> Option<Vec<u8>> {
         let this = &self.0;
         loop {
-            let Some(offset) = this.owned_write_offset.get() else {
-                return Ok(None);
-            };
-            let Some(inflight) = this.inflight_write.take() else {
-                return Ok(None);
-            };
+            let offset = this.owned_write_offset.get()?;
+            let inflight = this.inflight_write.take()?;
             let completion = match inflight.request.take_sync_completion() {
                 Ok(completion) => completion,
                 Err(request) => {
                     this.inflight_write.set(Some(request.into()));
-                    return Ok(None);
+                    return None;
                 }
             };
             this.state.set_writing(false);
             if NT_ERROR(completion.status) {
-                return Err(map_write_error(completion.status));
+                this.report_write_error_later(map_write_error(completion.status));
+                return None;
             }
             let offset = offset + completion.transferred;
             if offset >= completion.buffer.len() {
-                return Ok(Some(completion.buffer));
+                return Some(completion.buffer);
             }
             if completion.transferred == 0 && named_pipe::set_blocking(this.handle.raw()).is_err() {
-                return Err(map_write_error(NTSTATUS::RETRY));
+                this.report_write_error_later(map_write_error(NTSTATUS::RETRY));
+                return None;
             }
-            this.start_write(Payload::Owned(completion.buffer), offset)?;
+            if let Err(err) = this.start_write(Payload::Owned(completion.buffer), offset) {
+                this.report_write_error_later(err);
+                return None;
+            }
+        }
+    }
+
+    /// Like `write`, but the event loop also reports a write that fails at once.
+    pub(super) fn write_reporting_errors_later(&self, payload: Payload) {
+        if let Err(err) = self.write(payload) {
+            self.0.report_write_error_later(err);
         }
     }
 
@@ -825,6 +833,14 @@ impl Inner {
         };
         self.set_inflight_write(inflight);
         Ok(())
+    }
+
+    /// Takes the place of the write in flight, whose event is the error.
+    fn report_write_error_later(self: &Rc<Self>, err: sys::Error) {
+        self.owned_write_offset.set(None);
+        let callback = self.make_write_callback(|this, err| this.end_write(WriteEvent::Err(err)));
+        let request = Request::defer(&self.state.port, move || callback(err));
+        self.set_inflight_write(request.into());
     }
 
     fn set_inflight_write(&self, inflight: InflightRequest) {

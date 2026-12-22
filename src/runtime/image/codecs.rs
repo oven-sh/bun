@@ -669,6 +669,16 @@ pub(crate) fn resize_decoded(d: &mut Decoded, dw: u32, dh: u32, f: Filter) -> Re
     Ok(())
 }
 
+/// It copies, since a reallocation keeps a block that is still half full.
+pub(crate) fn drop_spare_capacity(pixels: &mut Vec<u8>) {
+    if pixels.capacity() - pixels.len() > pixels.len() / 8
+        && let Ok(mut copy) = try_with_capacity(pixels.len())
+    {
+        copy.extend_from_slice(pixels);
+        *pixels = copy;
+    }
+}
+
 pub(crate) fn rotate(src: &[u8], w: u32, h: u32, degrees: u16) -> Result<Decoded, Error> {
     let (dw, dh): (u32, u32) = if degrees == 90 || degrees == 270 {
         (h, w)

@@ -1104,6 +1104,23 @@ describe("lossless roundtrip", () => {
 // ─── 7. memory hygiene under repetition ──────────────────────────────────────
 
 describe("memory hygiene", () => {
+  // The bound is for the allocator of a release build, and for Bun's own resize.
+  test.skipIf(process.platform !== "linux" || isASAN || isDebug)(
+    "the source of a shrunk image is freed before lossless WebP is encoded",
+    async () => {
+      const seed = makePng(64, 64, (x, y) => [x * 4, y * 4, (x * y) & 255, 255]);
+      const peakFrom = async (side: number) => {
+        using dir = tempDir("image-shrunk", { "in.jpg": await new Bun.Image(seed).resize(side).jpeg().buffer() });
+        const image = `new Bun.Image(${JSON.stringify(`${dir}/in.jpg`)}).resize(4000, 2048)`;
+        return await runFixtureMaxRSS(`console.log(!!(await ${image}.webp({ lossless: true }).bytes()))`, true);
+      };
+      const [shrunk, grown] = await Promise.all([peakFrom(4000), peakFrom(1000)]);
+      // Keeping the source would cost 30 MiB, which is twice what growing keeps of its scratch.
+      expect(shrunk).toBeLessThan(grown);
+    },
+    30_000,
+  );
+
   // RSS is the wrong metric for the first N iterations: each WorkPool thread
   // gets its own mimalloc arena, and on macOS ImageIO/vImage allocate per-call
   // CF/CG temporaries that under ASAN sit in quarantine before reuse. RSS

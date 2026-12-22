@@ -1633,6 +1633,10 @@ impl PipelineTask {
             },
             ..Default::default()
         });
+        // A shrunk image still has the buffer of its source. Only this encoder needs more memory than a copy does.
+        if enc.lossless && enc.format == codecs::Format::Webp {
+            codecs::drop_spare_capacity(&mut decoded.rgba);
+        }
         // Carry the source ICC profile through to the encoder.
         // The pipeline doesn't colour-convert the RGBA, so dropping
         // the profile reinterprets a non-sRGB source (Display-P3, Adobe RGB,

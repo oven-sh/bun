@@ -524,6 +524,38 @@ function transportPair() {
   return { serverSide, clientSide };
 }
 
+test.each([
+  [2, "at once"],
+  [2, "later"],
+  [3, "at once"],
+  [3, "later"],
+] as const)("a reply from inside a greeting's queued write is read (%d writes, %s)", async (writes, when) => {
+  const { serverSide, clientSide } = transportPair();
+  const reply = Promise.withResolvers<string>();
+  const options = { key: certs.key, cert: certs.cert, requestCert: true, rejectUnauthorized: false };
+  const server = tls.createServer(options, socket => {
+    socket.on("error", reply.reject);
+    socket.on("close", () => reply.reject(new Error("closed before the reply")));
+    socket.on("data", chunk => reply.resolve(String(chunk)));
+    const greet = () => {
+      for (let i = 1; i < writes; i++) socket.write("a");
+      socket.write("b");
+    };
+    if (when === "later") setImmediate(greet);
+    else greet();
+  });
+  server.on("tlsClientError", reply.reject);
+  server.emit("connection", serverSide);
+  const client = tls.connect({ socket: clientSide, rejectUnauthorized: false });
+  client.on("error", reply.reject);
+  client.on("data", chunk => String(chunk).endsWith("b") && client.write("hello"));
+  try {
+    expect(await reply.promise).toBe("hello");
+  } finally {
+    client.destroy();
+  }
+});
+
 test("a Duplex that a greeting's callback destroys reports its error on the TLS socket", async () => {
   const { serverSide, clientSide } = transportPair();
   const errors: string[] = [];

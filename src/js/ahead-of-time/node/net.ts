@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 75eeb88032f9f63904387fe50d17d4067f5b8e46426af352a6a44798dad08dfd.
+// Written against that file with the SHA-256 68159664bb1cd69fd0bed5e6cb01e65fe535f2034d22f52205dfaacedba2f64f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1854,7 +1854,8 @@ function holdReads(self: $Node.Socket) {
   const state = self._writableState;
   if (!state.pendingcb) return;
   noWriteCallback ??= new Duplex()._writableState.writecb;
-  const buffered = state.getBuffer();
+  // A read can come from inside the flush of the queue, which overwrites its entries. Their callbacks are in writecb by then.
+  const buffered = state.bufferProcessing ? [] : state.getBuffer();
   let last = buffered.length - 1;
   while (last >= 0 && buffered[last]!.callback === noWriteCallback) last--;
   const callback = last >= 0 ? buffered[last]!.callback : state.writecb;

@@ -1465,7 +1465,8 @@ function holdReads(self) {
   const state = self._writableState;
   if (!state.pendingcb) return;
   noWriteCallback ??= new Duplex()._writableState.writecb;
-  const buffered = state.getBuffer();
+  // A read can come from inside the flush of the queue, which overwrites its entries. Their callbacks are in writecb by then.
+  const buffered = state.bufferProcessing ? [] : state.getBuffer();
   let last = buffered.length - 1;
   while (last >= 0 && buffered[last].callback === noWriteCallback) last--;
   const callback = last >= 0 ? buffered[last].callback : state.writecb;

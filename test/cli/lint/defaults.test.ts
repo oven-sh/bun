@@ -1001,7 +1001,7 @@ export const Input = forwardRef((props, ref) => {
       "component.jsx": `import { Component, memo } from "react";
 export const Direct = () => <div>{this.props.a}</div>;
 export const Captured = () => { const read = () => this.props.b; return <div>{read()}</div>; };
-export function Declared() { return <div>{this.props.c}</div>; }
+export function Declared(c = this.props.c) { return <div>{c}{this.props.c}</div>; }
 export const Keyed = () => { class Keys { [this.props.d]() {} } return <div>{String(Keys)}</div>; };
 export const Memo = memo(function () { this.setState({}); this.state.e = 1; return <div />; });
 export class Counter extends Component {
@@ -1014,7 +1014,8 @@ export class Counter extends Component {
     const ofComponent = [
       "component.jsx:2:35 error react/no-this-in-sfc",
       "component.jsx:3:52 error react/no-this-in-sfc",
-      "component.jsx:4:43 error react/no-this-in-sfc",
+      "component.jsx:4:30 error react/no-this-in-sfc",
+      "component.jsx:4:62 error react/no-this-in-sfc",
       "component.jsx:5:44 error react/no-this-in-sfc",
       "component.jsx:6:40 error react/no-this-in-sfc",
       "component.jsx:6:40 error react/no-set-state",
@@ -1070,9 +1071,18 @@ module.exports = { b: 2 };
 export const fs = require("node:fs");
 export type { exports };
 `,
+      // `declare` gives the ones of CommonJS a type.
+      "declared.ts": `declare const require: (id: string) => unknown;
+declare var exports: Record<string, unknown>;
+export const os = require("node:os");
+export function assign() { exports.a = 1; }
+`,
     };
     const { native, eslint } = await inBothModes(files, [rule]);
-    const commonjs = ["2:28", "3:1", "4:19"].map(position => `commonjs.ts:${position} error ${rule}`);
+    const commonjs = [
+      ...["2:28", "3:1", "4:19"].map(position => `commonjs.ts:${position} error ${rule}`),
+      ...["3:19", "4:28"].map(position => `declared.ts:${position} error ${rule}`),
+    ];
     expect(native).toEqual(commonjs);
     expect(eslint).toEqual([
       ...commonjs,

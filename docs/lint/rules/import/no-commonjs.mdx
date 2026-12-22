@@ -93,7 +93,7 @@ export function names(exports) {
 }
 ```
 
-With an ESLint config file both are reported, as in `eslint-plugin-import`, which doesn't check `require` and only looks for `exports` in the innermost scope.
+With an ESLint config file both are reported, as in `eslint-plugin-import`, which doesn't look for a declaration of `require` and only looks for `exports` in the innermost scope.
 
 ## Options
 

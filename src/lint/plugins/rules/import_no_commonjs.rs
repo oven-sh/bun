@@ -137,15 +137,28 @@ fn is_property_named_exports(member: Expr) -> bool {
     }
 }
 
+/// True if `scope` or a scope around it declares `name` as something of the file's own. `declare const require: ..`
+/// only gives the one of CommonJS a type. `as_value`: an interface or a type alias doesn't count.
+fn is_own(scope: Scope, name: &str, as_value: bool) -> bool {
+    let is_ambient = |it: Declaration| match it {
+        Declaration::Var(_) => {
+            matches!(it.node(), Some(Node::VarDecl(declarator)) if declarator.flags().contains(Flags::AMBIENT))
+        }
+        Declaration::Fn(func) => !func.has_body(),
+        _ => false,
+    };
+    scope.resolve(name).is_some_and(|symbol| {
+        (!as_value || symbol.is_value_variable()) && symbol.declarations().any(|it| !is_ambient(it))
+    })
+}
+
 /// `scope.variables.some((variable) => variable.name === 'exports')`. upstream only looks at the innermost scope, so it
 /// misses a local `exports` that is declared one block or one function further out. Without an ESLint or oxlint config,
-/// a declaration in any enclosing scope counts. `as_value`: an interface or a type alias isn't one.
+/// a declaration in any enclosing scope counts.
 fn declares_exports(scope: Scope, as_value: bool) -> bool {
     let file = scope.node().file();
-    let name = file.name_of("exports");
-    scope.variable(name).is_some()
-        || file.language().has_no_foreign_config()
-            && scope.resolve_name(name).is_some_and(|it| !as_value || it.is_value_variable())
+    scope.variable(file.name_of("exports")).is_some()
+        || file.language().has_no_foreign_config() && is_own(scope, "exports", as_value)
 }
 
 /// `interface A extends exports.B`, `class A implements exports.B`: typescript-eslint has a `MemberExpression` there.
@@ -293,8 +306,7 @@ impl NoCommonjs {
         }
         if tool == Tool::Eslint {
             // upstream reports a `require` that the file declares, such as the result of `createRequire()`.
-            let is_declared = || Node::Expr(e).scope().resolve("require").is_some_and(Symbol::is_value_variable);
-            if !(cx.language().has_no_foreign_config() && is_declared()) {
+            if !(cx.language().has_no_foreign_config() && is_own(Node::Expr(e).scope(), "require", true)) {
                 cx.report(callee, IMPORT_MESSAGE);
             }
         } else if cx.file().top_level_scope().get("require").is_none() {

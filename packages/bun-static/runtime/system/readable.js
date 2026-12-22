@@ -206,7 +206,7 @@ class Source {
       this.isPulling = false;
       if (this.pullsAgain) ((this.pullsAgain = false), this.pull());
     };
-    react(this.onPull(), this.#pulled, (this.#failed ??= error => this.fail(error)));
+    react(this.onPull(), this.#pulled, (this.#failed ??= error => (this.mirror?.keepQueue(), this.fail(error))));
   }
   enqueue(chunk) {
     if (!this.accepts()) return;
@@ -426,6 +426,8 @@ class Mirror {
   #isReading = false;
   #isDisturbed = false;
   #hasEnded = false;
+  /** Chunks that come before the error. */
+  #rest;
   constructor(source) {
     this.#source = source;
     const steps = {
@@ -433,21 +435,32 @@ class Mirror {
       type: source.isOfBytes ? "bytes" : undefined,
       start: controller => void (this.#controller = controller),
       pull: () => this.#pull(),
-      cancel: reason => ((this.#hasEnded = this.#isDisturbed = true), source.cancel(reason)),
+      // The engine would not have cancelled a stream that it knew to have failed, so it does not expect that error.
+      cancel: reason => (
+        (this.#hasEnded = this.#isDisturbed = true),
+        this.#rest?.splice(0) ? DONE : source.cancel(reason)
+      ),
     };
     this.real = constructInEngine(ReadableStream, ReadableStream, [steps, { __proto__: null, highWaterMark: 0 }]);
     this.update();
     const end = () => this.#end();
     source.state === OPEN ? upon(source.ending.promise, end, end) : end();
   }
+  /** A pull has failed. In Bun a child has what it enqueued by then, since its reader is a few jobs ahead of this one. */
+  keepQueue() {
+    const source = this.#source;
+    if (source.isForChild && source.queue.items.length) this.#rest = source.queue.items.filter((_, n) => n % 2 === 0);
+  }
   #end() {
-    if (this.#hasEnded) return;
+    if (this.#hasEnded || this.#rest?.length) return;
     this.#hasEnded = true;
     if (this.#source.state === ERRORED) return this.#controller.error(this.#source.error);
     (this.#controller.close(), this.#controller.byobRequest?.respond(0));
   }
   #pull() {
-    this.#isReading = this.#isDisturbed = true;
+    this.#isDisturbed = true;
+    if (this.#rest?.length) return this.#controller.enqueue(this.#rest.shift());
+    this.#isReading = true;
     const lock = new Lock(this.#source);
     const { promise, resolve } = Promise.withResolvers();
     this.#source.read({

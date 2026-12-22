@@ -389,6 +389,7 @@ function spawn(first, second) {
     !options.terminal && $readableStateOf?.(Array.isArray(options.stdio) ? options.stdio[0] : options.stdin);
   if (input?.lock || input?.isDisturbed)
     throw Object.assign(new Error("'stdin' ReadableStream has already been used"), { code: "ERR_INVALID_STATE" });
+  if (input) input.isForChild = true;
   return spawnOnTerminal(first, options) ?? spawnToFile(first, options) ?? $leaveToEngine("Bun.spawn", first, second);
 }
 function spawnSync(first, second) {

@@ -170,6 +170,28 @@ test.concurrent.skipIf(!hasTier)("fetch takes only another frame behind a frame 
   expect(await run([output], variables)).toEqual({ stdout, stderr: "", exitCode: 0 });
 });
 
+test.concurrent.skipIf(!hasTier)("a child gets what its stdin has enqueued before a pull fails", async () => {
+  using directory = tempDir("bun-static-system", {
+    "main.js": `function failing(size, type, n = 0) {
+        function pull(controller) {
+          controller.enqueue(Buffer.alloc(size, "ab"[n++]));
+          if (n === 2) throw new Error("failed");
+        }
+        return new ReadableStream({ pull, type }, { highWaterMark: 1 });
+      }
+      for (const type of [undefined, "bytes"]) {
+        console.log(await Bun.spawn(["cat"], { stdin: failing(1, type) }).stdout.text());
+        // This one ends while a chunk is left.
+        console.log(await Bun.spawn(["head", "-c1"], { stdin: failing(2e6, type) }).stdout.text());
+      }`,
+  });
+  const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+  const built = await run([bunExe(), cli, `${output}.js`, "-o", output, "--without", "inference"]);
+  expect(built).toMatchObject({ exitCode: 0 });
+  for (const command of [[bunExe(), `${output}.js`], [output]])
+    expect(await run(command)).toEqual({ stdout: "ab\na\nab\na\n", stderr: "", exitCode: 0 });
+});
+
 test.concurrent.skipIf(!hasTier)("the classes of the web at their extremes", async () => {
   using directory = tempDir("bun-static-system", {});
   const [source, output] = [join(PROGRAMS, "peers/web-extremes.js"), `${directory}/main`];

@@ -120,6 +120,7 @@ struct Prebuild {
   // For a build that verifies.
   B lists_digests;
   Digests seen;
+  // A digest that is a hole stands for any value.
   HashMap<R, std::pair<u64, const char*>> expected;
   // By the number of a module plus 1, the name of the step that it is in, if the build has run that.
   HashMap<u32, const char*> running;
@@ -572,14 +573,19 @@ static V part_noting_reveal(V at) {
   if (UNTYPED(V, at) == HOLE) note_start(at);
   return part_reveal(at);
 }
+// With the build's memory, a variable that has no value yet would have had one.
+RARE void note_early_use(R at) {
+  if (is_prebuilding) leave_step("reads", at);
+  if (auto name = prebuild->expected.take(at).second) report_mismatch(name, "had another value");
+}
+static V part_at_run_time(V at) { return UNLIKELY(prebuild) ? (note_early_use(at), 0) : 0; }
 static V part_checked_variable(V at) {
   V value = part_reveal(at);
-  if (UNLIKELY(value == HOLE && is_prebuilding)) leave_step("reads", at);
+  if (UNLIKELY(value == HOLE)) part_at_run_time(at);
   return value;
 }
-RARE V unset_variable(V at) { return is_prebuilding ? part_checked_variable(at) : UNTYPED(V, at) = 0; }
+RARE V unset_variable(V at) { return is_prebuilding ? part_checked_variable(at) : (part_at_run_time(at), UNTYPED(V, at) = 0); }
 static V part_variable(V at) { return LIKELY(UNTYPED(V, at) != HOLE) ? UNTYPED(V, at) : unset_variable(at); }
-static V part_at_run_time(V at) { return UNLIKELY(is_prebuilding) ? (leave_step("reads", at), 0) : 0; }
 RARE void note_declaration(R at, u32 module, B is_lazy) {
   auto& b = *prebuild;
   V value = UNTYPED(V, R_P(at));
@@ -589,7 +595,7 @@ RARE void note_declaration(R at, u32 module, B is_lazy) {
     if (b.lists_digests && !b.is_trying && module != NO_MODULE) {
       program.prebuilt = VERIFIES, dprintf(2, "digest %u %lu\n", at, digest_of(value, b.seen)), program.prebuilt = PREBUILDS;
     }
-  } else if (auto [digest, name] = b.expected.get(at); name && digest != digest_of(value, b.seen)) report_mismatch(name, "had another value");
+  } else if (auto [digest, name] = b.expected.get(at); name && digest != HOLE && digest != digest_of(value, b.seen)) report_mismatch(name, "had another value");
 }
 // Sets a variable that nothing else assigns. "owner" is twice its module, plus 1 if it is lazy.
 static V part_declare(V at, V value, V owner) {
@@ -713,6 +719,7 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
     if (b.is_trying || b.shared->starts_over) _exit(0);
     for (auto& step : b.history) if (step.has_run && UNTYPED(V, R_P(step.at)) == boolean(true)) dprintf(2, "built %u\n", step.at);
     for (u32 n = 1; n < b.modules.size(); n++) if (b.modules[n].was_run && !b.modules[n].has_code) dprintf(2, "built %u\n", n);
+    for (auto [subject, at] : plan) if (subject >= CODE && !b.variables.contains(at)) dprintf(2, "digest %u %lu\n", at, (u64)HOLE);
     if (pid_t child = fork_process()) await_child(child), _exit(0);
     signal(SIGALRM, SIG_DFL), alarm(2 * MAX_STEP_SECONDS);
     b.is_trying = b.is_guessing = true, b.guesses = plan.mutableSpan(), guess_lazy_steps();

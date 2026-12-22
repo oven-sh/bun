@@ -220,9 +220,11 @@ The same goes for built-ins. A declaration is left if it uses a built-in module 
 settings (`inspect`), or a global that the program assigns by name (`Date.now = f`).
 It does not see other changes, such as one to a prototype, nor an asynchronous context.
 
+A variable has its value from the start, also for code that reads it too early, which breaks the rule as well. A bundle does not tell `let log; start(); log = new Logger()`
+from a declaration, so with the bundler's semantics a variable's only assignment counts as one if it is a statement of a module, unless the value is `true`.
+
 A few differences give no error in any build:
 
-- A variable has its value from the start, also for code that reads it too early.
 - `RegExp.$1` and the like start with the last match of the build.
 - The executable has all of a string whose slice is kept, and may have what a kept string or object has shared its memory with or held before. Keep secrets out of declarations.
 - A few changes take effect even if their module is never loaded: to the `name` or `length` of a function, to the prototype of a built-in
@@ -231,7 +233,7 @@ A few differences give no error in any build:
 The modules of a cycle of imports may be evaluated in another order, so their declarations must not depend on that either.
 
 Breaking the rule gives a wrong value and no error. A build with `--verify-prebuilt` evaluates everything at run time, and exits with 70 at
-a declaration whose value differs from that of the build or that only throws or exits at run time, or appends to the file that `BUN_STATIC_MISMATCHES` names. Run the tests
+a declaration whose value differs from that of the build, that is read too early, or that only throws or exits at run time, or appends to the file that `BUN_STATIC_MISMATCHES` names. Run the tests
 against one. It does not compare prototypes, symbols, or what a declaration stores in the object of an earlier one. `assumed.txt` lists the objects that declarations of other modules have used. A function that says `"use run time"`
 leaves each declaration that calls it to run time.
 

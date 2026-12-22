@@ -304,7 +304,8 @@ export function scan(source: string, from: number, to: number, impostors: string
       const { type, operator, left, right, callee, arguments: args } = (isPlain && s.expression) || {};
       if (operator === "=" && left.type.endsWith("Pattern"))
         return (visit(left, false), visit(right, false), { unpacks: boundNames(left).map(id => id.name) });
-      if (operator !== "=" || !left.name)
+      // The bundler moves such a constant out of the wrapper, so this is a flag that may say how far the module has come.
+      if (operator !== "=" || !left.name || literal(right)?.value === true)
         return (visit(s, false), { calls: type === "CallExpression" && !args.length && callee.name });
       (visit(left, false), visit(right, false));
       return { start: s.start, sets: left.name, claim: claimant.claimOf(right) };

@@ -609,6 +609,48 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
       }
     }
   });
+
+  test("verifying finds a variable that is read before its only assignment", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `require("./late.js");`,
+      "late.js": `
+        let names, options;
+        const show = () => [process.env.COLOR, names?.length, options?.level].join();
+        const before = show();
+        names = "a b".split(" ").map(name => name + name);
+        const kept = "c d".split(" ").map(name => name + name);
+        console.log(before, show(), kept.length);
+        options = { level: "debug" };
+        console.log(show());`,
+    });
+    for (const flag of ["--record", "--profile"]) {
+      await build(directory, ...SEALED, flag, `${directory}/profile`);
+      await agrees(directory);
+    }
+    expect(Object.keys(await left(directory))).not.toContain("kept");
+    await build(directory, ...SEALED, "--verify-prebuilt");
+    expect(await run([join(`${directory}`, "main")])).toEqual({
+      stdout: "",
+      stderr: "fatal: names had another value during the build\n",
+      exitCode: 70,
+    });
+  });
+
+  test("a flag is not set before its module gets there, whatever the profile has seen", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `require("./late.js");`,
+      "late.js": `
+        let isReady;
+        const setUp = () => console.log(isReady ? "skipped" : "set up");
+        if (process.env.COLOR) setUp();
+        isReady = true;
+        setUp();`,
+    });
+    await build(directory, ...SEALED, "--record", `${directory}/profile`);
+    await run([join(`${directory}`, "main")]);
+    await build(directory, ...SEALED, "--profile", `${directory}/profile`);
+    await agrees(directory);
+  });
 });
 
 test.concurrent.skipIf(!hasTier)("patterns that the profile has seen being made", async () => {

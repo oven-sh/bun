@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir, tempDirWithFiles } from "harness";
 import { closeSync, openSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
@@ -1807,4 +1807,302 @@ describe("clone() of a body that fails mid-stream", () => {
       }
     },
   );
+});
+
+describe("the GC counts the bytes that a Blob, a Request and a Response hold once, while any of them is alive", () => {
+  const size = 8 * 1024 * 1024;
+
+  // One process for each case, so that the garbage of another case cannot change the numbers. `kept` is an
+  // expression for an array of objects to keep. The process prints by how much `extraMemorySize` grew once a full
+  // collection has run with them alive, and the shallow size of the first two. `script` prints its own numbers.
+  async function measure(test: { kept: string } | { script: string }) {
+    const source = `
+      const { edenGC, estimateShallowMemoryUsageOf, heapStats } = require("bun:jsc");
+      const size = ${size};
+      const bytes = (length = size) => new Uint8Array(length).fill(66);
+      // A body for json() to read: the result is an empty array. What bytes() and text() return is as large as
+      // the body, and the GC counts that too while it lives.
+      const json = () => Object.assign(bytes().fill(32), { 0: 91, [size - 1]: 93 });
+      const request = () => new Request("https://example.com", { method: "POST", body: bytes() });
+      const times = (count, make) => Array.from({ length: count }, make);
+      const live = type => heapStats().objectTypeCounts[type] ?? 0;
+      Bun.gc(true);
+      const before = heapStats().extraMemorySize;
+      const reported = () => heapStats().extraMemorySize - before;
+      ${
+        "script" in test
+          ? test.script
+          : `const kept = await (async () => ${test.kept})();
+      Bun.gc(true);
+      console.log(JSON.stringify({ reported: reported(), shallow: kept.slice(0, 2).map(estimateShallowMemoryUsageOf) }));`
+      }
+    `;
+    using dir = tempDir("shared-store", { "measure.js": source });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "measure.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr: exitCode === 0 && stdout.trim() ? "" : stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return JSON.parse(stdout);
+  }
+
+  // The objects that hold the bytes add far less than the margin, and the GC counts nothing else that is new.
+  const once = (reported: number, bytes = size) => {
+    expect(reported).toBeGreaterThan(bytes - bytes / 16);
+    expect(reported).toBeLessThan(2 * bytes);
+  };
+
+  describe.concurrent("a body that only a copy still holds", () => {
+    test.each([
+      ["Response.clone()", "[new Response(bytes()).clone()]"],
+      ["Request.clone()", "[request().clone()]"],
+      ["new Request(request)", "[new Request(request())]"],
+      ["new Response(blob)", "[new Response(new Blob([bytes()]))]"],
+      [
+        "new Response(formData)",
+        "(form => (form.append('a', new Blob([bytes()])), [new Response(form)]))(new FormData())",
+      ],
+      [
+        "a File of response.formData()",
+        "(form => (form.append('a', new Blob([bytes()]), 'a'), new Response(form).formData().then(form => [form.get('a')])))(new FormData())",
+      ],
+    ])("%s", async (_, kept) => {
+      const { reported, shallow } = await measure({ kept });
+      once(reported);
+      expect(shallow[0]).toBeGreaterThanOrEqual(size);
+    });
+
+    test("a small slice of a Blob", async () => {
+      const kept = "(blob => times(100, () => blob.slice(0, 10)))(new Blob([bytes()]))";
+      once((await measure({ kept })).reported);
+    });
+
+    test("the clone of a body that was read", async () => {
+      const kept =
+        "(async response => { const clone = response.clone(); await response.json(); return [clone, response]; })(new Response(json()))";
+      const { reported, shallow } = await measure({ kept });
+      once(reported);
+      expect(shallow[0]).toBeGreaterThanOrEqual(size);
+      expect(shallow[1]).toBeLessThan(size);
+    });
+
+    // Below 64 KiB each object reports the bytes that it views.
+    test("64 clones of bodies of 32 KiB", async () => {
+      const { reported } = await measure({ kept: "times(64, () => new Response(bytes(32 * 1024)).clone())" });
+      once(reported, 64 * 32 * 1024);
+    });
+  });
+
+  describe.concurrent("once for all that hold them", () => {
+    test.each([
+      [
+        "a Response and 100 clones",
+        "(response => [response, ...times(100, () => response.clone())])(new Response(bytes()))",
+      ],
+      ["a Request and 100 clones", "(request => [request, ...times(100, () => request.clone())])(request())"],
+      ["a Blob and 100 slices", "(blob => [blob, ...times(100, () => blob.slice())])(new Blob([bytes()]))"],
+      [
+        "a Blob and 100 Responses of it",
+        "(blob => [blob, ...times(100, () => new Response(blob))])(new Blob([bytes()]))",
+      ],
+      [
+        "a Response and the Blob of its body",
+        "(async response => [await response.blob(), response])(new Response(bytes()))",
+      ],
+    ])("%s", async (_, kept) => {
+      const { reported, shallow } = await measure({ kept });
+      once(reported);
+      expect(shallow[0]).toBeGreaterThanOrEqual(size);
+    });
+
+    test("in collections of the young objects only", async () => {
+      const { reported } = await measure({
+        script: `const blob = new Blob([bytes()]);
+        Bun.gc(true);
+        // \`kept\` is in the output so that the objects live until then.
+        const kept = [];
+        for (let i = 0; i < 10; i++) {
+          kept.push(blob.slice(), new Response(blob), kept.at(-1)?.clone());
+          edenGC();
+        }
+        console.log(JSON.stringify({ reported: reported(), kept: kept.length }));`,
+      });
+      once(reported);
+    });
+
+    test("in each of two threads", async () => {
+      const { reported, inWorker } = await measure({
+        script: `const blob = new Blob([bytes()]);
+        const url = URL.createObjectURL(blob);
+        const worker = new Worker(URL.createObjectURL(new Blob([\`
+          const { heapStats } = require("bun:jsc");
+          Bun.gc(true);
+          const before = heapStats().extraMemorySize;
+          const response = await fetch("\${url}");
+          const blob = await response.clone().blob();
+          globalThis.kept = [response, blob, blob.slice(), new Response(blob)];
+          Bun.gc(true);
+          postMessage({ reported: heapStats().extraMemorySize - before, size: blob.size });
+        \`], { type: "text/javascript" })));
+        const inWorker = await new Promise((resolve, reject) => {
+          worker.onmessage = event => resolve(event.data);
+          worker.onerror = event => reject(new Error(event.message));
+        });
+        const kept = [blob, blob.slice(), new Response(blob)];
+        Bun.gc(true);
+        console.log(JSON.stringify({ reported: reported(), inWorker, kept: kept.length }));
+        worker.terminate();`,
+      });
+      expect(inWorker.size).toBe(size);
+      once(inWorker.reported);
+      once(reported);
+    });
+
+    // A report of allocated bytes asks for a collection. Nothing holds the small Blobs and the slices, so one frees
+    // some of them.
+    test("a thread reports the allocation of bytes that came from another thread, once", async () => {
+      const result = await measure({
+        script: `const blobs = times(3, () => new Blob([bytes()]));
+        const urls = blobs.map(blob => URL.createObjectURL(blob));
+        // 0 while it is this thread's turn to make a slice, 1 while it is the other's.
+        const turn = new Int32Array(new SharedArrayBuffer(4));
+        const worker = new Worker(URL.createObjectURL(new Blob([\`
+          const { heapStats } = require("bun:jsc");
+          const { resolveObjectURL } = require("node:buffer");
+          const live = () => heapStats().objectTypeCounts.Blob ?? 0;
+          Bun.gc(true);
+          for (let i = 0; i < 64; i++) new Blob(["small"]);
+          const before = live();
+          const blobs = \${JSON.stringify(urls)}.map(url => resolveObjectURL(url));
+          // Other threads mark, and the collection ends at an allocation of this one.
+          for (let i = 0; i < 300 && live() >= before; i++) {
+            Bun.sleepSync(10);
+            new Blob(["small"]);
+          }
+          const collected = live() < before;
+          Bun.gc(true);
+          const count = live();
+          for (let i = 0; i < 256; i++) blobs[i % 3].slice();
+          const made = live() - count;
+          onmessage = ({ data: turn }) => {
+            for (let i = 0; i < 256; i++) {
+              Atomics.wait(turn, 0, 0);
+              blobs[i % 3].slice();
+              Atomics.store(turn, 0, 0);
+              Atomics.notify(turn, 0);
+            }
+          };
+          postMessage({ collected, made });
+        \`], { type: "text/javascript" })));
+        const inWorker = await new Promise((resolve, reject) => {
+          worker.onmessage = event => resolve(event.data);
+          worker.onerror = event => reject(new Error(event.message));
+        });
+        worker.postMessage(turn);
+        Bun.gc(true);
+        const count = live("Blob");
+        for (let i = 0; i < 256; i++) {
+          blobs[i % 3].slice();
+          Atomics.store(turn, 0, 1);
+          Atomics.notify(turn, 0);
+          if (Atomics.wait(turn, 0, 1, 2000) === "timed-out") throw new Error("the other thread made no slice");
+        }
+        console.log(JSON.stringify({ ...inWorker, madeInTurns: live("Blob") - count }));
+        worker.terminate();`,
+      });
+      // The other thread reported the bytes when it got them, and not for the 256 slices that it made then. Neither
+      // thread reported them again for a slice that it made after the other thread made one.
+      expect(result).toEqual({ collected: true, made: 256, madeInTurns: 256 });
+    });
+
+    // The same for two threads that both got the bytes from a third.
+    test("each of two threads reports the allocation of bytes that came from a third, once", async () => {
+      const result = await measure({
+        script: `const urls = times(3, () => URL.createObjectURL(new Blob([bytes()])));
+        // Which of the two threads makes the next slice.
+        const turn = new Int32Array(new SharedArrayBuffer(4));
+        const source = URL.createObjectURL(new Blob([\`
+          const { heapStats } = require("bun:jsc");
+          const { resolveObjectURL } = require("node:buffer");
+          const live = () => heapStats().objectTypeCounts.Blob ?? 0;
+          Bun.gc(true);
+          for (let i = 0; i < 64; i++) new Blob(["small"]);
+          const before = live();
+          const blobs = \${JSON.stringify(urls)}.map(url => resolveObjectURL(url));
+          // Other threads mark, and the collection ends at an allocation of this one.
+          for (let i = 0; i < 300 && live() >= before; i++) {
+            Bun.sleepSync(10);
+            new Blob(["small"]);
+          }
+          const collected = live() < before;
+          onmessage = ({ data: { turn, mine } }) => {
+            Bun.gc(true);
+            const count = live();
+            for (let i = 0; i < 256; i++) {
+              while (Atomics.load(turn, 0) !== mine)
+                if (Atomics.wait(turn, 0, 1 - mine, 2000) === "timed-out") throw new Error("the other thread made no slice");
+              blobs[i % 3].slice();
+              Atomics.store(turn, 0, 1 - mine);
+              Atomics.notify(turn, 0);
+            }
+            postMessage(live() - count);
+          };
+          postMessage(collected);
+        \`], { type: "text/javascript" }));
+        const workers = times(2, () => new Worker(source));
+        const next = () => Promise.all(workers.map(worker => new Promise((resolve, reject) => {
+          worker.onmessage = event => resolve(event.data);
+          worker.onerror = event => reject(new Error(event.message));
+        })));
+        // The turns start once both threads have the bytes.
+        const collected = await next();
+        workers.forEach((worker, mine) => worker.postMessage({ turn, mine }));
+        console.log(JSON.stringify({ collected, madeInTurns: await next() }));
+        process.exit(0);`,
+      });
+      expect(result).toEqual({ collected: [true, true], madeInTurns: [256, 256] });
+    });
+  });
+
+  describe.concurrent("nothing", () => {
+    test.each([
+      [
+        "for a body and its clone once both are read",
+        "(async response => { const clone = response.clone(); await response.json(); await clone.json(); return [response, clone]; })(new Response(json()))",
+      ],
+      ["for a body that was read", "(async response => (await response.json(), [response]))(new Response(json()))"],
+      [
+        "for the bytes of a file",
+        `(async () => { await Bun.write("big.bin", bytes()); return [new Response(Bun.file("big.bin")), Bun.file("big.bin")]; })()`,
+      ],
+    ])("%s", async (_, kept) => {
+      const { reported, shallow } = await measure({ kept });
+      expect(reported).toBeLessThan(size);
+      expect(shallow[0]).toBeLessThan(size);
+    });
+  });
+
+  // Nothing holds the 256 objects. All of them are still there only if no collection ran, and one runs if each of
+  // them reports the 8 MiB that it shares as allocated.
+  test.concurrent.each([
+    ["Blob", "blob.slice()"],
+    ["Response", "new Response(blob)"],
+    ["Response", "response.clone()"],
+    ["Request", "new Request(original)"],
+  ])("256 x %s from %s report no allocation of the bytes they share", async (type, share) => {
+    const { made } = await measure({
+      script: `const blob = new Blob([bytes()]);
+      const response = new Response(bytes());
+      const original = new Request("https://example.com", { method: "POST", body: blob });
+      Bun.gc(true);
+      const count = live("${type}");
+      for (let i = 0; i < 256; i++) ${share};
+      console.log(JSON.stringify({ made: live("${type}") - count }));`,
+    });
+    expect(made).toBe(256);
+  });
 });

@@ -3672,6 +3672,8 @@ export interface ClassOptions extends ClassTableColumns {
   memoryCost?: boolean;
   /** `fn estimated_size(&self) -> usize`: the same for the GC, whose marking threads call it. For a heap snapshot too, without `memoryCost`. */
   estimatedSize?: boolean;
+  /** `fn shared_payload(&self) -> &bindgen::SharedPayload` and `fn size_when_created(&self, heap: bindgen::HeapId) -> usize`: bytes that other objects can hold too, which the GC counts once for all of them. With `estimatedSize`, `memoryCost` and `refCounted`. */
+  sharedPayload?: boolean;
   /** Absent: JavaScript cannot construct one, and there is no constructor object. `"illegal"`: there is one, and `new` on it throws `Illegal constructor`. With `webIDL`, several are overloads. */
   construct?: ConstructOptions | readonly ConstructOptions[] | "illegal";
   /** `Name(..)` without `new`, which otherwise throws. The Rust function is `call`. */
@@ -4082,6 +4084,7 @@ export class ClassType extends NamedType {
   readonly callInstance: FunctionDefinition | null;
   readonly memoryCost: boolean;
   readonly estimatedSize: boolean;
+  readonly sharedPayload: boolean;
   readonly overridesToJS: boolean;
   readonly final: boolean;
   readonly rustTraits: readonly string[];
@@ -4146,6 +4149,7 @@ export class ClassType extends NamedType {
       "writable",
       "memoryCost",
       "estimatedSize",
+      "sharedPayload",
       "construct",
       "call",
       "callInstance",
@@ -4186,6 +4190,7 @@ export class ClassType extends NamedType {
         "prototypeBase",
         "memoryCost",
         "estimatedSize",
+        "sharedPayload",
         "call",
         ...(this.base.refCounted ? [] : (["internalFields"] as const)),
         "static",
@@ -4288,6 +4293,11 @@ export class ClassType extends NamedType {
     );
     this.memoryCost = options.memoryCost ?? false;
     this.estimatedSize = options.estimatedSize ?? false;
+    this.sharedPayload = options.sharedPayload ?? false;
+    assert(
+      !this.sharedPayload || (this.estimatedSize && this.memoryCost && this.refCounted && this.hasOwnStruct),
+      "sharedPayload: with estimatedSize, memoryCost and refCounted",
+    );
     this.overridesToJS = options.overridesToJS ?? false;
     assert(this.refCounted || !this.overridesToJS, "overridesToJS is only for a refCounted class");
     this.final = options.final ?? true;

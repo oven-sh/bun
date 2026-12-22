@@ -446,6 +446,17 @@ export const TestRefCountedNote = b.class({
   refCounted: true,
 });
 
+/** `sharedPayload`: `share()` makes another object that holds the same `size` bytes. */
+export const TestSharedNote = b.class({
+  rustPath: "crate::bindgen_test::TestSharedNote",
+  refCounted: true,
+  memoryCost: true,
+  estimatedSize: true,
+  sharedPayload: true,
+  construct: { args: { size: b.usize } },
+  proto: { share: { returns: b.self, capability: "heap" } },
+});
+
 /** `forBind`: the bound `this` of a function. */
 export const TestBoundThis = b.class({
   rustPath: "crate::bindgen_test::TestBoundThis",

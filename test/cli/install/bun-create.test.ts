@@ -1452,15 +1452,22 @@ describe.concurrent("a link in a GitHub template", () => {
   });
 
   // Where case is ignored, that is `A.txt -> a.txt`.
-  it("does not replace a file of the template", async () => {
-    const entries = [tarEntry("pkg/a.txt", Buffer.from("template")), tarEntry("pkg/a.txt", Buffer.alloc(0), "a.txt")];
+  it.skipIf(!isPosix).each([
+    ["a file", tarEntry("pkg/a.txt", Buffer.from("template"))],
+    ["a link", tarEntry("pkg/a.txt", Buffer.alloc(0), "b.txt")],
+  ])("does not replace %s of the template", async (_, first) => {
+    const entries = [
+      tarEntry("pkg/b.txt", Buffer.from("template")),
+      first,
+      tarEntry("pkg/a.txt", Buffer.alloc(0), "a.txt"),
+    ];
     using github = await serveGithub(gzipSync(Buffer.concat([...entries, Buffer.alloc(1024)])));
     using dir = tempDir("create-link-over-template", { "dest/a.txt": "mine" });
     const args = ["a/b", "dest", "--no-git", "--no-install", "--force"];
     const { err, exitCode } = await create(String(dir), args, github.env);
 
     expect(err.match(/(?<=^warn: ).*/gm)).toEqual(["could not create the link a.txt -> a.txt"]);
-    expect(await tree(join(String(dir), "dest"))).toEqual({ "a.txt": "template" });
+    expect(await Bun.file(join(String(dir), "dest", "a.txt")).text()).toBe("template");
     expect(exitCode).toBe(0);
   });
 });

@@ -1825,28 +1825,18 @@ impl<'a> Formatter<'a> {
                     writer.write_all(b"\n");
                 }
                 Tag::JSON => {
-                    let str = value.json_stringify(self.global_this, self.indent)?;
+                    let is_date = js_type == JSType::JSDate;
+                    let indent = if is_date { 0 } else { self.indent };
+                    let str = value.json_stringify(self.global_this, indent)?;
                     self.add_for_new_line(str.length());
-                    if js_type == JSType::JSDate {
-                        // in the code for printing dates, it never exceeds this amount
-                        let mut iso_string_buf = [0u8; 36];
-                        let mut out_buf: &[u8] = {
-                            use std::io::Write;
-                            let mut cursor = &mut iso_string_buf[..];
-                            match write!(cursor, "{}", str) {
-                                Ok(()) => {
-                                    let written = 36 - cursor.len();
-                                    &iso_string_buf[..written]
-                                }
-                                Err(_) => b"",
-                            }
+                    if is_date {
+                        let json = str.to_utf8();
+                        let out_buf: &[u8] = match json.slice() {
+                            [b'"', inner @ .., b'"'] if !inner.is_empty() => inner,
+                            // An invalid date, as stored snapshots have it.
+                            b"null" => b"ul",
+                            other => other,
                         };
-                        if let [_, inner @ .., _] = out_buf
-                            && !inner.is_empty()
-                        {
-                            // trim the quotes
-                            out_buf = inner;
-                        }
 
                         writer.print(format_args!(
                             "{}{}{}",
@@ -3438,6 +3428,7 @@ impl bun_io::Write for ExpectedText<'_> {
 impl JestPrettyFormat {
     /// True if `saved` is what older versions of Bun wrote for `value`, so their snapshots still pass.
     /// They printed DOM nodes as plain objects, accessors as `[native code]`, and non-enumerable properties.
+    /// A Date that they cut is not accepted, since that text also fits another time.
     #[cold]
     pub(crate) fn did_older_bun_print(global: &JSGlobalObject, value: JSValue, saved: &[u8]) -> JsResult<bool> {
         let differs = core::cell::Cell::new(false);

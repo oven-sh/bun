@@ -2586,6 +2586,53 @@ describe.concurrent("a snapshot that does not match what the value prints as", (
     expect([written.exitCode, same.exitCode, other.exitCode]).toEqual([0, 0, 1]);
   });
 
+  test.each([
+    ['this.toISOString() + "[Etc/Zulu]"', (ms: number) => `2023-11-14T22:13:20.00${ms}Z[Etc/Zulu]`],
+    ['this.toISOString() + "[Etc/GMT+0]"', (ms: number) => `2023-11-14T22:13:20.00${ms}Z[Etc/GMT+0]`],
+    ['this.toISOString() + "[Etc/Zulü]"', (ms: number) => `2023-11-14T22:13:20.00${ms}Z[Etc/Zulü]`],
+    ["this.getTime()", (ms: number) => `170000000000${ms}`],
+    ["{ $date: this.toISOString() }", (ms: number) => `{"$date":"2023-11-14T22:13:20.00${ms}Z"}`],
+  ])("of a Date fails for another time when toJSON() answers %s", async (answer, printed) => {
+    using dir = tempDir("snapshot-date", {
+      "a.test.js": `
+          class Own extends Date { toJSON() { return ${answer}; } }
+          test("t", () => { expect({ at: new Own(+process.env.TIME) }).toMatchSnapshot(); });
+        `,
+    });
+    const written = await runTests(String(dir), { CI: "false", TIME: "1700000000000" });
+    expect({ stderr: written.exitCode ? written.stderr : "", pass: written.pass }).toEqual({ stderr: "", pass: 1 });
+    expect(readFileSync(join(String(dir), "__snapshots__", "a.test.js.snap"), "utf8")).toBe(
+      headers.bun + `\nexports[\`t 1\`] = \`\n{\n  "at": ${printed(0)},\n}\n\`;\n`,
+    );
+    const [same, other] = await Promise.all(
+      ["1700000000000", "1700000000001"].map(TIME => runTests(String(dir), { CI: "true", TIME })),
+    );
+    expect(other.stderr).toContain(`-   "at": ${printed(0)},\n+   "at": ${printed(1)},\n`);
+    expect([same.exitCode, other.exitCode]).toEqual([0, 1]);
+  });
+
+  test("fails when an older Bun cut its Date, and passes for an invalid one", async () => {
+    const { log, stderr, exitCode } = await logOf({
+      "a.test.js": `
+          ${firstLine}
+          const date = answer => Object.assign(new Date(0), { toJSON: () => answer });
+          test("t", () => {
+            const long = date("1970-01-01T00:00:00.000Z[Etc/GMT+0]");
+            console.log(firstLine(() => expect({ at: long }).toMatchInlineSnapshot(\`\n{\n  "at": ,\n}\n\`)));
+            console.log(firstLine(() => expect({ get a() {}, at: long }).toMatchInlineSnapshot(\`\n{\n  "a": [native code],\n  "at": ,\n}\n\`)));
+            console.log(firstLine(() => expect(date(1234)).toMatchInlineSnapshot(\`23\`)));
+            console.log(firstLine(() => expect(new Date(NaN)).toMatchInlineSnapshot(\`ul\`)));
+          });
+        `,
+    });
+    const message = "expect(received).toMatchInlineSnapshot(expected)";
+    expect({ log, stderr: exitCode ? stderr : "", exitCode }).toEqual({
+      log: [message, message, message, "passes"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test("keeps its message whatever runs when the value is printed as an older Bun did", async () => {
     const { log, stderr, exitCode } = await logOf({
       "a.test.js": `

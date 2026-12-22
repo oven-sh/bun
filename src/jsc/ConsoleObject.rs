@@ -4019,28 +4019,17 @@ pub mod formatter {
                 failed: false,
                 estimated_line_length: &mut self.estimated_line_length,
             };
-            let str = value.json_stringify(self.global_this, self.indent)?;
+            let is_date = js_type == jsc::JSType::JSDate;
+            let indent = if is_date { 0 } else { self.indent };
+            let str = value.json_stringify(self.global_this, indent)?;
             writer.add_for_new_line(str.length());
-            if js_type == jsc::JSType::JSDate {
-                // in the code for printing dates, it never exceeds this amount
-                let mut iso_string_buf = [0u8; 36];
-                let mut out_buf: &[u8] = {
-                    use std::io::Write as _;
-                    let mut cursor = &mut iso_string_buf[..];
-                    let start_len = cursor.len();
-                    let _ = write!(cursor, "{str}");
-                    let written = start_len - cursor.len();
-                    &iso_string_buf[..written]
+            if is_date {
+                let json = str.to_utf8();
+                let out_buf: &[u8] = match json.slice() {
+                    [b'"', inner @ .., b'"'] if !inner.is_empty() => inner,
+                    b"null" => b"Invalid Date",
+                    other => other,
                 };
-
-                if out_buf == b"null" {
-                    out_buf = b"Invalid Date";
-                } else if let [_, inner @ .., _] = out_buf
-                    && !inner.is_empty()
-                {
-                    // trim the quotes
-                    out_buf = inner;
-                }
 
                 writer.print(format_args!(
                     "{}{}{}",

@@ -2336,7 +2336,9 @@ describe("Bun.serve HTTP/3: an alt-svc header of the application replaces the se
   test("a server without http3 sends only the header of the application", async () => {
     using upstream = Bun.serve({ port: 0, fetch: () => new Response("upstream") });
     using server = serve(String(fixtureDir!), upstream.url, {});
-    expect(await altSvcLinesOfEach(server.port, ["GET /sync", "GET /static", "GET /plain", "GET /static-plain"])).toEqual({
+    expect(
+      await altSvcLinesOfEach(server.port, ["GET /sync", "GET /static", "GET /plain", "GET /static-plain"]),
+    ).toEqual({
       "GET /sync": [`alt-svc: ${custom}`],
       "GET /static": ["Alt-Svc: clear"],
       "GET /plain": [],

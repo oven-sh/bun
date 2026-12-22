@@ -14,6 +14,11 @@ function newPipe() {
 const newPipes = () => Array.from({ length: MANY }, newPipe);
 /** It needs a thread. */
 const otherJob = () => fs.promises.readdir(".", { recursive: true });
+const inodeOf = fd => fs.statSync("/proc/self/fd/" + fd, { throwIfNoEntry: false })?.ino;
+function areBeingRead(pipes) {
+  const open = Map.groupBy(fs.readdirSync("/proc/self/fd"), inodeOf);
+  return pipes.every(({ reader }) => open.get(inodeOf(reader)).length > 2);
+}
 
 await showLater(
   async () => {
@@ -50,6 +55,8 @@ await showLater(
 for (const fileOf of [pipe => pipe.path, pipe => fs.openSync(pipe.path)]) {
   const pipes = newPipes();
   const texts = pipes.map(pipe => Bun.file(fileOf(pipe)).text());
+  // A writer has to stay until the other end is open.
+  while (!areBeingRead(pipes)) await Bun.sleep(1);
   await otherJob();
   checkpoint();
   const found = [];

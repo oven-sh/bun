@@ -283,6 +283,26 @@ describe.concurrent("titles", () => {
     });
   });
 
+  it("a Date with its own toJSON() is not cut", async () => {
+    expect(
+      await titlesOf(
+        [
+          ["%p", `[date("1970-01-01T00:00:00.000Z[Etc/GMT+0]"), date(1234), date({ $date: 0 })]`],
+          ["$at", `[{ at: { nested: date({ epoch: 0, zone: "UTC" }) } }]`],
+        ],
+        `const date = answer => Object.assign(new Date(0), { toJSON: () => answer });`,
+      ),
+    ).toEqual({
+      titles: [
+        "1970-01-01T00:00:00.000Z[Etc/GMT+0]",
+        "Date(1234)",
+        'Date({"$date":0})',
+        '{ nested: Date({"epoch":0,"zone":"UTC"}) }',
+      ],
+      exitCode: 0,
+    });
+  });
+
   it("%#, %$ and %% take no value, and anything else after a % is kept", async () => {
     expect(
       await titlesOf([

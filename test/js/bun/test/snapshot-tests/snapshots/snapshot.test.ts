@@ -2590,8 +2590,9 @@ describe.concurrent("a snapshot that does not match what the value prints as", (
     ['this.toISOString() + "[Etc/Zulu]"', (ms: number) => `2023-11-14T22:13:20.00${ms}Z[Etc/Zulu]`],
     ['this.toISOString() + "[Etc/GMT+0]"', (ms: number) => `2023-11-14T22:13:20.00${ms}Z[Etc/GMT+0]`],
     ['this.toISOString() + "[Etc/Zulü]"', (ms: number) => `2023-11-14T22:13:20.00${ms}Z[Etc/Zulü]`],
-    ["this.getTime()", (ms: number) => `170000000000${ms}`],
-    ["{ $date: this.toISOString() }", (ms: number) => `{"$date":"2023-11-14T22:13:20.00${ms}Z"}`],
+    ["this.getTime()", (ms: number) => `Date(170000000000${ms})`],
+    ["{ $date: this.toISOString() }", (ms: number) => `Date({"$date":"2023-11-14T22:13:20.00${ms}Z"})`],
+    ["[...Array(200).fill(0), +this]", (ms: number) => `Date([${Array(200).fill(0)},170000000000${ms}])`],
   ])("of a Date fails for another time when toJSON() answers %s", async (answer, printed) => {
     using dir = tempDir("snapshot-date", {
       "a.test.js": `

@@ -7,6 +7,7 @@ use bun_collections::HashMap;
 use bun_core::fmt as bun_fmt;
 use bun_core::scoped::SetForScope;
 use bun_jsc::bindgen::{JsLocal, JsScope};
+use bun_jsc::console_object::formatter::DateText;
 use bun_jsc::{
     self as jsc, ComptimeStringMapExt as _, IndentScope, JSGlobalObject, JSObject,
     JSPropertyIterator, JSType, JSValue, JsClass as _, JsError, JsResult, StringJsc as _, VM,
@@ -307,6 +308,9 @@ pub(crate) mod visited {
     bun_collections::object_pool!(pub Pool: Map, threadsafe, 16);
     pub(crate) type PoolNode = bun_collections::pool::Node<Map>;
 }
+
+/// Vitest's `maxOutputLength`. A React fiber or `window` would print hundreds of megabytes.
+const MAX_MESSAGE_LEN: usize = 1_000_000;
 
 #[derive(Copy, Clone)]
 enum Purpose<'a> {
@@ -1831,17 +1835,15 @@ impl<'a> Formatter<'a> {
                     self.add_for_new_line(str.length());
                     if is_date {
                         let json = str.to_utf8();
-                        let out_buf: &[u8] = match json.slice() {
-                            [b'"', inner @ .., b'"'] if !inner.is_empty() => inner,
-                            // An invalid date, as stored snapshots have it.
-                            b"null" => b"ul",
-                            other => other,
-                        };
-
                         writer.print(format_args!(
                             "{}{}{}",
                             pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r><magenta>"),
-                            bstr::BStr::new(out_buf),
+                            DateText {
+                                json: json.slice(),
+                                // As stored snapshots have it.
+                                if_invalid: "ul",
+                                max_object_len: matches!(self.purpose, Purpose::Message { .. }).then_some(MAX_MESSAGE_LEN),
+                            },
                             pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
                         ));
                         return Ok(());
@@ -2443,8 +2445,7 @@ impl<'a> Formatter<'a> {
         value: JSValue,
         global_this: &'a JSGlobalObject,
     ) -> JsResult<()> {
-        // Vitest's `maxOutputLength`. A React fiber or `window` would print hundreds of megabytes.
-        if !result.tag.is_primitive() && matches!(self.purpose, Purpose::Message { output_length } if output_length.get() > 1_000_000) {
+        if !result.tag.is_primitive() && matches!(self.purpose, Purpose::Message { output_length } if output_length.get() > MAX_MESSAGE_LEN) {
             let _ = writer.write_all(if result.tag == Tag::Array { b"[Array]" } else { b"[Object]" });
             return Ok(());
         }
@@ -3428,7 +3429,7 @@ impl bun_io::Write for ExpectedText<'_> {
 impl JestPrettyFormat {
     /// True if `saved` is what older versions of Bun wrote for `value`, so their snapshots still pass.
     /// They printed DOM nodes as plain objects, accessors as `[native code]`, and non-enumerable properties.
-    /// A Date that they cut is not accepted, since that text also fits another time.
+    /// What they left of a Date with its own `toJSON()` is not accepted: it can fit another time.
     #[cold]
     pub(crate) fn did_older_bun_print(global: &JSGlobalObject, value: JSValue, saved: &[u8]) -> JsResult<bool> {
         let differs = core::cell::Cell::new(false);
@@ -3442,7 +3443,7 @@ impl JestPrettyFormat {
         Ok(!differs.get() && expected.rest.is_empty())
     }
 
-    /// Returns true if an older Bun would have printed the same text, so `did_older_bun_print` can be skipped.
+    /// Returns true if `did_older_bun_print` would print the same text, so it can be skipped.
     #[inline(never)]
     #[optimize(size)]
     pub(crate) fn print_snapshot(

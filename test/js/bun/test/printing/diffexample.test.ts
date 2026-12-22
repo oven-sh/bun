@@ -1004,3 +1004,27 @@ test("stops printing deeper once a value has printed 1,000,000 characters", () =
   expect(message).toContain(`"right": [Object],\n`);
   expect(message.length).toBeWithin(1_000_000, 1_500_000);
 });
+
+test("shows the part that differs of a large object that toJSON() of a Date answers", () => {
+  const date = (ms: number) => Object.assign(new Date(ms), { toJSON: () => [...Array(5000).fill(0), ms] });
+  let message = "";
+  try {
+    expect({ at: date(1) }).toEqual({ at: date(2) });
+  } catch (e) {
+    message = cleanAnsiEscapes((e as Error).message);
+  }
+  expect(message).toMatch(/^- +"at": Date\(\[0,.*,0,2\]\),\n\+ +"at": Date\(\[0,.*,0,1\]\),$/m);
+  expect(message.length).toBeLessThan(1000);
+});
+
+test("stops at 1,000,000 characters of an object that toJSON() of a Date answers", () => {
+  const date = Object.assign(new Date(0), { toJSON: () => [Buffer.alloc(2_000_000, "x").toString()] });
+  let message = "";
+  try {
+    expect(date).not.toEqual(date);
+  } catch (e) {
+    message = cleanAnsiEscapes((e as Error).message);
+  }
+  expect(message.trimEnd().slice(-6)).toBe("xx...)");
+  expect(message.length).toBeWithin(1_000_000, 1_000_100);
+});

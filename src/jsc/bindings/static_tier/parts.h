@@ -1265,7 +1265,7 @@ OUTLINE V construct_plainly(V f, V target, V a, V b, V c, V d) {
   V result = DIRECT(f)(f, self, a, b, c, d);
   return *throwing || is_object(result) ? result : self;
 }
-INLINE B is_stack_low(void) { return UNLIKELY((u64)currentStackPointer() < STACK_BOTTOM + STACK_GUARD); }
+INLINE B is_stack_low(u64 needed = 0) { return UNLIKELY((u64)currentStackPointer() < STACK_BOTTOM + STACK_GUARD + needed); }
 INLINE V call_unchecked(V f, V self, u64 count, const V* args, V target) {
   state.call = count | target << 32;
   state.arguments = args;

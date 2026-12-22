@@ -260,7 +260,7 @@ export class Ownership {
   }
 
   mayThrow(i: Instr): boolean {
-    if (i.dynamic === "runs") return true;
+    if (i.dynamic === "runs" || i.op === "needStack") return true;
     if (i.op === "nonnull") return !!(i.args[0].type.bits & T.NULLISH);
     if (i.op === "callable") return !T.isNever(T.kindPart(i.args[0].type, "function", false));
     if (

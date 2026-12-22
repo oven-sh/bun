@@ -2105,6 +2105,7 @@ export class Inference {
       case "callable":
         return a.cls.some(c => c.kind === "function") ? UNDEFINED : NEVER;
       case "keep":
+      case "needStack":
       case "runtimeOnly":
         return UNDEFINED;
       case "freeze":

@@ -2765,6 +2765,8 @@ class AsyncGenerator {
     return this;
   }
   $$request(mode, value) {
+    // An overflow on the way into the frame, or in its answer, would leave it busy for good.
+    $needStack();
     const promise = newPromise();
     $push(this.$$requests, { mode, value, promise });
     if (this.$$state === "done" || (this.$$state === "new" && mode)) this.$$drain();

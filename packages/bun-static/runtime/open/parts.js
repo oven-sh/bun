@@ -326,6 +326,7 @@ class AsyncGenerator {
   }
   $$request(mode, value) {
     "use shared";
+    $needStack();
     const promise = newPromise();
     if (this.$$promise) $push((this.$$requests ??= []), { mode, value, promise });
     else [this.$$promise, this.$$mode, this.$$given] = [promise, mode, value];

@@ -2,7 +2,7 @@
 
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { build, run, scratch } from "./fuzzers/parts/batch";
+import { build, CLI, run, scratch } from "./fuzzers/parts/batch";
 import { hasTier } from "./tier";
 
 /** Builds it with a profile of a run without arguments, and runs it with one. */
@@ -179,4 +179,42 @@ prints(
   function show(n) { const one = n & 255 ? other : { n }; last = \`\${one}\`; }
   for (let n = 0; n <= 1 << 17; n++) show(n);
   console.log(last);`,
+);
+
+test.concurrent.skipIf(!hasTier).each([
+  ["--without parts", {}],
+  ["--without closed,parts", {}],
+  ["--without inference", {}],
+  ["--without inference --sealed --check", { BUN_STATIC_DANGLING: "1" }],
+])(
+  "an async generator still answers after a request at the end of the stack (%s)",
+  async (flags, env) => {
+    using directory = scratch();
+    const [file, exe] = ["main.mjs", "main"].map(directory.file);
+    await Bun.write(
+      file,
+      `const depthOf = n => (n ? depthOf(n - 1) + 1 : 0);
+      async function* items() { try { yield 1; yield depthOf(3); } finally { depthOf(2); } }
+      const all = [];
+      let left = 0, unanswered = 0;
+      async function ask(g, how) {
+        try { how === 0 ? await g.next() : how === 1 ? await g.return() : await g.throw(1); } catch {}
+      }
+      function dive(how) { try { dive(how); } catch {} if (left > 0) ask(all[--left], how).catch(() => {}); }
+      async function close(g) { unanswered++; await g.return(); unanswered--; }
+      async function main() {
+        for (let steps = 0; steps < 2; steps++)
+          for (let how = 0; how < 3; how++) {
+            for (all.length = 0; left < 5000; left++) if ((all.push(items()), steps)) await all[left].next();
+            dive(how);
+            for (const g of all) close(g);
+          }
+        setTimeout(() => console.log(unanswered), 0);
+      }
+      main();`,
+    );
+    expect(await run([...CLI, file, "-o", exe, ...flags.split(" ")], env, 600)).toMatchObject({ code: 0 });
+    expect(await run([exe])).toEqual({ out: "0\n", errors: "", code: 0 });
+  },
+  600_000,
 );

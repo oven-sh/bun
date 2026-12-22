@@ -1526,6 +1526,8 @@ export class Emitter {
         return;
       case "hold":
         return [a && this.share(a), store(place("i64", slot(`held ${i.x}`, 8), 0), a ? as(a, "V") : 0)];
+      case "needStack":
+        return when(this.#lacksStack(RUNTIME.SEGMENT), this.#throw(call("stack_overflow", [])));
       case "fold":
         return this.result(this.literal(i.x));
       case "freeze":
@@ -2215,9 +2217,9 @@ export class Emitter {
     }
     return [code, this.#unreachable()];
   }
-  #lacksStack() {
+  #lacksStack(needed = 0) {
     const { fn } = this.instance;
-    const isLess = (room: number) => below(slot("top", 4), RUNTIME.STACK_BOTTOM + room);
+    const isLess = (room: number) => below(slot("top", 4), RUNTIME.STACK_BOTTOM + room + needed);
     if (hasDirective(fn, "use reserve")) return unlikely(isLess(STACK_RESERVE / 2));
     const lacksReserve = fn.prelude ? or(eq(load(state("is_in_message")), 0), isLess(STACK_RESERVE / 2)) : YES;
     return and(unlikely(isLess(STACK_RESERVE)), lacksReserve);

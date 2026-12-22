@@ -277,7 +277,7 @@ static Pool& pool()
 }
 static int jobSignal()
 {
-    return pool().signal < 0 ? pool().signal = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) : pool().signal;
+    return pool().signal < 0 ? pool().signal = aboveStdio(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) : pool().signal;
 }
 
 // Later there may be no descriptors left.

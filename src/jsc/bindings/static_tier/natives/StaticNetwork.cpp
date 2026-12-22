@@ -108,7 +108,7 @@ static int socketConnect(std::string address, int port, std::string localAddress
         return -(errno ?: ECONNREFUSED);
     if (port >= 0)
         bsd_socket_nodelay(fd.get(), 1);
-    return fd.release();
+    return aboveStdio(fd.release());
 }
 // An error of getaddrinfo is in a list.
 static Value socketListen(std::string address, int port, int options)
@@ -116,7 +116,7 @@ static Value socketListen(std::string address, int port, int options)
     int error = 0, nameError = 0;
     auto fd = port < 0 ? bsd_create_listen_socket_unix(address.c_str(), address.size(), &error) : bsd_create_listen_socket(address.c_str(), port, options, &error, &nameError);
     if (fd)
-        return fd.release();
+        return aboveStdio(fd.release());
     return nameError ? Value(List { nameError }) : Value(-(error ?: errno ?
                                                                           : EINVAL));
 }
@@ -130,6 +130,7 @@ static int socketAccept(int listener)
     int fd = checked([&] { return accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK); });
     if (fd < 0)
         return fd;
+    fd = aboveStdio(fd);
     bsd_socket_nodelay(fd, 1);
     if (!std::exchange(hasAccepted, true))
         accepted = new BitVector;
@@ -175,7 +176,7 @@ static int64_t socketSendFile(int fd, int file, int64_t from, size_t count)
 static Value socketPair()
 {
     int ends[2];
-    return socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, ends) ? Value() : Value(List { ends[0], ends[1] });
+    return socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, ends) ? Value() : Value(List { aboveStdio(ends[0]), aboveStdio(ends[1]) });
 }
 static void socketResetOnClose(int fd)
 {

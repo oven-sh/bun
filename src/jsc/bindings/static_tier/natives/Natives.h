@@ -6,6 +6,8 @@
 #if OS(LINUX) && defined(__GLIBC__) && !defined(BUN_HARDENED) && __has_include(<JavaScriptCore/AOTStaticCode.h>)
 #define HAS_STATIC_TIER 1
 
+#include <fcntl.h>
+#include <unistd.h>
 #include <variant>
 #include <wtf/BitVector.h>
 #include <wtf/text/CString.h>
@@ -143,6 +145,13 @@ inline int64_t checked(auto call)
     }
 }
 
+// As bun_sys::move_above_stdio. A program that has closed one of the three would print to this descriptor, and a child would inherit it.
+inline int aboveStdio(int fd)
+{
+    int moved = fd < 0 || fd > STDERR_FILENO ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    return moved < 0 ? fd : (close(fd), moved);
+}
+
 // Objects that JavaScript knows by a number, which is never reused. For the main thread only.
 template<typename T> struct Handles {
     static auto& all()
@@ -249,6 +258,7 @@ namespace Processes {
 // What Bun does to the process when the engine starts and when it exits.
 void start();
 void beforeEngine();
+void afterEngineStarted();
 // As in Bun, this is the one that the process last entered, even if that is gone. Null if it is unknown.
 extern "C" const char* Bun__StaticTier__workingDirectory();
 // The same, except that the first read after a change asks the system.

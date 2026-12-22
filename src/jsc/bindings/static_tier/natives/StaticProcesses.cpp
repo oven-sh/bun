@@ -85,12 +85,23 @@ const char* directoryForProgram()
 
 // The engine cannot start without a few descriptors.
 static int spareDescriptors[8];
+// Those that the program has closed. Meanwhile they are taken, or the engine's event loop would get them.
+static bool isStdioClosed[3];
 void beforeEngine()
 {
     mayEngineChangeDirectory = true;
     notedIdentity = identityOfDirectory();
     for (int fd : spareDescriptors)
         close(fd);
+    for (int fd = 0; fd <= STDERR_FILENO; fd++)
+        isStdioClosed[fd] = fcntl(fd, F_GETFD) < 0 && open("/dev/null", O_RDWR | O_CLOEXEC) == fd;
+}
+void afterEngineStarted()
+{
+    for (int fd = 0; fd <= STDERR_FILENO; fd++) {
+        if (isStdioClosed[fd])
+            close(fd);
+    }
 }
 
 static int signalPipe();
@@ -438,7 +449,7 @@ static Value findProgram(std::string path, std::string cwd, std::string name)
 }
 static int inputFileOf(Bytes bytes)
 {
-    int fd = checked([] { return syscall(SYS_memfd_create, "spawn_stdio_stdin", MFD_CLOEXEC); });
+    int fd = aboveStdio(checked([] { return syscall(SYS_memfd_create, "spawn_stdio_stdin", MFD_CLOEXEC); }));
     for (size_t at = 0; fd >= 0 && at < bytes.size();) {
         int64_t count = checked([&] { return pwrite(fd, bytes.data() + at, bytes.size() - at, at); });
         if (count < 0)
@@ -478,7 +489,7 @@ static Value startChild(std::string path, std::string cwd, std::string arguments
 static int childDescriptor(int pid)
 {
     constexpr long pidfdOpen = 434;
-    return checked([&] { return syscall(pidfdOpen, pid, 0); });
+    return aboveStdio(checked([&] { return syscall(pidfdOpen, pid, 0); }));
 }
 // Nothing while it runs. Then its status or an errno, and its usage.
 static Value reapChild(int pid, bool waits)

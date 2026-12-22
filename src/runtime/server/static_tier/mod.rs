@@ -222,11 +222,21 @@ fn schedule_tick() {
     };
 }
 
+/// A program that has closed one of the three would print to what takes its place.
+fn fill_closed_stdio() -> Option<std::os::fd::OwnedFd> {
+    // SAFETY: it takes no pointer.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+    // SAFETY: nothing else owns the new descriptor.
+    let owned = (fd >= 0).then(|| unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) });
+    owned.filter(|_| fd <= libc::STDERR_FILENO)
+}
+
 /// Returns the descriptor of a timer, which also gets the events of the sockets. Either asks for a tick.
 fn start_loop(_: &mut Call<'_>) -> Outcome {
     if is_removed(Feature::Serve) {
         return None;
     }
+    let _placeholders: Vec<_> = core::iter::from_fn(fill_closed_stdio).collect();
     // SAFETY: it takes no pointer.
     let timer = unsafe {
         libc::timerfd_create(

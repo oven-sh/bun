@@ -1,7 +1,7 @@
 import type { BunPlugin, OnResolveCallback } from "bun";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, bunRun, isWindows, substDrive, tempDir } from "harness";
-import { readdirSync, readFileSync, symlinkSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, join, relative, sep } from "node:path";
 
 describe("bundler files option", () => {
@@ -1102,5 +1102,291 @@ describe("bundler files option", () => {
     expect(result.success).toBe(true);
     const script = result.outputs.find(output => output.path.endsWith(".js"))!;
     expect(await script.text()).not.toContain("// @bun");
+  });
+
+  // A key that is the path of a file on disk replaces the text of that file and nothing else. The module is
+  // compiled with the package.json and tsconfig.json of its directory, whichever entry point or import names
+  // it. A key with no file on disk is compiled with the options of the build.
+  describe.concurrent("a key that is the path of a file on disk", () => {
+    // Everything that a build gives: the logs, the name of each module, and the name and the text of each output.
+    async function build(config: Bun.BuildConfig) {
+      const result = await Bun.build({
+        external: ["*/jsx-runtime", "*/jsx-dev-runtime"],
+        metafile: true,
+        naming: "[name]-[hash].[ext]",
+        throw: false,
+        ...config,
+      });
+      return {
+        logs: result.logs.map(log => log.message),
+        inputs: Object.keys(result.metafile?.inputs ?? {}).sort(),
+        outputs: await Promise.all(
+          result.outputs.map(async output => ({ path: output.path, text: await output.text() })),
+        ),
+      };
+    }
+
+    // The import that lands first creates the module. An onLoad callback with no result reports that the
+    // module exists, and the importer that has to come second waits for that report.
+    function createdBy(first: "spelled" | "found", module: string): BunPlugin {
+      const created = Promise.withResolvers<void>();
+      return {
+        name: "creation order",
+        setup(build) {
+          build.onLoad({ filter: new RegExp(`[\\\\/]${module.replace(".", "\\.")}$`) }, () => {
+            created.resolve();
+            return undefined;
+          });
+          for (const importer of ["spelled", "found"] as const) {
+            build.onLoad({ filter: new RegExp(`[\\\\/]${importer}\\.js$`) }, async () => {
+              if (importer !== first) await created.promise;
+              return undefined;
+            });
+          }
+        },
+      };
+    }
+
+    // [what the directory of the module says, the files on disk, the module that gets a key, a module that
+    // imports it, what only the settings of the directory put in the bundle]
+    const cases: [string, Record<string, string>, string, (specifier: string) => string, RegExp][] = [
+      [
+        `an empty module under "type": "module"`,
+        { "package.json": JSON.stringify({ name: "app", type: "module" }), "empty.js": "" },
+        "empty.js",
+        specifier => `import empty from "${specifier}"; console.log(empty);`,
+        /empty_default = (undefined|void 0);/,
+      ],
+      [
+        `a default import of CommonJS under "type": "module"`,
+        {
+          "package.json": JSON.stringify({ name: "app", type: "module" }),
+          "node_modules/lib/index.js": `Object.defineProperty(exports, "__esModule", { value: true }); exports.default = "inner";`,
+          "interop.js": `import lib from "lib"; export const kind = typeof lib;`,
+        },
+        "interop.js",
+        specifier => `import { kind } from "${specifier}"; console.log(kind);`,
+        /__toESM\(require_lib\(\), 1\)/,
+      ],
+      [
+        `an unused import under "sideEffects": false`,
+        {
+          "package.json": JSON.stringify({ name: "app", sideEffects: false }),
+          "effects.js": `console.log("effects"); export const unused = 1;`,
+        },
+        "effects.js",
+        specifier => `import { unused } from "${specifier}"; console.log("importer");`,
+        /^(?![^]*"effects")[^]*"importer"/,
+      ],
+      [
+        "jsxImportSource in tsconfig.json",
+        {
+          "tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "react-jsx", jsxImportSource: "preact" } }),
+          "view.jsx": `export const view = <p />;`,
+        },
+        "view.jsx",
+        specifier => `import { view } from "${specifier}"; console.log(view);`,
+        /"preact\/jsx(-dev)?-runtime"/,
+      ],
+    ];
+
+    describe.each(cases)("%s", (_, onDisk, module, importer, fromSettings) => {
+      const withoutExtension = module.slice(0, module.lastIndexOf("."));
+      const tree = {
+        ...onDisk,
+        "spelled.js": importer(`./${module}`),
+        "found.js": importer(`./${withoutExtension}`),
+        "both.js": `import "./spelled.js"; import "./found.js";`,
+      };
+      // "sideEffects": false would drop the two importers from `both.js`.
+      const packageJson = { name: "app", ...JSON.parse(onDisk["package.json"] ?? "{}") };
+      if (packageJson.sideEffects === false) packageJson.sideEffects = ["./both.js", "./spelled.js", "./found.js"];
+
+      test.each([
+        ["an import that spells the key", "spelled.js"],
+        ["an import that leaves the extension to the resolver", "found.js"],
+        ["the entry point", module],
+      ])("builds like the file on disk for %s", async (_, entry) => {
+        using dir = tempDir("files-key-on-disk", tree);
+        const root = String(dir);
+        const entrypoints = [join(root, entry)];
+        const fromDisk = await build({ entrypoints });
+        expect(fromDisk.logs).toEqual([]);
+        if (entry !== module) expect(fromDisk.outputs[0].text).toMatch(fromSettings);
+        const files = { [join(root, module)]: onDisk[module] };
+        expect(await build({ entrypoints, files })).toEqual(fromDisk);
+      });
+
+      test("builds like the file on disk whichever import creates the module", async () => {
+        using dir = tempDir("files-key-creation-order", { ...tree, "package.json": JSON.stringify(packageJson) });
+        const root = String(dir);
+        const entrypoints = [join(root, "both.js")];
+        const files = { [join(root, module)]: onDisk[module] };
+        const fromDisk = await build({ entrypoints, plugins: [createdBy("spelled", module)] });
+        expect(fromDisk.logs).toEqual([]);
+        expect(fromDisk.outputs[0].text).toMatch(fromSettings);
+        for (const first of ["spelled", "found"] as const) {
+          expect(await build({ entrypoints, files, plugins: [createdBy(first, module)] })).toEqual(fromDisk);
+        }
+      });
+    });
+
+    // What shows which settings a module was compiled with: its JSX import source, and whether an unused import of it survives.
+    const app = {
+      "app/package.json": JSON.stringify({ name: "app", sideEffects: false }),
+      "app/tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "react-jsx", jsxImportSource: "preact" } }),
+      "entry.js": `import "./app/view.jsx"; console.log("entry");`,
+    };
+    const view = `console.log(<p />);`;
+    const jsxImportSource = (built: Awaited<ReturnType<typeof build>>) => ({
+      logs: built.logs,
+      jsxImportSource: /"([^"]+)\/jsx(?:-dev)?-runtime"/.exec(built.outputs[0]?.text ?? "")?.[1],
+    });
+    const optionsOfBuild = { logs: [], jsxImportSource: "react" };
+
+    test("the tsconfig option of the build still decides", async () => {
+      using dir = tempDir("files-key-tsconfig-option", {
+        ...app,
+        "app/package.json": JSON.stringify({ name: "app" }),
+        "app/view.jsx": view,
+        "override.json": JSON.stringify({ compilerOptions: { jsx: "react-jsx", jsxImportSource: "solid-js" } }),
+      });
+      const root = String(dir);
+      const config = { entrypoints: [join(root, "entry.js")], tsconfig: join(root, "override.json") };
+      const fromDisk = await build(config);
+      expect(jsxImportSource(fromDisk)).toEqual({ logs: [], jsxImportSource: "solid-js" });
+      expect(await build({ ...config, files: { [join(root, "app/view.jsx")]: view } })).toEqual(fromDisk);
+    });
+
+    test.each([".mjs", ".cjs"])(
+      "the extension %s of the key still decides over the type of the package",
+      async extension => {
+        using dir = tempDir("files-key-extension", {
+          "package.json": JSON.stringify({ name: "app", type: extension === ".mjs" ? "commonjs" : "module" }),
+          "entry.js": `import empty from "./empty${extension}"; console.log(empty);`,
+          [`empty${extension}`]: "",
+        });
+        const root = String(dir);
+        const entrypoints = [join(root, "entry.js")];
+        const fromDisk = await build({ entrypoints });
+        expect(fromDisk.logs).toEqual([]);
+        expect(await build({ entrypoints, files: { [join(root, `empty${extension}`)]: "" } })).toEqual(fromDisk);
+      },
+    );
+
+    // The resolver reports a tsconfig.json once for a process, so each build has a directory of its own.
+    test("a tsconfig.json beside the key that does not parse fails the build as it does without the key", async () => {
+      const tree = { ...app, "app/tsconfig.json": `{ "compilerOptions": `, "app/view.jsx": view };
+      const failure = { logs: ["Unexpected end of file"], outputs: [] };
+      using withoutKey = tempDir("files-key-bad-tsconfig", tree);
+      expect(await build({ entrypoints: [join(String(withoutKey), "entry.js")] })).toMatchObject(failure);
+      using withKey = tempDir("files-key-bad-tsconfig", tree);
+      const files = { [join(String(withKey), "app/view.jsx")]: view };
+      expect(await build({ entrypoints: [join(String(withKey), "entry.js")], files })).toMatchObject(failure);
+    });
+
+    // No file is at these keys, so the resolver is not asked about them: the package.json and the tsconfig.json
+    // beside them do not apply.
+    describe.each([
+      ["has no file on disk", "app", (_root: string) => {}],
+      [
+        "is the path of a directory",
+        "app",
+        (root: string) => {
+          mkdirSync(join(root, "app/view.jsx"));
+          writeFileSync(join(root, "app/view.jsx/index.jsx"), `console.log("on disk");`);
+        },
+      ],
+      [
+        "goes through a link to a directory",
+        "link",
+        (root: string) => {
+          writeFileSync(join(root, "app/view.jsx"), `console.log("on disk");`);
+          symlinkSync(join(root, "app"), join(root, "link"), "junction");
+        },
+      ],
+    ] as const)("a key that %s", (_, directory, prepare) => {
+      test.each(["an import", "the entry point"])("is compiled with the options of the build as %s", async route => {
+        using dir = tempDir("files-key-in-memory", {
+          ...app,
+          "entry.js": `import "./${directory}/view.jsx"; console.log("entry");`,
+        });
+        const root = String(dir);
+        prepare(root);
+        const key = join(root, directory, "view.jsx");
+        const entry = route === "an import" ? join(root, "entry.js") : key;
+        expect(jsxImportSource(await build({ entrypoints: [entry], files: { [key]: view } }))).toEqual(optionsOfBuild);
+      });
+    });
+
+    test("a key in a directory that does not exist leaves the directory to a later build", async () => {
+      using dir = tempDir("files-key-missing-directory", { "entry.js": `import "./later/module.js";` });
+      const root = String(dir);
+      const entrypoints = [join(root, "entry.js")];
+      const first = await build({ entrypoints, files: { [join(root, "later/module.js")]: `console.log("memory");` } });
+      expect({ logs: first.logs, text: first.outputs[0].text }).toEqual({
+        logs: [],
+        text: expect.stringContaining(`"memory"`),
+      });
+      mkdirSync(join(root, "later"));
+      writeFileSync(join(root, "later/module.js"), `console.log("disk");`);
+      const second = await build({ entrypoints });
+      expect({ logs: second.logs, text: second.outputs[0].text }).toEqual({
+        logs: [],
+        text: expect.stringContaining(`"disk"`),
+      });
+    });
+
+    // Like a file that onResolve names with no key for it: see "plugin/file that onResolve names is compiled
+    // with the options of the build" in bundler_plugin.test.ts.
+    test("a key that onResolve names is compiled with the options of the build", async () => {
+      using dir = tempDir("files-key-named-by-plugin", {
+        ...app,
+        "app/view.jsx": view,
+        "entry.js": `import "the:view"; console.log("entry");`,
+      });
+      const root = String(dir);
+      const key = join(root, "app/view.jsx");
+      const names: BunPlugin = {
+        name: "names the key",
+        setup(build) {
+          build.onResolve({ filter: /^the:view$/ }, () => ({ path: key }));
+        },
+      };
+      const config = { entrypoints: [join(root, "entry.js")], plugins: [names] };
+      expect(jsxImportSource(await build(config))).toEqual(optionsOfBuild);
+      expect(jsxImportSource(await build({ ...config, files: { [key]: view } }))).toEqual(optionsOfBuild);
+    });
+
+    test("build.resolve() gives the side effects of the package for either spelling of the key", async () => {
+      using dir = tempDir("files-key-build-resolve", { ...app, "app/view.jsx": view });
+      const root = String(dir);
+      const key = join(root, "app/view.jsx");
+      const resolved: Record<string, unknown> = {};
+      const asks: BunPlugin = {
+        name: "asks",
+        setup(build) {
+          build.onLoad({ filter: /entry\.js$/ }, async () => {
+            for (const specifier of ["./app/view.jsx", "./app/view", "./app/memory.jsx"]) {
+              const { path, sideEffects } = await build.resolve(specifier, {
+                resolveDir: root,
+                kind: "import-statement",
+              });
+              resolved[specifier] = { path, sideEffects };
+            }
+            return undefined;
+          });
+        },
+      };
+      const files = { [key]: view, [join(root, "app/memory.jsx")]: view };
+      const config = { entrypoints: [join(root, "entry.js")], plugins: [asks] };
+      const fromDisk = await build(config);
+      expect(await build({ ...config, files })).toEqual(fromDisk);
+      expect(resolved).toEqual({
+        "./app/view.jsx": { path: key, sideEffects: false },
+        "./app/view": { path: key, sideEffects: false },
+        "./app/memory.jsx": { path: join(root, "app/memory.jsx").replaceAll("\\", "/"), sideEffects: true },
+      });
+    });
   });
 });

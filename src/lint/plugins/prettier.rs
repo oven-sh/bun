@@ -129,6 +129,8 @@ fn fix_ranges(source: &[u8], formatted: &[u8], hunks: &[Hunk]) -> Vec<Option<Hun
         })
         .collect();
     ends.reverse();
+    // The hunks from such a one to its end don't change the letters, so none of them belongs to a later one.
+    let is_closed: Vec<bool> = ends.iter().map(Option::is_some).collect();
     if ends.contains(&None) {
         // A formatter may also add or remove letters. Such a hunk only belongs to later ones that do the opposite with one
         // of its letters.
@@ -160,12 +162,12 @@ fn fix_ranges(source: &[u8], formatted: &[u8], hunks: &[Hunk]) -> Vec<Option<Hun
     while let Some(first) = hunks.get(ranges.len()) {
         let (mut at, mut end) = (ranges.len(), ranges.len());
         while at <= end {
-            end = ends
-                .get(at)
-                .copied()
-                .flatten()
-                .map_or(end, |it| it.max(end));
-            at += 1;
+            let own_end = ends.get(at).copied().flatten().unwrap_or(at);
+            end = end.max(own_end);
+            at = match is_closed.get(at) {
+                Some(true) => own_end + 1,
+                _ => at + 1,
+            };
         }
         let last = hunks.get(end).unwrap_or(first);
         ranges.push(Some(Hunk {

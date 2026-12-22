@@ -598,6 +598,16 @@ describe.concurrent("prettier/prettier", () => {
       ]);
     });
 
+    test("the same text moves twice, with a fix for each time", async () => {
+      const { reports } = await lint({
+        ".oxfmtrc.json": '{ "sortImports": {} }',
+        "eslint.config.mjs": `export default [{ rules: { "bun/format": "error" } }];`,
+        "a.js": `${up}${m}f( m, a);\nimport { c } from "../c";\nimport { d } from "d";\n`,
+      });
+      const fixes = (reports["a.js"] as string[]).filter(it => it.includes(" ["));
+      expect(fixes.map(it => Number(it.split(":")[0]))).toEqual([1, 3, 4]);
+    });
+
     test("each place is reported, and the first has the fix", async () => {
       const { reports } = await lint({
         ".oxfmtrc.json": '{ "sortImports": {} }',

@@ -77,7 +77,7 @@ it.skipIf(!isWindows)("homedir follows process.env.USERPROFILE", async () => {
       const longPath = "C:\\\\" + Buffer.alloc(1000, "x");
       const results = ["C:\\\\\\u4e16\\u{1f30d}\\\\", "C:\\\\\\ud800", longPath, "abc", "\\u4e16", "ab", ""].map(value => {
         process.env.USERPROFILE = value;
-        return getHomedir() === value ? "same" : getHomedir();
+        return getHomedir() === value && require("os").userInfo().homedir === value ? "same" : getHomedir();
       });
       process.env.HOME = "C:\\\\not-used";
       delete process.env.USERPROFILE;

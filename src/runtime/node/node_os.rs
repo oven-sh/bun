@@ -525,11 +525,9 @@ mod _impl {
     }
 
     pub(crate) fn homedir(cx: &mut JsScope<'_>) -> JsResult<BunString> {
-        let home = native_homedir(cx.global())?;
-        #[cfg(windows)]
-        return Ok(BunString::clone_utf16(&home));
-        #[cfg(not(windows))]
-        Ok(BunString::clone_utf8(&home))
+        Ok(BunString::create_from_os_path(&native_homedir(
+            cx.global(),
+        )?))
     }
 
     fn native_homedir(global: &JSGlobalObject) -> JsResult<Vec<bun_core::OSPathChar>> {
@@ -1051,11 +1049,16 @@ mod _impl {
 
         let home = native_homedir(global_this)?;
         #[cfg(windows)]
-        let home = bun_core::strings::wtf16_to_wtf8(&home);
+        let home = match encoding {
+            Encoding::Utf8 => BunString::clone_utf16(&home).into_js(global_this)?,
+            _ => encode(&bun_core::strings::wtf16_to_wtf8(&home))?,
+        };
+        #[cfg(not(windows))]
+        let home = encode(&home)?;
         let username = env_var::USER.get().unwrap_or(b"unknown");
         let result = JSValue::create_empty_object(global_this, 5);
 
-        result.put(global_this, b"homedir", encode(&home)?);
+        result.put(global_this, b"homedir", home);
         result.put(global_this, b"username", encode(username)?);
 
         #[cfg(windows)]

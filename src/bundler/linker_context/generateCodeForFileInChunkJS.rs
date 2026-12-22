@@ -547,15 +547,9 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     stmts.inside_wrapper_prefix.reset();
     stmts.inside_wrapper_suffix.clear();
 
-    if c.redeclares_function_in_module(source_index) {
-        declare_functions_once(c, &mut stmts.all_stmts, temp_arena);
-    }
-
     if c.options.minify_syntax {
         merge_adjacent_local_stmts(&mut stmts.all_stmts, temp_arena);
     }
-
-    let mut out_stmts = bun_ast::StoreSlice::new_mut(stmts.all_stmts.as_mut_slice());
 
     // Optionally wrap all statements in a closure
     if needs_wrapper {
@@ -673,7 +667,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 let is_used_early = |ref_| {
                     let ref_ = c.graph.symbols.follow(ref_);
                     let symbol = c.graph.symbol(ref_);
-                    symbol.is_hoisted()
+                    (symbol.is_hoisted() || c.last_function_of_name.contains_key(&ref_))
                         && match *c.top_level_symbols_to_parts(source_index as u32, ref_) {
                             [part] if !flags.is_on_cycle => {
                                 symbol.has_been_assigned_to() || used_early[part as usize]
@@ -727,12 +721,6 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                         ),
                     );
                     hoist.decls.clear();
-                }
-
-                // `needs_wrapper_ref` saw that every value can be moved out, so its assignment can too.
-                if ast.wrapper_ref.is_empty() && c.redeclares_function_in_module(source_index) {
-                    (stmts.outside_wrapper_prefix).extend_from_slice(inner_stmts.slice());
-                    inner_stmts.truncate(0);
                 }
 
                 let inner_len = inner_stmts.len();
@@ -849,13 +837,17 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
         {
             wrapper.loc = Loc { start: 0 };
         }
-
-        out_stmts = bun_ast::StoreSlice::new_mut(stmts.outside_wrapper_prefix.as_mut_slice());
     }
 
-    // `out_stmts` aliases either `stmts.all_stmts` or `stmts.outside_wrapper_prefix`,
-    // both of which remain live for the rest of this function.
-    let out_stmts: &mut [Stmt] = out_stmts.slice_mut();
+    let out_stmts = if needs_wrapper {
+        &mut stmts.outside_wrapper_prefix
+    } else {
+        &mut stmts.all_stmts
+    };
+
+    if c.redeclares_function_in_module(source_index) {
+        declare_functions_once(c, out_stmts, temp_arena);
+    }
 
     if out_stmts.is_empty() {
         return PrintResult::Result(PrintResultSuccess::default());
@@ -1149,13 +1141,17 @@ fn parts_used_early(c: &LinkerContext, id: usize) -> Vec<bool> {
     used_early.collect()
 }
 
-/// "function f() {} var f = 1, g = 2; function f() {}" => "var g; f = 1, g = 2; function f() {}"
+/// "function f() {} var f = 1, g = 2; function f() {}" => "f = 1; var g = 2; function f() {}"
 /// esbuild prints the syntax error. After tree shaking, because the `var` stays if the function is gone.
 #[cold]
 fn declare_functions_once(c: &LinkerContext, stmts: &mut Vec<Stmt>, arena: &Bump) {
     let (symbols, last_function) = (&c.graph.symbols, &c.last_function_of_name);
     let is_overwritten = |name: Ref| {
         (last_function.get(&symbols.follow(name))).is_some_and(|&function| function != name)
+    };
+    let is_other_name = |decl: &G::Decl| {
+        matches!(decl.binding.data, B::B::BIdentifier(id)
+            if !last_function.contains_key(&symbols.follow(id.r#ref)))
     };
 
     let mut hoist = ExportHoist {
@@ -1165,33 +1161,36 @@ fn declare_functions_once(c: &LinkerContext, stmts: &mut Vec<Stmt>, arena: &Bump
         for_dev_server: false,
         is_used_early: &|_| true,
     };
-    for stmt in core::mem::take(stmts) {
+    for stmt in core::mem::replace(stmts, Vec::with_capacity(stmts.len())) {
         match stmt.data {
             StmtData::SFunction(function)
                 if (function.func.name).is_some_and(|name| is_overwritten(name.ref_)) => {}
-            StmtData::SLocal(local) if local.kind == S::Kind::KVar => {
-                let assignments = hoist.hoist_local(&local, false);
-                let mut decls = core::mem::take(&mut hoist.decls);
-                let count = decls.len();
-                decls.retain(|decl| {
-                    !matches!(decl.binding.data, B::B::BIdentifier(id)
-                        if last_function.contains_key(&symbols.follow(id.r#ref)))
-                });
-                if decls.len() == count {
-                    stmts.push(stmt);
-                    continue;
+            StmtData::SLocal(local)
+                if local.kind == S::Kind::KVar && !local.decls.iter().all(is_other_name) =>
+            {
+                let declare = |decls: G::DeclList| {
+                    (!decls.is_empty()).then(|| Stmt::alloc(S::Local { decls, ..*local }, stmt.loc))
+                };
+                let mut kept: G::DeclList = bun_alloc::AstAlloc::vec();
+                for decl in local.decls.slice() {
+                    let binding = hoist.without_bound_items(decl.binding);
+                    let target =
+                        Binding::to_expr(&binding, arena, &mut hoist, ExportHoist::wrap_identifier);
+                    if hoist.decls.iter().all(is_other_name) {
+                        hoist.decls.clear();
+                        kept.push(*decl);
+                        continue;
+                    }
+                    kept.extend(hoist.decls.drain(..).filter(is_other_name));
+                    if let Some(value) = decl.value {
+                        stmts.extend(declare(core::mem::replace(
+                            &mut kept,
+                            bun_alloc::AstAlloc::vec(),
+                        )));
+                        stmts.push(Stmt::allocate_expr(arena, Expr::assign(target, value)));
+                    }
                 }
-                if !decls.is_empty() {
-                    let decls = bun_alloc::AstAlloc::vec_from_iter(decls);
-                    let local = S::Local {
-                        decls,
-                        ..Default::default()
-                    };
-                    stmts.push(Stmt::alloc(local, stmt.loc));
-                }
-                if !assignments.is_empty() {
-                    stmts.push(Stmt::allocate_expr(arena, assignments));
-                }
+                stmts.extend(declare(kept));
             }
             _ => stmts.push(stmt),
         }

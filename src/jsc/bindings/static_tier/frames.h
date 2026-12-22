@@ -31,19 +31,19 @@ static Frame frame_in_text(InText);
 static V without_variables(V function);
 
 INLINE const u32* frame_table(void) { return (const u32*)(notes + program.frames); }
-INLINE const u8* frame_bits(void) { return (const u8*)(frame_table() + 2 * *frame_table() + 2); }
-// A place in the table, in bits, and the sums up to there.
+INLINE const u8* frame_bytes(void) { return (const u8*)(frame_table() + 2 * *frame_table() + 2); }
+// A place in the table, and the sums up to there.
 struct FrameCursor {
   u32 at, end, key, owner, line;
   // Returns the column and the action.
   u32 advance(const u8* all) {
-    BitReader in { all, at };
-    key += in.number(4);
-    u32 kind = in.bits(4);
-    if (kind & 1) owner += in.step(owner ? 6 : 22);
-    line += in.step(kind & 1 ? 5 : 0);
-    u32 column = in.number(5);
-    return at = in.at, column << 3 | kind >> 1;
+    const u8* in = all + at;
+    key += next_number(in);
+    u32 kind = *in++;
+    if (kind & 1) owner += next_signed(in);
+    line += next_signed(in);
+    u32 column = next_number(in);
+    return at = in - all, column << 3 | kind >> 1;
   }
 };
 // It ends behind the last frame of that key.
@@ -55,7 +55,7 @@ OUTLINE FrameCursor find_frames(u32 key) {
   if (!block--) return {};
   FrameCursor next { blocks[block], blocks[block + 1], table[block], 0, 0 }, first = next;
   u32 end = 0;
-  while (next.at < next.end && (next.advance(frame_bits()), next.key <= key)) next.key < key ? void(first = next) : void(end = next.at);
+  while (next.at < next.end && (next.advance(frame_bytes()), next.key <= key)) next.key < key ? void(first = next) : void(end = next.at);
   return first.end = end, first;
 }
 static struct { u32 key_plus_one; FrameCursor first; } recent_frames[64][4];
@@ -65,8 +65,8 @@ template<typename Action> static void each_frame(u32 key, Action action) {
   auto* known = std::ranges::find_if(row, [&](auto& entry) { return entry.key_plus_one == key + 1; });
   if (known == std::end(row)) std::shift_right(row, known, 1), *(known = row) = { key + 1, find_frames(key) };
   for (FrameCursor next = known->first; next.at < next.end;) {
-    u32 word = next.advance(frame_bits());
-    const u8 *owner = frame_bits() + UNTYPED(u32, frame_bits() - 4) / 8 + 8 + next.owner, *facts = owner;
+    u32 word = next.advance(frame_bytes());
+    const u8 *owner = frame_bytes() + UNTYPED(u32, frame_bytes() - 4) + next.owner, *facts = owner;
     u32 flags = next_number(facts), source_end = next_number(facts), callee = next_number(facts), file = next_number(facts);
     Frame f { facts, owner - file, flags, source_end, next.line, word >> 3, word & 7, callee ? IMAGE + callee : 0 };
     action(f);

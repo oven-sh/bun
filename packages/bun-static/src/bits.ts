@@ -15,16 +15,10 @@ export class BitWriter {
     this.bits(1 << (size - order), size - order + 1);
     this.bits(n ^ (1 << size), size);
   }
-  step(n: number, order: number) {
-    this.number(n > 0 ? 2 * n - 1 : -2 * n, order);
-  }
   /** Appends the bytes so far, and starts again. */
   moveTo(out: number[]) {
     for (let at = 0; at < this.length; at += 8) out.push((this.#words[at >>> 5] >>> at) & 255);
     this.#words.fill(0, 0, (this.length >>> 5) + 1);
     this.length = 0;
-  }
-  finish() {
-    return new Uint8Array(this.#words.buffer, 0, (this.length >>> 3) + 8);
   }
 }

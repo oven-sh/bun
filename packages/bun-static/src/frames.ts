@@ -1,6 +1,5 @@
 // The table by which frames.h turns return addresses into the frames of a stack trace.
 
-import { BitWriter } from "./bits";
 import type { Class } from "./infer";
 import { hasDirective } from "./lower";
 import { isConstructor } from "./open/lower";
@@ -9,7 +8,7 @@ import { ACTIONS, CALLBACK, frameName, NEW, NOWHERE, placeAt, positionOf } from 
 import { RUNTIME } from "./runtime";
 import { isCoroutine, type Fn } from "./scope";
 import type { Snapshot } from "./snapshot";
-import { LiveTable, packLive, readUnlinked, type Unlinked } from "./stale";
+import { LiveTable, packLive, readUnlinked, zigzag, type Unlinked } from "./stale";
 import type { SystemLibrary } from "./system";
 
 /** As in frames.h. */
@@ -135,7 +134,7 @@ class Writer {
 }
 
 export class FrameTable {
-  #calls = new BitWriter();
+  #calls = new Writer();
   #owners = new Writer();
   #firstKeys: number[] = [];
   #blocks: number[] = [];
@@ -203,22 +202,22 @@ export class FrameTable {
       [last.key, last.owner, last.line] = [key, 0, 0];
     }
     const record = this.#recordOf(owner, origin.file);
-    out.number(key - last.key, 4);
-    out.bits(2 * (place % ACTIONS) + +(record !== last.owner), 4);
-    if (record !== last.owner) out.step(record - last.owner, last.owner ? 6 : 22);
-    out.step(origin.line - last.line, record !== last.owner ? 5 : 0);
-    out.number(origin.column, 5);
+    out.number(key - last.key);
+    out.number(2 * (place % ACTIONS) + +(record !== last.owner));
+    if (record !== last.owner) out.number(zigzag(record - last.owner));
+    out.number(zigzag(origin.line - last.line));
+    out.number(origin.column);
     last.key = key;
     last.owner = record;
     last.line = origin.line;
     return true;
   }
-  /** The number of blocks, the first key of each, the bit at which each starts and the last ends, the blocks, then the owners. */
+  /** The number of blocks, the first key of each, where each starts and the last ends, the blocks, then the owners. */
   finish() {
     const words = Uint32Array.from([this.#blocks.length].concat(this.#firstKeys, this.#blocks, this.#calls.length));
     return Buffer.concat([
       new Uint8Array(words.buffer),
-      this.#calls.finish(),
+      this.#calls.bytes.subarray(0, this.#calls.length),
       this.#owners.bytes.subarray(0, this.#owners.length),
     ]);
   }

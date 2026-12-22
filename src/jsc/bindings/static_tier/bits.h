@@ -14,8 +14,4 @@ struct BitReader {
     u32 more = __builtin_ctzl(peek());
     return at += more + 1, bits(order + more) + (((1u << more) - 1) << order);
   }
-  i32 step(u32 order) {
-    u32 n = number(order);
-    return n & 1 ? n / 2 + 1 : -(n / 2);
-  }
 };

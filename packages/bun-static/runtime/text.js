@@ -10,6 +10,7 @@ const stateOf = decoder => ($runtimeOnly(), decoder.$$decoding ?? badReceiver())
 function decodeChunk(state, chunk, isLast, isStrict) {
   if (MAX_BYTES > 2 ** 29 && chunk.length >= 2 ** 29) refuseLargeFile();
   const { held } = state;
+  if (isLast) state.held = "";
   if (held && chunk.length > HUGE) needRoom(held.length + chunk.length);
   const bytes = held ? filledWith($typed("Buffer", held.length + chunk.length), held) : chunk;
   if (held) $c_bytes_move(bytes, held.length, chunk, 0, chunk.length);
@@ -32,6 +33,7 @@ function decodeChunk(state, chunk, isLast, isStrict) {
 function decodeGroups(state, chunk, isLast) {
   "use rare";
   const [held, encoding] = [textOnly(state.held), textOnly(state.encoding)];
+  if (isLast) state.held = "";
   if (chunk.length > HUGE) needRoom(held.length + chunk.length);
   const bytes = filledWith($typed("Buffer", held.length + chunk.length), held);
   $c_bytes_move(bytes, held.length, chunk, 0, chunk.length);
@@ -40,6 +42,8 @@ function decodeGroups(state, chunk, isLast) {
   state.held = $c_bytes_text(bytes, end | 0, bytes.length, 0);
   return textOfBytes(bytes, 0, end | 0, encoding);
 }
+/** A sum does not ask for room by itself. */
+const withEnd = (text, end) => (text.length > HUGE && end ? [text, end].join("") : text + end);
 const WINDOWS_1252 = "€\x81‚ƒ„…†‡ˆ‰Š‹Œ\x8dŽ\x8f\x90‘’“”•–—˜™š›œ\x9džŸ";
 function fromWindows1252(bytes) {
   "use rare";
@@ -47,15 +51,17 @@ function fromWindows1252(bytes) {
   let [out, from] = ["", 0];
   const text = latin1Of(bytes);
   for (let at = 0; at < text.length; at++)
-    if (text.charCodeAt(at) >> 5 === 4)
+    if (text.charCodeAt(at) >> 5 === 4) {
+      if (!from && text.length > HUGE) needRoom(2 * text.length);
       [out, from] = [out + text.slice(from, at) + WINDOWS_1252.charAt(text.charCodeAt(at) & 31), at + 1];
+    }
   return out + text.slice(from);
 }
 function fromUTF16(state, bytes, isLast) {
   "use rare";
   const isCut = isLast && (state.held.length + bytes.length) & 1;
   const text = decodeGroups(state, bytes, isLast);
-  return text.toWellFormed() + (isCut && text.charCodeAt(text.length - 1) >> 10 !== 0x36 ? "\ufffd" : "");
+  return withEnd(text.toWellFormed(), isCut && text.charCodeAt(text.length - 1) >> 10 !== 0x36 ? "\ufffd" : "");
 }
 // prettier-ignore
 const encodingOfLabel = label => isUTF8(label) || label === "UTF-8" ? "utf8" : label === "utf-16le" || label === "utf-16" ? "utf16le" : label === "latin1" || label === "ascii" || label === "iso-8859-1" || label === "windows-1252" ? "latin1" : "";
@@ -136,10 +142,11 @@ provideClass(
         state,
       ];
       if (state.encoding === "latin1") return fromWindows1252(bytes);
+      const { hasBegun } = state;
+      if (isLast) state.hasBegun = false;
       const text =
         state.encoding === "utf16le" ? fromUTF16(state, bytes, isLast) : decodeChunk(state, bytes, isLast, true);
-      const hasMark = !state.hasBegun && !state.ignoreBOM && text.charCodeAt(0) === 0xfeff;
-      if (isLast) state.hasBegun = false;
+      const hasMark = !hasBegun && !state.ignoreBOM && text.charCodeAt(0) === 0xfeff;
       if (state.fatal && text.includes("\ufffd") && utf8Of(text) + state.held !== held + latin1Of(bytes)) {
         state.held = "";
         throw withCode(
@@ -207,8 +214,8 @@ provideClass(
     end(...args) {
       const [data] = args;
       const [state, text] = [stateOf(this), data === undefined ? "" : textOnly(this.write(data))];
-      if (state.encoding === "base64" && !state.other) return text + decodeGroups(state, bytesOf(""), true);
-      return text + (state.other ? textOnly(state.other.end()) : decodeChunk(state, bytesOf(""), true, false));
+      if (state.encoding === "base64" && !state.other) return withEnd(text, decodeGroups(state, bytesOf(""), true));
+      return withEnd(text, state.other ? textOnly(state.other.end()) : decodeChunk(state, bytesOf(""), true, false));
     },
     text(bytes, offset) {
       return decoderInEngine(this).text(bytes, offset);

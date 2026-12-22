@@ -230,6 +230,31 @@ const cases = {
     ballast.fill(null);
     assert.equal((await decode())[0].length, 128 * MB + 1);
   },
+  "decoded text that only fits in pieces"() {
+    const bytes = Buffer.alloc(96 * MB + 1, "a");
+    bytes[96 * MB - 8] = 0x80;
+    leave(208);
+    for (const decode of [
+      () => new TextDecoder("latin1").decode(bytes),
+      () => new TextDecoder("utf-16le").decode(bytes.subarray(2)),
+      () => new StringDecoder("base64url").end(bytes),
+    ])
+      try {
+        assert(!/b$/y.test(decode()));
+      } catch (error) {
+        assert.equal(error.name, "RangeError");
+      }
+  },
+  "a decoder whose last call has found no room"() {
+    const bytes = Buffer.alloc(96 * MB);
+    leave(32);
+    for (const encoding of ["utf-8", "utf-16le"]) {
+      const decoder = new TextDecoder(encoding);
+      decoder.decode(Buffer.from("aé", encoding).subarray(0, -1), { stream: true });
+      refuses(() => decoder.decode(bytes));
+      assert.equal(decoder.decode(Buffer.from("\ufeffnew", encoding)), "new");
+    }
+  },
   "short strings of the engine in a large heap"() {
     const holder = vm.runInThisContext("({ get text() { return 'a'.repeat(5000); } })");
     leave(256);

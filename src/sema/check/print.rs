@@ -44,6 +44,8 @@ pub(super) const WRITE_ARRAY_AS_GENERIC_TYPE: u32 = 1 << 16;
 /// TypeScript has no such flag: `NO_TRUNCATION` truncates after a million characters.
 pub(super) const ANY_LENGTH: u32 = 1 << 17;
 pub(super) const IN_TYPE_ALIAS: u32 = 1 << 18;
+/// Not a node builder flag: an object type's members in TypeScript 6's order (`insertion_order_of_props`).
+pub(super) const INSERTION_ORDER: u32 = 1 << 19;
 /// The flags that `typeToString` passes to `typeToStringEx`.
 pub(super) const TYPE_TO_STRING: u32 =
     ALLOW_UNIQUE_ES_SYMBOL_TYPE | USE_ALIAS_DEFINED_OUTSIDE_CURRENT_SCOPE;
@@ -4308,6 +4310,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         // `resolved.getProperties()`: the shape of a class or interface is in the order of its member layout, and the
         // one of a static side in the order of `getNamedMembers`.
         let properties: Vec<&Prop> = match self.c.data(ty) {
+            _ if self.flags & INSERTION_ORDER != 0 => {
+                let order = self.c.insertion_order_of_props(ty, &shape.props);
+                (order.into_iter().map(|i| &shape.props[i])).collect()
+            }
             TypeData::Ref { .. }
             | TypeData::Anon {
                 origin: Origin::ClassStatic(_),

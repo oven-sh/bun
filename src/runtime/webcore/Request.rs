@@ -61,7 +61,7 @@ impl bun_jsc::JsClass for Request {
 pub(crate) struct Request {
     pub(crate) url: JsCell<BunString>,
 
-    headers: OnceCell<HeadersRef>,
+    pub(super) headers: OnceCell<HeadersRef>,
     // AbortSignal is an opaque C++ handle with intrusive WebCore refcounting —
     // `Arc` of an opaque ZST is meaningless (its payload address is not the
     // C++ object). `AbortSignalRef` wraps `NonNull<AbortSignal>` and routes

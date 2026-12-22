@@ -9,7 +9,9 @@ use bun_core::{EncodedSlice, WTFString, WTFStringImplExt as _, strings};
 use bun_http_types::ETag::HeaderEntryColumns as _;
 use bun_http_types::MimeType::{self, MimeType as Mime};
 use bun_jsc::webcore_types::{Blob, BlobContentType, BodyFacts, MAX_SIZE};
-use bun_jsc::{EncodedSliceJsc as _, JSGlobalObject, JSValue, JsResult, bun_string_jsc};
+use bun_jsc::{
+    EncodedSliceJsc as _, HeadersRef, JSGlobalObject, JSValue, JsResult, bun_string_jsc,
+};
 use bun_resolver::data_url::DataURL;
 use bun_url::form_urlencoded;
 
@@ -17,7 +19,7 @@ use super::blob::store::{Data, mime_from_path_ext};
 use super::body::Value;
 use super::form_data::for_each_multipart_entry;
 use super::node_types::PathOrFileDescriptor;
-use super::{BlobExt as _, EncodingLabel, ReadableStream, Response, TextDecoder};
+use super::{BlobExt as _, EncodingLabel, ReadableStream, Request, Response, TextDecoder};
 
 /// Bytes that outlive the call, and that nothing changes during it.
 #[repr(C)]
@@ -304,6 +306,7 @@ fn describe_response(global: &JSGlobalObject, value: JSValue) -> JsResult<JSValu
 }
 
 /// Gives a new Blob, Response or stream what its constructor does not take. The list is from `runtime/system`.
+/// For a Headers, it has the new Response or Request that is to share them.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticWeb__amend(
     global: &JSGlobalObject,
@@ -316,6 +319,13 @@ extern "C" fn Bun__StaticWeb__amend(
             list.apply_to_response(&response)?;
         } else if let Some(blob) = value.as_class_ref::<Blob>() {
             list.apply_to_blob(&blob)?;
+        } else if let Some(headers) = HeadersRef::cast(global, value) {
+            let owner = list.at(0)?;
+            if let Some(response) = owner.as_class_ref::<Response>() {
+                response.set_init_headers(Some(headers));
+            } else if let Some(request) = owner.as_class_ref::<Request>() {
+                request.headers.get_or_init(|| headers);
+            }
         } else {
             ReadableStream::set_body_facts(value, list.facts(0)?);
         }

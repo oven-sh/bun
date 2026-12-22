@@ -158,7 +158,7 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
   What a method of `cluster.Worker` stores when it is called on the prototype itself is not seen.
   A server behind a `Proxy` with a `get` trap cannot be sent to a child, and as a socket's `server` it breaks a `handleUpgrade` of the engine's `ws` in a `request` listener.
   Once the engine runs, a client in the same process may see a connection close before the server's listeners do.
-- A response copies what it cannot send at once, where Bun keeps a large buffer from being detached. `fetch` keeps the connection of a complete body that it cannot decompress.
+- A response copies what it cannot send at once, where Bun keeps a large buffer from being detached.
 - A static `Bun.serve` leaves a `Response` its headers once it is sent. Its error page has no lines of source. Its `error` handler and the source of a body see the `AsyncLocalStorage` stores that the handler of the request has entered. After 4096 tiny chunks, the stream of a request joins those that arrive together.
   A `reload` that needs the engine closes the listening socket and lets the engine open it again, so a connection may be refused meanwhile. A request that had begun to arrive gets a 503 if its new route is not a function.
 - Code that the engine evaluates has its own `node:http2` and `ws`. They use a function that the program stores in `dns.lookup`, `net.connect`, `tls.connect` or `tls.createSecureContext`.
@@ -173,7 +173,7 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 - A server's `new tls.TLSSocket(socket)` removes the `data` and `readable` listeners that `socket` has. One that is added later hears the encrypted bytes, and so do all after `server.emit("connection", socket)`.
 - A property such as `get`, `value` or `length` on `Object.prototype` makes calls of the library throw. One that is defined there as not enumerable may be taken for an option.
 - A getter among the arguments of `crypto.subtle` or `node:crypto` may run twice. An error of `crypto.subtle` has an empty stack, and a `Bun.CryptoHasher` prints with `[Getter]` in place of its values.
-- If the engine has got both a `Request` or a `Response` and its `Headers`, later changes to those do not reach its copy of the owner.
+- If the engine has got a `Headers` before its `Request` or `Response`, evaluated code finds another object in `headers`, which shares its entries.
 - A `MessagePort` has the methods of Node.js, such as `on`, even before `node:worker_threads` is loaded. One with a listener keeps the process alive even if nothing refers to the other port. A `BroadcastChannel` is only collected once it is closed.
 - There are no trace events and no domains for sockets. A `PerformanceObserver` of their entries starts the engine. A socket or a server cannot be sent to a child. The test runner's fake timers reach `setTimeout` and `setInterval`, but no clock.
 - In a stack trace, the library's functions may have other names than Bun's native ones.

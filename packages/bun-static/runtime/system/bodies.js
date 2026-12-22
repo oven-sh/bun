@@ -89,7 +89,8 @@ class Message {
       return withOwnProperties(real, o);
     }
     // The engine takes no stream that is in use, and none has a type.
-    const pairs = kind === STREAM && body.type ? initOf(this.ensureFields()) : fields && initOf(fields);
+    const own = kind === STREAM && body.type ? this.ensureFields() : fields;
+    const pairs = own && !own.movedWith ? initOf(own) : undefined;
     const { stream, type } = body;
     const real = (this.real =
       isHeld && stream && !body.isForeign
@@ -101,7 +102,7 @@ class Message {
         : isHeld || isDisturbed
           ? usedUp(make("", pairs))
           : make(contentForEngine(body), pairs));
-    if (fields && type && !fields.has("content-type")) real.headers.delete("content-type");
+    if (fields && pairs && type && !fields.has("content-type")) real.headers.delete("content-type");
     // The engine has a copy, and the two objects may be collected much later.
     if (kind === TEXT || kind === BYTES || kind === BLOB)
       this.body = Object.assign(new Body(USED), { mime: body.mime });
@@ -110,6 +111,11 @@ class Message {
     if (fieldsIn(headers))
       ($prelude.crossesAs(headers, () => moveHeaders(headers, real.headers)), $prelude.engine("list", headers));
     return withOwnProperties(real, o);
+  }
+  /** For the engine's object. If the engine has the headers already, its constructor would only copy them. */
+  shareHeaders(real) {
+    if (this.fields?.movedWith) amended(this.fields.movedWith, real);
+    return real;
   }
 }
 const usedUp = real => (real.text(), real);
@@ -275,7 +281,7 @@ function makeRealResponse() {
   const { facts, sizeHint } = state.body;
   return state.move(this, (body, headers) => {
     const real = newInEngine("Response", body, { __proto__: null, statusText, headers, method });
-    return amended(real, status, url, redirected, state.fields?.facts, facts, sizeHint);
+    return amended(state.shareHeaders(real), status, url, redirected, state.fields?.facts, facts, sizeHint);
   });
 }
 let stateOfResponse;
@@ -512,7 +518,7 @@ function makeRealRequest() {
     const make = (...args) => newInEngine("Request", ...args);
     const options = { __proto__: null, method, redirect, signal, cache, mode, body, headers };
     // A server may have got no host. An address is not checked if all else is from another request.
-    return hrefOf(url) === url ? make(url, options) : make(url, make("http://localhost/", options));
+    return state.shareHeaders(make(url, hrefOf(url) === url ? options : make("http://localhost/", options)));
   });
   return (arrival?.afterCrossing?.(real, this), real);
 }

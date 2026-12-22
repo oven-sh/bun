@@ -99,3 +99,20 @@ process.exit(keys < ${keys} ? 11 : rounds < 50 ? 10 : 12);`,
     300_000,
   );
 });
+
+test.concurrent.skipIf(!hasTier).each([[[]], [["--no-bundle"]]])(
+  "import.meta.require gives the built-in modules that are imported %j",
+  async flags => {
+    using cwd = tempDir("bun-static-loading", {
+      "source.mjs": `
+        import tls from "node:tls";
+        const { require: load } = import.meta, from = meta => meta.require(process.argv[2]);
+        console.log([import.meta.require("node:tls"), load("tls"), from(import.meta)].map(found => found === tls));
+        console.log(load.name, load.resolve("node:tls"), typeof load.cache, typeof load("node:v8").serialize);`,
+    });
+    await run(cwd, bunExe(), "build", "--target=bun", "source.mjs", "--outfile=main.mjs");
+    await build(cwd, ...flags);
+    expect(await run(cwd, "./main", "tls")).toBe(await run(cwd, bunExe(), "main.mjs", "tls"));
+  },
+  600_000,
+);

@@ -110,7 +110,10 @@ $provide("node:module.createRequire", function createRequire(given) {
   const path = /^(file:\/\/)?((\/[^\0/%?#\\.][^\0/%?#\\]*)*\/?)$/.exec(text)?.[2];
   // It may be refused.
   if (!path) real();
-  const referrer = path?.endsWith("/") ? `${path}noop.js` : path;
+  return requireFor(path?.endsWith("/") ? `${path}noop.js` : path, real);
+});
+/** The engine's "require", which "real" returns, has other built-in modules than the program imports. */
+function requireFor(referrer, real) {
   const load = (...args) =>
     (typeof args[0] === "string" && $prelude.knownModule(args[0])) ||
     (refuseIfAbsent(args[0], "require-call", referrer), real()(...args));
@@ -123,7 +126,7 @@ $provide("node:module.createRequire", function createRequire(given) {
   }
   Object.defineProperties(load, { name: { value: "bound require" }, length: { value: 1 } });
   return Object.setPrototypeOf(load, above);
-});
+}
 $provideLazily("node:module.builtinModules", () => [...BUILTINS]);
 $provide("node:module.isBuiltin", function isBuiltin(name) {
   return typeof name === "string" && $sys.moduleIsBuiltin(name);
@@ -136,7 +139,7 @@ $provide("process.getBuiltinModule", function getBuiltinModule(name) {
 
 /** The whole of import.meta, which packages test for and pass around. As in Bun, its members are not its own properties. */
 function newMeta() {
-  let made;
+  let made, load;
   const real = () => (made ??= $prelude.engine("meta"));
   const members = {
     __proto__: null,
@@ -153,7 +156,7 @@ function newMeta() {
       return process.env;
     },
     get require() {
-      return real().require;
+      return (load ??= requireFor(import.meta.path, () => real().require));
     },
   };
   const added = Object.create(null, { [Symbol.toStringTag]: { value: "ImportMeta", configurable: true } });

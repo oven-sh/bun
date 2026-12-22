@@ -1481,8 +1481,8 @@ class WASI {
                 throw new WASIError(WASI_ENOTCAPABLE);
               }
             }
-            const realfd = fs.openSync(full, noflags);
             const newfd = this.getUnusedFileDescriptor();
+            const realfd = fs.openSync(full, noflags);
             this.FD_MAP.set(newfd, {
               real: realfd,
               filetype: void 0,
@@ -1494,8 +1494,16 @@ class WASI {
               isOpenedByGuest: true,
               append: (fsFlags & WASI_FDFLAG_APPEND) !== 0,
             });
-            stat(this, newfd);
-            this.view.setUint32(fdPtr, newfd, true);
+            try {
+              stat(this, newfd);
+              this.view.setUint32(fdPtr, newfd, true);
+            } catch (e) {
+              this.FD_MAP.delete(newfd);
+              try {
+                fs.closeSync(realfd);
+              } catch {}
+              throw e;
+            }
           } catch (e) {
             if (e instanceof WASIError) {
               return e.errno;

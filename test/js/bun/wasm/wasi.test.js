@@ -1011,6 +1011,30 @@ it("fd_seek of wasi_unstable has its own numbers for whence", () => {
   expect(seeks()).toEqual([1, 3, 11, -errno.INVAL]);
 });
 
+it.each(["fstatSync", "the pointer"])("path_open leaves nothing open if %s fails", name => {
+  using dir = tempDir("wasi-open-leak", { "data.txt": "" });
+  const open = new Set();
+  using guest = createGuest(dir, {
+    fsOverrides: {
+      openSync: (...args) => (fd => (open.add(fd), fd))(fs.openSync(...args)),
+      closeSync(fd) {
+        open.delete(fd);
+        fs.closeSync(fd);
+        throw Object.assign(new Error("EBADF"), { code: "EBADF" });
+      },
+      fstatSync(fd) {
+        if (name === "fstatSync" && open.size > 1) throw Object.assign(new Error("EIO"), { code: "EIO" });
+        return fs.fstatSync(fd);
+      },
+    },
+  });
+  const length = Buffer.from(guest.wasi.memory.buffer).write("data.txt", 64);
+  const pathOpen = () => guest.wasi.wasiImport.path_open(3, 1, 64, length, 0, rights.READ, 0n, 0, 2 ** 31 - 1);
+  if (name === "fstatSync") expect(pathOpen()).toBe(errno.IO);
+  else expect(pathOpen).toThrow(RangeError);
+  expect({ open: open.size, fds: [...guest.wasi.FD_MAP.keys()] }).toEqual({ open: 1, fds: [0, 1, 2, 3] });
+});
+
 it("fd_filestat_set_size refuses a negative size", () => {
   using dir = tempDir("wasi-set-size", { "data.txt": "0123" });
   using guest = createGuest(dir);

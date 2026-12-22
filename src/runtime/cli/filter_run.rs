@@ -95,7 +95,7 @@ impl PrintBuf {
 static GAVE_UP_ON_STDOUT: AtomicBool = AtomicBool::new(false);
 
 fn write_to_stdout(bytes: &[u8]) {
-    if GAVE_UP_ON_STDOUT.load(Ordering::Relaxed) {
+    if GAVE_UP_ON_STDOUT.load(Ordering::SeqCst) {
         return;
     }
     let written = bun_sys::write_all_to_stdio_or_give_up(bun_sys::Fd::stdout(), bytes, || {
@@ -104,7 +104,7 @@ fn write_to_stdout(bytes: &[u8]) {
         SHOULD_ABORT.load(Ordering::SeqCst)
     });
     if written.is_err_and(|err| err.get_errno() == bun_sys::E::EAGAIN) {
-        GAVE_UP_ON_STDOUT.store(true, Ordering::Relaxed);
+        GAVE_UP_ON_STDOUT.store(true, Ordering::SeqCst);
     }
 }
 
@@ -696,7 +696,9 @@ impl<'a> State<'a> {
                 }
             }
         }
-        if GAVE_UP_ON_STDOUT.load(Ordering::Relaxed) {
+        if GAVE_UP_ON_STDOUT.load(Ordering::SeqCst)
+            || (self.aborted && self.handles.iter().any(|h| h.process.is_none()))
+        {
             return bun_sys::SignalCode::SIGINT.to_exit_code();
         }
         0

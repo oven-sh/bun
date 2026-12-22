@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { realpathSync } from "fs";
+import { writeFile } from "fs/promises";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { mkfifo } from "mkfifo";
 import path from "path";
 
 // Helper: spawn bun with multi-run flags, returns { stdout, stderr, exitCode }
@@ -1294,6 +1296,24 @@ describe("abort: failure kills long-running processes", () => {
     const r = await runMulti(["run", "--parallel", "suicide"], String(dir));
     expect(r.stderr).toMatch(/suicide\s+\| Signaled/);
     expect(r.exitCode).not.toBe(0);
+  });
+
+  describe.skipIf(isWindows).each(["--parallel", "--sequential", "--filter=x"])("%s", flag => {
+    test.concurrent.each([
+      // `cat` keeps the pipes open, so the exit is the first thing that Bun sees after the signal.
+      ["before Bun looks for the signal", "cat hold & kill -INT $PPID"],
+      ["when Bun passes the signal on", "cat hold & trap 'exit 0' INT; kill -INT $PPID; while echo; do :; done"],
+    ])("a script that exits 0 %s starts no other, and is no success", async (_, go) => {
+      using dir = tempDir("mr-abort-sigint", {
+        // Bun handles the signal by the time it starts the second script.
+        "package.json": JSON.stringify({ name: "x", scripts: { prego: "true", go, postgo: "true" } }),
+      });
+      mkfifo(path.join(String(dir), "hold"));
+      const { stdout, stderr, exitCode } = await runMulti(["run", flag, "go"], String(dir));
+      await writeFile(path.join(String(dir), "hold"), "");
+      expect((stdout + stderr).match(/Done|Exited|Signaled/g)).toHaveLength(2);
+      expect(exitCode).toBe(130);
+    });
   });
 });
 

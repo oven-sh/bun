@@ -8218,7 +8218,7 @@ pub fn write_all_to_stdio(fd: Fd, bytes: &[u8]) -> Maybe<()> {
     write_all_to_stdio_or_give_up(fd, bytes, || false)
 }
 
-/// Once `is_in_a_hurry`, it gives up on the reader of a stream that does not block if a short wait brings nothing.
+/// Once `is_in_a_hurry`, it gives up on a reader that takes nothing for 100 ms from a stream that does not block.
 #[cfg_attr(windows, allow(unused_variables))]
 pub fn write_all_to_stdio_or_give_up(
     fd: Fd,
@@ -8226,19 +8226,22 @@ pub fn write_all_to_stdio_or_give_up(
     is_in_a_hurry: fn() -> bool,
 ) -> Maybe<()> {
     #[cfg(unix)]
-    let mut waited_with = 0;
+    let mut stuck: Option<(usize, std::time::Instant)> = None;
     while !bytes.is_empty() {
         match write(fd, bytes) {
             Ok(0) => return Err(Error::from_code(E::EIO, Tag::write)),
             Ok(n) => bytes = &bytes[n..],
             #[cfg(unix)]
             Err(e) if e.get_errno() == E::EAGAIN => {
-                if core::mem::replace(&mut waited_with, bytes.len()) == bytes.len() {
-                    if is_in_a_hurry() {
-                        return Err(e);
+                match stuck {
+                    Some((left, since)) if left == bytes.len() => {
+                        if since.elapsed().as_millis() >= 100 && is_in_a_hurry() {
+                            return Err(e);
+                        }
+                        // macOS answers at once for /dev/tty, and for a FIFO with too little room.
+                        std::thread::sleep(core::time::Duration::from_millis(1));
                     }
-                    // macOS answers at once for /dev/tty, and for a FIFO with too little room.
-                    std::thread::sleep(core::time::Duration::from_millis(1));
+                    _ => stuck = Some((bytes.len(), std::time::Instant::now())),
                 }
                 // fd 1/2 are O_NONBLOCK once process.stdout/stderr exist (as in Node); wait instead of dropping output.
                 let mut pfd = [posix::PollFd {

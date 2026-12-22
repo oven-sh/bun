@@ -3004,14 +3004,21 @@ fn write_file_with_empty_source_to_destination(
             };
             // TODO: make this async
             let mut node_fs = node::fs::NodeFS::default();
-            let mut result = node_fs.truncate(
-                &node::fs::args::Truncate {
-                    path: file.pathlike.clone(),
-                    len: 0,
-                    flags: bun_sys::O::CREAT,
-                },
-                node::fs::Flavor::Sync,
-            );
+            let mut result = if bun_sys::is_name_of_descriptor(path.slice()) {
+                Err(bun_sys::Error::from_code(
+                    bun_sys::E::ENOTSUP,
+                    bun_sys::Tag::truncate,
+                ))
+            } else {
+                node_fs.truncate(
+                    &node::fs::args::Truncate {
+                        path: file.pathlike.clone(),
+                        len: 0,
+                        flags: bun_sys::O::CREAT,
+                    },
+                    node::fs::Flavor::Sync,
+                )
+            };
 
             if let bun_sys::Result::Err(ref mut err) = result {
                 // truncate might return EPERM when the parent directory doesn't exist
@@ -3875,6 +3882,27 @@ fn write_bytes_to_file_fast(
     pathlike: &PathOrFileDescriptor,
     bytes: &[u8],
 ) -> ShortWrite {
+    let flags = match pathlike {
+        PathOrFileDescriptor::Path(path) if bun_sys::is_name_of_descriptor(path.slice()) => {
+            bun_sys::O::TRUNC
+        }
+        // Writing over the old bytes and cutting the rest is faster.
+        _ => 0,
+    };
+    open_and_write_bytes(global_this, pathlike, bytes, flags)
+}
+
+#[cfg(not(windows))]
+fn open_and_write_bytes(
+    global_this: &JSGlobalObject,
+    pathlike: &PathOrFileDescriptor,
+    bytes: &[u8],
+    flags: i32,
+) -> ShortWrite {
+    let path_to_cut = match pathlike {
+        PathOrFileDescriptor::Path(path) if flags & bun_sys::O::TRUNC == 0 => Some(path),
+        _ => None,
+    };
     let rejected = |err: bun_sys::Error| {
         let err_js = match pathlike {
             PathOrFileDescriptor::Fd(_) => err.to_js(global_this),
@@ -3882,15 +3910,21 @@ fn write_bytes_to_file_fast(
         };
         ShortWrite::Settled(JSPromise::rejected_promise(global_this, err_js).to_js())
     };
+    let refused = |err: bun_sys::Error| {
+        if let Some(path) = path_to_cut
+            && bun_sys::may_want_o_trunc(&err, path.slice_z(&mut bun_paths::Path::new()))
+        {
+            return open_and_write_bytes(global_this, pathlike, bytes, bun_sys::O::TRUNC);
+        }
+        rejected(err)
+    };
     let file = match pathlike {
         PathOrFileDescriptor::Fd(fd) => JobFd::Borrowed(*fd),
         PathOrFileDescriptor::Path(path) => {
             let mut file_path = bun_paths::Path::new();
             match bun_sys::File::open(
                 path.slice_z(&mut file_path),
-                // we deliberately don't use O_TRUNC here
-                // it's a perf optimization
-                bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::NONBLOCK,
+                bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::NONBLOCK | flags,
                 WRITE_PERMISSIONS,
             ) {
                 Ok(file) => {
@@ -3898,7 +3932,7 @@ fn write_bytes_to_file_fast(
                     JobFd::opened(file)
                 }
                 Err(err) if err.get_errno() == bun_sys::E::ENOENT => return ShortWrite::NotStarted,
-                Err(err) => return rejected(err),
+                Err(err) => return refused(err),
             }
         }
     };
@@ -3914,7 +3948,11 @@ fn write_bytes_to_file_fast(
                 is_full = true;
                 break;
             }
-            Err(err) if written == 0 => return rejected(err),
+            Err(err) if written == 0 => {
+                // If it is closed after the second try, rclone uploads an empty file.
+                drop(file);
+                return refused(err);
+            }
             Err(err) => {
                 write_err = Some(err);
                 break;
@@ -3924,8 +3962,8 @@ fn write_bytes_to_file_fast(
 
     // we only truncate if it's a path
     // if it's a file descriptor, we assume they want manual control over that behavior
-    let has_old_tail = matches!(pathlike, PathOrFileDescriptor::Path(_))
-        && bun_sys::cut_to_length(file.get(), written as u64).is_err();
+    let has_old_tail =
+        path_to_cut.is_some() && bun_sys::cut_to_length(file.get(), written as u64).is_err();
 
     if let Some(err) = write_err {
         return rejected(err);

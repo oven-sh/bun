@@ -260,9 +260,9 @@ describe.skipIf(!isLinux)("a copy that fails before its first byte", () => {
   test.concurrent.skipIf(!helperBin).each(["copyFileSync", "cpSync"])("%s keeps the destination", async copy => {
     using dir = tempDir("copy-fails-at-once", { "new.txt": "new", "old.txt": "old and long" });
     const script = `try { fs.${copy}("new.txt", "old.txt") } catch (error) { console.log(error.code) }`;
-    const out = await runBunUnderSeccomp(helperBin!, EIO, ["-e", script], { cwd: String(dir) });
-    // A file system that clones does not get that far.
-    if (out == null || out.stdout === "") return;
+    const env = { ...bunEnv, BUN_CONFIG_DISABLE_ioctl_ficlonerange: "1" };
+    const out = await runBunUnderSeccomp(helperBin!, EIO, ["-e", script], { cwd: String(dir), env });
+    if (out == null) return;
     expect(out).toEqual({ stdout: "EIO\n", stderr: "", exitCode: 0 });
     expect(readFileSync(join(String(dir), "old.txt"), "utf8")).toBe("old and long");
   });

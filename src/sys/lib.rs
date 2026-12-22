@@ -4057,6 +4057,29 @@ pub fn has_exact_times(path: &ZStr) -> bool {
     }
 }
 
+/// A FUSE mount of a bucket only writes to a file that was truncated.
+#[cfg(unix)]
+pub fn may_want_o_trunc(err: &Error, path: &ZStr) -> bool {
+    err.get_errno() == E::EPERM
+        && statfs(path).is_ok_and(|stat| {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                const FUSE: u32 = 0x6573_5546;
+                stat.f_type as u32 == FUSE
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                // SAFETY: the kernel ends the name with a NUL.
+                let name = unsafe { core::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) };
+                bun_core::strings::contains(name.to_bytes(), b"fuse")
+            }
+        })
+}
+#[cfg(windows)]
+pub fn may_want_o_trunc(_: &Error, _: &ZStr) -> bool {
+    false
+}
+
 /// `bun.timespec` — re-exported from `bun_core` so `PosixStat.rs` can spell
 /// `crate::Timespec` (matching the `bun.timespec` namespacing).
 pub use bun_core::Timespec;
@@ -6269,6 +6292,13 @@ pub fn cut_to_length(fd: Fd, len: u64) -> Maybe<()> {
         Err(err) if is_longer_than(fd, len) => Err(err),
         _ => Ok(()),
     }
+}
+
+/// On these systems it opens as a copy of the descriptor. `O_TRUNC` leaves the file behind it alone, `ftruncate` does not.
+pub fn is_name_of_descriptor(path: &[u8]) -> bool {
+    cfg!(any(target_os = "macos", target_os = "freebsd"))
+        && (matches!(path, b"/dev/stdin" | b"/dev/stdout" | b"/dev/stderr")
+            || path.starts_with(b"/dev/fd/"))
 }
 
 /// `fallocate(fd, 0, offset, len)` on Linux, result discarded; no-op elsewhere.

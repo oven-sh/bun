@@ -69,7 +69,13 @@ $provideLazily("Bun.stdin", () => Bun.file(0));
 $provideLazily("Bun.stdout", () => Bun.file(1));
 $provideLazily("Bun.stderr", () => Bun.file(2));
 $provide("process.openStdin", () => (process.stdin.resume(), process.stdin));
-$provide("BunProcess.cpp:jsFunctionIsStandardOutputStream", x => !!x._isStdio);
+// The program may have replaced them, and the engine has its own. One that has not been made yet is not made for this.
+const isStandard = (x, key, fd) =>
+  $prelude.isUnmade(process, key) ? !!x?._isStdio && x.fd === fd : x === process[key];
+$provide(
+  "BunProcess.cpp:jsFunctionIsStandardOutputStream",
+  x => isStandard(x, "stdout", 1) || isStandard(x, "stderr", 2) || ($prelude.isHost(x) && !!x._isStdio),
+);
 
 // As in ConsoleObject.ts.
 

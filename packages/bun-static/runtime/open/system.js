@@ -116,6 +116,8 @@ function namespaceOf(name) {
   const keys = EXPORTS[id]
     ? textOnly(EXPORTS[id]).split(" ")
     : [...$c_dyn_keys(objectOnly(module), WITH_NAMES), "default"].sort();
+  // The names are those of the build, which is no worker.
+  if (id === "cluster" && module.isWorker && !keys.includes("worker")) (keys.push("worker"), keys.sort());
   for (const key of keys) {
     // Reading a member may load more of the library, or start the engine.
     const get = () => {
@@ -973,6 +975,8 @@ const SYSTEM = {
   setInterval: (f, delay, ...args) => startTimer("setInterval", f, delay, ...args),
   printError: text => $c_sys_write(2, textOnly(text)),
   isHost: x => $is(x, "host"),
+  /** Whether the member is one that the library supplies, and nothing has used it yet. */
+  isUnmade: (o, key) => suppliedPath(objectOnly(o), key) !== undefined,
   parseBytes,
   comesFromHost(f) {
     while (typeof f === "function" && !isFromHost(f)) f = $prototypeOf(f);

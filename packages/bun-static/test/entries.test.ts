@@ -167,6 +167,19 @@ describe.skipIf(!hasTier).each(Object.entries(MODES))("%s", (mode, flags) => {
     await program.agrees([], { stdout: "h2 ok\n", stderr: "", exitCode: 0 });
   });
 
+  check("a worker of a cluster finds itself through require() and a namespace", async () => {
+    const start = `if (process.argv[2] && !cluster.worker) cluster.fork();
+      else (console.log(cluster.worker?.id), cluster.worker?.disconnect());`;
+    for (const [name, head] of [
+      ["main.cjs", `const cluster = require("cluster");`],
+      ["main.mjs", `import * as cluster from "node:cluster";`],
+    ]) {
+      using program = await build({ [name]: head + start }, flags.length ? flags : ["--without", "inference"]);
+      await program.agrees([], { stdout: "undefined\n", stderr: "", exitCode: 0 });
+      await program.agrees(["fork"], { stdout: "1\n", stderr: "", exitCode: 0 });
+    }
+  });
+
   check("fork() takes the paths of CommonJS", async () => {
     const source = `const { fork } = require("node:child_process");
       const how = process.argv[2];

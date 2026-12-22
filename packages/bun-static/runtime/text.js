@@ -59,7 +59,8 @@ function fromUTF16(state, bytes, isLast) {
 }
 // prettier-ignore
 const encodingOfLabel = label => isUTF8(label) || label === "UTF-8" ? "utf8" : label === "utf-16le" || label === "utf-16" ? "utf16le" : label === "latin1" || label === "ascii" || label === "iso-8859-1" || label === "windows-1252" ? "latin1" : "";
-const labelOf = encoding => (encoding === "latin1" ? "windows-1252" : encoding === "utf16le" ? "utf-16le" : "utf-8");
+const labelOf = ({ encoding, other }) =>
+  other ? textOnly(encoding) : encoding === "latin1" ? "windows-1252" : encoding === "utf16le" ? "utf-16le" : "utf-8";
 const otherDecoder = (label, options) => hostOnly(engine("new", TextDecoder, label, options));
 
 provideClass(
@@ -100,7 +101,8 @@ provideClass(
     const other = isOurs ? undefined : __mixed ? otherDecoder(label, options) : $c_sys_trap("this encoding");
     setState(markCopied(this), {
       held: "",
-      encoding,
+      // It cannot be asked for while the decoder is being sent.
+      encoding: other ? textOnly(other.encoding) : encoding,
       hasBegun: false,
       fatal: !!options?.fatal,
       ignoreBOM: !!options?.ignoreBOM,
@@ -109,7 +111,7 @@ provideClass(
   },
   {
     get encoding() {
-      return textOnly(stateOf(this).other?.encoding ?? labelOf(stateOf(this).encoding));
+      return labelOf(stateOf(this));
     },
     get fatal() {
       return !!stateOf(this).fatal;
@@ -154,12 +156,7 @@ for (const name of ["TextEncoder", "TextDecoder"])
   addUnlisted(`${name}.prototype`, "$$send", function () {
     "use reserve";
     const state = this.$$decoding;
-    sendCopy(
-      "coder",
-      !!state && textOnly(state.other?.encoding ?? labelOf(state.encoding)),
-      !!state?.fatal,
-      !!state?.ignoreBOM,
-    );
+    sendCopy("coder", !!state && labelOf(state), !!state?.fatal, !!state?.ignoreBOM);
   });
 
 const makeSlot = o => o;

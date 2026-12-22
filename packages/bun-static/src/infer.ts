@@ -333,7 +333,7 @@ function isOwnKey({ node, args }: Instr, keys: unknown) {
     const operands =
       name(n.callee) === "hasOwnProperty" && n.arguments.length === 1 ? [n.callee.object, ...n.arguments] : n.arguments;
     return (
-      /^_*hasOwn/.test(name(name(n.callee) === "call" ? n.callee.object : n.callee)) &&
+      /^_*hasOwn(Prop|Property|Key)?(?![a-zA-Z])/.test(name(name(n.callee) === "call" ? n.callee.object : n.callee)) &&
       operands[0]?.v === object &&
       operands[1]?.v === key
     );

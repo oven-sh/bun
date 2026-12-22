@@ -110,6 +110,7 @@ export const variablesIn = (n: Node): Node[] =>
   n.kind === "var" ? [n] : isFunction(n) || isClass(n) ? [] : children(n).flatMap(variablesIn);
 export const returns = (n: Node): boolean =>
   n.type === "ReturnStatement" || n.meta?.name === "new" || (!isFunction(n) && children(n).some(returns));
+/** In CommonJS, that is `exports`. */
 export const hasThis = (n: Node): boolean =>
   n.type === "ThisExpression" || (!/^(Function|ClassBody)/.test(n.type) && children(n).some(hasThis));
 
@@ -299,7 +300,7 @@ export function emulateLoader({ source, origins, metafile }: Bundle, entry: stri
     else if (s.type === "ExportDefaultDeclaration" && isUnwrapped) replace(s, "");
     else visit(s, !!wrapper);
     // The bundler does not rename a variable that hides a helper which is not needed there.
-    if (imports.length > earlierImports && /\b__toESM = |\bfunction __toESM\(/.test(text(s)))
+    if (imports.length > earlierImports && hasInCode(text(s), /\b__toESM = |\bfunction __toESM\(/g))
       imports.length = earlierImports;
     if (isBundled && isExact && !file.includes("/node_modules/"))
       (wrapper ? wrapper.body.body : [s]).forEach(restoreKeyword);

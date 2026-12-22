@@ -121,7 +121,8 @@ function revealImports(path: string, source: string, workers: string[], entry: s
   const hasOtherName = maker || importsRequire || holder || takesRequire;
   if (!hasOtherName && !/createRequire\)?\(|meta\.require\(|\bWorker\(/.test(source)) return source;
   const text = (n: Node) => source.slice(n.start, n.end);
-  const isHolder = (n: Node) => n.init && holder && n.id?.name === holder && text(n.init) === held;
+  const holders = new Set<number>();
+  const isHolder = (n: Node) => n.init && holders.has(n.start);
   const edits: Edit[] = [];
   const all: Node[] = [];
   const starts: number[] = [];
@@ -144,6 +145,10 @@ function revealImports(path: string, source: string, workers: string[], entry: s
   for (const s of statementsOf(source)) {
     if (s.type === "ExportNamedDeclaration" && !s.source && !s.declaration?.id) exports.push(s);
     starts.push(s.start);
+    // An inner one may share its name with a variable of the file, and a "let" is there to be replaced.
+    const { kind, declarations = [] } = s.declaration ?? s;
+    for (const { id, init, start } of holder && kind !== "let" ? declarations : [])
+      if (id.name === holder && init && text(init) === held) holders.add(start);
     collect(s);
     for (const { id, init } of (takesRequire && s.declarations) || [])
       for (const p of (init?.meta && id.properties) || [])
@@ -669,7 +674,6 @@ const hasArguments = (n: Node): boolean =>
   (!/^Function/.test(n.type) && children(n).some(c => (n.computed || c !== (n.property ?? n.key)) && hasArguments(c)));
 /** Bun runs such a file as it stands, as a module. */
 const MARKED = /^(#!.*\n)?\/\/ @bun\b(?!.*@bun-cjs)/;
-/** In CommonJS, that is `exports`. */
 const OF_MODULE = /^(import|export)(?![\w$(])|\bimport\.meta\b/gm;
 /** A `with` makes a file CommonJS for Bun, but not for the bundler. */
 function isScriptByWith(path: string) {

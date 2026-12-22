@@ -473,6 +473,48 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     expect(parseFloat((await run([output])).stdout)).toBeLessThan(1.6);
   });
 
+  test.each(["inference", "parts", "closed,parts"])("what the threads of a server without %s read", async without => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `import fs from "node:fs";
+        ${IN_TMPFS}
+        const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+        function sum(text) {
+          let hash = 0;
+          for (let n = 0; n < text.length; n++) hash = (hash * 31 + text.charCodeAt(n)) | 0;
+          return text.length + ":" + hash;
+        }
+        const readers = [
+          async path => (await fs.promises.readFile(path)).toString("latin1"),
+          path => fs.promises.readFile(path, "utf8"),
+          path => fs.promises.readFile(path, { encoding: "hex" }),
+          path => Bun.file(path).text(),
+          async path => Buffer.from(await Bun.file(path).arrayBuffer()).toString("latin1"),
+        ];
+        async function show(path) {
+          const failure = error => [error.code, error.syscall, error.path, error.message].join();
+          console.log((await Promise.all(readers.map(read => read(path).then(sum, failure)))).join(" "));
+        }
+        for (const size of [0, 1, 15, 16382, 16383, 16384, 65535, 65536, 65537, 131072, 400001])
+          for (const at of [-1, 0, 65535, size - 1]) {
+            const bytes = Buffer.alloc(size, "the quick brown fox");
+            if (at >= 0 && at < size) bytes.set([0xef, 0xbb, 0xbf].slice(0, size - at), at);
+            fs.writeFileSync("file", bytes), await show("file");
+          }
+        // Every so often, a thread reads in its other way.
+        const expected = fs.readFileSync("file");
+        for (let n = 0; n < 500; n++) if (!expected.equals(await fs.promises.readFile("file"))) console.log("wrong");
+        for (const path of ["missing", "file/below", ".", "/dev/null", "/proc/version"]) await show(path);
+        await Bun.spawn(["mkfifo", "fifo"]).exited;
+        const writer = Bun.spawn(["sh", "-c", "cat file > fifo"]);
+        console.log(sum(await fs.promises.readFile("fifo", "utf8")), await writer.exited);
+        show("file"), server.stop();`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    const built = await run([bunExe(), cli, `${output}.mjs`, "-o", output, "--without", without]);
+    expect((built.stdout + built.stderr).includes("dynamic")).toBe(without !== "parts");
+    expect(await run([output])).toEqual({ ...(await run([bunExe(), `${output}.mjs`])), stderr: "", exitCode: 0 });
+  });
+
   testOfThreads("other jobs pass the files that paused threads have yet to read", async () => {
     using directory = tempDir("bun-static-storage", {
       "main.mjs": `import { pbkdf2 } from "node:crypto";

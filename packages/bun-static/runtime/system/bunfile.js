@@ -149,15 +149,17 @@ class Range {
     if (store.kind === undefined) store.measure();
     return store.kind === REGULAR || store.kind === FIFO;
   }
-  /** A promise of what the function makes of the bytes, which are its own. */
-  read(convert) {
+  /** A promise of what the function makes of the bytes, which are its own. If that is their text, a thread may have made it already. */
+  read(convert, isForText) {
     if ($isInModuleGraph()) return this.makeReal().bytes().then(convert);
     const { target, from, limit, isSlice } = this.describe();
     const call = { ...OPERATIONS.readFile(target), a: isSlice ? from : undefined, b: limit < Infinity ? limit : -1 };
     // As part_of_pipe.
     [call.c, call.d] = [this.store.kind === REGULAR || this.isOwnSlice ? this.size : call.b, this.store.mode];
+    if (isForText) call.other = "text";
     call.convert = reply => {
       if (typeof reply[0] === "number") throw errorOfBlob(reply);
+      if (typeof reply[0] === "string") return reply[0];
       const bytes = contentsOf(reply);
       return bytes ? convert(bytes) : this.makeReal().bytes().then(convert);
     };

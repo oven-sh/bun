@@ -356,9 +356,9 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
     List result { job[0].number, Value(), job[1].number };
     job.place = place;
     do {
-        jobOfThread = &job;
+        jobOfThread = &job, Files::worksForServer = job.isOfServer;
         result[1] = call(job[1].as<unsigned>(), Arguments(job).subspan(2));
-        jobOfThread = nullptr;
+        jobOfThread = nullptr, Files::worksForServer = false;
         if (job.suspended && Bun__StaticFiles__park(job.suspended, &job))
             return locker.lock();
     } while (job.suspended);

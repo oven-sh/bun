@@ -73,7 +73,7 @@ class Part {
   /** A promise of all of it. */
   read(how) {
     if (how === "blob") return Promise.resolve(require("./blobs").blobOf(this));
-    if (this.range) return this.range.read(bytes => valueOfBlobBytes(bytes, how, true));
+    if (this.range) return this.range.read(bytes => valueOfBlobBytes(bytes, how, true), how === "text");
     try {
       const value = valueOfBlobBytes(this.bytes, how, false);
       if (how === "text") this.isAscii ||= value.length === this.bytes.length && !!value && !value.includes("\ufffd");

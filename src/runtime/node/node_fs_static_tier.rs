@@ -27,6 +27,14 @@ unsafe extern "C" {
     safe fn Bun__StaticLoop__suspended() -> *mut *mut c_void;
     fn Bun__StaticLoop__resume(job: *mut c_void);
     fn Bun__StaticLoop__watch(job: *mut c_void, fd: i32, writes: bool) -> i32;
+    safe fn Bun__StaticFiles__worksForServer() -> bool;
+    fn Bun__StaticFiles__readExactly(
+        list: *mut c_void,
+        fd: i32,
+        size: usize,
+        takes_ascii: bool,
+        takes_utf8: bool,
+    ) -> bool;
 }
 
 #[repr(C)]
@@ -302,6 +310,63 @@ fn unread(file: &PathOrFileDescriptor, bytes: &[u8]) -> Maybe<Option<sys::File>>
             copy.pwrite_all(bytes, 0).map(|()| Some(copy))
         }
     }
+}
+
+/// The loop has to copy what a thread of a server has read, so the usual files are read in a way that makes up for that.
+fn read_file(
+    fs: &mut NodeFS,
+    args: &args::ReadFile,
+    takes_ascii: bool,
+    reply: &Reply,
+) -> Maybe<()> {
+    const MAX_SIZE: i64 = 16 << 20;
+    let takes_utf8 = args.encoding == Encoding::Utf8;
+    if Bun__StaticFiles__worksForServer()
+        && (takes_utf8 || args.encoding == Encoding::Buffer)
+        && (args.flag.as_int(), args.offset, args.max_size) == (sys::O::RDONLY, 0, None)
+        && let PathOrFileDescriptor::Path(path) = &args.path
+        && is_only_on_disk(path.slice())
+    {
+        let flags = sys::O::RDONLY | sys::O::NOCTTY | sys::O::CLOEXEC;
+        let file = sys::File::open(&bun_paths::Path::from(path.slice()), flags, 0)
+            .map_err(|it| it.with_path(path.slice()))?;
+        match sys::fstat(file.fd())
+            .ok()
+            .filter(|it| sys::S::ISREG(it.st_mode))
+        {
+            Some(it) if it.st_size > MAX_SIZE => {}
+            // Those of the kernel have no blocks.
+            Some(it) if it.st_size > 0 && it.st_blocks > 0 => {
+                let (fd, size) = (file.fd().native(), it.st_size as usize);
+                // SAFETY: the list is that of this call.
+                if unsafe {
+                    Bun__StaticFiles__readExactly(
+                        reply.list,
+                        fd,
+                        size,
+                        takes_ascii || takes_utf8,
+                        takes_utf8,
+                    )
+                } {
+                    return Ok(());
+                }
+            }
+            // It must not be opened twice.
+            _ => {
+                let opened = args::ReadFile {
+                    path: PathOrFileDescriptor::Fd(file.fd()),
+                    encoding: args.encoding,
+                    limit_size_for_javascript: args.limit_size_for_javascript,
+                    ..Default::default()
+                };
+                return match fs.read_file(&opened, Flavor::Sync) {
+                    Err(it) if it.get_errno() == E::ENOMEM => Err(it.with_path(path.slice())),
+                    read => reply.contents(&args.path, read?),
+                };
+            }
+        }
+    }
+    reply.contents(&args.path, fs.read_file(args, Flavor::Sync)?)
 }
 
 /// As `ReadFile::read_slice`: other slices of the descriptor may be read at the same time. A negative limit is none.
@@ -605,7 +670,7 @@ fn run(request: &mut Request, reply: &Reply) -> Maybe<()> {
         b"readdir" => reply.entries(fs.readdir(&args::Readdir { path, encoding: encoding(), recursive: a != 0.0, with_file_types: b != 0.0 }, SYNC)?),
         b"readFile" => {
             let args = args::ReadFile { path: file(path), encoding: encoding(), flag: flags, limit_size_for_javascript: true, ..Default::default() };
-            reply.contents(&args.path, fs.read_file(&args, SYNC)?)?;
+            read_file(fs, &args, false, reply)?;
         }
         b"awaitPart" if let Some(it) = Suspended::take() => read_rest(&file(path), *it, reply)?,
         b"awaitPart" if (has_fd && !is_all_of_input(fd, request.numbers)) || (!has_fd && is_pipe_or_device(path.slice())) => read_blob(&file(path), request.numbers, reply)?,
@@ -616,7 +681,7 @@ fn run(request: &mut Request, reply: &Reply) -> Maybe<()> {
             && let Ok(opened) = sys::File::open(&name, sys::O::RDONLY | sys::O::CLOEXEC, 0) => read_slice(opened.fd(), size, a as u64, b, reply)?,
         b"readPart" | b"awaitPart" => {
             let args = args::ReadFile { path: file(path), encoding: Encoding::Buffer, offset: a as u64, max_size: (b >= 0.0).then_some(b as u64), ..Default::default() };
-            reply.contents(&args.path, fs.read_file(&args, SYNC)?)?;
+            read_file(fs, &args, other == b"text", reply)?;
         }
         // The second half of "readFile". The encoding stands in the place of the path.
         b"decode" => reply.text(&to_bun_string(other, Encoding::from(path.slice()).unwrap_or(Encoding::Utf8))),
@@ -706,7 +771,9 @@ extern "C" fn Bun__StaticWasm__image(found: &mut EmbeddedBytes) {
 /// Whether the executable has no say about the path, for `static_tier/files.h`.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticFiles__isOnlyOnDisk(path: Lent<u8>) -> bool {
-    let path = path.get();
+    is_only_on_disk(path.get())
+}
+fn is_only_on_disk(path: &[u8]) -> bool {
     !path.starts_with(b"/$bunfs")
         && !bun_standalone_graph::has_waiting_descriptors()
         && bun_standalone_graph::Graph::get_ref().is_none_or(|graph| !graph.may_answer_for(path))

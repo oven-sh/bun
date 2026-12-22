@@ -239,6 +239,8 @@ enum class Clients {
 void resetClients(Clients);
 }
 namespace Files {
+// Whether this thread runs a job that was started while the main thread was serving.
+inline thread_local bool worksForServer;
 struct LentPath {
     const char* data;
     size_t count;

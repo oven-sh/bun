@@ -12,6 +12,10 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
+#include <wtf/SIMDUTF.h>
+#if CPU(X86_64)
+#include <cpuid.h>
+#endif
 
 namespace Bun::StaticTier::Natives::Files {
 
@@ -50,18 +54,78 @@ static void prepare(const Argument& file)
     Bun__StaticFiles__prepare(file.text.startsWith(root) || spanHasPrefix(file.bytes, byteCast<uint8_t>(root.span())));
 }
 
+extern "C" bool Bun__StaticFiles__worksForServer() { return worksForServer; }
+
+// AMD's cores are in groups with a last cache each, and it takes ten times as long to overwrite what another group has read.
+// A thread of a server gets just the memory that the loop has used last. So it may read into a room of its own, and copy past the cache.
+// Within a group that takes twice as long, and a virtual machine is not told of the groups. So both ways are timed.
+struct Detour {
+    static constexpr size_t least = 16 << 10, most = 64 << 10;
+    // In nanoseconds for each byte, without one and with one.
+    static inline std::atomic<double> costs[] { 0.1, 0.1 };
+    // Empty if this read takes none.
+    Bytes room;
+    MonotonicTime start;
+
+    explicit Detour([[maybe_unused]] size_t size)
+    {
+#if CPU(X86_64)
+        if (size < least || !worksForServer)
+            return;
+        static const bool isAMD = [] {
+            unsigned vendor = 0;
+            return __get_cpuid_max(0, &vendor), vendor == signature_AMD_ebx;
+        }();
+        if (!isAMD)
+            return;
+        static thread_local unsigned reads;
+        // The threads never end. It is aligned for O_DIRECT.
+        static thread_local void* own;
+        bool pays = costs[false] > 1.25 * costs[true], triesOther = !(++reads % 31);
+        if (pays != triesOther && (own || (own = aligned_alloc(4096, most))))
+            room = { static_cast<uint8_t*>(own), std::min(size, most) };
+        start = MonotonicTime::now();
+#endif
+    }
+    // In small steps, since a read may have waited.
+    void finish(size_t count) const
+    {
+        if (!start || count < least)
+            return;
+        double before = costs[!room.empty()];
+        costs[!room.empty()] = std::clamp((MonotonicTime::now() - start).nanoseconds() / count + 0.001, before * 0.9, before * 1.1);
+    }
+};
+static void copyPastCache(uint8_t* to, const uint8_t* from, size_t count)
+{
+    size_t at = 0;
+#if CPU(X86_64)
+    using Line = uint64_t __attribute__((vector_size(64), may_alias));
+    memcpy(to, from, at = std::min(count, -reinterpret_cast<uintptr_t>(to) % sizeof(Line)));
+    for (Line line; at + sizeof line <= count; at += sizeof line)
+        memcpy(&line, from + at, sizeof line), __builtin_nontemporal_store(line, reinterpret_cast<Line*>(to + at));
+    __builtin_ia32_sfence();
+#endif
+    memcpy(to + at, from + at, count - at);
+}
+
 // The results and 0. Or the name of a call, two paths and an errno.
 static Value fileJob(std::string name, Argument file, Argument other, double a, double b, double c, double d)
 {
     std::string path = file.utf8(), text = other.text.isNull() ? "" : other.utf8();
     Bytes bytes = other.text.isNull() ? other.bytes : Bytes(reinterpret_cast<uint8_t*>(text.data()), text.size());
-    Request request { { name.data(), name.size() }, { path.data(), path.size() }, { bytes.data(), bytes.size() }, { a, b, c, d }, isDescriptor(file) ? file.as<int>() : -1 };
+    Detour detour(name == "read" && !a && bytes.size() <= Detour::most ? bytes.size() : 0);
+    Request request { { name.data(), name.size() }, { path.data(), path.size() }, { (detour.room.empty() ? bytes : detour.room).data(), bytes.size() }, { a, b, c, d }, isDescriptor(file) ? file.as<int>() : -1 };
     List list;
     list.reserve(20);
     int error = Bun__StaticFiles__call(request, { &list });
     // Bun raises the limit when the engine starts.
     if (rlimit limit; error == -EMFILE && !getrlimit(RLIMIT_NOFILE, &limit) && std::exchange(limit.rlim_cur, limit.rlim_max) < limit.rlim_max && !setrlimit(RLIMIT_NOFILE, &limit))
         error = (list.clear(), Bun__StaticFiles__call(request, { &list }));
+    if (!detour.room.empty() && !error)
+        copyPastCache(bytes.data(), detour.room.data(), std::get<double>(list[0].held));
+    if (detour.start && !error)
+        detour.finish(std::get<double>(list[0].held));
     return list.emplace_back(error), std::move(list);
 }
 static Value fileCall(Arguments given)
@@ -69,6 +133,40 @@ static Value fileCall(Arguments given)
     if (given.size() > 1)
         prepare(given[1]);
     return callNative(fileJob, given);
+}
+
+// Replies with all of a regular file, if it has just that size. That is its text if ASCII or UTF-8 will do, and otherwise its bytes.
+extern "C" bool Bun__StaticFiles__readExactly(List* reply, int fd, size_t size, bool takesASCII, bool takesUTF8)
+{
+    std::span<Latin1Character> characters;
+    // With room to find out that there is more.
+    RefPtr storage = StringImpl::tryCreateUninitialized(size + 1, characters);
+    if (!storage)
+        return false;
+    Detour detour(characters.size());
+    Bytes bytes = byteCast<uint8_t>(characters), piece = detour.room;
+    for (bool isShort = false; bytes.size() > 1 || !isShort;) {
+        Bytes room = piece.empty() ? bytes : piece;
+        int64_t count = checked([&] { return read(fd, room.data(), room.size()); });
+        if (count < 0 || count >= std::ssize(bytes) || (!count && bytes.size() > 1))
+            return false;
+        takesASCII = takesASCII && !simdutf::validate_ascii_with_errors(byteCast<char>(room.data()), count).error;
+        // This thread goes on with what it has to decode.
+        if (takesUTF8 && !takesASCII && !piece.empty())
+            memcpy(bytes.data(), room.data(), count), piece = {};
+        if (!piece.empty())
+            copyPastCache(bytes.data(), room.data(), count);
+        bytes = bytes.subspan(count), isShort = count < std::ssize(room);
+    }
+    detour.finish(size);
+    bytes = byteCast<uint8_t>(characters).first(size);
+    if (takesASCII)
+        reply->emplace_back(String(StringImpl::createSubstringSharingImpl(*storage, 0, size)));
+    else if (takesUTF8)
+        reply->push_back(std::move(std::get<List>(fileJob("decode", { 0, "utf8"_s, {} }, { 0, {}, bytes }, 0, 0, 0, 0).held)[0]));
+    else
+        reply->emplace_back(Block { { bytes.data(), [storage = std::move(storage)](uint8_t*) {} }, size });
+    return true;
 }
 
 // A thread costs several times as much as most calls, so it only gets those that can wait for something other than a local disk.
@@ -184,7 +282,7 @@ static Value cachedContent(const Argument& file, const Argument& encoding)
     Buffer bytes(size);
     if (!readCached(fd, bytes.mutableSpan()))
         return {};
-    if (encoding.text != "buffer"_s)
+    if (encoding.text != "buffer"_s && encoding.text != "text"_s)
         return fileJob("decode", encoding, { 0, {}, bytes.mutableSpan() }, 0, 0, 0, 0);
     List reply;
     return reply.reserve(2), reply.emplace_back(std::move(bytes)), reply.emplace_back(0), std::move(reply);

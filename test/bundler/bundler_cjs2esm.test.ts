@@ -107,6 +107,58 @@ describe("bundler", () => {
       stdout: "undefined",
     },
   });
+  for (const minify of [false, true]) {
+    const suffix = minify ? "Minified" : "";
+    const options = { minifySyntax: minify, minifyIdentifiers: minify };
+    for (const [name, entry] of Object.entries({
+      ExportFrom: `export { bad, foo } from "./bar.cjs";`,
+      ImportThenExport: `import { bad, foo } from "./bar.cjs"; export { bad, foo };`,
+    })) {
+      itBundled(`cjs2esm/EntryPointReExportsBadName${name}${suffix}`, {
+        files: {
+          "/entry.ts": entry,
+          "/bar.cjs": `exports.foo = "bar";`,
+        },
+        runtimeFiles: {
+          "/test.js": `import { bad, foo } from "./out.js"; console.log(bad, foo);`,
+        },
+        ...options,
+        cjs2esm: !minify,
+        run: { file: "/test.js", stdout: "undefined bar" },
+      });
+    }
+    for (const splitting of [false, true]) {
+      itBundled(`cjs2esm/NamespaceReExportsBadName${splitting ? "Splitting" : ""}${suffix}`, {
+        files: {
+          "/entry.js": /* js */ `
+            import * as star from "./star.js";
+            for (const ns of [star, await import("./foo.js")]) console.log(...Object.entries(ns).flat());
+          `,
+          "/star.js": `export * from "./foo.js";`,
+          "/foo.js": `export { bad, foo } from "./bar.cjs";`,
+          "/bar.cjs": `exports.foo = "bar";`,
+        },
+        ...options,
+        splitting,
+        outdir: "/out",
+        run: { file: "/out/entry.js", stdout: "bad undefined foo bar\nbad undefined foo bar" },
+      });
+    }
+  }
+  itBundled("cjs2esm/AmbiguousBadNameIsLeftOut", {
+    files: {
+      "/entry.js": `export * from "./star.js"; import * as ns from "./star.js"; console.log(Object.keys(ns).join());`,
+      "/star.js": `export * from "./a.js"; export * from "./b.js";`,
+      "/a.js": `export { bad, foo } from "./bar.cjs";`,
+      "/b.js": `export { bad, foo } from "./bar.cjs";`,
+      "/bar.cjs": `exports.foo = "bar";`,
+    },
+    runtimeFiles: {
+      "/test.js": `import * as out from "./out.js"; console.log(Object.keys(out).join());`,
+    },
+    cjs2esm: true,
+    run: { file: "/test.js", stdout: "foo\nfoo" },
+  });
   itBundled("cjs2esm/ExportsFunction", {
     files: {
       "/entry.js": /* js */ `
@@ -2412,6 +2464,89 @@ describe("bundler", () => {
       stdout: "object 7 true n",
     },
   });
+  // Code that gets the namespace as a value finds the `default` that the file exports.
+  const readsDefaultOfValue = {
+    "/entry.mjs": /* js */ `
+      import * as ns from "./c.cjs";
+      import { lib } from "./reexport.mjs";
+      const { default: fromPattern } = ns;
+      const fromValue = module => module.default;
+      console.log(
+        fromPattern === ns.default,
+        fromValue(ns) === ns.default,
+        ns["def" + "ault"] === ns.default,
+        "default" in ns,
+        fromValue(lib) === ns.default,
+        ns.default.n,
+        Object.keys(ns).join(","),
+      );
+    `,
+    "/reexport.mjs": /* js */ `
+      export * as lib from "./c.cjs";
+    `,
+  };
+  for (const minify of [false, true]) {
+    const options = {
+      cjs2esm: !minify,
+      minifySyntax: minify,
+      minifyIdentifiers: minify,
+      minifyWhitespace: minify,
+    };
+    const suffix = minify ? "Minified" : "";
+    // `module.exports` has no `default` of its own. Interop code asks for it and goes on with the object otherwise.
+    itBundled("cjs2esm/ModuleExportsHasNoDefaultOfItsOwn" + suffix, {
+      files: {
+        "/entry.mjs": /* js */ `
+          import lib from "./c.cjs";
+          const { default: fromPattern } = lib;
+          const fromKey = key => lib[key];
+          console.log(fromPattern, fromKey("default"), lib.run());
+        `,
+        "/c.cjs": /* js */ `
+          exports.handler = () => "handler";
+          exports.run = function () {
+            return (this.default || this.handler)();
+          };
+        `,
+      },
+      ...options,
+      run: {
+        stdout: "undefined undefined handler",
+      },
+    });
+    itBundled("cjs2esm/ModuleExportsOfImportCallHasNoDefaultOfItsOwn" + suffix, {
+      files: {
+        "/entry.js": /* js */ `
+          const lib = (await import("./c.cjs")).default;
+          console.log((lib.default ?? lib.handler)(), "default" in lib);
+        `,
+        "/c.cjs": /* js */ `
+          exports.handler = () => "handler";
+        `,
+      },
+      ...options,
+      cjs2esm: false,
+      splitting: true,
+      outdir: "/out",
+      run: {
+        file: "/out/entry.js",
+        stdout: "handler false",
+      },
+    });
+    itBundled("cjs2esm/ImportStarAsValueKeepsExportsDefault" + suffix, {
+      files: {
+        ...readsDefaultOfValue,
+        "/c.cjs": /* js */ `
+          exports.n = 7;
+          exports.default = { n: 8 };
+        `,
+      },
+      ...options,
+      run: {
+        stdout: "true true true true true 8 n,default",
+      },
+    });
+  }
 
   // A write through the namespace of a lifted CommonJS module assigns the
   // lifted binding, as a write to `module.exports` does, so every reader sees

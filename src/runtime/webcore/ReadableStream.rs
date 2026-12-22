@@ -135,6 +135,7 @@ unsafe extern "C" {
         possible_readable_stream: JSValue,
         global_object: &JSGlobalObject,
     ) -> bool;
+    safe fn ReadableStream__storedError(possible_readable_stream: JSValue) -> JSValue;
     safe fn ReadableStream__empty(global: &JSGlobalObject) -> JSValue;
     safe fn ReadableStream__used(global: &JSGlobalObject, consumed: bool) -> JSValue;
     safe fn ReadableStream__errored(global: &JSGlobalObject, reason: JSValue) -> JSValue;
@@ -185,20 +186,39 @@ impl ReadableStream {
         Self::from_tag(tag, self.value, ptr)
     }
 
-    /// An unread stream of a whole file ends at the size that somebody has asked for. This lets it end where the file does now, for what
-    /// copies it: a file that has grown would be cut off without an error.
+    /// An unread stream of a file ends at the size that somebody has asked for. This lets it end where the file does now, or the slice, for
+    /// what copies it: a file that has grown would be cut off without an error.
     pub(crate) fn extend_to_end_of_file(&self) {
         let Some(stream) = self.tag_if_unstarted() else {
             return;
         };
         let source = stream.source();
-        if let Source::File(reader) = source.get()
-            && !reader.is_file_slice
-            && let Some(end) = reader.max_size.get()
-            && let webcore::file_reader::Lazy::Blob(store) = reader.lazy.get()
-            && let Some(size) = webcore::blob::size_on_disk(&Blob::init_with_store(store.clone()))
-        {
-            reader.max_size.set(Some(end.max(size as usize)));
+        let Source::File(reader) = source.get() else {
+            return;
+        };
+        let (Some(end), webcore::file_reader::Lazy::Blob(store)) =
+            (reader.max_size.get(), reader.lazy.get())
+        else {
+            return;
+        };
+        let blob = Blob::init_with_store(store.clone());
+        if reader.is_file_slice {
+            let size = reader.max_size_of_pipe;
+            blob.offset
+                .set(reader.start_offset.unwrap_or(0) as webcore::blob::SizeType);
+            blob.size.set(size.map_or(webcore::blob::MAX_SIZE, |size| {
+                size as webcore::blob::SizeType
+            }));
+            blob.is_file_slice.set(true);
+        }
+        match webcore::blob::size_on_disk(&blob) {
+            // What is written to the file from now on can be made of this stream, so also a slice without an end of its own has one.
+            Some(size) if size > 0 || !reader.is_file_slice => {
+                reader.max_size.set(Some(end.max(size as usize)));
+            }
+            // Files in /proc always say 0.
+            _ if reader.is_file_slice => reader.max_size.set(reader.max_size_of_pipe),
+            _ => {}
         }
     }
 
@@ -209,6 +229,25 @@ impl ReadableStream {
             Source::Bytes(bytes) => bytes.producer.get().stat_file(),
             _ => None,
         }
+    }
+
+    /// The error of a stream that has failed before anybody has read it.
+    pub(crate) fn error_if_failed(&self, global: &JSGlobalObject) -> Option<JSValue> {
+        match self.source().get() {
+            Source::Bytes(bytes) => bytes.pending_error_to_js(global),
+            Source::JavaScript => {
+                Some(ReadableStream__storedError(self.value)).filter(|error| !error.is_empty())
+            }
+            _ => None,
+        }
+    }
+
+    /// All of a file has been read for this output of an `HTMLRewriter`, but a handler can still fail.
+    pub(crate) fn waits_for_handler_only(&self) -> bool {
+        let source = self.source();
+        source
+            .bytes()
+            .is_some_and(|bytes| bytes.producer.get().waits_for_handler_only())
     }
 
     /// Lift the whole payload out of an unread stream. On success the stream is spent (closed, disturbed, locked).
@@ -232,8 +271,16 @@ impl ReadableStream {
                     blob.size.set(size as webcore::blob::SizeType);
                 }
                 blob.is_file_slice.set(blobby.is_file_slice);
+                if let Some(end) = blobby.max_size.get()
+                    && blobby.is_file_slice
+                    && blobby.max_size_of_pipe != Some(end)
+                {
+                    blob.asked_size.set(end as webcore::blob::SizeType);
+                    blob.ends_like_stream.set(true);
+                }
                 // A file that has grown still ends where the stream would have. Stdin is read on from where it is, which no slice is.
                 if let Some(end) = blobby.max_size.get()
+                    && !blobby.is_file_slice
                     && webcore::blob::size_on_disk(&blob)
                         .is_some_and(|size| size > end as webcore::blob::SizeType)
                     && !webcore::file_reader::is_stdin(store.data.as_file())

@@ -1,7 +1,17 @@
 // CSS tests concern bundling bugs with CSS files
 import { expect } from "bun:test";
 import assert from "node:assert";
-import { devTest, emptyHtmlFile, imageFixtures, minimalFramework, type Client, type Dev } from "../bake-harness";
+import {
+  casesAtOnce,
+  devTest,
+  emptyHtmlFile,
+  imageFixtures,
+  minimalFramework,
+  type Client,
+  type Dev,
+} from "../bake-harness";
+
+casesAtOnce(3);
 
 devTest("css file with syntax error does not kill old styles", {
   files: {

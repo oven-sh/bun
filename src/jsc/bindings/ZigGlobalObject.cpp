@@ -94,7 +94,6 @@
 #include "GeneratedWebSocket.h"
 #include "GeneratedWorker.h"
 #include "CallSite.h"
-#include "CallSitePrototype.h"
 #include "FormatStackTraceForJS.h"
 #include "AsyncStackTrace.h"
 #include "JavaScriptCore/ModuleProgramCodeBlock.h"
@@ -479,10 +478,10 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
             if (Bun::codeGenerationFromStrings() != Bun::CodeGenerationFromStrings::Allowed) [[unlikely]]
                 JSC::Options::useDollarVM() = false;
             // The boundary of "=strict": see JSC::SourceProvenance.
-            if (Bun::isCodeGenerationFromStringsStrict()) [[unlikely]]
+            if (Bun::isCodeGenerationFromStringsStrict()) [[unlikely]] {
                 JSC::Options::disallowNonStaticCode() = true;
-            if (Bun::isCodeGenerationStrictOnlyBesideCompiledProgram()) [[unlikely]]
-                JSC::Options::disallowNonStaticCodeOnlyWithCompiledCode() = true;
+                JSC::Options::disallowNonStaticCodeOnlyWithCompiledCode() = Bun::isCodeGenerationStrictOnlyBesideCompiledProgram();
+            }
             if (JSC::isFeatureRemoved(JSC::RemovableFeature::Interpreter)) [[unlikely]] {
                 JSC::Options::functionOverrides() = nullptr;
                 JSC::Options::validateBytecode() = false;
@@ -2822,10 +2821,7 @@ void GlobalObject::finishCreation(VM& vm)
              init.setConstructor(constructor);
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_callSiteStructure), [](LazyClassStructure::Initializer& init) {
-             auto* prototype = CallSitePrototype::create(init.vm, CallSitePrototype::createStructure(init.vm, init.global, init.global->objectPrototype()), init.global);
-             auto* structure = CallSite::createStructure(init.vm, init.global, prototype);
-             init.setPrototype(prototype);
-             init.setStructure(structure);
+             initCallSiteClassStructure(init);
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_JSModuleGraphClassStructure), [](LazyClassStructure::Initializer& init) {
              Bun::initJSModuleGraphClassStructure(init);

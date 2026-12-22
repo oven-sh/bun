@@ -91,7 +91,8 @@ The runner is the crate `bun_lint_conformance` (`src/lint/conformance`): it says
 Unpack the projects where no directory above them has a name that begins with a dot. Two cases of `import/no-restricted-paths` match
 `**/a.js` against the absolute path, and the `**` of minimatch does not cross such a directory. The plugin itself fails them there.
 
-`expected.txt` is what `bun lint --run-eslint-tests` prints with `--suite=upstream`: the cases that fail, and the totals.
+`expected.txt` is what `bun lint --run-eslint-tests` prints with `--suite=upstream --extract --types`: the cases that fail, and the totals of all
+cases. Write it without `--every` and `--every-typed`: the test runs a twentieth of the cases with types, so its totals are lower.
 `expected-oxlint.txt` is the same with `--suite=oxlint`. `expected-more.txt` is the same with `--suite=more --every-typed=10`: there are 22,000 cases with types in `more/`, each of
 which takes a tenth of a second. Whoever changes what is printed writes the file again, in the same commit.
 

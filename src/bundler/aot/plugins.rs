@@ -15,7 +15,7 @@ use crate::DeferredBatchTask::DeferredBatch;
 use crate::bun_fs as Fs;
 use crate::bundle_v2::api::JSBundler::{
     Load, LoadOwner, LoadValue, MiniImportRecord, Plugin, Resolve, ResolveOwner, ResolveValue,
-    importer_namespace_for_plugins,
+    WaiterSource, importer_namespace_for_plugins,
 };
 use crate::bundle_v2::dispatch::CompletionHandle;
 use crate::options::Target;
@@ -365,12 +365,19 @@ impl PluginRequests {
             .insert_ref(specifier.to_vec(), is_matched)
     }
 
+    fn written_key(&self, module: ModuleName<'_>) -> Option<&[u8]> {
+        if module.namespace != FILE_NAMESPACE {
+            return None;
+        }
+        self.written_keys.get(module.path).map(|key| &**key)
+    }
+
     fn told_path<'p>(&'p self, module: ModuleName<'p>) -> Cow<'p, [u8]> {
         if module.namespace != FILE_NAMESPACE {
             return Cow::Borrowed(module.path);
         }
-        match self.written_keys.get(module.path) {
-            Some(key) => Cow::Borrowed(&**key),
+        match self.written_key(module) {
+            Some(key) => Cow::Borrowed(key),
             // The compiler writes `C:/a/b.ts`. A filter may be written for `C:\a\b.ts`.
             None => bun_paths::to_native(module.path),
         }
@@ -469,12 +476,18 @@ impl PluginRequests {
 
     fn post_load(&self, request: &LoadRequest<'_>) -> PendingLoad {
         let waiter = self.waiters.lock().acquire();
+        let module = request.module;
+        let source = if self.written_key(module).is_some() {
+            let absolute_path = bun_paths::to_native(module.path).into();
+            WaiterSource::InMemoryFile { absolute_path }
+        } else {
+            WaiterSource::Namespace(module.namespace.into())
+        };
         let owner = LoadOwner::Waiter {
             waiter,
-            path: self.told_path(request.module).into(),
-            absolute_path: bun_paths::to_native(request.module.path).into(),
-            namespace: request.module.namespace.into(),
-            with: request.attributes.to_vec(),
+            path: self.told_path(module).into(),
+            source,
+            with: request.attributes[..].into(),
         };
         self.with_bundle(|bundle| Box::new(Load::init(bundle, owner)).dispatch(bundle));
         PendingLoad {

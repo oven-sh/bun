@@ -924,11 +924,10 @@ pub mod bv2_impl {
                     };
                     let mut path_string = BunString::clone_utf8(path.text);
                     let mut absolute_path_string = match &load.owner {
-                        LoadOwner::Waiter { absolute_path, .. }
-                            if path.is_file() && **absolute_path != *path.text =>
-                        {
-                            BunString::clone_utf8(absolute_path)
-                        }
+                        LoadOwner::Waiter {
+                            source: WaiterSource::InMemoryFile { absolute_path },
+                            ..
+                        } if **absolute_path != *path.text => BunString::clone_utf8(absolute_path),
                         _ => BunString::EMPTY,
                     };
                     let default_loader = load.path_loader.unwrap_or(Loader::Js);
@@ -1272,12 +1271,30 @@ pub mod bv2_impl {
                 Waiter {
                     waiter: core::ptr::NonNull<crate::aot::plugins::PluginWaiter>,
                     path: Box<[u8]>,
-                    /// "/app/src/a.ts" when `path` is the key "src/a.ts" of `files`.
-                    absolute_path: Box<[u8]>,
-                    namespace: Box<[u8]>,
-                    with: With,
+                    source: WaiterSource,
+                    with: Box<[(Vec<u8>, Vec<u8>)]>,
                 },
             }
+
+            /// Where the `path` of a [`LoadOwner::Waiter`] comes from.
+            pub enum WaiterSource {
+                Namespace(Box<[u8]>),
+                /// "/app/src/a.ts" when `path` is the key "src/a.ts" of `files`.
+                InMemoryFile {
+                    absolute_path: Box<[u8]>,
+                },
+            }
+            impl WaiterSource {
+                pub(crate) fn namespace(&self) -> &[u8] {
+                    match self {
+                        WaiterSource::Namespace(namespace) => namespace,
+                        WaiterSource::InMemoryFile { .. } => {
+                            bun_aot::load::source_provider::FILE_NAMESPACE
+                        }
+                    }
+                }
+            }
+
             impl LoadOwner<'_> {
                 pub fn target(&self) -> Target {
                     match self {
@@ -1290,16 +1307,16 @@ pub mod bv2_impl {
                 pub fn with(&self) -> Option<With> {
                     match self {
                         LoadOwner::Bundle(task) => task.import_attributes.map(with_of),
-                        LoadOwner::Waiter { with, .. } => Some(with.clone()),
+                        LoadOwner::Waiter { with, .. } => Some(with.to_vec()),
                     }
                 }
 
                 pub fn path(&self) -> crate::bun_fs::Path<'_> {
                     match self {
                         LoadOwner::Bundle(task) => task.path,
-                        LoadOwner::Waiter {
-                            path, namespace, ..
-                        } => crate::bun_fs::Path::init_with_namespace(path, namespace),
+                        LoadOwner::Waiter { path, source, .. } => {
+                            crate::bun_fs::Path::init_with_namespace(path, source.namespace())
+                        }
                     }
                 }
             }

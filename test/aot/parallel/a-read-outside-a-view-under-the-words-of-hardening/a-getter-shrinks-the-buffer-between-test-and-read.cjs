@@ -1,5 +1,5 @@
-"use strict";
 // Under: --aot-testing=CheckBoundsInEmittersOnly: a read outside a view gives nothing, which is lawful: a hold on a wide integer once met the mark of nothing ahead of the question for it and stopped this right program.
+"use strict";
 const view = new Uint8Array(new ArrayBuffer(12, { maxByteLength: 16 })).fill(3);
 const box = {
   n: 0,

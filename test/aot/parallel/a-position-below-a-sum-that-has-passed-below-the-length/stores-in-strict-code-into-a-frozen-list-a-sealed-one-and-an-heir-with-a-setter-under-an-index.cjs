@@ -1,5 +1,5 @@
-"use strict";
 // Under: --aot-testing=CheckBoundsInEmittersOnly: the walk and its proofs as users build, every position tested where it is used: a store that is told inside and is not stops by name.
+"use strict";
 function fill(v) {
   let said = "";
   for (let i = 0; i + 2 < v.length; i += 3) {

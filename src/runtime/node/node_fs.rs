@@ -7000,6 +7000,14 @@ impl NodeFS {
             (Ok(()), None) => forget_in_executable(path),
             // The path lies below a file of the disk. Nothing was there to remove, so the executable forgets nothing.
             (Ok(()), Some(E::ENOTDIR)) | (Err(_), _) => {}
+            // The same below a file of the executable that the disk does not have. Only `rmSync`
+            // with `recursive` and `force` returns there: see `rm_failed`.
+            (Ok(()), Some(_)) if lies_below_embedded_file(path) => {
+                if flavor != Flavor::Sync || !args.recursive {
+                    // `error_for_caller` reports it as ENOTDIR.
+                    return Err(sys::Error::from_code(E::ENOENT, sys::Tag::lstat).with_path(path));
+                }
+            }
             (Ok(()), Some(_)) => forget_unasked_files(path),
         }
         result

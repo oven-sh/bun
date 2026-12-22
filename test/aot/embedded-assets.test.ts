@@ -300,8 +300,13 @@ const read = name => { try { return fs.readFileSync(at(name), "utf8"); } catch (
 const settle = async remove => { try { await remove(); return "ok"; } catch (error) { return error.code + " " + error.syscall; } };
 const both = { recursive: true, force: true };
 exports.run = async () => {
-  console.log(["parts/a.txt", "one.txt", "two.txt"].map(read).join());
+  console.log(["parts/a.txt", "one.txt", "two.txt", "kept.txt"].map(read).join());
   for (const [label, remove, name] of [
+    // \`kept.txt/\` lies below a file of the executable: nothing to remove, and only rmSync with both returns.
+    ["rmSync(kept.txt/, both)", () => fs.rmSync(at("kept.txt") + "/", both), "kept.txt"],
+    ["rmSync(kept.txt/., both)", () => fs.rmSync(at("kept.txt") + "/.", both), "kept.txt"],
+    ["rmSync(kept.txt/, force)", () => fs.rmSync(at("kept.txt") + "/", { force: true }), "kept.txt"],
+    ["promises.rm(kept.txt/, both)", () => fs.promises.rm(at("kept.txt") + "/", both), "kept.txt"],
     ["rmSync(parts, both)", () => fs.rmSync(at("parts"), both), "parts/a.txt"],
     ["rmSync(one.txt, force)", () => fs.rmSync(at("one.txt"), { force: true }), "one.txt"],
     ["promises.rm(two.txt, both)", () => fs.promises.rm(at("two.txt"), both), "two.txt"],
@@ -317,6 +322,7 @@ exports.run = async () => {
         "app/node_modules/store/parts/a.txt": "a",
         "app/node_modules/store/one.txt": "1",
         "app/node_modules/store/two.txt": "2",
+        "app/node_modules/store/kept.txt": "k",
       });
       const [app, outfile] = [join(String(dir), "app"), join(String(dir), "built.exe")];
       const built = await run(app, [bunExe(), "build", "--compile", "--aot", "./main.mjs", "--outfile", outfile]);
@@ -330,7 +336,11 @@ exports.run = async () => {
       copyFileSync(outfile, app);
       const replaced = await run(String(dir), [app], env);
       expect(gone).toEqual({
-        stdout: `a,1,2
+        stdout: `a,1,2,k
+rmSync(kept.txt/, both) ok k
+rmSync(kept.txt/., both) ok k
+rmSync(kept.txt/, force) ENOTDIR lstat k
+promises.rm(kept.txt/, both) ENOTDIR lstat k
 rmSync(parts, both) ok ENOENT
 rmSync(one.txt, force) ok ENOENT
 promises.rm(two.txt, both) ok ENOENT

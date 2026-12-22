@@ -33,7 +33,7 @@ use bun_jsc::uuid::UUID;
 use bun_jsc::webcore::DOMURL;
 use bun_jsc::{
     self as jsc, ArrayBuffer, GlobalRef, JSGlobalObject, JSPromise, JSValue, JsResult, Node,
-    PendingAbortSignal, StringJsc as _, VirtualMachine,
+    PendingAbortSignal, StringJsc as _, SysErrorJsc as _, VirtualMachine,
 };
 use bun_paths as paths;
 use bun_paths::Path;
@@ -2063,6 +2063,33 @@ impl<const SSL: bool> NewServer<SSL> {
         };
 
         self.handle_request(&request, ctx, req, response_value);
+    }
+
+    /// Answers for a route that runs no script as for a handler that threw `err`.
+    #[cold]
+    pub(super) fn on_route_error<const MUX: bool>(
+        &self,
+        req: uws::AnyRequest,
+        resp: uws::AnyResponse,
+        err: &sys::Error,
+    ) {
+        if self.js_value_for_dispatch().is_none() {
+            respond_stopped_503(resp);
+            return;
+        }
+
+        let Some((request, ctx)) = self.prepare_js_request_context::<MUX>(req, resp, None, None)
+        else {
+            return;
+        };
+
+        let _entered = self.vm().enter_event_loop_scope_without_checkpoint();
+        // As in `on_user_route_request`.
+        let _context = self.vm().enter_context(self.context.get());
+        let global = self.global_this();
+        let request = DispatchedRequest(request.wrap(global));
+
+        self.handle_request(&request, ctx, req, err.to_js(global));
     }
 
     /// Hands what the handler returned to the `RequestContext`, then frees it or makes the request asynchronous.

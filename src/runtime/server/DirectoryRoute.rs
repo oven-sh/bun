@@ -12,7 +12,9 @@ use bun_sys::{self, Fd, File};
 use bun_uws::{AnyRequest, AnyResponse, StoredResponse};
 
 use crate::server::file_response_stream::{StartOptions as FileResponseStreamOptions, StreamOwner};
-use crate::server::file_route::{status_for_preconditions, write_alt_svc, write_content_range};
+use crate::server::file_route::{
+    is_system_failure, status_for_preconditions, write_alt_svc, write_content_range,
+};
 use crate::server::jsc::{JSGlobalObject, JsResult};
 use crate::server::{
     AnyServer, FileResponseStream, HTTPStatusText, PendingRequest, RangeRequest, Served,
@@ -35,6 +37,7 @@ pub(crate) struct DirectoryRoute {
     ref_count: Cell<u32>,
     server: Cell<Option<AnyServer>>,
     root: File,
+    dir: Box<[u8]>,
     /// Mount prefix with trailing `/` (`"/static/"`, or `"/"` for `"/*"`).
     url_prefix: Box<[u8]>,
     stat_cache: Box<[Cell<StatCacheEntry>]>,
@@ -50,6 +53,7 @@ impl DirectoryRoute {
 
     pub(crate) fn memory_cost(&self) -> usize {
         size_of::<DirectoryRoute>()
+            + self.dir.len()
             + self.url_prefix.len()
             + self.stat_cache.len() * size_of::<Cell<StatCacheEntry>>()
             + self.stat_cache_path_bytes.get()
@@ -65,6 +69,7 @@ impl DirectoryRoute {
         debug_assert!(url_prefix.last() == Some(&b'/'));
         debug_assert!(!strings::contains(url_prefix, b"//"));
 
+        let dir = Box::from(root);
         let root = match File::openat(
             Fd::cwd(),
             root,
@@ -92,6 +97,7 @@ impl DirectoryRoute {
             ref_count: Cell::new(1),
             server: Cell::new(None),
             root,
+            dir,
             url_prefix: url_prefix.to_vec().into_boxed_slice(),
             stat_cache: stat_cache.into_boxed_slice(),
             stat_cache_path_bytes: Cell::new(0),
@@ -120,11 +126,13 @@ impl DirectoryRoute {
             return;
         };
         let rel: &[u8] = &path_buf.0[..rel_len];
+        // `/file/` is a miss (nginx, npm `send`): it would route past an exact `/file` handler in uWS.
+        let index = (rel.is_empty() || had_trailing_slash).then_some(&b"index.html"[..]);
 
-        let (file, stat, ext) = match route.open_subpath(rel, had_trailing_slash) {
-            Some(Subpath::File(f, s)) => (f, s, extension_for_mime(rel)),
-            Some(Subpath::DirectoryIndex(f, s)) => (f, s, &b"html"[..]),
-            Some(Subpath::RedirectSlash) => {
+        let (file, stat, ext) = match route.open_subpath(rel, index) {
+            Ok(Some(Subpath::File(f, s))) => (f, s, extension_for_mime(rel)),
+            Ok(Some(Subpath::DirectoryIndex(f, s))) => (f, s, &b"html"[..]),
+            Ok(Some(Subpath::RedirectSlash)) => {
                 let mut loc = bun_paths::path_buffer_pool::get();
                 let n = build_slash_redirect(req.url(), &mut loc.0[..]);
                 if n == 0 {
@@ -137,7 +145,14 @@ impl DirectoryRoute {
                 resp.end(b"", resp.should_close_connection());
                 return;
             }
-            None => {
+            Err(err) if is_system_failure(&err) => {
+                let err = err.with_path(&route.path_for_error(rel, index));
+                let server = route.server.get().unwrap();
+                drop(route);
+                server.on_route_error(req, resp, &err);
+                return;
+            }
+            Ok(None) | Err(_) => {
                 bun_output::scoped_log!(DirectoryRoute, "miss  {}", bstr::BStr::new(rel));
                 write_miss(&req, resp);
                 return;
@@ -231,46 +246,53 @@ impl DirectoryRoute {
     /// URL had a trailing slash, otherwise ask the caller to 301-redirect to
     /// the slash form so the new request re-enters routing (the served
     /// resource's canonical URL may be owned by a more-specific route).
-    fn open_subpath(&self, rel: &[u8], had_trailing_slash: bool) -> Option<Subpath> {
-        let open_and_stat = |p: &[u8]| -> Option<(File, bun_sys::Stat)> {
+    fn open_subpath(&self, rel: &[u8], index: Option<&[u8]>) -> bun_sys::Result<Option<Subpath>> {
+        let open_and_stat = |p: &[u8]| -> bun_sys::Result<(File, bun_sys::Stat)> {
             let f = self.open_beneath(p)?;
-            let s = f.stat().ok()?;
-            Some((f, s))
+            let s = f.stat()?;
+            Ok((f, s))
         };
-        if rel.is_empty() {
-            let (f, s) = open_and_stat(b"index.html")?;
-            return bun_sys::S::ISREG(s.st_mode as bun_sys::Mode)
-                .then_some(Subpath::DirectoryIndex(f, s));
+        if let Some(index) = index {
+            let (f, s) = open_and_stat(&bun_paths::Path::from_parts(&[rel, index]))?;
+            return Ok(bun_sys::S::ISREG(s.st_mode as bun_sys::Mode)
+                .then_some(Subpath::DirectoryIndex(f, s)));
         }
         let (file, stat) = open_and_stat(rel)?;
         let mode = stat.st_mode as bun_sys::Mode;
         if bun_sys::S::ISDIR(mode) {
-            drop(file);
-            if !had_trailing_slash {
-                return Some(Subpath::RedirectSlash);
-            }
-            let (f, s) = open_and_stat(&bun_paths::Path::from_parts(&[rel, b"index.html"]))?;
-            return bun_sys::S::ISREG(s.st_mode as bun_sys::Mode)
-                .then_some(Subpath::DirectoryIndex(f, s));
+            return Ok(Some(Subpath::RedirectSlash));
         }
-        // Trailing slash on a regular file is a miss (nginx, npm `send`):
-        // `/file/` would route past an exact `/file` handler in uWS.
-        (bun_sys::S::ISREG(mode) && !had_trailing_slash).then_some(Subpath::File(file, stat))
+        Ok(bun_sys::S::ISREG(mode).then_some(Subpath::File(file, stat)))
+    }
+
+    /// Percent-encodes what the client chose, because `error()` may put it in a page.
+    #[cold]
+    fn path_for_error(&self, rel: &[u8], index: Option<&[u8]>) -> bun_paths::Path {
+        let mut encoded = Vec::with_capacity(rel.len());
+        for &byte in rel {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'/' | b'@' | b'_') {
+                encoded.push(byte);
+            } else {
+                encoded.push(b'%');
+                encoded.extend(bun_core::fmt::hex2_upper(byte));
+            }
+        }
+        bun_paths::Path::from_parts(&[&self.dir, &encoded, index.unwrap_or_default()])
     }
 
     /// Symlinks resolve as with `openat2(RESOLVE_IN_ROOT)`, whether or not the kernel has it. Windows follows them anywhere.
-    fn open_beneath(&self, rel: &[u8]) -> Option<File> {
+    fn open_beneath(&self, rel: &[u8]) -> bun_sys::Result<File> {
         let zrel: &bun_core::ZStr = &bun_paths::Path::from(rel);
         // NONBLOCK so opening a FIFO without a writer cannot block the event loop.
         let flags = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC | bun_sys::O::NONBLOCK;
         #[cfg(not(windows))]
         let fd = {
             use bun_sys::beneath::{Symlinks, openat};
-            openat(self.root.fd(), zrel, flags, 0, Symlinks::FollowAsRoot).ok()?
+            openat(self.root.fd(), zrel, flags, 0, Symlinks::FollowAsRoot)?
         };
         #[cfg(windows)]
-        let fd = bun_sys::openat(self.root.fd(), zrel, flags, 0).ok()?;
-        Some(File::from_fd(fd))
+        let fd = bun_sys::openat(self.root.fd(), zrel, flags, 0)?;
+        Ok(File::from_fd(fd))
     }
 
     fn stat_cache_lookup(&self, rel: &[u8], stat: &bun_sys::Stat) -> (u64, [u8; 32], usize) {

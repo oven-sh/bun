@@ -1749,6 +1749,9 @@ function bridge(roots, units, open) {
           Object.keys(SAMPLES).forEach(symbolsOf);
         replaced.getOrInsert(o, new Map()).getOrInsert(key, old);
         if (isStatic(old)) firstValues.getOrInsert(o, new Map()).getOrInsertComputed(key, () => o[key]);
+        // A built-in such as console.log arrives as the engine's own. Other values may be settings, which have to stay current.
+        else if (typeof old === "function" || (o === globalThis && key === "console"))
+          firstValues.getOrInsert(o, new Map()).getOrInsert(key, old);
         // The system library asks `process` for the methods that it inherits.
         if ((o === process || o === processPrototype) && key in processPrototype)
           firstValues.getOrInsert(process, new Map()).getOrInsertComputed(key, () => process[key]);

@@ -327,12 +327,13 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
           const [read, written] = fs.readFileSync("/proc/thread-self/io", "utf8").match(/[0-9]+/g);
           return +read + +written;
         }
+        // Not through the link, which always takes a thread on a machine with a remote mount.
         async function usesLoop() {
           const before = movedByThisThread();
-          await fs.promises.writeFile("file", bytes);
-          await new Promise(resolve => fs.readFile("file", resolve));
-          await Bun.write("file", bytes);
-          await Bun.file("file").bytes();
+          await fs.promises.writeFile(inTmpfs, bytes);
+          await new Promise(resolve => fs.readFile(inTmpfs, resolve));
+          await Bun.write(inTmpfs, bytes);
+          await Bun.file(inTmpfs).bytes();
           return movedByThisThread() - before >= bytes.length;
         }
         // A slow call also sends the next ones to threads, for up to five seconds.

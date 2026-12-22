@@ -81,6 +81,9 @@ pub struct Subprocess {
     pub(crate) stdout: JsCell<Readable>,
     pub(crate) stderr: JsCell<Readable>,
     pub(crate) stdio_pipes: JsCell<Vec<ExtraPipe>>,
+    /// A sync spawn reads the pipes it made above stderr itself, as nobody is handed them: one entry for each of
+    /// `stdio_pipes`, whose descriptor it takes. Empty for any other spawn.
+    pub(crate) extra_outputs: Box<[JsCell<Readable>]>,
     pub(crate) pid_rusage: Cell<Option<Rusage>>,
 
     pub(crate) terminal_kind: TerminalKind,
@@ -160,6 +163,9 @@ bitflags::bitflags! {
     pub struct Flags: u8 {
         const IS_SYNC                      = 1 << 0;
         const HAS_STDIN_DESTRUCTOR_CALLED  = 1 << 2;
+        /// Nobody asked for what `extra_outputs` read. It is dropped, and the call does not wait for the end of
+        /// these pipes: it reads them for as long as it waits for the process, stdout and stderr.
+        const DISCARDS_EXTRA_OUTPUTS       = 1 << 3;
         /// The `signal` option fired and `kill_signal` was sent; `on_process_exit` closes
         /// pipe readers instead of waiting on EOF a grandchild may never send.
         const ABORT_SIGNAL_KILLED          = 1 << 7;
@@ -294,7 +300,8 @@ impl Subprocess {
             return true;
         }
 
-        false
+        !(self.flags.get()).contains(Flags::DISCARDS_EXTRA_OUTPUTS)
+            && (self.extra_outputs.iter()).any(|out| out.get().has_pending_activity())
     }
 
     pub(crate) fn close_stdin_buffer(&self) {
@@ -319,8 +326,9 @@ impl Subprocess {
     fn on_output_read(&self, reader: &PipeReader, output: Readable) {
         [&self.stdout, &self.stderr]
             .into_iter()
+            .chain(self.extra_outputs.iter())
             .find(|out| matches!(out.get(), Readable::Pipe(pipe) if core::ptr::eq(pipe.as_ptr(), reader)))
-            .expect("We should be either stdout or stderr")
+            .expect("the reader of stdout, stderr or an extra pipe")
             .set(output);
 
         // When the process exits before its stdout/stderr pipes have finished
@@ -462,11 +470,14 @@ impl Subprocess {
         let _ = this.try_kill(this.kill_signal);
     }
 
-    /// Close still-open stdout/stderr pipe readers after a timeout/maxBuffer
+    /// Close still-open pipe readers after a timeout/maxBuffer
     /// kill; a grandchild may still hold the write end (Node.js
     /// `SyncProcessRunner::Kill()`). Called outside any reader callback.
     pub(crate) fn close_readable_pipes(&self) {
-        for out in [&self.stdout, &self.stderr] {
+        for out in [&self.stdout, &self.stderr]
+            .into_iter()
+            .chain(self.extra_outputs.iter())
+        {
             if let Some(pipe) = out.get().pipe() {
                 #[cfg(windows)]
                 pipe.read_available();
@@ -848,6 +859,9 @@ impl Subprocess {
         self.close_io(StdioKind::Stdin);
         self.close_io(StdioKind::Stdout);
         self.close_io(StdioKind::Stderr);
+        for out in self.extra_outputs.iter() {
+            out.with_mut(Readable::finalize);
+        }
 
         self.stdio_pipes.set(Vec::new());
     }

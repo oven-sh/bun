@@ -916,6 +916,8 @@ pub enum BuiltinName {
     fdIsWriteOnly,
     /// Private name (`$detail` in builtins); user code cannot set it.
     detail,
+    /// Private name (`$spawnSyncOutput` in builtins); user code cannot set it.
+    spawnSyncOutput,
 }
 
 #[allow(non_upper_case_globals)]

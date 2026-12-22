@@ -131,6 +131,11 @@ impl PipeReader {
         }
     }
 
+    /// Drops what has been read so far, for a pipe that is read only so that its writer does not block.
+    pub(crate) fn discard(&self) {
+        drop(self.reader.take_buffer());
+    }
+
     pub(crate) fn close(self: &RefPtr<Self>) {
         self.on_read_result(self.reader.close());
     }

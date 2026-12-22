@@ -375,6 +375,13 @@ try {
 console.log(JSON.stringify(out));
 `;
 
+// A sync spawn reads a pipe above stderr itself. It is the only socket of this call, so the error is its error.
+const SPAWN_SYNC_EXTRA_PIPE_FIXTURE = /* js */ `
+import { spawnSync } from "node:child_process";
+const r = spawnSync("sh", ["-c", ${JSON.stringify(WRITER_CMD[2] + " >&3")}], { stdio: ["ignore", "inherit", "inherit", "pipe"], maxBuffer: 64 << 20 });
+console.log(JSON.stringify({ error: r.error?.code, pid: r.pid > 0, output: r.output, exited: r.status !== null || typeof r.signal === "string" }));
+`;
+
 let shimPath: string;
 let dir: ReturnType<typeof tempDir> | undefined;
 
@@ -392,6 +399,7 @@ beforeAll(async () => {
     "child-process-readable.mjs": CHILD_PROCESS_READABLE_FIXTURE,
     "stdout-stream-mid-fill.mjs": STDOUT_STREAM_MID_FILL_FIXTURE,
     "spawn-sync.mjs": SPAWN_SYNC_FIXTURE,
+    "spawn-sync-extra-pipe.mjs": SPAWN_SYNC_EXTRA_PIPE_FIXTURE,
     "cron-remove.mjs": `console.log(await Bun.cron.remove("t").catch(e => e.message));`,
     "bin/crontab": `#!/bin/sh\n${WRITER_CMD[2]}\n`,
   });
@@ -500,6 +508,14 @@ describe.skipIf(!isLinux || !cc)("subprocess stdio syscall errors", () => {
           spawnSync: { stdout: null, error: "EIO", pid: true, output: [null, null, null], exited: true },
           execFileSync: "threw:EIO",
         },
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test.concurrent("spawnSync: a read error on a pipe above stderr is reported as an error", async () => {
+      expect(await runWithFault("spawn-sync-extra-pipe.mjs", { SPAWN_FAULT_RECV_AT: at })).toEqual({
+        parsed: { error: "EIO", pid: true, output: [null, null, null, null], exited: true },
         stderr: "",
         exitCode: 0,
       });

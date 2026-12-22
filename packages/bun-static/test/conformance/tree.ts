@@ -1,7 +1,7 @@
 // Builds and runs tests with one checkout, or with plain Bun.
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { entryOf, TESTS, type Program } from "./prepare";
 import { BUN, launch, Slots, type Launch, type Order } from "./sandbox";
 
@@ -15,6 +15,9 @@ export function batchesOf(programs: Program[]) {
     Array.from({ length: Math.ceil(all.length / BATCH) }, (_, n) => all.slice(n * BATCH, (n + 1) * BATCH)),
   );
 }
+
+/** As the compiler of a tree, this stands for bun compile. */
+export const AOT = "aot";
 
 export class Tree {
   #compiler?: Promise<string>;
@@ -42,6 +45,16 @@ export class Tree {
     if (error) throw new Error(error);
     return directory;
   }
+  async #compile(entry: string, outfile: string, needsDisk: boolean) {
+    const isStatic = this.compiler !== AOT;
+    const args = isStatic
+      ? [join(this.compiler!, "cli.ts"), entry, "-o", outfile]
+      : ["compile", entry, "--outfile", outfile, "--no-script", "--define=process.env.NODE_ENV=process.env.NODE_ENV"];
+    if (needsDisk && !this.flags.includes("--no-aot")) args.push(`--${isStatic ? "" : "aot-"}allow-code-from-disk`);
+    const BUN_STATIC_COMPILER = isStatic ? await (this.#compiler ??= this.#compileCompiler()) : undefined;
+    using _ = await slots.take();
+    return await this.#tool([...args, ...this.flags], dirname(entry), { BUN_STATIC_COMPILER });
+  }
   /** Returns the command for each program, or why there is none. */
   async build(programs: Program[], parent: string): Promise<(string[] | string)[]> {
     const directory = mkdtempSync(`${parent}/`);
@@ -50,15 +63,7 @@ export class Tree {
     );
     writeFileSync(entry, entryOf(programs));
     if (!this.compiler) return programs.map(() => [this.bun, "--no-install", entry]);
-    const flags = [...this.flags, ...(programs[0].needsDisk ? ["--allow-code-from-disk"] : [])];
-    const BUN_STATIC_COMPILER = await (this.#compiler ??= this.#compileCompiler());
-    let error;
-    {
-      using _ = await slots.take();
-      error = await this.#tool([join(this.compiler, "cli.ts"), entry, "-o", outfile, ...flags], directory, {
-        BUN_STATIC_COMPILER,
-      });
-    }
+    const error = await this.#compile(entry, outfile, programs[0].needsDisk);
     if (!error || programs.length === 1) return programs.map(() => error ?? [outfile]);
     const half = programs.length >> 1;
     const halves = [programs.slice(0, half), programs.slice(half)];

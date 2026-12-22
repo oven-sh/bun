@@ -1,9 +1,10 @@
 // Runs the tests of Bun's and Node's APIs as programs in parts, and says which pass with and without the engine. Needs bwrap.
 // usage: bun test/conformance/run.ts <directory> <family or pattern>... [--base <checkout> --base-bun <executable>]
-//   [--started] [--sharing] [--no-children] [--no-sandbox] [--why] [--only <pattern>] [--sample <tests in a file>] [--shard 1/4] [--cache <directory>]
+//   [--aot] [--started] [--sharing] [--no-children] [--no-sandbox] [--why] [--only <pattern>] [--sample <tests in a file>] [--shard 1/4] [--cache <directory>]
 //
 // With a base, only what has become worse is listed. The results of that and of plain Bun are kept in the cache.
 // --started starts the engine first. --why finds what starts it. --only prints the output of the tests with such a name.
+// --aot builds with bun compile instead, to show which failures are not this package's. FLAGS=--no-aot then only bundles.
 // A test that loads code from disk would leave some modules to the engine. They stay static, to be tested, unless --sharing is given.
 // --no-sandbox needs no bwrap. It is only for tests that start no process, take no fixed port and write to temporary directories.
 
@@ -14,13 +15,14 @@ import { filesOf } from "./families";
 import { Copies, TESTS, type Program } from "./prepare";
 import { childrenOf, findReference, forEach, hashOf, type Reference, type Test } from "./reference";
 import { SANDBOX } from "./sandbox";
-import { batchesOf, Executables, Tree, type Outcome } from "./tree";
+import { AOT, batchesOf, Executables, Tree, type Outcome } from "./tree";
 
 const { values: options, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     "base": { type: "string" },
     "base-bun": { type: "string" },
+    "aot": { type: "boolean" },
     "started": { type: "boolean" },
     "sharing": { type: "boolean" },
     "no-children": { type: "boolean" },
@@ -41,11 +43,13 @@ const labelOf = ({ test = "", children }: Test) => (children ? `${test}+children
 
 mkdirSync(directory, { recursive: true });
 const scratch = mkdtempSync(join(directory, "scratch-"));
-const copies = new Copies(join(scratch, "test"));
-const flags = ["--without=inference", ...(process.env.FLAGS?.split(" ") ?? [])];
+const copies = new Copies(join(scratch, "test"), options.aot);
+const more = process.env.FLAGS?.split(" ") ?? [];
+const flags = [options.sharing ? "--without=inference" : "--without=inference,sharing", ...more];
 const plain = new Tree(join(scratch, "plain"), resolve(options["base-bun"] ?? process.execPath));
-const ownFlags = options.sharing ? flags : flags.with(0, "--without=inference,sharing");
-const own = new Tree(join(scratch, "own"), process.execPath, join(import.meta.dir, "../.."), ownFlags);
+const own = options.aot
+  ? new Tree(join(scratch, "own"), process.execPath, AOT, more)
+  : new Tree(join(scratch, "own"), process.execPath, join(import.meta.dir, "../.."), flags);
 const base =
   options.base && new Tree(join(scratch, "base"), plain.bun, resolve(options.base, "packages/bun-static"), flags);
 

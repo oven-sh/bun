@@ -63,7 +63,8 @@ function read(path: string) {
   for (const [from, to] of PATCHES[path] ?? [])
     if (text === (text = text.replace(from, all => to + all.replace(/.+/g, ""))))
       throw new Error(`a patch no longer applies to ${path}: ${from}`);
-  return text;
+  // From the disk, this could not import the files that it shares with the test.
+  return text.replace("require(fixtures.path('tls-connect'))", "require('../fixtures/tls-connect')");
 }
 
 const parse = (path: string, text: string): Node => ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
@@ -121,6 +122,18 @@ function resolveFrom(path: string, name: string, isRequired: boolean) {
     return isRequired ? createRequire(path).resolve(name) : Bun.resolveSync(name, dirname(path));
   } catch {}
 }
+/** Such a load is left to run time, or it would take the other tests of its file with it. */
+function failsBuild(name: string, target = "") {
+  try {
+    if (/^\/.*\.js$/.test(target)) transpiler.scan(readFileSync(target));
+  } catch {
+    return true;
+  }
+  return /^$|^data:.*;base64,/.test(name);
+}
+const transpiler = new Bun.Transpiler({ loader: "jsx", target: "bun" });
+/** A text that the build does not see. */
+const hidden = (text: string) => `atob(${quote(btoa(text))})`;
 
 export interface Program {
   /** The test's path, or the key of a child. */
@@ -137,7 +150,11 @@ export interface Program {
 
 export class Copies {
   #programs = new Map<string, Program>();
-  constructor(private directory: string) {
+  /** AOT has to be told to ignore the types, which many tests break. */
+  constructor(
+    private directory: string,
+    private isForAOT = false,
+  ) {
     mkdirSync(directory);
     symlinkSync(join(TESTS, "node_modules"), join(directory, "node_modules"));
   }
@@ -167,7 +184,7 @@ export class Copies {
     function spell(place: string) {
       if (place.includes("__hole")) return `${fill}${quote(place)})`;
       // The build would embed a file that it sees being forked or preloaded, which is meant to come from the disk.
-      return /\b(fork|preload)\b/.test(text) ? `atob(${quote(btoa(place))})` : quote(place);
+      return /\b(fork|preload)\b/.test(text) ? hidden(place) : quote(place);
     }
     const places = placesOf(path, spell);
     if (isMain) places.set("import.meta.main", "true").set("require.main", "module");
@@ -189,7 +206,10 @@ export class Copies {
       }
       program.declaresTests ||= !isMain && !!own?.endsWith("-test");
       if (own) return replace(n, standIn(own));
-      if (target === HARNESS) {
+      if (isLoad(n.parent) && failsBuild(name, target)) {
+        program.needsDisk = true;
+        replace(n, hidden(target?.[0] === "/" ? target : name));
+      } else if (target === HARNESS) {
         for (const word of (clause?.namedBindings?.elements ? clause : tree).getText().match(/\w+/g)) wanted.add(word);
         replace(n, harness);
       } else if (target?.[0] === "/" && !target.startsWith(join(TESTS, "node_modules"))) {
@@ -221,6 +241,11 @@ export class Copies {
     if (free.length && program.declaresTests) head += `const { ${free} } = require(${standIn("bun-test")});`;
     const start = tree.statements.find((s: Node) => !ts.isPrologueDirective(s))?.getStart() ?? 0;
     edits.unshift([start, start, head]);
+    if (this.isForAOT) {
+      edits.unshift([0, 0, "// @ts-nocheck\n"]);
+      const end = tree.statements.find(({ end }: Node) => text.startsWith(";\n", end - 1))?.end;
+      if (end) edits.push([end, end + 1, ""]);
+    }
     for (const [from, to, added] of edits.sort(([a], [b]) => a - b).reverse())
       text = text.slice(0, from) + added + text.slice(to);
     mkdirSync(dirname(program.copy), { recursive: true });

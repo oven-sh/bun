@@ -663,8 +663,11 @@ describe.concurrent("a pattern in a rule's options", () => {
     expect([thrown.exitCode, fine.stdout, fine.exitCode]).toEqual([2, "", 0]);
   });
 
-  test("is invalid if only the engine rejects it", async () => {
-    const files = { ...eslintConfig("id-match", ["\\p{Script=Hrkt}"]), "a.js": "a;\n" };
+  test.each<[rule: string, options: unknown[]]>([
+    ["id-match", ["\\p{Script=Hrkt}"]],
+    ["camelcase", [{ allow: ["\\p{Script=Hrkt}"] }]],
+  ])("is invalid if only the engine rejects it: %s", async (rule, options) => {
+    const files = { ...eslintConfig(rule, options), "a.js": "let a_b;\n" };
     const { stderr, exitCode, tidy } = await lint(files, ["a.js"]);
     expect(stderr).toContain(tidy("Invalid regular expression: /\\p{Script=Hrkt}/u: Invalid property name\n"));
     expect(exitCode).toBe(2);

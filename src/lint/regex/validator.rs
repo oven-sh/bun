@@ -221,8 +221,10 @@ impl SyntaxError {
         self.message.get(self.reason as usize..).unwrap_or_default()
     }
 
-    pub(super) fn unsupported(reason: &str) -> SyntaxError {
-        let mut message = String::from("Invalid regular expression: ");
+    pub(super) fn unsupported(pattern: &[u8], flags: Flags, reason: &str) -> SyntaxError {
+        let mut message = String::from("Invalid regular expression: /");
+        wtf8::push_lossy(&mut message, pattern);
+        message.push_str(&format!("/{flags}: "));
         let start = message.len() as u32;
         message.push_str(reason);
         SyntaxError {
@@ -649,7 +651,11 @@ impl<'s, 'h> Validator<'s, 'h> {
         match (result, self.error) {
             (Ok(()), _) => Ok(()),
             (Err(Raised), Some(error)) => Err(error),
-            (Err(Raised), None) => Err(SyntaxError::unsupported("Unknown error")),
+            (Err(Raised), None) => Err(SyntaxError::unsupported(
+                self.source,
+                Flags::default(),
+                "Unknown error",
+            )),
         }
     }
 

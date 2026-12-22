@@ -187,6 +187,7 @@ pub(crate) struct Thrown {
     /// Same as `Diagnostic::rule`.
     pub(crate) rule: u16,
     /// `None` if it's thrown before ESLint reaches any node, outside the rule's code.
+    #[cfg_attr(mordant, allow(field_valid_only_when))] // a rule may throw `Error` at a node
     pub(crate) at: Option<u32>,
     pub(crate) name: ErrorName,
     /// `error.message`

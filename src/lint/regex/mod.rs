@@ -192,11 +192,12 @@ fn compile(pattern: &[u8], flags: Flags) -> Result<Compiled, SyntaxError> {
         .filter(|it| it.0)
         .fold(0u16, |all, it| all | it.1);
     Compiled::new(Subject::new(pattern, false).text(), bits).map_err(|error| {
-        SyntaxError::unsupported(match error {
+        let reason = match error {
             bun_yarr::Error::TooLarge => "Regular expression too large",
             bun_yarr::Error::UnknownProperty => "Invalid property name",
             bun_yarr::Error::Syntax => "JavaScriptCore does not accept it",
-        })
+        };
+        SyntaxError::unsupported(pattern, flags, reason)
     })
 }
 
@@ -248,7 +249,7 @@ impl Regex {
     }
 
     /// `new RegExp(pattern, flags)` for a pattern in a rule's options, which can have a leading `(?i)` and escapes such as
-    /// `\-`, as in oxlint. `flags` is `""`, `"u"` or `"iu"`. It prints as written, and the error is JavaScript's.
+    /// `\-`, as in oxlint. `flags` is `""`, `"u"` or `"iu"`. It prints as written, and the error is the first try's.
     pub fn from_option(pattern: &[u8], flags: &str) -> Result<Regex, SyntaxError> {
         Regex::from_bytes(pattern, flags.as_bytes()).or_else(|error| {
             let (other_pattern, other_flags) = second_try(pattern, flags);

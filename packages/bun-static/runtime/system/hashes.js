@@ -21,17 +21,18 @@ $provideLazily("Bun.hash", () =>
 );
 
 function isText(name, x, isASCII) {
-  const bytes = x instanceof DataView ? undefined : $typedArrayOf(x);
+  const bytes =
+    x instanceof DataView || (x instanceof ArrayBuffer && require("node:util/types").isArrayBuffer(x) && x.detached)
+      ? undefined
+      : $typedArrayOf(x);
   return bytes && (bytes.length || !bytes.buffer.detached)
     ? $sys.bytesAreText(bytes, isASCII)
     : $leaveToEngine(`node:buffer.${name}`, x);
 }
-$provide("node:buffer.isUtf8", function isUtf8(x) {
-  return isText("isUtf8", x, false);
-});
-$provide("node:buffer.isAscii", function isAscii(x) {
-  return isText("isAscii", x, true);
-});
+const isUtf8 = x => isText("isUtf8", x, false);
+const isAscii = x => isText("isAscii", x, true);
+$provide("node:buffer.isUtf8", isUtf8);
+$provide("node:buffer.isAscii", isAscii);
 const isOwnBytes = x => !$prelude.isHost(x) && x instanceof Uint8Array && ArrayBuffer.isView(x);
 const isOffset = x => x === undefined || (typeof x === "number" && x >>> 0 === x);
 $provide("Buffer.prototype.compare", function compare(other, otherFrom, otherTo, from, to) {

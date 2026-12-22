@@ -134,13 +134,15 @@ implement(ArrayBuffer, {
 const hasTag = (x, tag) => !isProxy(x) && x[Symbol.toStringTag] === tag;
 /** The library marks the function that it gives to "crossesAs". */
 const hasBrand = (x, brand) => __inParts && $hasOwn(x, "$$makeReal") && x.$$makeReal?.brand === brand;
+const flavorOfFunction = x =>
+  typeof x === "function" && !$hasOwn(x, "$$boundTarget") ? FUNCTION_PROTOTYPES.indexOf($prototypeOf(x)) : 0;
 const iterates = (x, test) => $hasOwn(x, "$$map") && test(x.$$map);
 for (const [kind, test] of Object.entries({
   ArrayBuffer: x => $hasOwn(x, "$$bytes") && !isSharedBuffer(x),
   SharedArrayBuffer: x => isSharedBuffer(x),
   ArgumentsObject: x => $is(x, "list") && !$is(x, "array"),
-  AsyncFunction: x => typeof x === "function" && FUNCTION_PROTOTYPES.indexOf($prototypeOf(x)) % 2 === 1,
-  GeneratorFunction: x => typeof x === "function" && FUNCTION_PROTOTYPES.indexOf($prototypeOf(x)) >= 2,
+  AsyncFunction: x => flavorOfFunction(x) % 2 === 1,
+  GeneratorFunction: x => flavorOfFunction(x) >= 2,
   GeneratorObject: x => $hasOwn(x, "$$frame"),
   MapIterator: x => iterates(x, isMap),
   SetIterator: x => iterates(x, isSet),
@@ -169,6 +171,13 @@ for (const [kind, test] of Object.entries({
   const f = x => ($runtimeOnly(), $is(x, "host") ? !!forward(f, undefined, x) : $is(x, "object") && test(x));
   HOST["node:util.types"][`is${kind}`] = Object.defineProperty(f, "name", { value: `is${kind}` });
 }
+HOST["node:util.isError"] = function isError(x) {
+  if (($runtimeOnly(), $is(x, "host"))) return !!forward(isError, undefined, x);
+  if (!$is(x, "object")) return false;
+  if ($hasOwn(x, "$$error") || hasTag(x, "Error")) return true;
+  const prototype = prototypeOf(x);
+  return prototype === Error.prototype || ($is(prototype, "object") && $hasOwn(prototype, "$$error"));
+};
 for (const name of ["setTimeout", "setInterval", "setImmediate"])
   Object.defineProperty(HOST[name], PROMISIFIED, {
     get: () => (

@@ -73,3 +73,5 @@ $provide(
 $provide("node:path.toNamespacedPath", function toNamespacedPath(path) {
   return path;
 });
+$provideLazily("node:path._makeLong", () => $provided("node:path.toNamespacedPath"));
+$provideLazily("node:path.win32._makeLong", () => $provided("node:path.win32.toNamespacedPath"));

@@ -48,16 +48,17 @@ $provide("performance.mark", function mark(...args) {
   if ($prelude.engineLeads()) inEngine("mark", name, { startTime, detail });
   return add(name, "mark", startTime, 0, detail);
 });
+const lastMark = name => entries.findLast(e => e.name === name && e.entryType === "mark");
+/** The engine lacks those from before its start. */
+function shareMark(name) {
+  const mark = lastMark(name);
+  if (mark && !inEngine("getEntriesByName", name, "mark").length) inEngine("mark", name, { startTime: mark.startTime });
+}
 $provide("performance.measure", function measure(...args) {
   const [name, from, to] = args;
   const hasOptions = from != null && isOptions(from);
   const { start, end, duration, detail } = hasOptions ? from : { start: from, end: to };
-  const timeOf = x =>
-    typeof x === "string"
-      ? entries.findLast(e => e.name === x && e.entryType === "mark")?.startTime
-      : hasOptions && isTime(x)
-        ? x
-        : NaN;
+  const timeOf = x => (typeof x === "string" ? lastMark(x)?.startTime : hasOptions && isTime(x) ? x : NaN);
   const given = [start, end, duration].filter(x => x !== undefined).length;
   const first = start !== undefined ? timeOf(start) : duration === undefined ? 0 : timeOf(end) - duration;
   const last = end !== undefined ? timeOf(end) : duration === undefined ? performance.now() : first + duration;
@@ -67,7 +68,7 @@ $provide("performance.measure", function measure(...args) {
     !isTime(last) ||
     (hasOptions && (given % 3 === 0 || to !== undefined || !isTime(duration ?? 0)))
   )
-    return adopt(inEngine("measure", ...args));
+    return ([start, end, to, from?.start, from?.end].forEach(shareMark), adopt(inEngine("measure", ...args)));
   if ($prelude.engineLeads()) inEngine("measure", name, { start: first, end: last, detail });
   return add(name, "measure", first, last - first, detail);
 });
@@ -96,4 +97,13 @@ $provide("performance.getEntries", () => find("getEntries", []));
 $provide("performance.getEntriesByType", (...args) => find("getEntriesByType", args, undefined, `${args[0]}`));
 $provide("performance.getEntriesByName", (...args) => find("getEntriesByName", args, `${args[0]}`, args[1]));
 
-module.exports = { observers, ofType: type => entries.filter(e => e.entryType === type) };
+/** With those that code in the engine has made. */
+function ofType(type) {
+  const own = entries.filter(entry => entry.entryType === type);
+  if (!$prelude.engineLeads()) return own;
+  const keyOf = entry => `${entry.startTime} ${entry.name}`;
+  const known = new Set(own.map(keyOf));
+  return own.concat([...inEngine("getEntriesByType", type)].filter(entry => !known.has(keyOf(entry))));
+}
+
+module.exports = { observers, ofType };

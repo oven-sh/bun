@@ -856,12 +856,15 @@ function bufferSourceOf(o) {
   const { length } = o;
   if (typeof length === "number") return o;
   if (length !== undefined || o.buffer instanceof ArrayBuffer || (__open && isSharedBuffer(o.buffer))) return "";
+  if (__open && $is(o.buffer, "host") && engine("isAnyArrayBuffer", o.buffer)) return "";
   const data = o.type === "Buffer" ? o.data : undefined;
   if (__open || $is(data, "host") ? isArray(data) : $is(data, "array")) return data;
   const text = typeof o[Symbol.toPrimitive] === "function" && o[Symbol.toPrimitive]("string");
   if (typeof text === "string") return text;
   // The message describes the object itself, not a copy.
-  return __open && text === false && !valueOf ? forward(Buffer.from, Buffer, o) : refuse("Buffer", "from", o);
+  return __open && text === false && (!valueOf || primitiveIn(o) !== undefined)
+    ? forward(Buffer.from, Buffer, o)
+    : refuse("Buffer", "from", o);
 }
 function bufferOfText(text, encoding) {
   "use inline";
@@ -937,7 +940,7 @@ const HOST = {
       if (isEmptied(source)) throw new RangeError("Buffer is detached");
       if ($is(source, "typed") && isBytes(source)) return resized(source, source.length);
       if ($is(source, "host")) return forward(Buffer.from, Buffer, source, ...rest);
-      source = primitiveIn(source) ?? source;
+      if (typeof primitiveIn(source) === "string") source = primitiveIn(source);
       if (typeof source === "string") return bufferOfText(source, rest[0]);
       if (!$is(source, "object")) return refuse("Buffer", "from", source);
       const items = !$is(source, "indexed") && source.type === "Buffer" ? source.data : source;
@@ -1006,7 +1009,7 @@ const HOST = {
   },
   "node:path": { sep: "/", delimiter: ":" },
   "node:path.win32": { sep: "\\", delimiter: ";" },
-  "node:os": { EOL: "\n" },
+  "node:os": Object.defineProperty({ EOL: "\n" }, "EOL", { writable: false }),
   "node:util": {
     inherits(sub, base) {
       if (sub == null || base == null || base.prototype === undefined) refuse("node:util", "inherits", sub, base);

@@ -185,10 +185,16 @@ function decoderInEngine(decoder) {
   const other = (state.other = hostOnly(engine("new", __module("node:string_decoder").StringDecoder, state.encoding)));
   return (other.write(bytesOf(state.held, "latin1")), other);
 }
+function stateOfDecoder(decoder) {
+  if (__open && ($runtimeOnly(), !decoder?.$$decoding))
+    throw new CodedTypeError('Value of "this" must be of type StringDecoder', "ERR_INVALID_THIS");
+  return stateOf(decoder);
+}
 // Old code calls this constructor on an object of its own.
 provideClass(
   "node:string_decoder.StringDecoder",
   function (given) {
+    if (__open && !$is(this, "object")) return new (__module("node:string_decoder").StringDecoder)(given);
     const encoding = given == null || isUTF8(given) || given === "UTF-8" ? "utf8" : isLatin1(given) ? "latin1" : given;
     setState(this, { held: "", encoding, other: undefined });
     if (__open && this.constructor === __module("node:string_decoder").StringDecoder) makeSlot(this, makeRealDecoder);
@@ -203,10 +209,11 @@ provideClass(
       : __mixed
         ? textOnly(decoderInEngine(this).encoding)
         : $c_sys_trap("this encoding");
+    if (__open) return this;
   },
   {
     write(data) {
-      const state = stateOf(this);
+      const state = stateOfDecoder(this);
       if (state.other) return textOnly(state.other.write(data));
       if (
         !$is(data, "typed") &&
@@ -222,7 +229,7 @@ provideClass(
     },
     end(...args) {
       const [data] = args;
-      const [state, text] = [stateOf(this), data === undefined ? "" : textOnly(this.write(data))];
+      const [state, text] = [stateOfDecoder(this), data === undefined ? "" : textOnly(this.write(data))];
       if (state.encoding === "base64" && !state.other) return withEnd(text, decodeGroups(state, bytesOf(""), true));
       return withEnd(text, state.other ? textOnly(state.other.end()) : decodeChunk(state, bytesOf(""), true, false));
     },

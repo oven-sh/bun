@@ -200,6 +200,7 @@ Object.assign(HOST.Buffer, {
   concat: function concat(list, length) {
     "use factory";
     if (!$is(list, "array")) return hostOnly(onBytes(concat, Buffer, list, length));
+    if (__open && !$isRegular(list)) list = itemsOnce(list);
     let total = 0;
     for (let i = 0; i < list.length; i++) {
       const part = list[i];
@@ -224,6 +225,13 @@ Object.assign(HOST.Buffer, {
     return out;
   },
 });
+/** A getter may change the size of an earlier item. */
+function itemsOnce(list) {
+  "use rare";
+  const items = [];
+  for (let i = 0, { length } = list; i < length; i++) $push(items, list[i]);
+  return items;
+}
 const isPosition = (x, limit) => x === null || (typeof x === "number" && x >= 0 && x <= limit);
 /** False for unusual arguments. */
 function repeatInto(bytes, value, a, b, c) {
@@ -322,7 +330,7 @@ Object.assign(HOST["Buffer.prototype"], {
 });
 function accessBytes(access, method, handle, a, b) {
   "use single";
-  const result = $c_host_access_as(access, idOf(handle) | 0, orNaN(a), orNaN(b), 0);
+  const result = $is(handle, "host") ? $c_host_access_as(access, idOf(handle) | 0, orNaN(a), orNaN(b), 0) : NaN;
   return result === result ? result : numberOnly(onBytes(method, handle, a, b));
 }
 for (const [kind, size] of [
@@ -344,7 +352,8 @@ for (const [kind, size] of [
       Math.log2(size) + Access.BUFFER + Access.BIG * big + Access.FLOAT * isFloat + Access.SIGNED * isSigned;
     const methods = {
       [reader](at = 0) {
-        if (!$is(this, "typed")) return $is(this, "host") ? accessBytes(access, read, this, at, 0) : badReceiver();
+        if (!$is(this, "typed"))
+          return __open || $is(this, "host") ? accessBytes(access, read, this, at, 0) : badReceiver();
         if (!isUpTo(at, this.length - size)) throwTypeError(ask("this access to a Buffer", this.length, reader, at));
         if (isFloat) return $c_bytes_get_float(this, numberOnly(at) | 0, size, big);
         const bits = $c_bytes_get(this, numberOnly(at) | 0, size, big);
@@ -352,7 +361,9 @@ for (const [kind, size] of [
       },
       [writer](given, at = 0) {
         if (!$is(this, "typed"))
-          return $is(this, "host") ? accessBytes(access + Access.WRITING, write, this, +given, at) : badReceiver();
+          return __open || $is(this, "host")
+            ? accessBytes(access + Access.WRITING, write, this, +given, at)
+            : badReceiver();
         const value = +given;
         if (!isUpTo(at, this.length - size) || value < least || value > most)
           throwTypeError(ask("this access to a Buffer", this.length, writer, value, at));
@@ -524,7 +535,7 @@ Object.assign(
   }),
   {
     basename(path, suffix) {
-      path = plainPath(path);
+      ((path = plainPath(path)), (suffix = plainPath(suffix)));
       if (typeof path === "string") {
         const name = lastName(path);
         if (suffix === undefined) return name;
@@ -717,12 +728,12 @@ function withoutListener(found, at) {
   return list;
 }
 function onlyOnce(emitter, type, f) {
-  let hasFired = false;
   const wrapper = function onceWrapper(...args) {
-    if (hasFired) return;
-    hasFired = true;
-    emitter.removeListener(type, onceWrapper);
-    return f.call(emitter, ...args);
+    const target = emitter;
+    if (target === undefined) return;
+    emitter = undefined;
+    target.removeListener(type, onceWrapper);
+    return f.call(target, ...args);
   };
   wrapper.listener = f;
   return wrapper;
@@ -819,10 +830,17 @@ Object.assign(EventEmitter.prototype, {
   off: EventEmitter.prototype.removeListener,
 });
 const inspectedEvent = x => textOnly(showTo(__module("node:util").inspect, undefined, x));
+function textOfEvent(x) {
+  try {
+    return inspectedEvent(x);
+  } catch {
+    return textOnly(showTo(String, undefined, x));
+  }
+}
 function unhandledEvent(context) {
   "use rare";
   if ($is(context, "host") ? forward(Error.isError, undefined, context) : context instanceof Error) throw context;
-  const text = $is(context, "object") && __mixed ? inspectedEvent(context) : askModule("node:util", "inspect", context);
+  const text = $is(context, "object") && __mixed ? textOfEvent(context) : askModule("node:util", "inspect", context);
   const error = withCode(new Error(`Unhandled error. (${text})`), "ERR_UNHANDLED_ERROR");
   error.context = context;
   throw error;

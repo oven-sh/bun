@@ -158,6 +158,10 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
   What a method of `cluster.Worker` stores when it is called on the prototype itself is not seen.
   A server behind a `Proxy` with a `get` trap cannot be sent to a child, and as a socket's `server` it breaks a `handleUpgrade` of the engine's `ws` in a `request` listener.
   Once the engine runs, a client in the same process may see a connection close before the server's listeners do.
+  `NODE_UNIQUE_ID` stays in `process.env` until the worker loads `node:cluster` itself, and for good unless it is in parts. The primary does not call a replaced `net.Server.prototype.listen`.
+- As with `bun compile`, nothing is published on the `console.*` and `module.*` channels of `node:diagnostics_channel`. `url.parse` gives no warning of its deprecation.
+- The marks and measures that code in the engine makes only reach an observer whose callback is there too. A clone of the histogram of `monitorEventLoopDelay` is an empty object.
+- `pause`, `destroy` and `unref` of `process.stdin` only let go of a read of `Bun.stdin.stream()` from an earlier tick. A later one keeps the process alive. Reading both at once shares the input, where Bun throws.
 - A response copies what it cannot send at once, where Bun keeps a large buffer from being detached.
 - A static `Bun.serve` leaves a `Response` its headers once it is sent. Its error page has no lines of source. Its `error` handler and the source of a body see the `AsyncLocalStorage` stores that the handler of the request has entered. After 4096 tiny chunks, the stream of a request joins those that arrive together.
   A `reload` that needs the engine closes the listening socket and lets the engine open it again, so a connection may be refused meanwhile. A request that had begun to arrive gets a 503 if its new route is not a function.

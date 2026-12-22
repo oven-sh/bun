@@ -4,7 +4,7 @@
 const hasTag = (x, tag) => !$is(x, "remote") && x[Symbol.toStringTag] === tag;
 const tagOfFunction = f =>
   __open
-    ? $is(f, "remote")
+    ? $is(f, "remote") || $hasOwn(f, "$$boundTarget")
       ? ""
       : textOnly(f[Symbol.toStringTag])
     : textOnly(["", "AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction"][f.$$flavor]);

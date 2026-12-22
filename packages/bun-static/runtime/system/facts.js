@@ -138,7 +138,9 @@ $provide(
   "node:os.loadavg",
   () => $sys.kernelText("/proc/loadavg")?.split(" ", 3).map(Number) ?? $leaveToEngine("node:os.loadavg"),
 );
-$provide("node:os.userInfo", () => {
+$provide("node:os.userInfo", function userInfo(options) {
+  if (typeof options === "object" && !/^(utf-?8|undefined)$/.test(options?.encoding))
+    return { ...$leaveToEngine("node:os.userInfo", options) };
   const [homedir, username, shell, uid, gid] = $sys.userEntry() ?? [
     require("node:os").homedir(),
     $sys.startupVariable("USER") ?? "unknown",
@@ -148,7 +150,8 @@ $provide("node:os.userInfo", () => {
   ];
   return { homedir, username, shell, uid, gid };
 });
-$provide("node:os.getPriority", (pid = 0) => {
+$provide("node:os.getPriority", function getPriority(given) {
+  const pid = given === undefined ? 0 : given;
   const result = isInt32(pid) ? $sys.swapPriority(pid, false) : -1;
   return result < 0 ? $leaveToEngine("node:os.getPriority", pid) : 20 - result;
 });

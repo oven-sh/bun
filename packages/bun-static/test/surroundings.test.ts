@@ -19,14 +19,56 @@ describe.concurrent.skipIf(!hasTier)("without the engine", () => {
   test("collections and the size of the heap", () => expectSameAsBun("surroundings/collections.js"));
   test("looking into require.cache", () => expectSameAsBun("surroundings/cache.js"));
   test("classes that are native in Bun", () => expectSameAsBun("surroundings/classes.js"));
+  test("the fields of timers", () => expectSameAsBun("surroundings/timers.js"));
+  test("unusual arguments and receivers", () => expectSameAsBun("surroundings/edges.js"));
 });
 
-test.concurrent.skipIf(!hasTier)("what is left to the engine", async () => {
+test.concurrent.skipIf(!hasTier).each(["left.js", "crossing.js"])("what is left to the engine: %s", async name => {
   using directory = tempDir("bun-static-left", {});
-  const [source, cwd] = [join(import.meta.dir, "surroundings/left.js"), `${directory}`];
+  const [source, cwd] = [join(import.meta.dir, "surroundings", name), `${directory}`];
   const expected = await run([bunExe(), "--no-install", source], cwd);
   expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
   expect(await run([await buildInParts(source, cwd, "--check")], cwd)).toEqual(expected);
+});
+
+test.concurrent.skipIf(!hasTier)("standard descriptors that the program has closed stay free", async () => {
+  using directory = tempDir("bun-static-descriptors", {});
+  const cwd = `${directory}`;
+  const program = await buildInParts(join(import.meta.dir, "surroundings/descriptors.js"), cwd, "--check");
+  const { exitCode } = await run([program, "report"], cwd);
+  expect(await Bun.file(join(cwd, "report")).text()).toBe("ENOENT,ENOENT,ENOENT\ninput\nENOENT,ENOENT,ENOENT");
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent.skipIf(!hasTier)("process.stdin lets go of a read of the console", async () => {
+  using directory = tempDir("bun-static-prompt", {
+    "main.js": `if (process.argv[2]) {
+        console[Symbol.asyncIterator]().next();
+        setImmediate(() => process.stdin[process.argv[2]]());
+      } else
+        for (const how of ["pause", "destroy", "unref"]) {
+          const child = Bun.spawn([process.execPath, how], { stdin: "pipe", timeout: 30000 });
+          console.log(await child.exited);
+          child.stdin.end();
+        }`,
+  });
+  const cwd = `${directory}`;
+  const program = await buildInParts(join(cwd, "main.js"), cwd, "--check");
+  expect(await run([program], cwd)).toMatchObject({ stdout: "0\n0\n0\n", exitCode: 0 });
+});
+
+test.concurrent.skipIf(!hasTier)("warnings follow the options of the process", async () => {
+  using directory = tempDir("bun-static-warnings", {
+    "main.js": `for (const name of ["Alpha", "Beta"]) process.emitWarning("text", name);`,
+  });
+  const cwd = `${directory}`;
+  const program = await buildInParts(join(cwd, "main.js"), cwd, "--check");
+  const shown = async (variables: {}) => (await run([program], cwd, variables)).stderr.match(/Alpha|Beta/g);
+  expect(await shown({})).toEqual(["Alpha", "Beta"]);
+  expect(await shown({ BUN_OPTIONS: "--no-warnings" })).toBeNull();
+  expect(await shown({ BUN_OPTIONS: "--disable-warning=Alpha" })).toEqual(["Beta"]);
+  expect(await shown({ NODE_REDIRECT_WARNINGS: "warnings" })).toBeNull();
+  expect((await Bun.file(join(cwd, "warnings")).text()).match(/Alpha|Beta/g)).toEqual(["Alpha", "Beta"]);
 });
 
 test.concurrent.skipIf(!hasTier)("bun:jsc collects the targets of an open program", async () => {

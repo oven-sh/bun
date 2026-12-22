@@ -77,11 +77,15 @@ function observerClass(key) {
 
     observe(options = undefined) {
       const observed = !this.#real && typesAfter(options, this.#observed);
-      if (!observed) {
+      // Code in the engine makes its marks there. The engine lacks the earlier ones, though.
+      if (!observed || ($prelude.isHost(this.#callback) && !observed.bufferedType)) {
         (this.#real ??= this.#moveToEngine()).observe(options);
         if (key === "PerformanceObserver") return;
         const { entryTypes, type } = options;
-        this.#ofModules ??= new (require("internal/shared").NodeEntryObserver)(this.#callback, this);
+        const { NodeEntryObserver, PerformanceNodeEntry } = require("internal/shared");
+        Object.setPrototypeOf(PerformanceNodeEntry.prototype, PerformanceEntry.prototype);
+        Object.setPrototypeOf(PerformanceNodeEntry, PerformanceEntry);
+        this.#ofModules ??= new NodeEntryObserver(this.#callback, this);
         return this.#ofModules.observe(Array.isArray(entryTypes) ? entryTypes : [...this.#ofModules.types, type]);
       }
       if (!observed.types.length) return;

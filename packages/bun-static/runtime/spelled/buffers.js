@@ -8,7 +8,8 @@ HOST.Buffer = Object.assign(
     if (__open && new.target && new.target !== Buffer) return engine("construct", new.target, Buffer, source, ...rest);
     if (typeof source !== "string" && !$is(source, "object")) {
       // The engine throws for most of these.
-      if (!isUpTo(source, 2 ** 31) || rest.length) askModule("globalThis", "Buffer", source, ...rest);
+      if (!(typeof source === "number" && source >= 0 && source <= 2 ** 32) || rest.length)
+        askModule("globalThis", "Buffer", source, ...rest);
       return alloc(numberOnly(source) || 0);
     }
     return from(source, ...rest);
@@ -27,6 +28,7 @@ HOST.Buffer = Object.assign(
     },
   },
 );
+HOST["Buffer.prototype"].toLocaleString = HOST["Buffer.prototype"].toString;
 provide("node:buffer", {
   SlowBuffer: function (size) {
     "use factory";

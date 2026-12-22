@@ -15,18 +15,29 @@ provide("node:path", {
 
 // The numbers are those of static_tier_utilities.rs.
 const isSeparator = c => c === "/" || c === "\\";
+function plainPaths(paths, count) {
+  "use shared";
+  "use rare";
+  for (let n = 0; n < paths.length && (n < count || count > 2); n++) paths[n] = plainPath(paths[n]);
+  return paths;
+}
 const onWindows =
   (name, number, count) =>
-  (...paths) =>
-    (paths.length <= count && paths.length > 0 && paths.every(path => typeof path === "string" && isWellFormed(path))
-      ? nativeText(Native.windowsPath, number, ...(count > 2 ? paths.filter(Boolean) : [paths[0], paths[1] ?? ""]))
-      : undefined) ?? askModule("node:path/win32", name, ...paths);
+  (...given) => {
+    const paths = __open && given.some(path => typeof path === "object") ? plainPaths(given, count) : given;
+    return (
+      (paths.length <= count && paths.length > 0 && paths.every(path => typeof path === "string" && isWellFormed(path))
+        ? nativeText(Native.windowsPath, number, ...(count > 2 ? paths.filter(Boolean) : [paths[0], paths[1] ?? ""]))
+        : undefined) ?? askModule("node:path/win32", name, ...paths)
+    );
+  };
 provide("node:path.win32", {
   isAbsolute: path =>
-    typeof path === "string"
+    typeof (path = plainPath(path)) === "string"
       ? isSeparator(path[0]) || (path[1] === ":" && isSeparator(path[2]) && ((path.charCodeAt(0) | 32) - 97) >>> 0 < 26)
       : refuse("node:path", "isAbsolute", path),
   parse(path) {
+    path = plainPath(path);
     callNative(Native.windowsPath, 1, typeof path === "string" ? path : refuse("node:path", "parse", path));
     const part = n => textOnly($c_native_take_text(n));
     return { root: part(0), dir: part(1), base: part(2), ext: part(3), name: part(4) };

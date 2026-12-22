@@ -1020,7 +1020,13 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   i64 before = std::exchange(marked_bytes, usage.live), young = allowance - until_collection;
   i64 allocated = young + i64_max(filled_holes, 0);
   grace = 0;
-  if (m.reason & COMPLETELY) complete_at = i64_max(4 * usage.live, 64 << 20);
+  // A cache of the build that is replaced leaves the heap about twice as large, and no more.
+  // So the work of the full collections pays for a complete one too, which then earns the heap no more room than they do.
+  static i64 unpaid_work = INT64_MAX;
+  if (m.reason & COMPLETELY) {
+    complete_at = i64_max(4 * usage.live, 64 << 20);
+    if (std::exchange(unpaid_work, 16 * m.work) < 0) m.work = i64_min(m.work, full_work);
+  } else if (!m.is_young() && !(m.reason & TOURED) && (unpaid_work -= (i64)m.work) < 0) complete_at = 64 << 20;
   if (m.is_young()) settling_work -= m.reason & FOR_OWNERS || HAS_PARTS ? m.work : 0;
   else full_work = m.work, settling_work = m.reason & FOR_OWNERS ? m.work : 0;
   if (i64 gone = m.is_young() ? 0 : i64_min(std::exchange(trimmed_bytes, 0), before - usage.live); gone > 0 && !HAS_PARTS) before -= gone, peak_bytes -= gone, peak_live -= gone;

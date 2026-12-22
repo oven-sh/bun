@@ -207,6 +207,32 @@ test.concurrent.skipIf(!hasTier || isASAN).each(["--without=parts", "--without=c
   600_000,
 );
 
+test.concurrent.skipIf(!hasTier || isASAN)(
+  "a prebuilt cache is freed once it is replaced",
+  async () => {
+    using cwd = tempDir("bun-static-stale", {
+      "main.mjs": `const state = { list: [] };
+        function fill(count) {
+          for (let n = 0; n < count; n++) state.list.push(new Uint8Array(2 ** 20).fill(1));
+        }
+        fill(+process.argv[2]);
+        for (let round = 0; round < 40; round++) {
+          await new Promise(resolve => setImmediate(resolve));
+          Bun.gc(true);
+          if (round === 2) ((state.list = []), fill(1));
+        }
+        console.log(process.memoryUsage().heapUsed < 50e6, state.list[0][0]);`,
+    });
+    const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
+    const build = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--sealed"];
+    await run(...build, "--without=inference", "--record", "profile");
+    await run("./main", "1");
+    await run(...build, "--without=inference", "--profile", "profile");
+    expect(await Promise.all([1, 2, 3].map(() => run("./main", "100")))).toContainEqual(["true 1", ""]);
+  },
+  600_000,
+);
+
 test.skipIf(!hasTier)(
   "a field or a variable that only the build uses keeps the target of a weak reference",
   async () => {

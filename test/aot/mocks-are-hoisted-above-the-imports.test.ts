@@ -17,6 +17,9 @@ const differs = {
   "a compiled file throws what its factory threw at the mock call, and the factory is not called again": [
     "a chain of jest.mock()",
     "a factory before jest.requireActual()",
+    "a factory that ends its own mock in the second call leaves the module as it is",
+    "a factory that vi.fn() made",
+    "a file that exports from the module",
     "a later const",
     "a module that the file imports below the call is loaded with the mock",
     "a module that the test file imports is linked to both: bun:test",
@@ -25,6 +28,7 @@ const differs = {
     "an async factory after vi.importActual()",
     "an async factory before its first await",
     "an async factory before vi.importActual()",
+    "an async factory: what the file imports after the rejection is loaded with the mock",
     "an awaited vi.mock() with an async factory after vi.importActual()",
     "an import of the module below the call calls the factory, and the linked importer gets that mock",
     "jest.mock()",
@@ -33,7 +37,8 @@ const differs = {
     "the factory is called a second time, and the importer reads the original while it loads: a factory that throws",
     "the global jest",
     "the global vi",
-    "top-level code that never ends does not hold the tests of a file that does not wait for it",
+    "top-level code that never ends does not hold the tests of a file that does not wait for it: the event loop has a timer",
+    "top-level code that never ends does not hold the tests of a file that does not wait for it: the event loop has nothing to do",
     "top-level code that throws is the only error: a factory that rejects",
     "top-level code that throws is the only error: a factory that rejects, after an await",
     "top-level code that throws is the only error: a factory that throws at the call",
@@ -41,6 +46,7 @@ const differs = {
     "two files that a module imports, each with a mock of a module that it imports",
     "vi.mock() of bun:test",
     "vi.mock() of vitest",
+    "what jest.requireActual() returned in the second call stays the original",
     ...isolations.map(flags => `the files of the issue: ${flags}`),
   ].map(name => `${inAnImportedFile} > ${name}`),
   "a compiled module stays loaded for the next test file": ["jest", "vi"].flatMap(api =>
@@ -66,7 +72,7 @@ const sections = {
   "modes": 7,
   "a top-level variable in a factory of jest.mock": 18,
   "a top-level variable in a factory of vi.mock": 18,
-  [inAnImportedFile]: 2,
+  [inAnImportedFile]: 4,
   "errors": 3,
   "source locations": 4,
 };
@@ -99,6 +105,6 @@ test.each(Object.entries(sections))(
     expect(named("fail")).toEqual(differing.sort());
     expect(named("pass")).toHaveLength(passing);
     // A section that is not listed here would run in no case.
-    expect(Number(/^ *(\d+) filtered out$/m.exec(stderr)?.[1])).toBe(123 + 42 - passing - differing.length);
+    expect(Number(/^ *(\d+) filtered out$/m.exec(stderr)?.[1])).toBe(127 + 46 - passing - differing.length);
   },
 );

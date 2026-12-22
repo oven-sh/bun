@@ -1167,7 +1167,8 @@ static String messageOfUninitializedVariableError(JSC::VM& vm, JSValue error)
 }
 
 // Spreading a namespace throws on TDZ exports (import cycles) and on names a vi.mock() factory left out, so copy it with those as undefined.
-static JSObject* withoutUninitializedExports(Zig::GlobalObject* globalObject, JSObject* moduleNamespace)
+// `copiesAlways`: also if there are none, for a module that is about to be patched.
+static JSObject* withoutUninitializedExports(Zig::GlobalObject* globalObject, JSObject* moduleNamespace, bool copiesAlways = false)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1190,7 +1191,7 @@ static JSObject* withoutUninitializedExports(Zig::GlobalObject* globalObject, JS
         names.append(name);
         values.append(value);
     }
-    if (isInitialized)
+    if (isInitialized && !copiesAlways)
         return moduleNamespace;
     RELEASE_AND_RETURN(scope, objectWithExports(globalObject, names, values));
 }
@@ -6721,7 +6722,8 @@ static std::optional<size_t> recordBodyMock(Zig::GlobalObject* globalObject, JSC
 }
 #endif
 
-static void callHoistedFactoryAgainAfterTopLevelCode(Zig::GlobalObject*, JSModuleMock*, JSC::JSModuleNamespaceObject* linked);
+static JSC::AbstractModuleRecord* registeredRecord(Zig::GlobalObject*, const String& key);
+static void callHoistedFactoryAgainAfterTopLevelCode(Zig::GlobalObject*, JSModuleMock*, JSC::AbstractModuleRecord* file, JSC::JSModuleNamespaceObject* linked, JSC::JSPromise* pendingBody);
 
 __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callframe, ModuleMockFunction function)
 {
@@ -7559,8 +7561,12 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
         if (scope.exception() && mock->readUninitializedVariable && !loaded.compiledModule && scope.tryClearException()) [[unlikely]] {
             // No import is left to wait for if an importer that has yet to run is linked to the module. The factory is called again for that namespace.
             // An earlier call like this one has evicted the importers, so the registry does not have them: the module had yet to run, which only they can ask for.
-            if (loaded.esmNamespace && (hadYetToRun || hasUnevaluatedImporter(globalObject, loaded.esmNamespace->moduleRecord(), callerPath(vm, callframe))))
-                callHoistedFactoryAgainAfterTopLevelCode(globalObject, mock, loaded.esmNamespace);
+            // What a preload has mocked stays as it is: the preload's importers hold that namespace too.
+            if (loaded.esmNamespace && !(previous && previous->isFromPreload) && (hadYetToRun || hasUnevaluatedImporter(globalObject, loaded.esmNamespace->moduleRecord(), callerPath(vm, callframe)))) {
+                // The eviction below may take the caller out of the registry.
+                if (auto* file = registeredRecord(globalObject, callerPath(vm, callframe)))
+                    callHoistedFactoryAgainAfterTopLevelCode(globalObject, mock, file, loaded.esmNamespace, pendingBody);
+            }
             if (previous && !previous->isFromPreload) {
                 unmockModule(globalObject, previous, specifier, mock);
                 RETURN_IF_EXCEPTION(scope, {});
@@ -8421,18 +8427,23 @@ static void failPendingModulePatch(Zig::GlobalObject* globalObject, JSModuleMock
     scope.throwException(globalObject, error);
 }
 
-static JSC::AbstractModuleRecord* recordOfFactoryFile(Zig::GlobalObject* globalObject, JSModuleMock* mock)
+static JSC::AbstractModuleRecord* registeredRecord(Zig::GlobalObject* globalObject, const String& key)
 {
-    String file = fileOfFunction(mock->factory.get());
-    auto* entry = file.isEmpty() ? nullptr : Bun::testFileModuleLoader(globalObject)->registryEntry(JSC::Identifier::fromString(globalObject->vm(), file));
+    auto* entry = key.isEmpty() ? nullptr : Bun::testFileModuleLoader(globalObject)->registryEntry(JSC::Identifier::fromString(globalObject->vm(), key));
     return entry ? entry->record() : nullptr;
 }
 
 // The top-level code of `file`, while it waits at a top-level await.
 static JSC::JSPromise* pendingTopLevelCode(JSC::AbstractModuleRecord* file)
 {
-    JSC::JSPromise* topLevelCode = file ? file->asyncCapability() : nullptr;
+    JSC::JSPromise* topLevelCode = file->asyncCapability();
     return topLevelCode && topLevelCode->status() == JSC::JSPromise::Status::Pending ? topLevelCode : nullptr;
+}
+
+static bool didTopLevelCodeThrow(JSC::AbstractModuleRecord* file)
+{
+    auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(file);
+    return cyclic && cyclic->evaluationError();
 }
 
 // `linked` has left the registry, and importers that have yet to run read it. The end of the mock restores it, as for a module that was evicted after its patch.
@@ -8450,42 +8461,47 @@ static void overrideEvictedModuleExports(Zig::GlobalObject* globalObject, JSModu
 }
 
 // A hoisted factory is called at the mock call if the module is loaded, above the imports and the variables of its file. It read one of them.
-// As in Vitest and Jest, it can read them once the top-level code of the file has run. The context is the mock, with the namespace that importers read
-// if the call has evicted the module.
+// As in Vitest and Jest, it can read them once the top-level code of the file has run. The context is the mock with a pair: the record of that file,
+// and the namespace that importers read if the call has evicted the module.
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionCallHoistedFactoryAgain, __attribute__((minsize)), (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);
     JSValue context = callframe->argument(1);
-    auto* tuple = dynamicDowncast<JSC::InternalFieldTuple>(context);
-    auto* mock = toModuleMock(globalObject, scope, tuple ? tuple->getInternalField(0) : context);
+    auto [mock, pair] = toModuleMockWith<JSC::InternalFieldTuple>(globalObject, scope, context);
     RETURN_IF_EXCEPTION(scope, {});
-    auto* linked = tuple ? dynamicDowncast<JSC::JSModuleNamespaceObject>(tuple->getInternalField(1)) : nullptr;
+    auto* file = uncheckedDowncast<JSC::AbstractModuleRecord>(pair->getInternalField(0));
+    auto* linked = dynamicDowncast<JSC::JSModuleNamespaceObject>(pair->getInternalField(1));
     String specifier = mock->specifier->value(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    if (!isRegisteredModuleMock(globalObject, mock, specifier)) {
-        mock->hasPendingPatch = false;
+    if (!isRegisteredModuleMock(globalObject, mock, specifier))
         return JSValue::encode(jsUndefined());
-    }
 
-    auto* file = recordOfFactoryFile(globalObject, mock);
     if (JSC::JSPromise* topLevelCode = pendingTopLevelCode(file))
         return JSValue::encode(thenWithContext(globalObject, topLevelCode, jsFunctionCallHoistedFactoryAgain, jsFunctionCallHoistedFactoryAgain, context));
     // The loader reports what the top-level code threw.
-    if (auto* cyclic = file ? dynamicDowncast<JSC::CyclicModuleRecord>(file) : nullptr; cyclic && cyclic->evaluationError()) {
-        mock->hasPendingPatch = false;
+    if (didTopLevelCodeThrow(file)) {
         if (!linked)
             unmockModule(globalObject, mock, specifier);
         RELEASE_AND_RETURN(scope, JSValue::encode(jsUndefined()));
     }
+    // Nothing reads a module whose own code threw. The next import calls the factory.
+    if (linked && didTopLevelCodeThrow(linked->moduleRecord()))
+        return JSValue::encode(jsUndefined());
 
-    // The original that the factory asks for is the module that those importers read.
-    if (linked && mock->state == JSModuleMock::State::NotCalled && !mock->originalNamespace)
-        mock->originalNamespace.set(vm, mock, linked);
+    // The original that the factory asks for is the module that those importers read, as it is before the patch.
+    if (linked && mock->state == JSModuleMock::State::NotCalled && !mock->originalNamespace) {
+        JSObject* original = withoutUninitializedExports(globalObject, linked, true);
+        RETURN_IF_EXCEPTION(scope, {});
+        mock->originalNamespace.set(vm, mock, original);
+    }
     // Null if a load has called the factory meanwhile.
     JSC::JSPromise* pendingFactory = mock->run(globalObject, false);
     RETURN_IF_EXCEPTION(scope, {});
+    // The factory may have replaced or removed its own mock, which wins.
+    if (!isRegisteredModuleMock(globalObject, mock, specifier))
+        return JSValue::encode(jsUndefined());
     if (!linked) {
         if (!pendingFactory) {
             pendingFactory = JSC::JSPromise::create(vm, globalObject->promiseStructure());
@@ -8494,26 +8510,28 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionCallHoistedFactoryAgain, __at
         patchWhenFactorySettles(globalObject, mock, pendingFactory);
         return JSValue::encode(jsUndefined());
     }
+    // The tests start after the patch. Before the factory is called they do not wait: the top-level code may never end.
+    mock->hasPendingPatch = !!pendingFactory;
     if (pendingFactory)
         return JSValue::encode(thenWithContext(globalObject, pendingFactory, jsFunctionCallHoistedFactoryAgain, nullptr, context));
-    mock->hasPendingPatch = false;
-    if (mock->originalNamespace.get() == linked)
-        mock->originalNamespace.clear();
     overrideEvictedModuleExports(globalObject, mock, linked);
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(jsUndefined());
 }
 
-static void callHoistedFactoryAgainAfterTopLevelCode(Zig::GlobalObject* globalObject, JSModuleMock* mock, JSC::JSModuleNamespaceObject* linked)
+// `pendingBody`: the code of the module that `linked` is of waits for an import, and would assign over the patch.
+static void callHoistedFactoryAgainAfterTopLevelCode(Zig::GlobalObject* globalObject, JSModuleMock* mock, JSC::AbstractModuleRecord* file, JSC::JSModuleNamespaceObject* linked, JSC::JSPromise* pendingBody)
 {
     auto& vm = JSC::getVM(globalObject);
     mock->isCalledAgain = true;
-    // The tests start after the patch.
-    mock->hasPendingPatch = true;
-    // From a microtask, where the top-level code has ended or waits.
-    JSC::JSPromise* soon = JSC::JSPromise::create(vm, globalObject->promiseStructure());
-    soon->fulfill(vm, jsUndefined());
-    JSC::JSPromise* called = thenWithContext(globalObject, soon, jsFunctionCallHoistedFactoryAgain, nullptr, linked ? JSValue(moduleMockWith(globalObject, mock, linked)) : JSValue(mock));
+    // From a microtask, where the top-level code of `file` has ended or waits.
+    JSC::JSPromise* soon = pendingBody;
+    if (!soon) {
+        soon = JSC::JSPromise::create(vm, globalObject->promiseStructure());
+        soon->fulfill(vm, jsUndefined());
+    }
+    JSValue pair = JSC::InternalFieldTuple::create(vm, globalObject->internalFieldTupleStructure(), file, linked ? JSValue(linked) : jsUndefined());
+    JSC::JSPromise* called = thenWithContext(globalObject, soon, jsFunctionCallHoistedFactoryAgain, jsFunctionCallHoistedFactoryAgain, moduleMockWith(globalObject, mock, pair.asCell()));
     // A second failure ends the mock and is reported, like a factory that rejects.
     called->performPromiseThenWithContext(vm, globalObject, jsUndefined(), globalObject->thenable(jsFunctionMockModuleFactoryReject), JSC::JSPromise::create(vm, globalObject->promiseStructure()), mock);
 }
@@ -8546,8 +8564,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__forgetPendingModulePatches(Zig::
 
 extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__clearPendingVitestPatches(Zig::GlobalObject* globalObject)
 {
-    // Nor has a factory that waits for the top-level code of its file anything to settle.
-    forEachPendingModulePatch(globalObject, [&](JSModuleMock* mock) { mock->hasPendingPatch = !mock->isOfVitest() && !(mock->isCalledAgain && pendingTopLevelCode(recordOfFactoryFile(globalObject, mock))); });
+    forEachPendingModulePatch(globalObject, [](JSModuleMock* mock) { mock->hasPendingPatch = !mock->isOfVitest(); });
 }
 
 __attribute__((minsize)) static void giveBackPreloadModules(Zig::GlobalObject* globalObject)
@@ -9960,9 +9977,20 @@ BUN_DEFINE_HOST_FUNCTION(jsFunctionMockModuleFactoryReject, (JSC::JSGlobalObject
     if (mock->isFromPreload && mock->wasFactoryStartedByRequire && globalObject->vm().hasCompiledCode() && Bun__AOT__runsTestFilesAgain()) [[unlikely]]
         Bun::recordRepeatedFileRun(globalObject, specifier, "a factory that a require() started failed in a later run of a test file"_s);
 #endif
-    // The module is still under its key, and the patch waits for the second call.
-    if (mock->readUninitializedVariable && !mock->isCalledAgain && !vm.hasCompiledCode()) {
-        Zig::callHoistedFactoryAgainAfterTopLevelCode(globalObject, mock, nullptr);
+    // Only a function of the program tells which file declares it.
+    if (auto* file = mock->readUninitializedVariable && !mock->isCalledAgain && !vm.hasCompiledCode() ? Zig::registeredRecord(globalObject, Zig::fileOfFunction(mock->factory.get())) : nullptr) {
+        // As for a factory that throws at the mock call: the module leaves the registry, so what is loaded from here on calls the factory,
+        // and what is linked to it is patched after the second call. A mock that took over the patch of an earlier one patches in place,
+        // and so does one over the mock of a preload, whose importers hold that namespace too.
+        Zig::LoadedModule loaded;
+        if (!mock->patchedNamespace && !Zig::displacedPreloadMock(globalObject, specifier))
+            Zig::findLoadedESModule(globalObject, mock->specifier.get(), loaded);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (loaded.esmNamespace) {
+            Zig::evictModulesAndTheirImporters(globalObject, Vector<String> { specifier });
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+        Zig::callHoistedFactoryAgainAfterTopLevelCode(globalObject, mock, file, loaded.esmNamespace, nullptr);
         return JSC::JSValue::encode(JSC::jsUndefined());
     }
     scope.release();

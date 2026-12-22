@@ -348,7 +348,6 @@ impl DeferredSymlink {
 }
 
 /// The disk or the process has failed, so it is not about what the entry says or what the file system supports.
-#[cfg(unix)]
 fn is_resource_failure(errno: bun_sys::E) -> bool {
     use bun_sys::E;
     matches!(
@@ -357,7 +356,6 @@ fn is_resource_failure(errno: bun_sys::E) -> bool {
     )
 }
 
-#[cfg(unix)]
 fn only_resource_failure(result: bun_sys::Result<()>) -> bun_sys::Result<()> {
     result.or_else(|err| match is_resource_failure(err.get_errno()) {
         true => Err(err),

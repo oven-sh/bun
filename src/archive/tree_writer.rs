@@ -12,7 +12,7 @@ use bun_sys::{Fd, Mode};
 use bun_threading::serial_queue::{Consumer, SerialQueue};
 use bun_threading::{Guarded, ThreadPool};
 
-use crate::{EntryWriter, WriteStrategy};
+use crate::{EntryWriter, WriteStrategy, only_resource_failure};
 
 #[derive(Clone)]
 pub struct WriteError {
@@ -69,7 +69,10 @@ impl Output {
     /// A `Write` takes its bytes off the front of `bytes`.
     fn apply(&mut self, step: Step, bytes: &mut &[u8]) -> Result<()> {
         match step {
-            Step::MakeDirectory { path, perm } => make_directory(self.dir, &path, perm),
+            Step::MakeDirectory { path, perm } => {
+                only_resource_failure(make_directory(self.dir, &path, perm))
+                    .map_err(|err| WriteError::new(err, &path))?;
+            }
             Step::Create { path, perm } => {
                 let file = crate::create_file(
                     self.dir,
@@ -113,20 +116,22 @@ impl Consumer for Output {
 }
 
 #[cfg(not(windows))]
-fn make_directory(dir: Fd, path: &OSPath, perm: Mode) {
+fn make_directory(dir: Fd, path: &OSPath, perm: Mode) -> bun_sys::Maybe<()> {
     use bun_sys::{E, FdDirExt};
-    if let Err(err) = bun_sys::mkdirat_z(dir, path, crate::directory_mode(perm))
+    let made = bun_sys::mkdirat_z(dir, path, crate::directory_mode(perm));
+    if let Err(err) = &made
         && !matches!(err.get_errno(), E::EEXIST | E::ENOTDIR)
         && let Some(parent) = bun_paths::dirname(path)
     {
-        let _ = dir.make_path(parent);
-        let _ = bun_sys::mkdirat_z(dir, path, 0o777);
+        only_resource_failure(dir.make_path(parent))?;
+        return bun_sys::mkdirat_z(dir, path, 0o777);
     }
+    made
 }
 
 #[cfg(windows)]
-fn make_directory(dir: Fd, path: &OSPath, _perm: Mode) {
-    let _ = bun_sys::make_path::make_path(bun_sys::Dir::borrow(&dir), &path[..]);
+fn make_directory(dir: Fd, path: &OSPath, _perm: Mode) -> bun_sys::Maybe<()> {
+    bun_sys::make_path::make_path(bun_sys::Dir::borrow(&dir), &path[..])
 }
 
 /// Each file is a `create`, any number of `write`s and a `close`. An error is final, and may be that
@@ -157,7 +162,7 @@ impl TreeWriter {
         }
     }
 
-    /// If the directory cannot be made, it is creating a file in it that fails.
+    /// Only a resource failure, like a full disk, is an error. Otherwise it is creating a file in it that fails.
     pub fn make_directory(&mut self, path: OSPath, perm: Mode) -> Result<()> {
         self.add(Step::MakeDirectory { path, perm }, &[])
     }

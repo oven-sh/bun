@@ -414,6 +414,9 @@ describe.concurrent("bun fmt", () => {
       [{ ".prettierrc": '{"rangeStart": -1, "rangeEnd": -1, "cursorOffset": -2}' }, []],
       [{ "prettier.config.mjs": "export default { rangeStart: Infinity, cursorOffset: -Infinity };" }, []],
       [{ ".oxfmtrc.json": '{"rangeStart": 30, "rangeEnd": "x", "cursorOffset": 1}' }, []],
+      [{ ".oxfmtrc.json": '{"sortPackageJson.sortScripts": "x"}' }, []],
+      [{ ".prettierrc": "rangeEnd: x\noverrides: [{ files: a.js, options: { rangeEnd: 1000 } }]\n" }, []],
+      [{ ".prettierrc": "rangeStart: x\noverrides: [{ files: a.js, options: { rangeStart: 0 } }]\n" }, []],
     ])("leave the whole text to format: %j %j", async (configuration, args) => {
       const result = await format(configuration, [...args, "--stdin-filepath", "a.js"], { stdin: ugly });
       expect({ stdout: result.raw, stderr: result.stderr, exitCode: result.exitCode }).toEqual({
@@ -6067,10 +6070,10 @@ exports.format = async text => "by Prettier";
   test.each([
     ['{ "insertFinalNewline": "no" }', "Invalid insertFinalNewline value: no."],
     ['{ "sortPackageJson": "no" }', "Invalid sortPackageJson value: no."],
-    ['{ "sortPackageJson": { "sortScripts": 1 } }', "Invalid sortPackageJson.sortScripts value: 1."],
     ['{ "experimentalSortPackageJson": 0 }', "Invalid experimentalSortPackageJson value: 0."],
     ['{ "sortTailwindcss": "yes" }', "Invalid sortTailwindcss value: yes."],
     ['{ "svelte": 1 }', "Invalid svelte value: 1."],
+    ['{ "semi": 1, "overrides": [{ "files": ["a.js"], "options": { "semi": true } }] }', "Invalid semi value: 1."],
   ])("an .oxfmtrc.json that oxfmt rejects is an error: %s", async (config, message) => {
     const result = await format({ ".oxfmtrc.json": config, "a.js": ugly }, ["a.js"], { reads: ["a.js"] });
     expect(result.files["a.js"]).toBe(ugly);
@@ -6129,16 +6132,6 @@ exports.format = async text => "by Prettier";
     test.each(["--list-files", "--doctor"])("a directory, with %s", async flag => {
       const result = await format({ ...files, ".prettierrc": "{}\n" }, [flag], options);
       expect([result.stderr, result.exitCode]).toEqual([warning, 0]);
-    });
-
-    test.each([
-      [".prettierrc", '{ "useTabs": true }\n'],
-      [".editorconfig", "[*]\nindent_style = tab\n"],
-    ])("the directory that has %s", async (name, text) => {
-      const all = { [`locked/${name}`]: text, "locked/b.js": "{a}\n" };
-      const before = (dir: string) => chmodSync(join(dir, "locked"), 0o311);
-      const result = await format(all, ["b.js"], { ...options, before, cwd: "locked", reads: ["locked/b.js"] });
-      expect([result.files, result.exitCode]).toEqual([{ "locked/b.js": "{\n\ta;\n}\n" }, 0]);
     });
   });
 

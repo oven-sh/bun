@@ -4383,16 +4383,8 @@ describe.concurrent("ESLint 8 config files", () => {
   ])("import/no-unused-modules warns if it can't list the files: %j", async (options, why) => {
     const files = { "src/.eslintrc.json": unusedExports(options), "src/a.js": "export const a = 1;\n", "b.js": "" };
     const { problems, stderr, exitCode } = await lint(files, ["src"]);
-    expect(stderr).toContain(`warn: import/no-unused-modules is off: ${why}`);
+    expect(stderr).toContain(`warn: no-unused-modules is off: ${why}`);
     expect({ problems, exitCode }).toEqual({ problems: [], exitCode: 0 });
-  });
-
-  test("a malformed package.json is an error if `eslintIgnore` could be in it", async () => {
-    const files = { ".eslintrc.json": rc(eqeqeq), "package.json": '{ "eslintIgnore": [', "a.js": code };
-    const { problems, stderr, exitCode } = await lint(files);
-    expect(stderr).toContain("Cannot read config file: <dir>/package.json");
-    expect({ problems, exitCode }).toEqual({ problems: [], exitCode: 2 });
-    expect((await lint({ ...files, ".eslintignore": "" })).problems).toEqual(["a.js:2:7 eqeqeq"]);
   });
 
   test.each([
@@ -7579,36 +7571,6 @@ describe.skipIf(isWindows || process.getuid?.() === 0).concurrent("a file that c
     const { problems, stderr, exitCode } = await lint({ ...files, [name]: text }, ["."], { before });
     expect(stderr).toContain("Cannot read <dir>/locked.js: EACCES: ");
     expect({ problems, exitCode }).toEqual({ problems: [], exitCode: 2 });
-  });
-
-  const locking = (name: string) => (dir: string) => chmodSync(join(dir, name), 0);
-
-  // These runs fail with ESLint 8.57.1 too.
-  test.each([
-    ["sub/package.json", { eslintConfig: eqeqeq }],
-    ["package.json", { eslintIgnore: ["a.js"] }],
-  ])("ends the run if it can have ESLint 8's settings: %s", async (name, json) => {
-    const all = { ...files, ".eslintrc.json": rc(noVar), [name]: JSON.stringify(json) };
-    const { problems, stderr, exitCode } = await lint(all, ["."], { before: locking(name) });
-    expect(stderr).toContain(`Cannot read config file: <dir>/${name}\nError: EACCES: `);
-    expect({ problems, exitCode }).toEqual({ problems: [], exitCode: 2 });
-  });
-
-  test.each([
-    ["package.json", "sub"],
-    ["package.json", "."],
-    ["sub/package.json", "."],
-  ])("doesn't count as a config in a project without an .eslintrc file: %s from %j", async (name, cwd) => {
-    const all = { [name]: "{}", "sub/b.js": "export {};\n" };
-    const { stderr, exitCode } = await lint(all, ["."], { before: locking(name), cwd });
-    expect({ stderr, exitCode }).toEqual({ stderr: "✓ No problems in 1 file", exitCode: 0 });
-  });
-
-  test("takes no longer for each package.json above it that can't be read either", async () => {
-    const names = Array.from({ length: 40 }, (_, depth) => Buffer.alloc(2 * depth, "a/") + "package.json");
-    const all = { ...Object.fromEntries(names.map(name => [name, "{}"])), "b.js": "export {};\n" };
-    const { exitCode } = await lint(all, ["."], { before: dir => names.forEach(name => locking(name)(dir)) });
-    expect(exitCode).toBe(0);
   });
 });
 

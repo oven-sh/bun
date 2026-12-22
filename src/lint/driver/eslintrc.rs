@@ -162,17 +162,6 @@ fn error_of(found: &Json) -> Option<&[u8]> {
 /// Used when the script's output has nothing for the requested item.
 const NOT_LOADED: &[u8] = b"The file could not be loaded.";
 
-/// The field `name` of the `package.json` at `path`, which contains `text`.
-fn package_field(path: &[u8], text: &[u8], name: &[u8]) -> Result<Option<Json>, Vec<u8>> {
-    let lacks_field = |it: Json| it.get(name).is_none();
-    match json::parse(text) {
-        Some(package) => Ok(package.get(name).cloned()),
-        // It's nested deeper than a config can be, which only matters if the field is in it.
-        None if json_parse(text).is_ok_and(lacks_field) => Ok(None),
-        None => Err(cannot_read(path, b"Invalid JSON.")),
-    }
-}
-
 /// `loadConfigFile`: the config in the file at `path`. `None` for a `package.json` without `eslintConfig`, or a program
 /// that exports nothing.
 fn read(path: &[u8], modules: &mut Modules) -> Result<Option<Json>, Vec<u8>> {
@@ -201,7 +190,13 @@ fn read(path: &[u8], modules: &mut Modules) -> Result<Option<Json>, Vec<u8>> {
         Err(why) => Err(cannot_read(path, &why)),
     };
     if name == b"package.json" {
-        return package_field(path, &text, b"eslintConfig");
+        let has_no_config = |it: Json| it.get(b"eslintConfig").is_none();
+        return match json::parse(&text) {
+            Some(package) => Ok(package.get(b"eslintConfig").cloned()),
+            // It's nested deeper than a config can be, which only matters if there is a config in it.
+            None if json_parse(&text).is_ok_and(has_no_config) => Ok(None),
+            None => Err(cannot_read(path, b"Invalid JSON.")),
+        };
     }
     Ok(Some(if name.ends_with(b".json") {
         json()?
@@ -300,24 +295,14 @@ fn in_directory(
 
 /// True if `directory` has an ESLint 8 configuration file.
 pub(crate) fn has_eslintrc_file(directory: &[u8]) -> bool {
-    // A `package.json` that can't be read counts where the project is known to have such files.
-    let is_known_above = || {
-        let mut above = paths::ancestors(directory).skip(1);
-        above.any(|it| has_eslintrc_file_or(it, &|| false))
-    };
-    has_eslintrc_file_or(directory, &is_known_above)
-}
-
-fn has_eslintrc_file_or(directory: &[u8], if_unreadable: &dyn Fn() -> bool) -> bool {
     let file_exists = |name: &&[u8]| fs::is_file(&paths::join(directory, name));
     NAMES.iter().any(|name| match *name {
         // One that can't be parsed counts as a config. The error is reported when it's loaded.
         b"package.json" => {
             file_exists(name)
-                && match fs::read(&paths::join(directory, name)) {
-                    Ok(it) => json::parse(&it).is_none_or(|it| it.get(b"eslintConfig").is_some()),
-                    Err(_) => if_unreadable(),
-                }
+                && fs::read(&paths::join(directory, name)).is_ok_and(|it| {
+                    json::parse(&it).is_none_or(|it| it.get(b"eslintConfig").is_some())
+                })
         }
         _ => file_exists(name),
     })
@@ -391,12 +376,10 @@ pub(crate) fn ignore_file(
         None if fs::is_file(&default) => &default,
         None => {
             let package = paths::join(cwd, b"package.json");
-            if !fs::is_file(&package) {
+            let Some(json) = fs::read(&package).ok().and_then(|it| json::parse(&it)) else {
                 return Ok(None);
-            }
-            let text = fs::read(&package);
-            let text = text.map_err(|error| Fatal(cannot_read(&package, &fs::describe(&error))))?;
-            return match &package_field(&package, &text, b"eslintIgnore").map_err(Fatal)? {
+            };
+            return match json.get(b"eslintIgnore") {
                 None => Ok(None),
                 Some(Json::Array(all)) => Ok(Some(patterns(
                     b"eslintIgnore in package.json",

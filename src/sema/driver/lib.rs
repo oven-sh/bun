@@ -2127,6 +2127,8 @@ pub struct Report {
     pub has_bun_types_installed: bool,
     /// By `package.json`.
     pub not_installed: Vec<NotInstalled>,
+    /// What a solution references and can't be read, if it left a file with the default options.
+    pub missing_projects: Vec<Vec<u8>>,
     /// The scripts of pages that checked files import, which aren't in those files' program.
     scripts_elsewhere: Vec<Vec<u8>>,
     /// `UseCaseSensitiveFileNames`
@@ -2826,8 +2828,6 @@ struct Projects {
     /// An entry point is JavaScript (`Request::are_entry_points`). It belongs to the project that would include it
     /// under `allowJs`.
     includes_javascript: bool,
-    /// The configuration files that are missing or can't be read, of a solution that left a file without a project.
-    missing: Vec<(Vec<u8>, Category)>,
 }
 
 impl Projects {
@@ -2870,8 +2870,7 @@ impl Projects {
 
     /// Returns the first of `config` and the projects it references, directly or indirectly, that has `file` among its
     /// files. If a project that this one references has it too, the file is checked there: in the one that refers to it
-    /// it's the source of a project reference (`IsSourceFromProjectReference`). `Err` has the configuration files that
-    /// are missing or can't be read.
+    /// it's the source of a project reference (`IsSourceFromProjectReference`).
     fn find_project_with(
         &mut self,
         disk: &host::Disk,
@@ -2879,27 +2878,22 @@ impl Projects {
         config: &[u8],
         file: &[u8],
         follows_references: bool,
-    ) -> Result<Vec<u8>, Vec<Vec<u8>>> {
+    ) -> Option<Vec<u8>> {
         let case_sensitivity = disk.case_sensitivity();
-        let (mut seen, mut missing): (Vec<Vec<u8>>, _) = (Vec::new(), Vec::new());
+        let mut seen: Vec<Vec<u8>> = Vec::new();
         // The configuration files still to visit, next one last. It's a loop because a chain of references can be
         // arbitrarily long.
         let mut pending = vec![config.to_vec()];
         let mut owner = None;
         while let Some(config) = pending.pop() {
             let is_seen = |it: &Vec<u8>| is_same_path(it, &config, case_sensitivity);
-            if seen.iter().any(is_seen) {
+            if seen.iter().any(is_seen) || !disk.is_file(&config) {
                 continue;
             }
             seen.push(config.clone());
             let is_new = !self.files.contains_key(&config);
             let includes_javascript = self.includes_javascript;
-            let project = match disk.is_file(&config) {
-                true => self.load(disk, request, &config),
-                false => None,
-            };
-            let Some(project) = project else {
-                missing.push(config);
+            let Some(project) = self.load(disk, request, &config) else {
                 continue;
             };
             let references = project.references.iter().rev();
@@ -2931,7 +2925,7 @@ impl Projects {
             }
             pending.extend(references);
         }
-        owner.ok_or(missing)
+        owner
     }
 
     /// Adds the configuration file and the files of `config` and of the projects it references, directly or indirectly.
@@ -2980,10 +2974,9 @@ impl Projects {
         let Some(nearest) = nearest else {
             return if must_include { Err(None) } else { Ok(None) };
         };
-        let missing = match self.find_project_with(disk, request, &nearest, path, true) {
-            Ok(owner) => return Ok(Some(owner)),
-            Err(missing) => missing,
-        };
+        if let Some(owner) = self.find_project_with(disk, request, &nearest, path, true) {
+            return Ok(Some(owner));
+        }
         // `getAncestorConfigFileName`
         let mut below = nearest.clone();
         loop {
@@ -2998,7 +2991,7 @@ impl Projects {
             let Some(above) = parent.and_then(|it| config::find_config(disk, it)) else {
                 break;
             };
-            if let Ok(owner) = self.find_project_with(disk, request, &above, path, true) {
+            if let Some(owner) = self.find_project_with(disk, request, &above, path, true) {
                 return Ok(Some(owner));
             }
             below = above;
@@ -3006,21 +2999,6 @@ impl Projects {
         let project = self.load(disk, request, &nearest);
         let is_solution =
             project.is_some_and(|it| it.files.is_empty() && !it.references.is_empty());
-        if is_solution && !must_include && !request.are_entry_points {
-            for config in missing {
-                // A pruned monorepo lacks the projects of other directories.
-                let directory = parent_directory(&config);
-                let category = match contains_path(directory, path, disk.case_sensitivity()) {
-                    true => Category::Error,
-                    false => Category::Warning,
-                };
-                match self.missing.iter_mut().find(|it| it.0 == config) {
-                    Some(known) if category == Category::Error => known.1 = category,
-                    Some(_) => {}
-                    None => self.missing.push((config, category)),
-                }
-            }
-        }
         Err((!is_solution).then_some(nearest))
     }
 }
@@ -3297,7 +3275,7 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
             let listed = (request.listed_projects.filter(|_| explicit.is_none()))
                 .map_or(&[][..], |it| it.of(path, case_sensitivity));
             let first = (listed.iter())
-                .find_map(|it| (projects.find_project_with(disk, request, it, path, false)).ok());
+                .find_map(|it| projects.find_project_with(disk, request, it, path, false));
             if first.is_some() {
                 add(first, Extent::Project, path.clone());
                 continue;
@@ -3373,14 +3351,6 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
             (files.into_iter()).for_each(|(owner, file)| add(owner, Extent::Project, file));
         }
     }
-    for &(ref config, category) in &projects.missing {
-        let code = if disk.is_file(config) { 5083 } else { 6053 };
-        let problem = global(code, &[displayed_path(config)]);
-        (report.diagnostics).push(Diagnostic {
-            category,
-            ..problem
-        });
-    }
     // Drops a file that was passed in addition to a directory that contains it.
     let in_directories: FxHashSet<Vec<u8>> = (by_project.iter())
         .filter(|it| it.1 == Extent::Graph)
@@ -3410,6 +3380,21 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
             b"'",
         ]));
         return report;
+    }
+    // The configuration file of a file that has no project is a solution.
+    let without_project = by_project.iter().filter(|it| it.0.is_none());
+    let solutions: FxHashSet<Vec<u8>> = (without_project.flat_map(|it| &it.2))
+        .filter_map(|file| config_in(parent_directory(file)))
+        .collect();
+    for solution in &solutions {
+        let solution = projects.load(disk, request, solution);
+        let mut references: Vec<Vec<u8>> = (solution.iter().flat_map(|it| &it.references))
+            .map(|it| config::resolve_config_file_name_of_project_reference(&it.path))
+            .collect();
+        // `owner_of` has loaded the ones that exist.
+        references
+            .retain(|it| !disk.is_file(it) || matches!(projects.loaded.get(it), Some(Err(_))));
+        report.missing_projects.append(&mut references);
     }
     let is_single_project = by_project.len() == 1;
     let paths_of = |files: &'_ [Vec<u8>]| -> Vec<Vec<u8>> {
@@ -5083,9 +5068,6 @@ fn sort_and_deduplicate_with(
         let is_same = equal_diagnostics_no_related_info(first, next);
         if is_same {
             first.class = first.class.stricter(next.class);
-            if (first.category, next.category) == (Category::Warning, Category::Error) {
-                first.category = Category::Error;
-            }
             first.subject = first.subject.or(next.subject);
             first.related.append(&mut next.related);
             first.related.shared_sort_by_as_go(compare_diagnostics);

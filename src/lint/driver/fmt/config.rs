@@ -64,9 +64,6 @@ const NAMES: [&[u8]; 24] = [
     b".prettierrc.toml",
 ];
 
-/// What else [`Configs::scope`] looks for.
-const OTHER_NAMES: [&[u8]; 3] = [b".git", b".hg", b".editorconfig"];
-
 /// The number of leading [`NAMES`] that are oxfmt's.
 const OXFMT_NAME_COUNT: usize = 4;
 
@@ -472,13 +469,17 @@ fn settings(json: &Json, flavor: Flavor) -> Settings {
             Json::Object(_)
                 if name == b"sortPackageJson" || name == b"experimentalSortPackageJson" =>
             {
-                let mut sorts_scripts = Vec::new();
-                match value.get(b"sortScripts") {
-                    None | Some(Json::Null) => sorts_scripts.extend_from_slice(b"false"),
-                    Some(value) => write_json(&mut sorts_scripts, value),
-                }
-                settings.push((b"sortPackageJson".to_vec(), b"true".to_vec()));
-                settings.push((b"sortPackageJson.sortScripts".to_vec(), sorts_scripts));
+                let name = &b"sortPackageJson".to_vec();
+                let sorts_scripts = value.get(b"sortScripts").and_then(Json::as_bool) == Some(true);
+                settings.push((name.clone(), b"true".to_vec()));
+                settings.push((
+                    b"sortPackageJson.sortScripts".to_vec(),
+                    if sorts_scripts {
+                        b"true".to_vec()
+                    } else {
+                        b"false".to_vec()
+                    },
+                ));
                 continue;
             }
             // Turn it on, and store each of its properties separately.
@@ -1740,11 +1741,7 @@ impl<'c> Configs<'c> {
             }
         }
         for directory in missing.into_iter().rev() {
-            let entries = fs::list(directory).map_or_else(
-                // Its files can be opened by name if it only lacks the permission to read.
-                || fs::entries_named(directory, NAMES.iter().chain(&OTHER_NAMES)),
-                |it| it.entries,
-            );
+            let entries = fs::list(directory).map_or_else(Vec::new, |it| it.entries);
             let found = match &above {
                 Some(Ok(above)) => self.scope(directory, &entries, Some(above), &|| true),
                 None => self.scope(directory, &entries, None, &|| true),
@@ -2096,6 +2093,11 @@ impl<'c> Configs<'c> {
             let matches_file =
                 |it: &&Override| relative.as_ref().is_some_and(|path| it.matches(path));
             for it in config.overrides.iter().filter(matches_file) {
+                // Prettier only validates what the overrides leave.
+                if config.flavor == Flavor::Prettier {
+                    let is_set = |name| it.settings.iter().any(|it| it.0 == name);
+                    from_config.retain(|it| !OPTIONS.contains(&it.0) || !is_set(it.0));
+                }
                 from_config.extend(it.settings.iter().map(|it| (&it.0[..], &it.1[..])));
             }
             // oxfmt has no such options.
@@ -2230,7 +2232,8 @@ impl<'c> Configs<'c> {
                 }
                 b"insertFinalNewline" if is_known(name) => omits_final_newline = value == b"false",
                 b"sortPackageJson" | b"sortPackageJson.sortScripts" if is_known(name) => {
-                    if resolved.options.set(name, value).is_err() && is_oxfmt {
+                    let is_invalid = resolved.options.set(name, value).is_err();
+                    if is_invalid && is_oxfmt && name == b"sortPackageJson" {
                         return Err(invalid_value(name, value));
                     }
                     sets_package_json_sorting = true;

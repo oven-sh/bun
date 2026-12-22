@@ -4712,50 +4712,59 @@ after/src/reader.ts(2,14): error TS2322: Type '"second"' is not assignable to ty
       expect(results[10].stderr).not.toMatch(/TS17004|TS5097|TS6142/);
     });
 
-    test("path arguments: reports the missing projects of a solution that has none for the file", async () => {
-      const files = {
-        "console.d.ts": "",
-        "src/a.ts": `export const a = 1;\n`,
-        "lib/tsconfig.json": JSON.stringify({ compilerOptions: options }),
-        "lib/b.ts": `export const b = 1;\n`,
-      };
-      const solution = (...paths: string[]) =>
-        project({
-          ...files,
-          "tsconfig.json": JSON.stringify({ files: [], references: paths.map(path => ({ path })) }),
-        });
-      using beside = solution("./tsconfig.app.json", "./lib");
-      using elsewhere = solution("./gone", "./lib");
-      using pruned = solution("./gone");
-      const results = await Promise.all([
-        check(beside, ["src"]),
-        check(beside, ["src/a.ts"]),
-        check(beside, [".", "src/a.ts"]),
-        check(beside, ["lib"]),
-        check(elsewhere, ["src"]),
-        check(pruned, ["src"]),
-        check(elsewhere, [".", "src/a.ts"]),
-        check(elsewhere, ["src", "."]),
-        check(beside, ["--no-follow-imports", "src/a.ts"]),
-        run(String(beside), ["--check", "src/a.ts"]),
-        run(String(beside), ["build", "--check", "--minify", "src/a.ts"]),
-      ]);
-      const missing = [`error TS6053: File '<dir>/tsconfig.app.json' not found.`, 1];
-      const gone = [`warning TS6053: File '<dir>/gone/tsconfig.json' not found.`, 0];
-      const goneFromBuild = [`error TS6053: File '<dir>/gone/tsconfig.json' not found.`, 1];
-      expect(results.map(it => [it.stdout, it.exitCode])).toEqual([
-        missing,
-        missing,
-        missing,
-        ["", 0],
-        gone,
-        gone,
-        goneFromBuild,
-        goneFromBuild,
-        [expect.stringContaining(missing[0] as string), 1],
-        ["", 0],
-        [expect.stringContaining("=1"), 0],
-      ]);
+    const cannotRead = (what: string) =>
+      `note: Cannot read the referenced project ${what}. Files that no other project includes get the default compiler options.\n`;
+
+    test("path arguments: names the missing projects of a solution that has none for the file", async () => {
+      const solution = (...paths: string[]) => JSON.stringify({ files: [], references: paths.map(path => ({ path })) });
+      using dir = tempDir("bun-check", {
+        "a/tsconfig.json": solution("./tsconfig.app.json", "./lib"),
+        "a/src/a.ts": `export const a = 1;\n`,
+        "a/lib/tsconfig.json": JSON.stringify({ compilerOptions: options }),
+        "a/lib/b.ts": `export const b = 1;\n`,
+        "b/tsconfig.json": solution("./gone", "../a/tsconfig.app.json", "./away"),
+        "b/c.ts": `export const c = 1;\n`,
+        // From above, only the files that have a project are checked.
+        "c/d/tsconfig.json": solution("./tsconfig.app.json", "./tsconfig.node.json"),
+        "c/d/tsconfig.app.json": JSON.stringify({ compilerOptions: options, include: ["src"] }),
+        "c/d/src/e.ts": `export const e = 1;\n`,
+        "c/d/tool.ts": `export const f: string = 1;\n`,
+        "c/g.ts": `export const g = 1;\n`,
+        "h/tsconfig.json": solution("./i\n::error::j.json"),
+        "h/k.ts": `export const k = 1;\n`,
+      });
+      const results = await Promise.all(
+        [["a/src"], ["a/src/a.ts"], ["-p", "a", "a/src/a.ts"], ["a/src", "b/c.ts"], ["h/k.ts"], ["a/lib"], ["c"]].map(
+          args => check(dir, args),
+        ),
+      );
+      expect(results).toEqual(
+        [
+          cannotRead(`"a/tsconfig.app.json"`) + "✓ No type errors in 1 file [time]",
+          cannotRead(`"a/tsconfig.app.json"`) + "✓ No type errors in 1 file [time]",
+          cannotRead(`"a/tsconfig.app.json"`) + "✓ No type errors in 1 file [time]",
+          cannotRead(`"a/tsconfig.app.json" and 2 more`) + "✓ No type errors in 2 files [time]",
+          // The helper turns the `\` into a `/`.
+          cannotRead(`"h/i/n::error::j.json"`) + "✓ No type errors in 1 file [time]",
+          "✓ No type errors in 1 file [time]",
+          "✓ No type errors in 2 files across 2 projects [time]",
+        ].map(stderr => ({ stdout: "", stderr, exitCode: 0 })),
+      );
+    });
+
+    // Mode 000 doesn't stop root, and Windows has no such mode.
+    test.skipIf(isWindows || isRoot)("path arguments: names a solution's project without read permission", async () => {
+      using dir = project({
+        "tsconfig.json": JSON.stringify({ files: [], references: [{ path: "./tsconfig.app.json" }] }),
+        "tsconfig.app.json": JSON.stringify({ compilerOptions: options }),
+        "a.ts": `export const a = 1;\n`,
+      });
+      chmodSync(join(String(dir), "tsconfig.app.json"), 0);
+      expect(await check(dir, ["a.ts"])).toEqual({
+        stdout: "",
+        stderr: cannotRead(`"tsconfig.app.json"`) + "✓ No type errors in 1 file [time]",
+        exitCode: 0,
+      });
     });
 
     test("path arguments: checks each file with its own project's compiler options", async () => {

@@ -320,19 +320,6 @@ fn list_until_error(path: &[u8]) -> (Option<Listing>, Option<bun_sys::Error>) {
     (Some(listing), error)
 }
 
-/// The entries of the directory at `path` that have one of `names`.
-pub(crate) fn entries_named<'n>(
-    path: &[u8],
-    names: impl Iterator<Item = &'n &'n [u8]>,
-) -> Vec<Entry> {
-    let found = names.filter_map(|name| {
-        let (kind, _) = link_kind_and_size(&paths::join(path, name))?;
-        let name = name.to_vec();
-        Some(Entry { name, kind })
-    });
-    found.collect()
-}
-
 /// Returns `path` with symlinks resolved and every name spelled as its directory stores it.
 pub(crate) fn real_path(path: &[u8]) -> Option<Vec<u8>> {
     let mut buffer = path_buffer_pool::get();

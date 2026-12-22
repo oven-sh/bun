@@ -1282,7 +1282,7 @@ impl Run<'_> {
             let run_state = (&*linter, environment, &js_plugins);
             let warn = |it: &[u8]| loader.warn(&[it]);
             discover::list_as_eslint_8(run_state, &pool, patterns, extensions, &warn)
-                .inspect_err(|why| loader.warn(&[b"import/no-unused-modules is off: ", why]))
+                .inspect_err(|why| loader.warn(&[b"no-unused-modules is off: ", why]))
         }));
         let format = match self.format(flavor) {
             Ok(format) => format,

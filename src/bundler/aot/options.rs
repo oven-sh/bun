@@ -334,7 +334,7 @@ fn in_memory_files(input: &OptionsInput<'_, '_, '_>) -> (Vec<(Vec<u8>, Vec<u8>)>
     let by_path = in_memory_files_by_path(file_map, input.working_directory);
     let mut over_disk = Vec::new();
     let files = by_path.into_iter().map(|(path, (key, contents))| {
-        if file_map.names_file_on_disk(key) {
+        if file_map.names_file_on_disk(key, input.bundle_options.preserve_symlinks) {
             over_disk.push(path.clone());
         }
         (path, contents.to_vec())

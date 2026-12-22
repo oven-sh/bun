@@ -79,13 +79,23 @@ pub(crate) fn resolve_import<'a>(
         record.loader = Some(Loader::Empty);
     }
 
-    // `require("yargs/yargs")`. Unlike in esbuild, "./CNAME" or "pkg/LICENSE" is an asset.
+    load_required_program_as_javascript(&transpiler.options, record, &mut result);
+    Ok(result)
+}
+
+/// `require("yargs/yargs")`. Unlike in esbuild, "./CNAME" or "pkg/LICENSE" is an asset.
+pub(crate) fn load_required_program_as_javascript(
+    options: &BundleOptions<'_>,
+    record: &mut ImportRecord<'_>,
+    result: &mut ResolveResult<'_>,
+) {
+    let path = &result.path_pair.primary;
     if record.kind == ImportKind::Require
         && record.loader.is_none()
         && !result.flags.is_external()
         && path.is_file()
         && !strings::contains_char(path.name().filename, b'.')
-        && path.loader(&transpiler.options.loaders).is_none()
+        && path.loader(&options.loaders).is_none()
         && path.is_node_module()
         && is_javascript_module(path.text)
     {
@@ -93,8 +103,6 @@ pub(crate) fn resolve_import<'a>(
         // The "type" of its package is only for ".js" files.
         result.module_type = ModuleType::Unknown;
     }
-
-    Ok(result)
 }
 
 /// Parsing is not enough: "1.0" and "example.com" are valid JavaScript.

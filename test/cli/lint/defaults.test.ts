@@ -1002,8 +1002,9 @@ export const Bound = props => {
   return <ul>{props.items.map(function (item) { return this.prefix + item; }, props)}{unbound()}</ul>;
 };
 export const Portal = memo(() => createPortal({ open() { this.setState({}); } }, document.body));
+export const Sheet = memo(forwardRef((props, ref) => createPortal({ open() { this.setState({}); } }, ref)));
 `,
-      // An arrow function has the `this` around it, here the one of a method or of a constructor.
+      // An arrow function has the `this` around it, here the one of a method, of a constructor or of a callback.
       "around.jsx": `import { Component } from "react";
 export class Table extends Component {
   render() { const Row = () => <tr>{this.props.row}</tr>; return <table><Row /></table>; }
@@ -1013,6 +1014,7 @@ export class Store {
 }
 export const cells = { cell() { const Cell = () => <td>{this.width}</td>; return Cell; } };
 export function Grid() { this.Cell = () => <td>{this.width}</td>; }
+it("renders", function () { const Wrapper = () => <Provider store={this.store} />; mount(<Wrapper />); });
 `,
       // Every `this` here is the one of the component.
       "component.jsx": `import { Component, memo } from "react";
@@ -1028,7 +1030,7 @@ export class Counter extends Component {
 `,
       // A function that is given the component's `this`, a component that returns no JSX, a createReactClass mixin, a
       // component from a function that is only called.
-      "given.jsx": `import { memo } from "react";
+      "given.jsx": `import React, { Children, forwardRef, memo } from "react";
 import { createPortal } from "react-dom";
 import createReactClass from "create-react-class";
 export function List(props) {
@@ -1045,6 +1047,15 @@ export function Items(props) {
   return <ul>{React.Children.map(props.children, function (child) { return <li className={this.props.item}>{child}</li>; }, this)}</ul>;
 }
 export function withLabel(Wrapped) { return props => <Wrapped {...props} label={this.props.label} />; }
+export function Forms(props) {
+  const a = function () { return this.props.a; }.apply(this);
+  const b = Reflect.apply(function () { return this.props.b; }, this, []);
+  const c = Array.from(props.items, function (item) { return this.props.c + item; }, this);
+  const d = Array.fromAsync(props.items, function (item) { return this.props.d + item; }, this);
+  Children.forEach(props.children, function (child) { this.props.e(child); }, this);
+  return <ul>{Children.map(props.children, function (child) { return this.props.f(child); }, this)}{[a, b, c, d]}</ul>;
+}
+export const Both = memo(forwardRef(function (props, ref) { this.setState({}); return createPortal(props.children, ref); }));
 `,
     };
     const { native, eslint } = await inBothModes(files, rules);
@@ -1067,6 +1078,13 @@ export function withLabel(Wrapped) { return props => <Wrapped {...props} label={
       "given.jsx:11:24 error react/no-set-state",
       "given.jsx:15:91 error react/no-this-in-sfc",
       "given.jsx:17:81 error react/no-this-in-sfc",
+      "given.jsx:19:34 error react/no-this-in-sfc",
+      "given.jsx:20:48 error react/no-this-in-sfc",
+      "given.jsx:21:62 error react/no-this-in-sfc",
+      "given.jsx:22:67 error react/no-this-in-sfc",
+      "given.jsx:23:55 error react/no-this-in-sfc",
+      "given.jsx:24:70 error react/no-this-in-sfc",
+      "given.jsx:26:61 error react/no-set-state",
     ];
     expect(native).toEqual(ofComponent);
     expect(eslint).toEqual([
@@ -1075,6 +1093,7 @@ export function withLabel(Wrapped) { return props => <Wrapped {...props} label={
       "around.jsx:6:33 error react/no-set-state",
       "around.jsx:8:57 error react/no-this-in-sfc",
       "around.jsx:9:49 error react/no-this-in-sfc",
+      "around.jsx:10:68 error react/no-this-in-sfc",
       ...ofComponent,
       "own.jsx:4:57 error react/no-this-in-sfc",
       "own.jsx:5:31 error react/no-this-in-sfc",
@@ -1090,6 +1109,7 @@ export function withLabel(Wrapped) { return props => <Wrapped {...props} label={
       "own.jsx:15:40 error react/no-this-in-sfc",
       "own.jsx:16:56 error react/no-this-in-sfc",
       "own.jsx:18:58 error react/no-set-state",
+      "own.jsx:19:78 error react/no-set-state",
     ]);
   });
 

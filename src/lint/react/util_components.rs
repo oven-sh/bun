@@ -275,6 +275,17 @@ fn is_given_this_around(func: Func<'_>) -> bool {
     }
 }
 
+/// True if `func` is an argument of a call: `it("renders", function () {})`.
+fn is_callback(func: Func<'_>) -> bool {
+    let Node::Expr(e) = func.owner() else {
+        return false;
+    };
+    matches!(
+        e.parent().as_expr().map(Expr::kind),
+        Some(ExprKind::Call(call) | ExprKind::New(call)) if call.callee() != e
+    )
+}
+
 /// True if `this` in `func` isn't the `this` of the code around it.
 pub(crate) fn has_own_this(func: Func<'_>) -> bool {
     !func.is_arrow() && !is_given_this_around(func)
@@ -290,19 +301,13 @@ fn binds_this(scope: Scope<'_>) -> bool {
     }
 }
 
-/// The function of a function component: the component itself, or what its `memo` and `forwardRef` calls wrap.
+/// The function of a function component: the component itself, or what its `memo` or `forwardRef` call wraps. Of
+/// `memo(forwardRef(function () {}))` the inner call is a component too, and the closer one.
 fn function_of_component(component: Node<'_>) -> Option<Func<'_>> {
-    let mut e = match component {
-        Node::Func(func) => return Some(func),
-        Node::Expr(e) => e,
-        _ => return None,
-    };
-    loop {
-        let argument = e.as_call()?.args().first()?;
-        match argument.as_fn() {
-            Some(func) => return Some(func),
-            None => e = argument,
-        }
+    match component {
+        Node::Func(func) => Some(func),
+        Node::Expr(e) => e.as_call()?.args().first()?.as_fn(),
+        _ => None,
     }
 }
 
@@ -660,9 +665,10 @@ impl<'a> Components<'a> {
     }
 
     /// For an arrow function inside `scope` that is a component: false if its `this` is an object that isn't a
-    /// component, which is the `this` of a method, a class field, a static block or a constructor. At the top of the
-    /// file and in a function that is only called, like `function withLabel(Wrapped) { return props => .. }`, the
-    /// `this` is `undefined`, as it is in a component.
+    /// component, which is the `this` of a method, a class field, a static block or a constructor. So is the `this`
+    /// of a callback, like the function of a Mocha test: what calls it decides. At the top of the file and in a
+    /// function that is only called, like `function withLabel(Wrapped) { return props => .. }`, the `this` is
+    /// `undefined`, as it is in a component.
     fn is_this_of_component(&mut self, scope: Option<Scope<'a>>) -> bool {
         let Some(binder) = scope.and_then(|it| it.chain().find(|it| binds_this(*it))) else {
             return true;
@@ -672,11 +678,12 @@ impl<'a> Components<'a> {
             Node::Func(func) => {
                 self.is_passed_to_wrapper(node)
                     || self.get_stateless_component(node).is_some()
-                    || ast_utils::is_default_this_binding_with(
-                        func,
-                        true,
-                        &mut ast_utils::ThisBindingMemo::default(),
-                    )
+                    || (!is_callback(func)
+                        && ast_utils::is_default_this_binding_with(
+                            func,
+                            true,
+                            &mut ast_utils::ThisBindingMemo::default(),
+                        ))
             }
             _ => false,
         }

@@ -415,7 +415,7 @@ fn is_first_entry_point_held(text: &str) -> (bool, bool) {
         );
         assert!(files.module(main).tree_readers != TreeReaders::Referrers);
         assert!(files.module(other).is_leaf());
-        let has_tree = || files.has_tree(main);
+        let has_tree = || !files.hir(main).stmts.is_empty();
         let had_tree = AtomicBool::new(false);
         let build = check(program, &|_, file| {
             if file == other {

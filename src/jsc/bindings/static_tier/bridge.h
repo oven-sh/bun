@@ -278,11 +278,20 @@ RARE void anchor_tied(void) {
     if (JSValue id = key->isObject() ? static_id(JSC::asObject(key)) : JSC::jsUndefined(); id.isNumber())
       if (auto found = BRIDGE.wrappers.find(table_key(id.asNumber())); found != BRIDGE.wrappers.end() && found->value.object) anchor_wrapper(found->value.object.get());
   });
+  auto& vm = BRIDGE.realm->vm();
+  JSC::DeferGCForAWhile deferred(vm);
+  // Code may keep only the query of a URL. So that gets a link back, which is its only expected change.
+  auto& link = WebCore::builtinNames(vm).urlPrivateName();
+  auto link_query = [&](JSObject* query, JSURL* url) {
+    auto* s = query->structure();
+    if (!s->didTransition()) return query->putDirect(vm, link, url), true;
+    return s->transitionPropertyName() == link.impl();
+  };
   // A copy may own a key, such as the `searchParams` of a URL. The buffer of a view has its own entry.
   auto may_own_key = [&](JSObject* o, JSC::JSType type) {
     if (handler_of(o) || JSC::isTypedArrayTypeIncludingDataView(type) || type == JSC::ArrayBufferType || type == JSC::JSDateType || type == JSC::JSPromiseType || type == JSC::RegExpObjectType) return false;
     auto* url = dynamicDowncast<JSURL>(o);
-    return url ? url->m_searchParams && (has_queries || url->m_searchParams->structure()->didTransition()) : !o->inherits<JSURLSearchParams>();
+    return url ? url->m_searchParams && (has_queries || !link_query(url->m_searchParams.get(), url)) : !o->inherits<JSURLSearchParams>();
   };
   // A private field changes the structure. That of an error has changed once from the start.
   auto has_changed = [](JSC::Structure* s) { return s->didTransition() && s->previousID() != BRIDGE.error_structure; };

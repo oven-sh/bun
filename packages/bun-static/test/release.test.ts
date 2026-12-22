@@ -229,25 +229,29 @@ describe.concurrent.skipIf(!hasTier).each([PARTS, OPEN, `${PARTS} --check`])("co
     for (const count of ["0", "20000"]) expect(await run(cwd, "./main", count)).toBe(`96 ${count} []\n`);
   }, 600_000);
 
-  test("keeps a private field of the query of a URL", async () => {
+  test("keeps the query of a URL, and its private fields", async () => {
     using cwd = tempDir("bun-static-release", {
       "plugin.cjs": `class Same { constructor(o) { return o; } }
         class Field extends Same { #x = 1; static has = o => #x in o; }
         exports.tie = url => void new Field(url.searchParams);
         exports.has = url => Field.has(url.searchParams);
+        let query;
+        exports.take = url => void (query = url.searchParams);
+        exports.add = url => (query.set("d", 1), [url.href, query === url.searchParams, Reflect.ownKeys(query).length].join());
         exports.read = o => o.n;`,
       "main.mjs": `${LOAD}
-        const url = new URL("a:b?c");
+        const [url, other] = [new URL("a:b?c"), new URL("a:b")];
         plugin.tie(url);
+        plugin.take(other);
         for (let round = 0; round < 3; round++) {
           await turn();
           for (let n = 0; n < 1e4; n++) plugin.read({ n });
           Bun.gc(true);
         }
-        console.log(plugin.has(url));`,
+        console.log(plugin.has(url), plugin.add(other));`,
     });
     await build(cwd, "main.mjs", ...flags.split(" "), "--allow-code-from-disk");
-    expect(await run(cwd, "./main")).toBe("true\n");
+    expect(await run(cwd, "./main")).toBe("true a:b?d=1,true,0\n");
   }, 600_000);
 
   test("cancels a callback that is already due", async () => {

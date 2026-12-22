@@ -3,7 +3,7 @@
 use bun_ast::{ImportKind, Log, SideEffects};
 use bun_resolver::{ExternalKind, Resolver};
 
-use crate::bundle_v2::BundleV2;
+use crate::bundle_v2::{BundleV2, files_key_on_disk};
 use crate::bundle_v2::api::JSBundler::ResolveSuccess;
 use crate::options::Target;
 use crate::resolve_import::{
@@ -31,8 +31,18 @@ impl BundleV2<'_> {
         if let Some(files) = self.file_map {
             let importer = bun_paths::Path::from_parts(&[resolve_dir, b"importer"]);
             let arena = bun_alloc::Arena::new();
-            if let Some(result) = files.resolve(&arena, &importer, None, specifier, kind) {
-                return Some(to_answer(&result, specifier));
+            if let Some(key) = files.resolve(&arena, &importer, None, specifier, kind) {
+                return Some(match files_key_on_disk(files, &mut resolver, key, kind) {
+                    Some(on_disk) => to_answer(&on_disk, specifier),
+                    // A file in memory: see `ModuleSettings::of_file_in_memory`.
+                    None => ResolveSuccess {
+                        path: key.into(),
+                        namespace: b"file"[..].into(),
+                        suffix: Box::default(),
+                        external: false,
+                        is_side_effect_free: false,
+                    },
+                });
             }
         }
 

@@ -17,6 +17,7 @@ use bun_threading::WaitGroup;
 pub use bv2_impl::api;
 pub use bv2_impl::bake_types;
 pub use bv2_impl::dispatch;
+pub(crate) use bv2_impl::files_key_on_disk;
 pub(crate) use bv2_impl::write_metafile_output;
 pub use bv2_impl::{
     CompileResult, ContentHasher, ImportTracker, PartRange, StableRef, WrapKind,
@@ -969,6 +970,8 @@ pub mod bv2_impl {
             #[derive(Default)]
             pub struct FileMap {
                 pub map: bun_collections::StringHashMap<Box<[u8]>>,
+                /// For each key that was asked about: whether it is the path of a regular file.
+                on_disk: bun_threading::Guarded<bun_collections::StringHashMap<bool>>,
             }
             impl FileMap {
                 /// A key has forward slashes, but in names that the disk has. On Windows its drive letter is uppercase.
@@ -999,12 +1002,26 @@ pub mod bv2_impl {
                 pub fn contains(&self, specifier: &[u8]) -> bool {
                     self.get_key_value(specifier).is_some()
                 }
-                /// Returns a `resolver::Result` for a file in the map, or `None` if
-                /// not found. Handles direct key matches and relative specifiers
-                /// joined against `resolve_dir`, or `dirname(source_file)` without one
-                /// (with Windows drive-letter / separator normalization).
+                /// Whether `key` is the path of a regular file. Such a key replaces the text of that file and nothing
+                /// else: see `files_key_on_disk`. One `lstat` for each key, on any thread. A symlink is not followed.
+                pub fn names_file_on_disk(&self, key: &[u8]) -> bool {
+                    if let Some(&known) = self.on_disk.lock().get(key) {
+                        return known;
+                    }
+                    let found = bun_paths::is_absolute(key)
+                        && !bun_core::strings::contains_char(key, 0)
+                        && bun_sys::lstat(&bun_paths::Path::from(key)).is_ok_and(|found| {
+                            bun_sys::kind_from_mode(found.st_mode as bun_sys::Mode)
+                                == bun_sys::FileKind::File
+                        });
+                    self.on_disk.lock().put(key, found);
+                    found
+                }
+                /// The key of the file that an entry point or an import names, or `None`. A key matches as it
+                /// is written, and it matches a relative specifier joined to `resolve_dir`, or to
+                /// `dirname(source_file)` without one (with Windows drive-letter / separator normalization).
                 ///
-                /// The result borrows a copy of the matched key in `arena`, not the map's key storage.
+                /// The result is a copy of the matched key in `arena`, not the map's key storage.
                 pub(crate) fn resolve<'b>(
                     &self,
                     arena: &'b bun_alloc::Arena,
@@ -1012,7 +1029,7 @@ pub mod bv2_impl {
                     resolve_dir: Option<&[u8]>,
                     specifier: &[u8],
                     kind: ImportKind,
-                ) -> Option<bun_resolver::Result<'b>> {
+                ) -> Option<&'b [u8]> {
                     if self.map.is_empty() {
                         return None;
                     }
@@ -1021,7 +1038,7 @@ pub mod bv2_impl {
 
                     // Direct key match. Return the map-owned key, not the parameter.
                     if let Some((key, _)) = self.get_key_value(specifier) {
-                        return Some(Self::result_for_key(dupe(key)));
+                        return Some(dupe(key));
                     }
 
                     if specifier.is_empty() || bun_paths::portable::is_absolute(specifier) {
@@ -1041,19 +1058,7 @@ pub mod bv2_impl {
                     let mut joined = bun_paths::Path::resolve(&parts);
                     joined.copy_trailing_sep_from(&specifier);
                     let (key, _) = self.get_key_value(&joined)?;
-                    Some(Self::result_for_key(dupe(key)))
-                }
-
-                #[inline]
-                fn result_for_key(key: &[u8]) -> bun_resolver::Result<'_> {
-                    bun_resolver::Result {
-                        path_pair: bun_resolver::PathPair {
-                            primary: crate::bun_fs::Path::init_with_namespace(key, b"file"),
-                            ..Default::default()
-                        },
-                        module_type: crate::options::ModuleType::Unknown,
-                        ..Default::default()
-                    }
+                    Some(dupe(key))
                 }
             }
 
@@ -1429,7 +1434,7 @@ pub mod bv2_impl {
         generate_compile_results, post_process_css_chunks,
     };
     use crate::options::{self, Loader, Target};
-    use crate::parse_task::{self, ParseTask};
+    use crate::parse_task::{self, ModuleSettings, ParseTask};
     use crate::thread_pool::ThreadPool;
 
     bun_core::declare_scope!(Bundle, visible);
@@ -2727,7 +2732,8 @@ pub mod bv2_impl {
                 side_effects: result.primary_side_effects_data,
                 ..Default::default()
             })?;
-            let mut task = Box::new(ParseTask::init(&result, path, source_index, self));
+            let settings = ModuleSettings::of_resolved(&result);
+            let mut task = Box::new(ParseTask::init(settings, path, source_index, self));
             task.loader = Some(loader);
             task.known_target = target;
             task.jsx.development = self
@@ -2777,8 +2783,12 @@ pub mod bv2_impl {
             target: options::Target,
             loader: Option<Loader>,
         ) -> Result<Option<IndexInt>, Error> {
+            let path = result
+                .path_const()
+                .expect("resolve_entry_point rejects disabled results");
             self.enqueue_entry_item_impl(
-                result,
+                path,
+                Some(result),
                 is_entry_point,
                 target,
                 loader,
@@ -2786,18 +2796,17 @@ pub mod bv2_impl {
             )
         }
 
+        /// `resolved` is the resolver's result for `path`, or what stands in for it. Without one, `path` is a key
+        /// of `files` with no file on disk.
         fn enqueue_entry_item_impl(
             &mut self,
-            result: &_resolver::Result<'_>,
+            path: &Fs::Path<'_>,
+            resolved: Option<&_resolver::Result<'_>>,
             is_entry_point: bool,
             target: options::Target,
             loader: Option<Loader>,
             path_source: EntryPathSource,
         ) -> Result<Option<IndexInt>, Error> {
-            let path = result.path_const().expect(
-                "resolve_entry_point rejects disabled results and FileMap results have a path",
-            );
-
             // The path of a file in memory is its key in `files`, as the caller wrote it.
             if path_source == EntryPathSource::Resolver
                 && !self.file_map.is_some_and(|files| files.contains(path.text))
@@ -2823,7 +2832,10 @@ pub mod bv2_impl {
                 .put_path(&path, source_index.get());
             let _ = self.graph.ast.append(JSAst::empty_in(self.graph.heap)); // OOM/capacity: fire-and-forget
 
-            let side_effects = result.primary_side_effects_data;
+            let settings = match resolved {
+                Some(result) => ModuleSettings::of_resolved(result),
+                None => ModuleSettings::of_file_in_memory(self.transpiler_for_target(target)),
+            };
             self.graph.input_files.append(crate::Graph::InputFile {
                 source: bun_ast::Source {
                     path,
@@ -2832,10 +2844,10 @@ pub mod bv2_impl {
                     ..Default::default()
                 },
                 loader,
-                side_effects,
+                side_effects: settings.side_effects,
                 ..Default::default()
             })?;
-            let mut task = Box::new(ParseTask::init(result, path, source_index, self));
+            let mut task = Box::new(ParseTask::init(settings, path, source_index, self));
             task.loader = Some(loader);
             task.is_entry_point = is_entry_point;
             task.known_target = target;
@@ -3148,23 +3160,36 @@ pub mod bv2_impl {
             &mut self,
             entry_point: &[u8],
         ) -> Result<EntryPointModule, Error> {
-            // Check FileMap first for in-memory entry points
-            if let Some(file_map) = self.file_map {
-                if let Some(mut file_map_result) = file_map.resolve(
+            // A key of `files` answers before the resolver.
+            if let Some(file_map) = self.file_map
+                && let Some(key) = file_map.resolve(
                     self.arena(),
                     b"",
                     None,
                     entry_point,
                     ImportKind::EntryPointBuild,
-                ) {
-                    let target = match file_map_result.path_const() {
+                )
+            {
+                let kind = ImportKind::EntryPointBuild;
+                if let Some(on_disk) = files_key_on_disk(file_map, &mut self.transpiler.resolver, key, kind)
+                {
+                    let target = match on_disk.path_const() {
                         Some(path) => self.target_of_entry_point(path),
                         None => self.transpiler.options.target,
                     };
-                    (self.transpiler_for_target(target))
-                        .configure_virtual_module(&mut file_map_result);
-                    return self.enqueue_entry_point_module(&file_map_result, target);
+                    return self.enqueue_entry_point_module(&on_disk, target);
                 }
+                let path = Fs::Path::init_with_namespace(key, b"file");
+                let target = self.target_of_entry_point(&path);
+                let made = self.enqueue_entry_item_impl(
+                    &path,
+                    None,
+                    true,
+                    target,
+                    None,
+                    EntryPathSource::Resolver,
+                )?;
+                return Ok(self.entry_point_module(made, Some(&path), target));
             }
 
             let dot_slash = OnceCell::new();
@@ -3185,17 +3210,22 @@ pub mod bv2_impl {
             resolved: &_resolver::Result<'_>,
             target: options::Target,
         ) -> Result<EntryPointModule, Error> {
-            if self
-                .enqueue_entry_item(resolved, true, target, None)?
-                .is_some()
-            {
-                return Ok(EntryPointModule::New);
+            let made = self.enqueue_entry_item(resolved, true, target, None)?;
+            Ok(self.entry_point_module(made, resolved.path_const(), target))
+        }
+
+        /// `made` is what `enqueue_entry_item_impl` returned for `path`.
+        fn entry_point_module(
+            &mut self,
+            made: Option<IndexInt>,
+            path: Option<&Fs::Path<'_>>,
+            target: options::Target,
+        ) -> EntryPointModule {
+            if made.is_some() {
+                return EntryPointModule::New;
             }
-            let existing = match resolved.path_const() {
-                Some(path) => self.path_to_source_index_map(target).get_path(path),
-                None => None,
-            };
-            Ok(existing.map_or(EntryPointModule::None, EntryPointModule::Existing))
+            let existing = path.and_then(|path| self.path_to_source_index_map(target).get_path(path));
+            existing.map_or(EntryPointModule::None, EntryPointModule::Existing)
         }
 
         /// An HTML entry point is a page for the browser, also when the build is for a server.
@@ -3271,7 +3301,8 @@ pub mod bv2_impl {
             let loader = record.loader.filter(|_| path.text == record.specifier);
             let mut made_by_import = false;
             let source_index = match self.enqueue_entry_item_impl(
-                answer,
+                &path,
+                Some(answer),
                 true,
                 target,
                 loader,
@@ -4999,7 +5030,8 @@ pub mod bv2_impl {
                         },
                         ..Default::default()
                     };
-                    (this.transpiler_for_target(target)).configure_virtual_module(&mut answer);
+                    (answer.jsx, answer.ts_config) =
+                        this.transpiler_for_target(target).virtual_module_settings();
                     if is_entry_point {
                         this.enqueue_answered_entry_point(&resolve.import_record, &answer);
                     } else {
@@ -5939,6 +5971,32 @@ pub mod bv2_impl {
 
     const DEV_SERVER_HTML_IMPORT_ERROR: &str = "Browser builds cannot import HTML files.";
 
+    /// A key of `files` that is the path of a file on disk replaces the text of that file and nothing else. Its
+    /// module is the one that an import of the file makes: this gives the resolver's result for the path, with the
+    /// package.json and tsconfig.json settings of its directory, and the entry point or import that named the key
+    /// goes on as if the resolver had answered it. The worker that reads the file takes the text from `files`.
+    ///
+    /// `None` for every other key: one with no file there, a relative one, and one to which the resolver gives
+    /// another path (a link on the way). The resolver is not asked about a key with no file, and the module of
+    /// such a key has `ModuleSettings::of_file_in_memory`.
+    pub(crate) fn files_key_on_disk<'k>(
+        file_map: &api::JSBundler::FileMap,
+        resolver: &mut _resolver::Resolver<'_>,
+        key: &'k [u8],
+        kind: ImportKind,
+    ) -> Option<_resolver::Result<'k>> {
+        if !file_map.names_file_on_disk(key) {
+            return None;
+        }
+        let result = (resolver.resolve(bun_paths::dirname_or_root(key), key, kind)).ok()?;
+        let path = &result.path_pair.primary;
+        let is_the_key = !result.flags.is_external()
+            && !path.is_disabled
+            && path.is_file()
+            && *api::JSBundler::FileMap::key(path.text) == *key;
+        is_the_key.then_some(result)
+    }
+
     /// Who named the path of an entry point.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum EntryPathSource {
@@ -6221,19 +6279,26 @@ pub mod bv2_impl {
                     (ctx.target.bake_graph(), ctx.target)
                 };
 
-                // Check the FileMap first for in-memory files
+                // A key of `files` answers before the resolver.
+                let mut key_on_disk = None;
                 if let Some(file_map) = self.file_map
                     && !matches!(ctx.plugin_answer, PluginAnswer::Path(_))
-                {
-                    if let Some(_file_map_result) = file_map.resolve(
+                    && let Some(key) = file_map.resolve(
                         heap,
                         source.path.text,
                         plugin_resolve_dir,
                         import_record.path.text,
                         import_record.kind,
-                    ) {
-                        let mut file_map_result = _file_map_result;
-                        let mut path_primary = file_map_result.path_pair.primary;
+                    )
+                {
+                    key_on_disk = files_key_on_disk(
+                        file_map,
+                        &mut self.transpiler_for_target(target).resolver,
+                        key,
+                        import_record.kind,
+                    );
+                    if key_on_disk.is_none() {
+                        let mut path_primary = Fs::Path::init_with_namespace(key, b"file");
                         let path_loader = Fs::Path::init(path_primary.text)
                             .loader(&self.transpiler_for_target(target).options.loaders)
                             .unwrap_or(Loader::File);
@@ -6290,12 +6355,11 @@ pub mod bv2_impl {
                             "created ParseTask from FileMap: {}",
                             bstr::BStr::new(&path_primary.text)
                         );
-                        file_map_result.path_pair.primary = path_primary;
-                        (self.transpiler_for_target(target))
-                            .configure_virtual_module(&mut file_map_result);
+                        let settings =
+                            ModuleSettings::of_file_in_memory(self.transpiler_for_target(target));
                         let mut resolve_task = Box::new(ParseTask::init(
-                            &file_map_result,
-                            file_map_result.path_pair.primary,
+                            settings,
+                            path_primary,
                             bun_ast::Index::INVALID,
                             self,
                         ));
@@ -6323,7 +6387,6 @@ pub mod bv2_impl {
                         }
                         resolve_task.loader = Some(import_record_loader);
                         resolve_task.import_attributes = Some(import_record.attributes);
-                        resolve_task.side_effects = bun_ast::SideEffects::HasSideEffects;
                         entry.insert(resolve_task);
                         continue;
                     }
@@ -6333,9 +6396,10 @@ pub mod bv2_impl {
                 let bust_count = _resolver::Resolver::dir_cache_bust_count();
                 let resolve_result: _resolver::Result<'a> = 'inner: loop {
                     // The module that an onResolve callback named stands in for the resolver's answer.
-                    let resolved = match &mut ctx.plugin_answer {
-                        PluginAnswer::Path(answer) => Ok(core::mem::take(&mut **answer)),
-                        _ => crate::resolve_import::resolve_import(
+                    let resolved = match (&mut ctx.plugin_answer, key_on_disk.take()) {
+                        (PluginAnswer::Path(answer), _) => Ok(core::mem::take(&mut **answer)),
+                        (_, Some(on_disk)) => Ok(on_disk),
+                        (_, None) => crate::resolve_import::resolve_import(
                             self.transpiler_for_target(target),
                             heap,
                             source_dir,
@@ -6758,7 +6822,7 @@ pub mod bv2_impl {
                     .expect("oom");
                 bun_core::scoped_log!(Bundle, "created ParseTask: {}", bstr::BStr::new(&path.text));
                 let mut resolve_task = Box::new(ParseTask::init(
-                    &resolve_result,
+                    ModuleSettings::of_resolved(&resolve_result),
                     import_record.path,
                     bun_ast::Index::INVALID,
                     self,
@@ -6772,7 +6836,6 @@ pub mod bv2_impl {
                     target
                 };
 
-                resolve_task.jsx = resolve_result.jsx.clone();
                 resolve_task.jsx.development = jsx_development;
 
                 resolve_task.loader = Some(import_record_loader);

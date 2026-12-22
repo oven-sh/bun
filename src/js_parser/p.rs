@@ -276,9 +276,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     // Used for forcing CommonJS
     pub(crate) has_with_scope: bool,
 
-    /// Names that both a top-level function and a `var` declare, as in `function f() {} { var f }`.
-    /// Module code rejects that.
-    pub(crate) functions_merged_with_var: RefMap,
+    /// A module-scope `var` has the name of a top-level function, which module code rejects.
+    pub(crate) has_top_level_function_merged_with_var: bool,
 
     pub(crate) is_file_considered_to_have_esm_exports: bool,
 
@@ -3206,8 +3205,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         == js_ast::symbol::Kind::Hoisted
                                     && Symbol::is_kind_function(existing_kind)
                                 {
-                                    self.functions_merged_with_var
-                                        .insert(member_in_scope.ref_, ());
+                                    self.has_top_level_function_merged_with_var = true;
                                 }
                                 continue 'next_member;
                             }
@@ -4605,12 +4603,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 && kind == js_ast::symbol::Kind::Hoisted))
                     {
                         // "var foo; function foo() {}" or "function foo() {} var foo;"
-                        self.functions_merged_with_var.insert(existing.ref_, ());
-                    }
-                    // Each declaration gets a new symbol, and `append_part` looks up the last one.
-                    // So add each of them, also the second "var" of "function f() {} if (a) var f; if (b) var f".
-                    if self.functions_merged_with_var.contains_key(&existing.ref_) {
-                        self.functions_merged_with_var.insert(ref_, ());
+                        self.has_top_level_function_merged_with_var = true;
                     }
                 }
                 MR::BecomePrivateGetSetPair => {
@@ -4964,16 +4957,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let Some(ref_) = local.ref_.to_nullable() else {
                     continue;
                 };
-                // "function f() {} { var f = 2 }" => "function f() {} { f = 2 }". The function already declares "f",
-                // and a top-level "var f" next to it is a syntax error in an ES module.
-                // "label: function f() {}" is turned into a variable itself, so it still needs the "var f".
-                if self.options.bundle
-                    && self.functions_merged_with_var.contains_key(&ref_)
-                    && !(self.labeled_functions.iter())
-                        .any(|&it| js_ast::symbol::follow_symbols(&self.symbols, it) == ref_)
-                {
-                    continue;
-                }
                 let declaration_entry = already_declared.get_or_put(ref_);
                 if !declaration_entry.found_existing {
                     let mut decls = bun_alloc::AstAlloc::vec();
@@ -8288,7 +8271,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // Scope is not `Clone` (Vec/HashMap members), so move it out and leave
         // a default behind. `to_ast` is terminal.
-        let module_scope = core::mem::take(self.module_scope_mut());
+        let mut module_scope = core::mem::take(self.module_scope_mut());
+        module_scope.has_function_merged_with_var = self.has_top_level_function_merged_with_var;
 
         let uses_module_ref =
             self.symbols[self.module_ref.inner_index() as usize].use_count_estimate > 0;
@@ -8685,7 +8669,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             names_that_stop_block_fn: Default::default(),
             has_typescript_commonjs_syntax: false,
             has_with_scope: false,
-            functions_merged_with_var: Default::default(),
+            has_top_level_function_merged_with_var: false,
             is_file_considered_to_have_esm_exports: false,
             has_called_runtime: false,
             part_uses: Vec::new(),

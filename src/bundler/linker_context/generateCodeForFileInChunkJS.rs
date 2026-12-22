@@ -547,6 +547,10 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     stmts.inside_wrapper_prefix.reset();
     stmts.inside_wrapper_suffix.clear();
 
+    if c.redeclares_function_in_module(source_index) {
+        declare_functions_once(c, &mut stmts.all_stmts, temp_arena);
+    }
+
     if c.options.minify_syntax {
         merge_adjacent_local_stmts(&mut stmts.all_stmts, temp_arena);
     }
@@ -1137,6 +1141,57 @@ fn parts_used_early(c: &LinkerContext, id: usize) -> Vec<bool> {
         used[index]
     });
     used_early.collect()
+}
+
+/// A script can declare the name of a function again, a module cannot. esbuild prints the syntax error.
+/// "function f() {} var f = 1, g = 2; function f() {}" => "var g; f = 1, g = 2; function f() {}"
+///
+/// This is after tree shaking, because the `var` has to stay if the function is gone.
+#[cold]
+fn declare_functions_once(c: &LinkerContext, stmts: &mut Vec<Stmt>, arena: &Bump) {
+    let (symbols, last_function) = (&c.graph.symbols, &c.last_function_of_name);
+    let is_overwritten = |name: Ref| {
+        (last_function.get(&symbols.follow(name))).is_some_and(|&function| function != name)
+    };
+
+    let mut hoist = ExportHoist {
+        decls: Vec::new(),
+        arena,
+        symbols,
+        for_dev_server: false,
+        is_used_early: &|_| true,
+    };
+    for stmt in core::mem::take(stmts) {
+        match stmt.data {
+            StmtData::SFunction(function)
+                if (function.func.name).is_some_and(|name| is_overwritten(name.ref_)) => {}
+            StmtData::SLocal(local) if local.kind == S::Kind::KVar => {
+                let assignments = hoist.hoist_local(&local, false);
+                let mut decls = core::mem::take(&mut hoist.decls);
+                let count = decls.len();
+                decls.retain(|decl| {
+                    !matches!(decl.binding.data, B::B::BIdentifier(id)
+                        if last_function.contains_key(&symbols.follow(id.r#ref)))
+                });
+                if decls.len() == count {
+                    stmts.push(stmt);
+                    continue;
+                }
+                if !decls.is_empty() {
+                    let decls = bun_alloc::AstAlloc::vec_from_iter(decls);
+                    let local = S::Local {
+                        decls,
+                        ..Default::default()
+                    };
+                    stmts.push(Stmt::alloc(local, stmt.loc));
+                }
+                if !assignments.is_empty() {
+                    stmts.push(Stmt::allocate_expr(arena, assignments));
+                }
+            }
+            _ => stmts.push(stmt),
+        }
+    }
 }
 
 fn merge_adjacent_local_stmts(stmts: &mut Vec<Stmt>, _arena: &Bump) {

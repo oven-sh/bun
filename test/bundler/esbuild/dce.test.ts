@@ -2167,6 +2167,68 @@ describe("bundler", () => {
     outfile: "/out.mjs",
     run: { stdout: "function\n2 3 4" },
   });
+  const varsWithNamesOfFunctions = /* js */ `
+    console.log(typeof top, twice(), afterLabel(), beforeLabel());
+    function top() {} var top = 1;
+    var before = 2, middle = 3, after = 4; function middle() {}
+    function pattern() {} var { pattern, other = 6 } = { pattern: 5 };
+    function constant() {} if (true) var constant = 7;
+    function twice() { return "first" } if (Date) var twice = 8; function twice() { return "last" }
+    a: function afterLabel() { return "label" } function afterLabel() { return "plain" } { var afterLabel = 9 }
+    function beforeLabel() { return "plain" } var beforeLabel; b: function beforeLabel() { return "label" }
+    function unread() {} if (Date) var unread = 1; var unread;
+    console.log(top, before, middle, after, pattern, other, constant, twice, afterLabel);
+  `;
+  for (const [name, options] of Object.entries({
+    "": {},
+    "Minified": { minifySyntax: true, minifyIdentifiers: true },
+    "Restructured": { minifyRestructure: true },
+    "WithoutTreeShaking": { treeShaking: false, minifySyntax: true },
+  })) {
+    itBundled("dce/TopLevelVarWithNameOfTopLevelFunction" + name, {
+      files: { "/entry.js": varsWithNamesOfFunctions },
+      ...options,
+      outfile: "/out.mjs",
+      run: { stdout: "function last plain label\n1 2 3 4 5 6 7 8 9" },
+    });
+  }
+  itBundled("dce/TopLevelVarWithNameOfTopLevelFunctionInESMWrapper", {
+    files: {
+      "/entry.js": `console.log("entry"); require("./lazy.mjs")`,
+      "/lazy.mjs": `import "./script.js"`,
+      "/script.js": varsWithNamesOfFunctions,
+    },
+    outfile: "/out.mjs",
+    run: { stdout: "entry\nfunction last plain label\n1 2 3 4 5 6 7 8 9" },
+  });
+  for (const format of ["esm", "cjs"] as const) {
+    itBundled("dce/VarInCatchWithNameOfTopLevelFunction/" + format, {
+      files: {
+        "/entry.js": /* js */ `
+          function mode() { return "native" }
+          var Base = globalThis.MissingBase;
+          try { class Probe extends Base {} } catch (e) { var mode = function () { return "fallback" } }
+          console.log(mode());
+        `,
+      },
+      format,
+      outfile: format === "esm" ? "/out.mjs" : "/out.cjs",
+      run: { stdout: "fallback" },
+    });
+  }
+  itBundled("dce/TopLevelVarOutlivesUnusedFunctionOfItsName", {
+    files: {
+      "/entry.js": /* js */ `
+        function kept() { return "REMOVE" } var kept = console.log("kept");
+        function REMOVE() {} var REMOVE = 1;
+        function read() {} var read = 2;
+        console.log(read);
+      `,
+    },
+    dce: true,
+    outfile: "/out.mjs",
+    run: { stdout: "kept\n2" },
+  });
   itMinified("dce/VarInConstantIfWithoutBraces", {
     files: {
       "/entry.js": `if (ON) var unused = "REMOVE"; console.log(require("./lib.js").get())`,

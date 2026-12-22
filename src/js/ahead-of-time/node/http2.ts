@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 0043145def56aaa007cd9b25d8b24a1d8d17580f0216ce32dd6da61e22492434.
+// Written against that file with the SHA-256 6f774e619809d9e9a69cba16445dd99dabf787742454e74086421897c67a52dd.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -107,6 +107,7 @@ const StringPrototypeTrim = String.prototype.trim;
 const ArrayPrototypePush = Array.prototype.push;
 const ArrayPrototypeSlice = Array.prototype.slice;
 const StringPrototypeToLowerCase = String.prototype.toLowerCase;
+const RegExpPrototypeExec = RegExp.prototype.exec;
 const StringPrototypeIncludes = String.prototype.includes;
 const StringPrototypeSlice = String.prototype.slice;
 const StringPrototypeStartsWith = String.prototype.startsWith;
@@ -543,7 +544,30 @@ function resumeStream(stream: Http2Stream) {
 }
 
 function onStreamTrailersReady(this: ServerHttp2Stream) {
-  this.sendTrailers(this[kResponse]![kTrailers]);
+  const trailers = this[kResponse]![kTrailers];
+  try {
+    this.sendTrailers(trailers);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ERR_HTTP2_INVALID_HEADER_VALUE") throw error;
+    // The trailers end the stream, and the program has no call here that it could retry.
+    this.sendTrailers(withoutInvalidValues(trailers));
+  }
+}
+
+function withoutInvalidValues(fields: HeadersObject): HeadersObject {
+  const result = { ...fields };
+  const names = ObjectKeys(result);
+  for (let i = 0; i < names.length; i++) {
+    const value = result[names[i]];
+    const values = $isArray(value) ? value : [value];
+    const valid: string[] = [];
+    for (let j = 0; j < values.length; j++) {
+      const text = `${values[j]}`;
+      if (RegExpPrototypeExec.$call(/[\0\n\r]/, text) === null) $arrayPush(valid, text);
+    }
+    result[names[i]] = valid;
+  }
+  return result;
 }
 
 function onStreamCloseResponse(this: ServerHttp2Stream) {

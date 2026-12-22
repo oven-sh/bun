@@ -113,6 +113,7 @@ bun cli.ts app.ts -o app --profile app.profile
 - The `BigIntStats` of a synchronous call has another constructor than that of an asynchronous one.
 - A getter of a class that is read on its `prototype` before the program's first call sees top-level constants that are not yet declared.
 - The error for a private method of the wrong object is worded as for a field.
+- The first evaluation of a class or a constructor that gets an instance is never freed, nor is what its methods capture.
 - What a function that runs once has in its captured variables is not freed, unless that function gives one of them to a `WeakRef` or a `FinalizationRegistry`. What a block at the top level has in them is not freed either.
 - The members of the namespace of a built-in module are accessors until they are read.
 - A named import of a built-in accessor is read at its first use, so it sees a store through a computed key. `syncBuiltinESMExports` needs the system library, and a call that spells it.
@@ -602,6 +603,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - An error message quotes the source as the bundler has printed it. One that the engine makes may quote the bridge.
 - **Differs silently:** the order of the keys of a built-in, patched iteration
   protocols that the source does not spell, `return()` through a `yield*` whose source yields again, and other corners. `test/corpus.ts` lists the programs that differ.
+- Unless the program is closed, an access of a property may keep a prototype that it has met, with all that this leads to. That matters for data that is inherited from, as by `Object.create(config)`.
 - A weak collection keeps a key that is a symbol. Unless the program is in parts, one that has never had more than eight entries keeps them.
 - **Unless the program is in parts, some objects that the build has made are never freed**, nor is what they lead to: those that are constants in the code, captured by a closure of the build, or weak keys, and at times those that an array of the build has had. In a program that spells `WeakRef` or `FinalizationRegistry`, or has an addon or `bun:ffi`, none is freed. A linked queue that starts with such a node grows without bound, unless it clears the link of a node that it removes.
 - A function that can reach `ptr` of `bun:ffi` keeps its variables longer than other functions do, at most until it returns, so their memory is freed later.

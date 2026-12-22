@@ -76,9 +76,14 @@ function wireOfResponseOnEmittedConnection(send: Send, options: Options = {}) {
   return exchange(listener, get);
 }
 
-async function wireOfRequest(send: Send<http.ClientRequest>, options: http.RequestOptions = {}) {
+async function wireOfRequest(
+  send: Send<http.ClientRequest>,
+  options: http.RequestOptions = {},
+  defaultEncoding?: string,
+) {
   let wire = "";
   const socket = new Duplex({
+    defaultEncoding: defaultEncoding as BufferEncoding,
     read() {},
     write(chunk, encoding, callback) {
       wire += chunk.toString("latin1");
@@ -105,6 +110,16 @@ function codeThrownBy(action: () => unknown) {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code;
   }
+}
+
+const disposition = Buffer.from('attachment; filename="éč上😀.txt"').toString("latin1");
+
+// What http-proxy-agent does.
+function renderQueuedHeadAgain(req: any) {
+  req._header = null;
+  req._implicitHeader();
+  const [first] = req.outputData;
+  first.data = req._header + first.data.slice(first.data.indexOf("\r\n\r\n") + 4);
 }
 
 function withTexts(texts: { toString: string; valueOf: string }): any {
@@ -268,11 +283,132 @@ describe.each([
     expect(wire).toEndWith("0\r\nx-a: 1\r\nx-b: 1\r\nx-b: 1\r\n\r\n");
   });
 
+  test("a file name added later gets spaces for characters that are not bytes", async () => {
+    const wire = await wireOf(message => {
+      const values = ["a"];
+      message.setHeader("content-disposition", values);
+      values.push("b字c");
+      message.end("ok");
+    });
+    expect(valuesOf(wire, "content-disposition")).toEqual(["a", "b c"]);
+  });
+
   test("a valid non-ASCII element is sent unchanged", async () => {
     const value = Buffer.from('attachment; filename="é漢.txt"').toString("latin1");
     const wire = await wireOf(message => message.setHeader("content-disposition", [value]).end("ok"));
     expect(valuesOf(wire, "content-disposition")).toEqual([value]);
   });
+
+  test.each<[string, Send, string]>([
+    ["a string", message => message.end("é"), "\xc3\xa9"],
+    ["a UTF-8 string", message => message.end("é", "utf8"), "\xc3\xa9"],
+    ["a Latin-1 string", message => message.end("é", "latin1"), "\xe9"],
+    ["a hex string", message => message.end("e9", "hex"), "\xe9"],
+    ["a Buffer", message => message.end(Buffer.from("é")), "\xc3\xa9"],
+  ])("a file name beyond Latin-1 keeps its bytes when the body is %s", async (_, end, body) => {
+    for (const value of [disposition, [disposition]]) {
+      const wire = await wireOf(message => end(message.setHeader("Content-Disposition", value)));
+      expect(valuesOf(wire, "Content-Disposition")).toEqual([disposition]);
+      expect(wire).toEndWith("\r\n\r\n" + body);
+    }
+  });
+});
+
+test.each([
+  ["a string", "ok", "\xc3\xa9"],
+  ["a Buffer", Buffer.from("ok"), "\xe9"],
+])("a file name does not change the rest of a request's head when the body is %s", async (_, body, sent) => {
+  const headers = { "Content-Disposition": disposition, "x-a": "é" };
+  const wire = await wireOfRequest(req => req.end(body), { path: "/é", headers });
+  expect(wire).toStartWith(`POST /${sent} `);
+  expect(valuesOf(wire, "x-a")).toEqual([sent]);
+  expect(valuesOf(wire, "Content-Disposition")).toEqual([disposition]);
+});
+
+test.each(["before", "after"])("a file name and a body written %s a Latin-1 socket is assigned", async when => {
+  const wire = await wireOfRequest(req => {
+    const send = () => {
+      req.setHeader("Content-Length", 2).setHeader("Content-Disposition", disposition).write("é");
+      req.end("é");
+    };
+    req.on("socket", socket => socket.setDefaultEncoding("latin1"));
+    if (when === "before") send();
+    else req.on("socket", send);
+  });
+  expect(valuesOf(wire, "Content-Disposition")).toEqual([disposition]);
+  expect(wire).toEndWith("\r\n\r\n\xe9\xe9");
+});
+
+test.each<[string, Send]>([
+  ["end() of a string", req => req.end("ok")],
+  ["end() of a Latin-1 string", req => req.end("ok", "latin1")],
+  ["write() of a Buffer", req => (req.write(Buffer.from("ok")), req.end())],
+  ["flushHeaders()", req => (req.flushHeaders(), req.end("ok"))],
+  ["end() without a body", req => req.end()],
+])("a file name keeps its bytes when the head is sent by %s", async (_, send) => {
+  for (const rendersAgain of [false, true]) {
+    const wire = await wireOfRequest((req: any) => {
+      send(req.setHeader("Content-Length", 2).setHeader("Content-Disposition", disposition));
+      if (rendersAgain) renderQueuedHeadAgain(req);
+    });
+    expect(valuesOf(wire, "Content-Disposition")).toEqual([disposition]);
+  }
+});
+
+test.each(["UTF-8", "UTF8", "utf-8", "latin1"])(
+  "a queued file name on a socket that defaults to %s",
+  async encoding => {
+    for (const body of ["ok", Buffer.from("ok")]) {
+      const send = (req: any) => {
+        req.end(body);
+        // What http-proxy-agent does before it reuses a socket.
+        req._header = null;
+      };
+      const wire = await wireOfRequest(send, { headers: { "Content-Disposition": disposition } }, encoding);
+      expect(valuesOf(wire, "Content-Disposition")).toEqual([disposition]);
+    }
+  },
+);
+
+test.each(["latin1", "binary", "UTF-8"] as const)(
+  "a %s body that repeats a file name's head is kept",
+  async encoding => {
+    let body = "";
+    const wire = await wireOfRequest((req: any) => {
+      req.setHeader("Content-Length", 1000).setHeader("Content-Disposition", disposition)._implicitHeader();
+      req.end((body = req._header), encoding);
+    });
+    expect(wire.slice(wire.indexOf("\r\n\r\n") + 4)).toBe(Buffer.from(body, encoding as any).toString("latin1"));
+  },
+);
+
+test.each(["before", "after"])("a file name added %s the first write, in a head that is rendered again", async when => {
+  for (const body of ["ok", Buffer.from("ok")]) {
+    const wire = await wireOfRequest(req => {
+      const values = when === "before" ? [disposition] : [];
+      req.setHeader("Content-Disposition", values).setHeader("Content-Length", 2).write(body, "latin1");
+      req.end();
+      if (when === "after") values.push(disposition);
+      renderQueuedHeadAgain(req);
+    });
+    expect(valuesOf(wire, "Content-Disposition")).toEqual([disposition]);
+    expect(wire).toEndWith("\r\n\r\nok");
+  }
+});
+
+test("a file name in a header array is checked also when it follows Content-Length", () => {
+  const headers = ["Content-Length", "2", "Content-Disposition", "b字c"];
+  const createConnection = () => new Duplex({ read() {}, write() {} });
+  expect(codeThrownBy(() => http.request({ method: "POST", headers, createConnection }))).toBe("ERR_INVALID_CHAR");
+});
+
+test.each([
+  ["\xff", "\xff"],
+  ["\u0100", "\xc4\x80"],
+])("a file name in front of a Buffer is sent as Latin-1 only if it fits: %s", async (name, sent) => {
+  const headers = { "Content-Disposition": Buffer.from(name).toString("latin1") };
+  const wire = await wireOfRequest(req => req.end(Buffer.from("ok")), { headers });
+  expect(valuesOf(wire, "Content-Disposition")).toEqual([sent]);
 });
 
 test.each([

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 32165151604be4c2a7a2f99e463a1e8956fe0b11b38160b409e77c2f432caaa3.
+// Written against that file with the SHA-256 d0558056989fd3973bd8f2131cb842448abda9b5e6e0cf4f14c2768e98f52636.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -45,6 +45,11 @@ const ObjectHasOwn = Object.hasOwn;
 const ArrayIsArray = Array.isArray;
 const ArrayPrototype = Array.prototype;
 const MathFloor = Math.floor;
+const BufferFrom = Buffer.from as (text: string) => Buffer;
+const BufferPrototypeToString = Buffer.prototype.toString;
+const RegExpPrototypeExec = RegExp.prototype.exec;
+const StringPrototypeIndexOf = String.prototype.indexOf;
+const StringPrototypeSlice = String.prototype.slice;
 
 // kOutHeaders is keyed by the lowercased header name, so every setHeader /
 // getHeader / hasHeader / removeHeader lowercases its argument. For the
@@ -152,6 +157,37 @@ function isContentDispositionField(s: string) {
   return s.length === 19 && s.toLowerCase() === "content-disposition";
 }
 
+const RE_BEYOND_LATIN1 = /[\u0100-\uffff]/;
+const RE_UTF8 = /^utf-?8$/i;
+// On the entry of outputData that starts with a head that may be beyond Latin-1.
+const kStartsWithHead = Symbol("kStartsWithHead");
+
+function matches(pattern: RegExp, text: unknown): boolean {
+  return typeof text === "string" && RegExpPrototypeExec.$call(pattern, text) !== null;
+}
+
+// storeHeader() only sees the bytes, so a character that is not one is checked here.
+function latin1BytesOf(key: string, value: string, validate: boolean, lenient: boolean): Buffer {
+  if (matches(RE_BEYOND_LATIN1, value)) {
+    if (validate) throw $ERR_INVALID_CHAR("header content", key);
+    value = replaceInvalidHeaderChars(value, lenient, false);
+  }
+  return Buffer.from(value, "latin1");
+}
+
+// processHeader() decodes a Content-Disposition as UTF-8. A line of the head that Latin-1 cannot hold is always sent as UTF-8.
+function encodeHeadIn(data: string, encoding: unknown, socket: any): string {
+  encoding ||= socket?._writableState?.defaultEncoding;
+  if (!encoding || matches(RE_UTF8, encoding)) return data;
+  let head = "";
+  let start = 0;
+  for (let end: number; (end = StringPrototypeIndexOf.$call(data, "\r\n", start)) > start; start = end + 2) {
+    const line = StringPrototypeSlice.$call(data, start, end + 2);
+    head += matches(RE_BEYOND_LATIN1, line) ? BufferPrototypeToString.$call(BufferFrom(line), "latin1") : line;
+  }
+  return head + StringPrototypeSlice.$call(data, start);
+}
+
 declare global {
   namespace $Node {
     interface OutgoingMessageOptions extends EventEmitterOptions {
@@ -163,6 +199,7 @@ declare global {
       data: HttpChunk | null;
       encoding: string | null | undefined;
       callback: HttpWriteCallback | null | undefined;
+      [kStartsWithHead]?: boolean;
     }
 
     interface OutgoingMessage extends Stream {
@@ -626,12 +663,22 @@ OutgoingMessage.prototype._send = function _send(
     // See: /test/parallel/test-http-outgoing-message-inheritance.js
     if (typeof data === "string" && (encoding === "utf8" || encoding === "latin1" || !encoding)) {
       data = header + data;
+      if (matches(RE_BEYOND_LATIN1, header)) {
+        this._headerSent = true;
+        data = encodeHeadIn(data, encoding, this[kSocket]);
+        const queued = this.outputData.length;
+        const ret = this._writeRaw(data, encoding, callback, byteLength);
+        const entry = this.outputData[queued];
+        if (entry?.data === data) entry[kStartsWithHead] = true;
+        return ret;
+      }
     } else {
       this.outputData.unshift({
         data: header,
         encoding: "latin1",
         callback: null,
       });
+      if (matches(RE_BEYOND_LATIN1, header)) this.outputData[0][kStartsWithHead] = true;
       this.outputSize += header.length;
       this._onPendingData(header.length);
     }
@@ -846,13 +893,16 @@ function processHeader(
   // https://www.rfc-editor.org/rfc/rfc6266#section-4.3
   // Refs: https://github.com/nodejs/node/pull/46528
   if (isContentDispositionField(key) && self._contentLength) {
+    // A proxy agent renders a queued head again and puts it in the first entry.
+    const queuedHead = self.outputData?.[0];
+    if (queuedHead) queuedHead[kStartsWithHead] = true;
     // The value could be an array here
     if (ArrayIsArray(value)) {
       for (let i = 0; i < value.length; i++) {
-        value[i] = Buffer.from(value[i] as string, "latin1");
+        value[i] = latin1BytesOf(key, value[i] as string, validate, lenient);
       }
     } else {
-      value = Buffer.from(value as string, "latin1");
+      value = latin1BytesOf(key, value as string, validate, lenient);
     }
   }
 
@@ -2417,7 +2467,8 @@ OutgoingMessage.prototype._flushOutput = function _flushOutput(this: $Node.Outgo
   // Retain for(;;) loop for performance reasons
   // Refs: https://github.com/nodejs/node/pull/30958
   for (let i = 0; i < outputLength; i++) {
-    const { data, encoding, callback } = outputData[i];
+    let { data, encoding, callback } = outputData[i];
+    if (typeof data === "string" && outputData[i][kStartsWithHead]) data = encodeHeadIn(data, encoding, socket);
     // Avoid any potential ref to Buffer in new generation from old generation
     outputData[i].data = null;
     ret = socket.write(data, encoding, callback);

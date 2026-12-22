@@ -360,7 +360,7 @@ static NEVER_INLINE WTF::String stringFromUtf8Slow(const char* utf8, size_t leng
 {
     if (isTooLongForString(length))
         return {};
-    return Zig::tryFromUTF8ReplacingInvalidSequences({ reinterpret_cast<const unsigned char*>(utf8), length });
+    return Zig::convertUTF8ToString({ reinterpret_cast<const unsigned char*>(utf8), length });
 }
 
 // Null if the string is too long.

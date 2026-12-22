@@ -905,6 +905,8 @@ const wrapperFlags = (flags, found) =>
   found instanceof Accessor ? (found.$$set ? flags & ~READ_ONLY : flags) | ACCESSOR : flags;
 const hostOnly = x => ($is(x, "host") ? x : undefined);
 const [wrapped, wrappedShown, readExposed, readShown] = [onlyWrapped(), onlyWrapped(), reader(), reader()];
+/** A message holds 2 GB and grows by half. A value takes 32 bytes of it, and an object counts twice. */
+const MAX_SENT_VALUES = 40 * 2 ** 20;
 /**
  * Sends the properties of a plain object or array at once, breadth first. A literal that only its holder points at goes along,
  * since nothing could tell it from a copy.
@@ -924,6 +926,11 @@ const literalSender = (narrow, isShown) => root => {
     $push(sizes, isCopied ? items.length - from : -1);
   }
   ($push(items, $prototypeOf(root)), $push(sizes, -1));
+  if (items.length > HUGE / 8) {
+    let objects = 0;
+    for (let n = 0; n < items.length; n++) if ($is($at(items, n), "object")) objects++;
+    items.length + objects > MAX_SENT_VALUES ? throwTooLong() : needRoomToCopy(objects);
+  }
   if (__open) for (let n = 0; n < items.length; n++) if (sizes[n] < 0) $put(items, n, sendable($at(items, n)));
   $c_host_text("take");
   for (let n = 0; n < items.length; n++) {
@@ -944,6 +951,7 @@ function pushMembers(o, items, isRoot, room) {
   if (!keys || keys.length > room) return false;
   if ($is(o, "list")) {
     if (!$is(o, "array") || $isSparse(o) || keys.length || o.length > room) return false;
+    if (o.length > HUGE / 8) needRoomToGrow(40 * o.length);
     for (let n = 0; n < o.length; n++)
       if ($hasOwn(o, n)) $push(items, o[n]);
       else return false;

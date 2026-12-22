@@ -313,6 +313,9 @@ const hasSlotsOfBuiltin = x =>
   $hasOwn(x, "$$time");
 /** Undefined unless it is an array or a literal that the runtime can copy. */
 const clonePlainly = (x, copies, depth) => {};
+/** The objects that the latest clone has met. */
+let clonedCount = 0;
+const newCopies = () => ((clonedCount = 0), $any(new Map()));
 /** Returns `copies` itself if it meets anything but plain data. It runs none of the program's code. */
 function cloneOf(x, copies, depth) {
   "use shared";
@@ -323,6 +326,7 @@ function cloneOf(x, copies, depth) {
   if (known) return known;
   // Bun refuses what is a little deeper.
   if (typeof x === "function" || !isOrdinaryData(x) || depth > 39990) return copies;
+  if (!(++clonedCount & 4095)) needRoomToGrow(48 * clonedCount);
   const plain = clonePlainly(x, copies, depth);
   if (plain) return plain;
   // With an anchor, it may have been marked as uncloneable.
@@ -351,14 +355,14 @@ function cloneOf(x, copies, depth) {
       ? $call(MAP_WALK, x, (value, key) => $call(MAP_SET, out, inner(key), inner(value)))
       : $call(SET_WALK, x, value => $call(SET_ADD, out, inner(value)));
   if (isRecord)
-    for (const key of listOnly($c_dyn_keys(x, WITH_NAMES)))
+    for (const key of keysToCopy(x, WITH_NAMES))
       $c_dyn_flags(x, key) & ACCESSOR ? (isPlain = false) : $define(out, key, inner(x[key]));
   if ($is(x, "array")) out.length = x.length;
   return isPlain ? out : copies;
 }
 const cloneLeaf = (x, copies) => copies;
 HOST.structuredClone = (...args) => {
-  const copies = $any(new Map());
+  const copies = newCopies();
   const copy = args.length === 1 ? cloneOf($any(args[0]), copies, 0) : copies;
   return copy === copies ? forward(structuredClone, undefined, ...args) : copy;
 };

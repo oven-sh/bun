@@ -424,7 +424,7 @@ function ownNames(o) {
     return (o.$$ownNames ?? ask("listing the properties of a built-in", o.$$path)).split("\n").slice(1);
   if ($is(o, "closure") && $is(o, "constructor")) return $unsupported(".prototype of a run-time function", o);
   const out = [];
-  if ($is(o, "indexed")) for (let i = 0; i < o.length; i++) $present(o, i) && $push(out, `${i}`);
+  if ($is(o, "indexed")) for (let i = 0; i < o.length; i++) $present(o, i) && pushText(out, `${i}`);
   const names = [];
   $keys(names, o, 2);
   while (

@@ -134,6 +134,8 @@ template<u32 mode> static V own_keys(SIX) {
   if (mode == WITH_SYMBOLS && !(summary & WITH_SYMBOL)) return new_list(0);
   NEED(mode == WITH_SYMBOLS || !(summary & WITH_SLOT));
   if (mode & WITH_NAMES && SHORT_TAG(a) == OBJECT_TAG && !(summary & (UNLISTED | +WATCHED))) TAIL part_keys(f, self, a, b, c, d);
+  // The prelude asks for room first.
+  NEED(mode == WITH_SYMBOLS || SHORT_TAG(a) < ARRAY_TAG || LEN(a) <= 1 << 17);
   V list = P_V(list_keys(V_P(a), mode | WITH_UNLISTED));
   return keep(a), list;
 }

@@ -312,6 +312,17 @@ function needRoom(bytes) {
 const isHeapNearlyFull = () => $c_is_nearly_full();
 /** The same for a list of such pieces, which may need so many bytes next. */
 const canGrowTo = bytes => !isHeapNearlyFull() && bytes < 2 ** 32 && $c_has_room(bytes >>> 0);
+/** For the same, if what holds the pieces may next need so many bytes. */
+function needRoomToGrow(bytes) {
+  "use shared";
+  "use rare";
+  isHeapNearlyFull() ? throwTooLong() : needRoom($min(bytes + $min(bytes / 4, 4 * HUGE) + HUGE, 2 ** 32 - 1));
+}
+/** Appends a text that has just been made. */
+function pushText(list, text) {
+  if ((list.length & 16383) === 16383) needRoomToGrow(16 * list.length);
+  $push(list, text);
+}
 function repeatFar(s, length) {
   "use shared";
   "use rare";
@@ -837,7 +848,8 @@ function orderOfTexts(list) {
   if ($holdsStrings(list)) return ($c_text_order(order, list), order);
   const texts = [];
   $reserve(texts, list.length);
-  for (let i = 0; i < list.length; i++) $push(texts, `${$at(list, i)}`);
+  for (let i = 0; i < list.length; i++) pushText(texts, `${$at(list, i)}`);
+  if (texts.length > HUGE / 8) needRoomToGrow(32 * texts.length);
   return ($c_text_order(order, texts), order);
 }
 function orderOfNumbers(list, direction) {
@@ -1769,17 +1781,22 @@ function keysOf(o, inherited) {
   "use dense";
   if ($is(o, "remote")) return arrayFrom(engine(inherited ? "enumerate" : "keys", o), key => `${key}`);
   const out = [];
-  if (typeof o === "string") for (let i = 0; i < o.length; i++) $push(out, `${i}`);
-  else if ($is(o, "indexed")) for (let i = 0; i < o.length; i++) $present(o, i) && $push(out, `${i}`);
+  if (typeof o === "string") for (let i = 0; i < o.length; i++) pushText(out, `${i}`);
+  else if ($is(o, "indexed")) for (let i = 0; i < o.length; i++) $present(o, i) && pushText(out, `${i}`);
   // The runtime fills an array of strings only, and the program may store anything in `out`.
   const names = [];
   if ($is(o, "object")) inherited ? $keys(names, o, 1) : $keys(names, o, 0);
   else if (!inherited) $nonnull(o);
   return append(out, names);
 }
+/** For a caller that makes an entry or a property for each of so many indices, which is far more than the elements take. */
+const needRoomToCopy = count => void (count > HUGE / 8 && needRoomToGrow(112 * count));
 /** As keysOf, for a caller that only reads the list. */
 function namesOf(o, inherited) {
-  if (!$is(o, "object") || $is(o, "indexed") || $is(o, "remote")) return keysOf(o, inherited);
+  if (!$is(o, "object") || $is(o, "indexed") || $is(o, "remote")) {
+    const keys = keysOf(o, inherited);
+    return (inherited || needRoomToCopy(keys.length), keys);
+  }
   const names = [];
   inherited ? $keys(names, o, 1) : $keys(names, o, 0);
   return names;
@@ -2452,7 +2469,7 @@ function needRoomForJSON(growth) {
   "use shared";
   "use rare";
   nextLookInJSON = $c_re_capture(0) + 2 ** 16;
-  isHeapNearlyFull() ? throwTooLong() : needRoom($min(growth + HUGE, 2 ** 32 - 1));
+  needRoomToGrow(growth);
 }
 /** Takes a value and the character behind it. */
 function readJSON(text) {
@@ -2465,7 +2482,7 @@ function readMembers(text) {
     const list = [];
     if (!$c_json_take(text, 93))
       do {
-        if (__inParts && $c_re_capture(0) > nextLookInJSON) needRoomForJSON(16 * list.length);
+        if ($c_re_capture(0) > nextLookInJSON) needRoomForJSON(16 * list.length);
         $push(list, readJSON(text));
       } while (lastOfJSON() === 44);
     return lastOfJSON() === 93 ? ($c_json_take(text, 0), list) : refuseJSON(text);
@@ -2475,7 +2492,7 @@ function readMembers(text) {
   let count = 0;
   if (!$c_json_take(text, 125))
     do {
-      if (__inParts && (count++, $c_re_capture(0) > nextLookInJSON)) needRoomForJSON(64 * count);
+      if ((count++, $c_re_capture(0) > nextLookInJSON)) needRoomForJSON(64 * count);
       $define(object, $c_json_key(text) ?? refuseJSON(text), readJSON(text));
     } while (lastOfJSON() === 44);
   return lastOfJSON() === 125 ? ($c_json_take(text, 0), object) : refuseJSON(text);
@@ -2499,7 +2516,7 @@ implement(JSON, {
   },
   parse(given, reviver) {
     const text = `${given}`;
-    if (__inParts) nextLookInJSON = text.length > HUGE ? 0 : 2 * HUGE;
+    nextLookInJSON = text.length > HUGE ? 0 : 2 * HUGE;
     const value = ($c_re_set(0, 0), readJSON(text));
     if (lastOfJSON() >= 0) refuseJSON(text);
     return typeof reviver === "function" ? reviveAll(value, reviver, text) : value;

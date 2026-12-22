@@ -11,6 +11,7 @@ function sourcesOf(text, value) {
   // A string that is read for the second time may find no room.
   if (first !== 91 && first !== 123) throwTooLong();
   for (let n = 0; n ? lastOfJSON() === 44 : !$c_json_take(text, first + 2); n++) {
+    if ($c_re_capture(0) > nextLookInJSON) needRoomForJSON(64 * n);
     const key = first === 91 ? n : ($c_json_key(text) ?? throwTooLong());
     members[key] = sourcesOf(text, $is(value, "object") ? $c_dyn_own(value, key) : undefined);
   }
@@ -34,6 +35,7 @@ function reviveAt(holder, key, reviver, node) {
 }
 function reviveAll(value, reviver, text) {
   const count = $c_dyn_own(reviver, "length");
+  if (text.length > HUGE) nextLookInJSON = 0;
   return reviveAt({ "": value }, "", reviver, count === 2 ? undefined : ($c_re_set(0, 0), sourcesOf(text, value)));
 }
 implement(JSON, {

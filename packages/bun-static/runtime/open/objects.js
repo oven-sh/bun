@@ -326,12 +326,22 @@ function deleteProperty(o, key) {
 }
 /** The engine's has an accessor there too, at least until that is used. */
 const isLazyMember = getter => !engineLeads && getter.$$isLazy;
+function needRoomForIndices(o) {
+  "use shared";
+  "use rare";
+  "use sparse";
+  if (!$is(o, "indexed") || $isSparse(o)) return;
+  let count = 0;
+  for (let i = 0; i < o.length; i++) if ($present(o, i)) count++;
+  needRoomToGrow(48 * count);
+}
 function listKeys(subject, mode) {
   "use shared";
   const o = toObject(subject);
   if (isRemote(o)) return listOf(engine("keysOf", o, mode));
   if (!isExotic(o)) {
     if (mode & WITH_UNLISTED && __mentions.listsHidden) ownStack(o);
+    if ($is(o, "indexed") && mode & WITH_NAMES && o.length > HUGE / 8) needRoomForIndices(o);
     const keys = $c_dyn_keys(o, mode);
     if (mode & WITH_UNLISTED && mode & WITH_NAMES && hasLastIndex(o, "lastIndex")) {
       let at = 0;
@@ -476,7 +486,11 @@ function copyExcept(to, source, except) {
     if (isStillOwn(from, key)) $define(to, key, from[key]);
   }
 }
-const keysToCopy = (o, mode) => listOnly(listKeys(o, isProxy(o) ? mode | WITH_UNLISTED : mode));
+function keysToCopy(o, mode) {
+  const keys = listOnly(listKeys(o, isProxy(o) ? mode | WITH_UNLISTED : mode));
+  if ($is(o, "indexed") || isExotic(o)) needRoomToCopy(keys.length);
+  return keys;
+}
 const isStillOwn = (o, key) => isRemote(o) || isListed(o, key);
 /** Asking about each key of each object of the engine would double the requests of a loop. */
 let lastShrunkHost = 0;
@@ -592,8 +606,11 @@ function wrap(x) {
 function withCharacters(wrapper, key) {
   "use shared";
   const [o, text] = [objectOnly(wrapper), textOnly(wrapper.$$primitive)];
-  if (digitValue(textOnly(key).charCodeAt(0)) < 10 && $c_dyn_flags(o, 0) < 0)
+  if (digitValue(textOnly(key).charCodeAt(0)) < 10 && $c_dyn_flags(o, 0) < 0) {
+    // Their keys are usually listed next.
+    needRoomToCopy(2 * text.length);
     for (let i = 0; i < text.length; i++) $c_dyn_put(o, i, text.charAt(i), READ_ONLY | PERMANENT);
+  }
   return o;
 }
 const isProxyOf = (x, o) => $is(x, "object") && isExotic(x) && x.$$target === o;

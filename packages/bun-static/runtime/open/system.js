@@ -986,7 +986,7 @@ const SYSTEM = {
   /** A program may replace it before the library reads it. */
   promiseThen: Promise.prototype.then,
   plainClone(x) {
-    const copies = $any(new Map());
+    const copies = newCopies();
     const copy = cloneOf($any(x), copies, 0);
     return copy === copies ? undefined : [copy];
   },

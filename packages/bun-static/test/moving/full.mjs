@@ -157,6 +157,15 @@ const cases = {
     ballast.fill(null);
     assert.equal(text.split(",").join(), text);
   },
+  "cloning without room"() {
+    const lists = Array.from({ length: 2 * MB }, () => []);
+    Bun.gc(true);
+    leave(64);
+    Bun.gc(true);
+    refuses(() => structuredClone(lists));
+    ballast.fill(null);
+    assert.equal(structuredClone(lists).length, 2 * MB);
+  },
   "long lengths of arrays"() {
     leave(128);
     const lists = [[], [1, 2]];

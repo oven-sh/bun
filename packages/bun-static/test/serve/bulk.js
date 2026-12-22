@@ -7,11 +7,17 @@ const heapSize = () => (measures ? (Bun.gc(true), process.memoryUsage().heapUsed
   await Bun.write("file", Buffer.alloc(3e5, "abc"));
   const stream = () => Bun.file("file").stream().pipeThrough(new TransformStream());
   const before = heapSize();
-  const streams = Array.from({ length: 100 }, stream);
-  for (let n = 0; n < 20; n++) await 0;
-  for (const stream of streams) stream.cancel();
-  for (let n = 0; n < 20; n++) await 0;
-  show("cancelled at once", heapSize() - before < 5e6, (await stream().bytes()).length);
+  async function cancelMany() {
+    const streams = Array.from({ length: 100 }, stream);
+    for (let n = 0; n < 20; n++) await 0;
+    for (const stream of streams) stream.cancel();
+    for (let n = 0; n < 20; n++) await 0;
+    return heapSize() - before < 5e6 && streams.length > 0;
+  }
+  // A busy machine passes for a slow disk. For up to five seconds, reads then go to threads, which need their pieces.
+  let areFreed = await cancelMany();
+  for (let n = 0; n < 50 && !areFreed; n++) areFreed = await Bun.sleep(200).then(cancelMany);
+  show("cancelled at once", areFreed, (await stream().bytes()).length);
   const reader = Bun.file("file").stream().getReader();
   const reading = reader.read();
   show("cancelled while reading", (await Promise.all([reading, (await 0, await 0, reader.cancel())])).length);

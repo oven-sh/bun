@@ -655,9 +655,12 @@ function runImmediates() {
   "use shared";
   // It has been told of them all.
   if (engineLeads) return;
-  ((hasKeys = false), (runsImmediates = true));
+  ((hasKeys = hasThrown = false), (runsImmediates = true));
   for (dueImmediates = immediates.length; dueImmediates > 0 && !engineLeads;) {
-    (dueImmediates--, (hasThrown = false), $shift(immediates).$$fire());
+    dueImmediates--;
+    // Bun skips one that is not referenced if nothing else is. The jobs that wait might have cleared it.
+    if (hasThrown && !timerHas($at(immediates, 0), TimerIs.HELD) && !isBusy()) $shift(immediates).$$stop(true);
+    else ((hasThrown = false), $shift(immediates).$$fire());
     if (!hasThrown || !dueImmediates) finishTurn(true);
   }
   runsImmediates = false;

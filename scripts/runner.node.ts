@@ -17,6 +17,7 @@ import {
   existsSync,
   constants as fs,
   linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -1090,7 +1091,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
   !isQuiet && console.log("Bun:", execPath);
 
   const expectations = getTestExpectations();
-  const modifiers = getTestModifiers(execPath);
+  const modifiers = getTestModifiers(withSymbols(execPath));
   !isQuiet && console.log("Modifiers:", modifiers);
 
   const revision = getRevision(execPath);
@@ -1105,7 +1106,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       .then(async () => rmSync(dirname(dirname((await earlyBun)!)), { recursive: true, force: true, maxRetries: 3 }))
       // Windows may still hold the executable.
       .catch(console.warn);
-    if (early.revision !== revision || basename(execPath, extname(execPath)) !== profileName) {
+    if (early.revision !== revision || basename(withSymbols(execPath), extname(execPath)) !== profileName) {
       await ended;
       early = undefined;
     }
@@ -3050,7 +3051,8 @@ async function startCiRemapServer(execPath: string, installsEnded: Promise<void>
   const { promise: errorPromise, resolve: errorResolve } = Promise.withResolvers<Error | string>();
   let exiting = false;
 
-  const server = spawn(execPath, ["run", "--silent", "ci-remap-server", execPath, cwd, String(getCommit())], {
+  const args = ["run", "--silent", "ci-remap-server", withSymbols(execPath), cwd, String(getCommit())];
+  const server = spawn(execPath, args, {
     stdio: ["ignore", "pipe", "inherit"],
     cwd: ciRemapServerPath,
     env: { ...process.env, BUN_DEBUG_QUIET_LOGS: "1", NO_COLOR: "1" },
@@ -3723,11 +3725,17 @@ async function getExecPathFromBuildkite(target: string, buildId?: string): Promi
   const releaseFiles = readdirSync(releasePath, { recursive: true, encoding: "utf-8" });
   for (const entry of releaseFiles) {
     const execPath = join(releasePath, entry);
-    if (/bun(?:-[a-z]+)?(?:\.exe)?$/i.test(entry) && statSync(execPath).isFile()) {
+    // Not the link that getCombinedPath() of an earlier run has left.
+    if (/bun(?:-[a-z]+)?(?:\.exe)?$/i.test(entry) && lstatSync(execPath).isFile()) {
       if (isLinux && strippedArchive && strippedFolder)
         layStrippedBun(join(strippedFolder, basename(strippedArchive, ".zip"), "bun"), execPath);
       if (isLinux && basename(execPath).includes("asan")) unpackDebugInformation(execPath);
-      return execPath;
+      // Both ship. Debian tests the one with debug information, the other distributions the one without.
+      if (!isLinux || !strippedArchive || linuxDistro === "debian") return execPath;
+      const stripped = strippedBuns.get(execPath);
+      if (!stripped)
+        throw new Error(`${basename(strippedArchive)} has no Bun that starts and is the one of ${execPath}`);
+      return stripped;
     }
   }
 

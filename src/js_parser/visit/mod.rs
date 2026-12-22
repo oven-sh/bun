@@ -30,6 +30,7 @@ use bun_ast::scope::{Kind as ScopeKind, Member as ScopeMember};
 use bun_ast::symbol::Kind as SymbolKind;
 use bun_ast::{B, Binding, BindingNodeIndex, E, Expr, ExprData, G, S, Stmt, StmtData};
 use bun_collections::VecExt;
+use bun_sort::SortByNumber;
 // `parser::SideEffects` is a stub enum without the assoc fns; the real
 // `should_keep_stmt_in_dead_control_flow` lives on `ast::side_effects::SideEffects`.
 use crate::scan::scan_side_effects::SideEffects;
@@ -356,7 +357,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             IS_POSSIBLY_DECL_TO_REMOVE && self.enclosing_namespace_arg_ref.is_none();
         let mut j: usize = 0;
         // See `is_bound_again`. Made for the first declarator that asks.
-        let mut last_bound: Option<Vec<(u32, usize)>> = None;
+        let mut last_bound: Option<Vec<(u32, u32)>> = None;
         // Iterate by index so kept entries can be written back through `decls[j]`
         // while scanning ahead.
         'outer: for i in 0..decls.len() {
@@ -701,7 +702,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         binding: Ref,
         index: usize,
         later: &[G::Decl],
-        last_bound: &mut Option<Vec<(u32, usize)>>,
+        last_bound: &mut Option<Vec<(u32, u32)>>,
     ) -> bool {
         let name_of = |r: Ref| js_ast::symbol::follow_symbols(&self.symbols, r).inner_index();
         let last_bound = last_bound.get_or_insert_with(|| {
@@ -709,17 +710,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             for (offset, decl) in later.iter().enumerate() {
                 if decl.value.is_some() {
                     decl.binding.for_each_identifier(|name| {
-                        bound.push((name_of(name.ref_), index + 1 + offset))
+                        bound.push((name_of(name.ref_), (index + 1 + offset) as u32))
                     });
                 }
             }
-            bound.sort_unstable_by_key(|&(name, at)| (name, core::cmp::Reverse(at)));
+            bound.sort_by_number(|&(name, at)| (name, core::cmp::Reverse(at)));
             bound.dedup_by_key(|&mut (name, _)| name);
             bound
         });
         last_bound
             .binary_search_by_key(&name_of(binding), |&(name, _)| name)
-            .is_ok_and(|found| last_bound[found].1 > index)
+            .is_ok_and(|found| last_bound[found].1 as usize > index)
     }
 
     /// The result of a macro is inlined for a "let" too. An assignment that comes later is an error.

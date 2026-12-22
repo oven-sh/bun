@@ -2768,6 +2768,15 @@ fn init_with_runtime_once(
     {
         match (manager.lockfile).load_from_dir(dir.fd(), Some(&manager.options), log) {
             lockfile::LoadResult::Ok(_) => {}
+            lockfile::LoadResult::Err(cause) if PackageManager::prints_warnings() => {
+                bun_core::warn!(
+                    "ignoring lockfile: failed to {} {}: {}",
+                    cause.step.verb(),
+                    bstr::BStr::new(cause.lockfile_path.as_bytes()),
+                    cause.value.name(),
+                );
+                manager.lockfile.init_empty();
+            }
             _ => manager.lockfile.init_empty(),
         }
         // Workspace paths are relative to `root_dir`. A lockfile records them relative to its own
@@ -2816,7 +2825,7 @@ fn parse_runtime_root(
 ) -> crate::Result<()> {
     let path = package_json_in(root_dir);
     // The messages in this log point into `source`.
-    let parse_log = bun_ast::Log::init();
+    let mut parse_log = bun_ast::Log::init();
     // Cloned because the `workspaces` walk below may grow the cache holding this entry.
     let (source, json) = {
         let entry = manager
@@ -2847,6 +2856,18 @@ fn parse_runtime_root(
             lockfile.append_package(&root)?;
             Ok(())
         });
+    if let Err(err) = &result
+        && PackageManager::prints_warnings()
+    {
+        let first_error = (parse_log.msgs.get_mut().iter()).find(|m| m.kind == bun_ast::Kind::Err);
+        bun_core::warn!(
+            "ignoring overrides, catalogs and workspaces in {}: {}",
+            bun_core::fmt::escape_control_chars(&path),
+            bstr::BStr::new(
+                first_error.map_or_else(|| err.name().as_bytes(), |m| &m.data.text[..])
+            ),
+        );
+    }
     if parse_log.has_errors() {
         parse_log.append_to(log);
     }

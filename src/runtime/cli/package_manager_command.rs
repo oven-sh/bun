@@ -152,6 +152,16 @@ impl PackageManagerCommand {
         }
     }
 
+    /// For a command that saves the lockfile. A migration logs what it could not carry over.
+    pub(crate) fn exit_if_migration_failed(pm: &PackageManager, load_lockfile: &LoadResult) {
+        if load_lockfile.migrated_from().is_some() && pm.log.has_errors() {
+            if pm.options.log_level != LogLevel::Silent {
+                let _ = pm.log.print(Output::error_writer());
+            }
+            Global::exit(1);
+        }
+    }
+
     #[cold]
     pub(crate) fn print_hash(log: &bun_ast::Log, file: &File) {
         let bytes = match file.read_to_end() {
@@ -812,6 +822,7 @@ impl PackageManagerCommand {
                 Global::exit(1);
             }
             Self::handle_load_lockfile_errors_for(&load_lockfile, log_level, "");
+            Self::exit_if_migration_failed(pm, &load_lockfile);
             if pm.options.dry_run {
                 if log_level != LogLevel::Silent {
                     bun_core::prettyln!(

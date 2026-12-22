@@ -1883,6 +1883,14 @@ fn update_package_json_after_migration(
                     collect_only_built_dependencies(&only_built, &mut trusted_names);
             }
         }
+        Err(err) if err.is_unreadable_file(b"pnpm-workspace.yaml") => log.add_error_fmt(
+            None,
+            bun_ast::Loc::EMPTY,
+            format_args!(
+                "failed to read pnpm-workspace.yaml: {}",
+                BStr::new(err.name())
+            ),
+        ),
         Err(_) => {}
     }
 

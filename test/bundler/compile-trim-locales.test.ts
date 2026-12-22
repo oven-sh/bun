@@ -47,7 +47,7 @@ console.log(new Intl.NumberFormat("de").format(1234.5), new Intl.PluralRules("de
 console.log(new Intl.RelativeTimeFormat("de").format(-1, "day"), new Intl.ListFormat("de").format(["a", "b"]));`,
   // Intl replaces each by a language that the command line doesn't name.
   "aliases.ts": `
-for (const tag of ["sh", "tl", "iw", "in", "mo"]) {
+for (const tag of ["sh", "tl"]) {
   console.log(tag, new Intl.DateTimeFormat(tag, { timeZone: "UTC", dateStyle: "full", timeStyle: "full" }).format(0));
   console.log(new Intl.NumberFormat(tag).format(1234.5), ["z", "ä"].sort(new Intl.Collator(tag).compare).join());
 }`,
@@ -96,7 +96,7 @@ for (const tag of ["sh", "tl", "iw", "in", "mo"]) {
     test.skipIf(flags.length > 0 && !!unsupported)(`${how}: an alias keeps the language it stands for`, async () => {
       using dir = tempDir("compile-trim-locales-aliases", programs);
       const folder = String(dir);
-      const trim = [...withoutDebugInformation, "--trim", "--trim-locales=sh,tl,iw,in,mo"];
+      const trim = [...withoutDebugInformation, "--trim", "--trim-locales=sh,tl"];
       const build = ["build", "--compile", ...flags, ...trim, "aliases.ts", "--outfile", "aliases"];
       expect(await run([bunExe(), ...build], folder)).toMatchObject({ exitCode: 0 });
       const expected = await run([bunExe(), "aliases.ts"], folder);

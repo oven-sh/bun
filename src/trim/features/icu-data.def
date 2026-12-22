@@ -28,8 +28,5 @@ icu-language-group nb nn no
 icu-language-group en hi
 icu-language-group yue zh
 # Intl replaces the first by the second.
-icu-language-group in id
-icu-language-group iw he
-icu-language-group mo ro
 icu-language-group sh sr
 icu-language-group tl fil

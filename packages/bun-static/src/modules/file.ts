@@ -2,6 +2,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, extname, relative, resolve } from "node:path";
+import { GIVEN_DEFINES, GIVEN_LOADERS } from "../bunfig";
 import { MACROS } from "../home";
 import { isInModulePackage, nearest, returns } from "../loader";
 import { Origins } from "../origins";
@@ -39,11 +40,12 @@ export class NeedsBundler extends Error {}
 /** Marks what `bun compile` would replace, until `withDefaultMode`. A read keeps its length there. */
 export const MODE = "NODE_ENV__or_as_production";
 // Bun would otherwise fill these in from the environment of the build.
-export const define = {
+export const OF_ENVIRONMENT = {
   "process.env.NODE_ENV": `process.env.${MODE}`,
   "process.env.BUN_ENV": "process.env.BUN_ENV",
   "import.meta.env": "process.env",
 };
+export const define = { ...OF_ENVIRONMENT, ...GIVEN_DEFINES };
 const transpilers = new Map<string, Bun.Transpiler>();
 export function transpile(path: string, source: string, options: Bun.TranspilerOptions) {
   const isTyped = options.loader!.startsWith("ts");
@@ -67,7 +69,11 @@ export function transpile(path: string, source: string, options: Bun.TranspilerO
     throw error;
   }
 }
-export const loaderOf = (path: string) => (/\.[jt]sx$/.test(path) ? "tsx" : /\.[cm]?js$/.test(path) ? "js" : "ts");
+export function loaderOf(path: string) {
+  const given = GIVEN_LOADERS[extname(path)];
+  if (given) return given === "ts" || given === "tsx" ? given : "js";
+  return /\.[jt]sx$/.test(path) ? "tsx" : /\.[cm]?js$/.test(path) ? "js" : "ts";
+}
 /** The transpiler leaves globs and the imports of JSX and of decorators undone, and escapes the raw strings of a tag. */
 export function isUnfinished(text: string, maxParsed = 1e6) {
   const isEscaped = (n: Node) => !!n.tag && /\\u[\dA-F{]/.test(text.slice(n.quasi.start, n.end));
@@ -146,6 +152,7 @@ async function bundleAlone(path: string, text: string) {
     external: ["*"],
     env: "disable",
     define,
+    loader: GIVEN_LOADERS,
     sourcemap: "external",
     metafile: true,
     throw: false,
@@ -284,7 +291,7 @@ export class File {
 
   async #transpile(original: string) {
     const { path } = this;
-    const loader = /\.[cm]?jsx?$/.test(path) ? "jsx" : loaderOf(path);
+    const loader = /(^|\.[cm]?)jsx?$/.test(GIVEN_LOADERS[extname(path)] ?? path) ? "jsx" : loaderOf(path);
     const options = { loader, target: "bun", inline: true, define } as const;
     const isOdd = /\.c?js$/.test(path) && ODD_NAMES.test(original);
     const origins = transpile(path, isOdd ? respell(original) : original, options);
@@ -473,6 +480,7 @@ export class File {
 
 const LOADERS: Record<string, string> = { txt: "text", yml: "yaml", node: "napi" };
 export function loaderFor(path: string, type?: string) {
+  type ??= GIVEN_LOADERS[extname(path)];
   const name = type ?? extname(path).slice(1);
   if (/^([cm]?[jt]sx?|javascript|)$/.test(name)) return "code";
   if (!type && /\/(package|[jt]sconfig[\w.]*)\.json$/.test(path)) return "jsonc";

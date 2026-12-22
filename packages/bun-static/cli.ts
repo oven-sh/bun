@@ -1,5 +1,6 @@
 import { parseArgs } from "node:util";
 import { compileFastest } from "./src/bootstrap";
+import { IGNORED_SETTINGS } from "./src/bunfig";
 import { isOfOtherCheckout } from "./src/checkout";
 import { builtDist } from "./src/dist";
 import { ownFile, TARGET } from "./src/home";
@@ -134,6 +135,7 @@ try {
     if (value && /^BUN_STATIC_(PLANT_|LIES$)/.test(name))
       console.error(`warning: ${name} is for tests of the compiler, and makes the executable wrong on purpose`);
   for (const caveat of result.caveats) console.error(`warning: ${caveat}`);
+  for (const name of IGNORED_SETTINGS) console.error(`warning: the build ignores "${name}" of bunfig.toml`);
   if (values.explain && emitter) console.log((await import("./src/report")).explain(emitter, source));
   else if (values.explain && !values.sealed)
     console.log("only an inferred build (--without parts) explains where run time starts and why a class is dynamic");

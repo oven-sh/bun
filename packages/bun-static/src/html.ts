@@ -2,6 +2,7 @@
 // They are bundled apart, because nothing that is done to the program's own code is right for them.
 
 import { dirname, join, resolve } from "node:path";
+import { GIVEN_DEFINES, GIVEN_LOADERS } from "./bunfig";
 import { MACROS } from "./home";
 import { failOnMacro } from "./tools";
 
@@ -33,6 +34,8 @@ export async function bundlePages(paths: Set<string>, entry: string, embedded: s
     target: "bun",
     env: "disable",
     development: false,
+    define: GIVEN_DEFINES,
+    loader: GIVEN_LOADERS,
     publicPath: "/",
     naming: { entry: "[name]-[hash].[ext]" },
     ...MACROS,

@@ -18,6 +18,7 @@ import {
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { OPTIONS } from "../runtime/system/options.build";
 import { adopt, EMBEDDED, flatten, syncsExports, withNamespaces, workerName, type Bundle } from "./bundle";
+import { GIVEN_FLAGS } from "./bunfig";
 import { asksForThread } from "./computed";
 import { hasMuchDynamicCode, mostlyComputes, Trips } from "./computes";
 import { product } from "./dist";
@@ -40,7 +41,7 @@ import { TARGET } from "./home";
 import { Inference } from "./infer";
 import { withCompiledModules } from "./library";
 import { homeOf, virtualPath } from "./loader";
-import { define } from "./modules/file";
+import { OF_ENVIRONMENT } from "./modules/file";
 import { mayNeedItOften, needsSystemLibrary, type Made } from "./needs";
 import { OpenEmitter } from "./open/emit";
 import { captureScopesForEval } from "./open/eval";
@@ -575,7 +576,7 @@ function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions:
 export function compileWithRuntime(args: string[], cwd?: string, isChecked = false, runsTexts = false) {
   // Both tiers have to see the same environment, and the static one reads neither file.
   const flags = ["--no-script", "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig", "--env=disable"];
-  for (const name of Object.keys(define)) flags.push(`--define=${name}=${name}`);
+  for (const name of Object.keys(OF_ENVIRONMENT)) flags.push(`--define=${name}=${name}`);
   const kept = {
     BUN_STATIC_KEEPS_RUNTIME: "1",
     BUN_STATIC_KEEPS_CHECKS: isChecked ? "1" : undefined,
@@ -780,7 +781,7 @@ async function buildEngine(
     compileWithRuntime(
       [
         ...(unwrapped.length ? [`--root=${home}`] : []),
-        ...(hasOtherCode ? [] : [`--loader=${extname(script)}:js`]),
+        ...(hasOtherCode ? GIVEN_FLAGS : [`--loader=${extname(script)}:js`]),
         ...options,
         ...naming,
         ...roots,

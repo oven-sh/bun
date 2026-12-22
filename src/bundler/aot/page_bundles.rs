@@ -113,13 +113,18 @@ fn create_page_transpiler<'h>(
     // The static tier has a worker read these from its environment, and a browser has none.
     if bun_core::getenv_z(bun_core::zstr!("BUN_STATIC_KEEPS_RUNTIME")).is_some() {
         use crate::defines::{DefineData, string_constant};
+        use bun_js_parser::defines::DefineExpr;
         let mode: &[u8] = match options.production {
             true => b"production",
             false => b"development",
         };
         let define = &mut options.define;
         for name in [b"NODE_ENV".as_slice(), b"BUN_ENV"] {
-            define.insert(&[b"process", b"env", name], string_constant(mode, heap));
+            let key: [&[u8]; 3] = [b"process", b"env", name];
+            let given = define.get(&key).and_then(|data| data.expr.as_ref());
+            if !matches!(given, Some(DefineExpr::Constant(_))) {
+                define.insert(&key, string_constant(mode, heap));
+            }
         }
         define.insert(&[b"import", b"meta", b"env"], DefineData::default());
     }

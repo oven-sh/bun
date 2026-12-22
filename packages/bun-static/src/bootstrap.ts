@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { BUNFIG } from "./bunfig";
 import type { Bundled, compile, CompileOptions } from "./compile";
 import { builtDist } from "./dist";
 import { commandFor, HOME, ownFile } from "./home";
@@ -99,8 +100,7 @@ const isPipe = (path: string) => existsSync(path) && statSync(path).isFIFO();
 
 /** Bun's own settings may change how the program's files are found and transpiled, and a compiled compiler lacks them. */
 function hasSettings() {
-  const tables = existsSync("bunfig.toml") ? Object.keys(Bun.TOML.parse(readFileSync("bunfig.toml", "utf8"))) : [];
-  return [...tables, ...process.execArgv].some(name => !/^(test|install|--smol|--no-install)$/.test(name));
+  return [...Object.keys(BUNFIG), ...process.execArgv].some(name => !/^(test|install|--smol|--no-install)$/.test(name));
 }
 /** cli.ts sees to a deeper stack. */
 const NEEDS_PLAIN_BUN = /the program needs a JIT|Macros are disabled|Maximum call stack size|Not enough stack space/;

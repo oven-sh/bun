@@ -5,6 +5,7 @@ import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, normalize, resolve } from "node:path";
 import { exportsOf, homeOf, metaOf, packageOf, virtualPath } from "./loader";
+import { GIVEN_DEFINES, GIVEN_LOADERS } from "./bunfig";
 import { reach, resolveName } from "./modules/graph";
 import { mentions, statementsOf } from "./parse";
 import { boundNames, children, type Node } from "./scope";
@@ -125,6 +126,8 @@ async function buildWithAOT(entrypoints: string[], aotTesting: string[] = []) {
   try {
     return await Bun.build({
       entrypoints,
+      define: GIVEN_DEFINES,
+      loader: GIVEN_LOADERS,
       compile: { aot: true, aotTesting, outfile: join(directory, "program") },
       plugins: [
         { name: "types", setup: build => void build.onLoad({ filter: /(?<!\.d)\.[cm]?tsx?$/ }, withoutChecks) },

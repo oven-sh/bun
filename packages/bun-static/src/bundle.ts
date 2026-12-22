@@ -3,6 +3,7 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { GIVEN_LOADERS } from "./bunfig";
 import {
   COMPUTES,
   contentsByAOT,
@@ -450,7 +451,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       }
       try {
         // With Bun as its target, the transpiler would escape the raw strings of a tag.
-        const options = { loader: "ts", define: { ...define, "process.browser": "false" } } as const;
+        const options = { loader: "ts", define: { "process.browser": "false", ...define } } as const;
         const typed = loaderOf(path) === "js" ? undefined : transpile(path, original, options);
         const source = typed ? withoutInjected(typed.text) : original;
         const contents = revealer.reveal(path, source);
@@ -468,6 +469,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
     format: "esm",
     env: "disable",
     define,
+    loader: GIVEN_LOADERS,
     publicPath: EMBEDDED,
     naming: { asset: assetNaming },
     ...MACROS,
@@ -672,7 +674,7 @@ function transpileEntry(entry: string, text: string, options: Bun.TranspilerOpti
 }
 /** The entry, if it can do without the bundler. */
 async function transpileAlone(entry: string, open: boolean) {
-  const loader = /\.[cm]?js$/.test(entry) ? "jsx" : loaderOf(entry);
+  const loader = loaderOf(entry) === "js" ? "jsx" : loaderOf(entry);
   const options = { loader, target: "bun", inline: true, trimUnusedImports: false, define } as const;
   const transpiler = new Bun.Transpiler(options);
   const text = await Bun.file(entry).text();

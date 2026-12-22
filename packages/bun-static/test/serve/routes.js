@@ -66,6 +66,7 @@ checkpoint();
 
 for (const options of [
   { fetch: named("fetch") },
+  { fetch: named("not of node:http"), onNodeHTTPRequest() {} },
   { routes: { "/*": () => (server.reload({ routes: {} }), new Response("once")) } },
 ]) {
   show(server.reload(options) === server);

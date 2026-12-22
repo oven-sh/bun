@@ -69,6 +69,9 @@ const noProxyList = () => variable("no_proxy") ?? variable("NO_PROXY") ?? "";
 const NO_PROXIES = { isOwn: false, plain: undefined, secure: undefined, fields: undefined, exceptions: undefined };
 const mayNameProxy = env =>
   env.http_proxy || env.HTTP_PROXY || env.https_proxy || env.HTTPS_PROXY || env.all_proxy || env.ALL_PROXY;
+/** Bun verifies the host in a variable as it is written there, so that "0x7f000001" is a name. */
+const hasRespelledHost = (text, url) =>
+  url?.protocol === "https:" && /\/\/(?:.*@)?(\[.*\]|[^:/]*)/.exec(text)?.[1].toLowerCase() !== url.hostname;
 function proxiesFrom(given) {
   if (given === false || (given === undefined && !mayNameProxy(process.env))) return NO_PROXIES;
   if (typeof given === "symbol") return;
@@ -79,6 +82,7 @@ function proxiesFrom(given) {
   if (!isOwn && !texts[0] && !texts[1]) return NO_PROXIES;
   if (texts.some(text => text?.includes("\\"))) return;
   const [plain, secure] = texts.map(text => (text === undefined ? text : URL.parse(text)));
+  if (!isOwn && (hasRespelledHost(texts[0], plain) || hasRespelledHost(texts[1], secure))) return;
   const { Fields, fieldsFrom } = require("./headers");
   const fields = headers == null ? new Fields() : $isObject(headers) && fieldsFrom(headers);
   if (!fields || typeof respectNoProxy !== "boolean" || [plain, secure].some(x => x !== undefined && !isWeb(x))) return;

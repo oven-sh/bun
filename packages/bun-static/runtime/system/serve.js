@@ -12,7 +12,7 @@ const invalid = message => codedTypeError("ERR_INVALID_ARG_TYPE", message);
 
 // Options, as in ServerConfig.rs
 
-const FOR_ENGINE = ["app", "baseURI", "onNodeHTTPRequest"];
+const FOR_ENGINE = ["app", "baseURI"];
 const isGiven = x => x != null && x !== "";
 const isPort = port => Number.isInteger(port) && port >= 0 && port <= 65535;
 const isText = x => typeof x === "string";
@@ -64,6 +64,9 @@ function readOptions(given, listener) {
   const options = $optionsIn(given);
   const { development = listener?.development ?? false, http1 = true, id = "" } = options;
   if (FOR_ENGINE.some(key => isGiven(options[key])) || !hasNoTLS(options)) return;
+  // A reload does not make it a server of node:http.
+  const { onNodeHTTPRequest } = options;
+  if (isGiven(onNodeHTTPRequest) && !(listener && typeof onNodeHTTPRequest === "function")) return;
   if (options.http2 || options.http3 || !http1) return;
   if ($isObject(development)) {
     const {

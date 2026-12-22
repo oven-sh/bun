@@ -257,6 +257,18 @@ if (process.env.ENGINE_AT) {
       await response.text(),
     );
   }
+  process.env.NO_PROXY = "";
+  for (const host of ["127.0.0.1", "LOCALHOST", "0x7f000001", "127.000.000.001"]) {
+    process.env.HTTP_PROXY = secureProxy.replace("127.0.0.1", host);
+    log(
+      host,
+      await fetch("http://name/", { tls: { ca } }).then(
+        it => it.status,
+        error => error.code,
+      ),
+    );
+  }
+  process.env.HTTP_PROXY = "";
   await show("data:,a");
   await show(plain, { body: "a" });
   await show(secure, { protocol: "h1", keepalive: false }, session.fetch);

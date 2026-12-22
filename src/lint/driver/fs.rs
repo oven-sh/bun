@@ -273,6 +273,9 @@ pub(crate) fn list_or_warn(
         // It was removed after it was found.
         E::ENOENT | E::ENOTDIR => {}
         E::EMFILE | E::ENFILE | E::ENOMEM => return Err(message),
+        _ if listing.as_ref().is_some_and(|it| !it.entries.is_empty()) => {
+            warn([b"Skipped the rest of a directory: ", &message[..]].concat());
+        }
         // ESLint and Prettier fail, but it's often a volume that belongs to another user.
         _ => warn([b"Skipped a directory: ", &message[..]].concat()),
     }

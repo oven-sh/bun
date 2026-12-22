@@ -4734,11 +4734,15 @@ after/src/reader.ts(2,14): error TS2322: Type '"second"' is not assignable to ty
         check(beside, ["lib"]),
         check(elsewhere, ["src"]),
         check(pruned, ["src"]),
+        check(elsewhere, [".", "src/a.ts"]),
+        check(elsewhere, ["src", "."]),
+        check(beside, ["--no-follow-imports", "src/a.ts"]),
         run(String(beside), ["--check", "src/a.ts"]),
         run(String(beside), ["build", "--check", "--minify", "src/a.ts"]),
       ]);
       const missing = [`error TS6053: File '<dir>/tsconfig.app.json' not found.`, 1];
       const gone = [`warning TS6053: File '<dir>/gone/tsconfig.json' not found.`, 0];
+      const goneFromBuild = [`error TS6053: File '<dir>/gone/tsconfig.json' not found.`, 1];
       expect(results.map(it => [it.stdout, it.exitCode])).toEqual([
         missing,
         missing,
@@ -4746,6 +4750,9 @@ after/src/reader.ts(2,14): error TS2322: Type '"second"' is not assignable to ty
         ["", 0],
         gone,
         gone,
+        goneFromBuild,
+        goneFromBuild,
+        [expect.stringContaining(missing[0] as string), 1],
         ["", 0],
         [expect.stringContaining("=1"), 0],
       ]);

@@ -7737,8 +7737,8 @@ describe.skipIf(!isLinux || !Bun.which("cc")).concurrent("a listing that fails",
     ["fmt", "ENOMEM", 1, "error: ENOMEM: not enough memory", 2],
     ["lint", "EIO", 0, "warn: Skipped a directory: EIO: i/o error", 0],
     ["fmt", "EIO", 0, "warn: Skipped a directory: EIO: i/o error", 0],
-    ["lint", "EIO", 1, "warn: Skipped a directory: EIO: i/o error", 1],
-    ["fmt", "EIO", 1, "warn: Skipped a directory: EIO: i/o error", 1],
+    ["lint", "EIO", 1, "warn: Skipped the rest of a directory: EIO: i/o error", 1],
+    ["fmt", "EIO", 1, "warn: Skipped the rest of a directory: EIO: i/o error", 1],
   ] as const)("bun %s, with %s after %d reads", async (subcommand, errno, after, message, expected) => {
     using dir = tempDir("bun-lint-listing", { "shim.c": shim, "a.js": "export {};\n", "sub/fails.js": "debugger\n" });
     const cwd = String(dir);

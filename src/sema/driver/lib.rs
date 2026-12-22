@@ -5083,6 +5083,9 @@ fn sort_and_deduplicate_with(
         let is_same = equal_diagnostics_no_related_info(first, next);
         if is_same {
             first.class = first.class.stricter(next.class);
+            if (first.category, next.category) == (Category::Warning, Category::Error) {
+                first.category = Category::Error;
+            }
             first.subject = first.subject.or(next.subject);
             first.related.append(&mut next.related);
             first.related.shared_sort_by_as_go(compare_diagnostics);

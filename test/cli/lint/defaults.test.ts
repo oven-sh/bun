@@ -1301,6 +1301,7 @@ export function Timer({ ms, cb }) {
       "bunfig.toml": '[lint.rules]\n"unicorn/prefer-at" = "error"\n',
       "kept.js":
         "export const a = b => [b?.slice(-1)[0]];\nexport const c = d => d?.[d.length - 1];\nexport const e = f => f?.charAt(f.length - 1);\nexport const g = (_, h) => [_?.last(h), _.last?.(h)];\n",
+      "kept.ts": "export const a = (_, b) => _?.last!(b);\n",
       "fixed.js":
         "export const a = b => [b?.c.slice(-1)[0]];\nexport const d = e => e[e.length - 1];\nexport const f = (_, g) => _.last(g);\n",
     };
@@ -1316,6 +1317,7 @@ export function Timer({ ms, cb }) {
       "kept.js:3:23 error unicorn/prefer-at",
       "kept.js:4:29 error unicorn/prefer-at",
       "kept.js:4:41 error unicorn/prefer-at",
+      "kept.ts:1:28 error unicorn/prefer-at",
     ]);
     expect(dangerous.texts["kept.js"]).toBe(
       "export const a = b => [b.at(-1)];\nexport const c = d => d.at(-1);\nexport const e = f => f.at(-1);\nexport const g = (_, h) => [h.at(-1), h.at(-1)];\n",

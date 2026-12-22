@@ -83,12 +83,16 @@ fn has_name(static_member: Expr, name: &str) -> bool {
     matches!(static_member.kind(), ExprKind::Dot { name: property, .. } if property.name().is(name))
 }
 
+/// `a?.[a.length - 1]` doesn't throw if there's no `a`, and `a.at(-1)` does.
+fn is_followed_by_optional_access(object: Expr<'_>) -> bool {
+    matches!(object.parent(), Node::Expr(member) if member.is_optional())
+}
+
 /// Suggests replacing `full_span` with `object.at(argument)`, unless `object` is `arguments`.
 fn report<'a>(at: Expr<'a>, method: &'a [u8], object: Expr<'a>, full_span: Span, argument: &[u8], cx: &Context<'a>) {
     let report = cx.report(at, PREFER_AT).data("method", method);
     if !get_inner_expression(object).is_ident("arguments") {
-        // `a?.[a.length - 1]` doesn't throw if there's no `a`, and `a.at(-1)` does.
-        let is_safe = || !matches!(object.parent(), Node::Expr(member) if member.is_optional());
+        let is_safe = || !is_followed_by_optional_access(object);
         report.fix_where_safe(is_safe, |fixer| {
             fixer.replace(full_span, [fixer.file().slice(object.outer_span()), b".at(", argument, b")"].concat())
         });
@@ -199,7 +203,7 @@ impl PreferAt {
         }
         let report = cx.report(e, PREFER_AT).data("method", [name.bytes(), b".last()"].concat());
         if !get_inner_expression(arg).is_ident("arguments") {
-            let is_safe = || !e.is_optional() && !call_expr.callee().is_optional();
+            let is_safe = || !e.is_optional() && !is_followed_by_optional_access(object_of_method);
             report.fix_where_safe(is_safe, |fixer| {
                 let arg_text = fixer.file().slice(arg.outer_span());
                 let (open, close): (&[u8], &[u8]) = match get_precedence(arg).is_some_and(|it| it < PRECEDENCE_MEMBER) {

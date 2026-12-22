@@ -291,6 +291,7 @@ Limits:
 - Without `--parallel`, the process that runs the tests reads your env files after setup. A variable there that refers to another one, such as `DATABASE_URL=postgres://localhost/$DB`, is expanded with what setup did to `DB`. With `--parallel` it keeps the value that setup saw.
 - Without `--parallel`, the process that runs the tests starts with the flags that `bun test` was started with, whatever setup does to `BUN_OPTIONS`. The test files see what setup did. With `--parallel`, a worker starts after setup, so it also reads the flags of a `BUN_OPTIONS` that setup sets.
 - Without `--parallel`, the process that runs the tests starts after setup. If setup deletes `BUN_INSPECT` or another variable of the debugger, the debugger doesn't attach to the tests.
+- Without `--parallel`, a signal that `bun test` was started to ignore, as with `nohup`, is also ignored by the process that runs the tests, unless a test file listens for it. Such a signal never ends the run without teardown.
 - A `process.on("SIGINT")` or `process.on("SIGTERM")` listener of a setup module doesn't run while the test files run.
 - `--watch` and `--hot` are refused with `globalSetup`.
 - `test()`, `describe()` and hooks can't be called in a `globalSetup` module. Preload scripts don't run in its process, so their plugins and module mocks don't apply to it.

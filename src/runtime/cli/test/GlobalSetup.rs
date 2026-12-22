@@ -975,24 +975,23 @@ mod signals {
     /// Puts back what was there before, when dropped.
     pub(super) struct Guard(Vec<(c_int, libc::sigaction)>);
 
-    /// A signal of `ignored`, which this process was started to ignore, is ignored, also if a setup module has a
-    /// listener for it or had one.
+    /// `ignored` are the signals that this process was started to ignore. They are passed on too: a test file may listen
+    /// for one. A setup module that had a listener for one left the default action, and the guard puts back `SIG_IGN`.
     pub(super) fn install(ignored: &[c_int]) -> Guard {
         let mut previous = Vec::with_capacity(PASSED_ON.len());
         for signal in PASSED_ON {
             let mut act: libc::sigaction = bun_core::ffi::zeroed();
-            if ignored.contains(&signal) {
-                act.sa_sigaction = libc::SIG_IGN;
-            } else {
-                act.sa_sigaction = note as *const () as usize;
-                act.sa_flags = libc::SA_SIGINFO;
-            }
+            act.sa_sigaction = note as *const () as usize;
+            act.sa_flags = libc::SA_SIGINFO;
             let mut before: libc::sigaction = bun_core::ffi::zeroed();
             // SAFETY: `note` has the signature that `SA_SIGINFO` asks for. It stores to atomics and wakes the event loop,
             // which is safe in a signal handler: see there.
             unsafe {
                 libc::sigemptyset(&raw mut act.sa_mask);
                 libc::sigaction(signal, &raw const act, &raw mut before);
+            }
+            if ignored.contains(&signal) && before.sa_sigaction == libc::SIG_DFL {
+                before.sa_sigaction = libc::SIG_IGN;
             }
             previous.push((signal, before));
         }
@@ -1002,7 +1001,7 @@ mod signals {
     impl Drop for Guard {
         fn drop(&mut self) {
             for (signal, before) in &self.0 {
-                // SAFETY: `install` got `before` from `sigaction` for this signal.
+                // SAFETY: `install` got `before` from `sigaction` for this signal, or made it `SIG_IGN`.
                 unsafe { libc::sigaction(*signal, before, core::ptr::null_mut()) };
             }
         }
@@ -1054,9 +1053,10 @@ const MS_BETWEEN_SIGNAL_CHECKS_OF_SUPERVISOR: i64 = 100;
 /// `--global-setup` where one process runs every test file: without `--parallel`, or where that has nothing to share out.
 /// This process has run the setup modules and has chosen `files`. It starts `bun test` again with the same arguments, on its
 /// own terminal, and that process runs the files and reports as it does without `--global-setup`. This one answers what that
-/// one asks, waits for it, and ends as that one ended. `frame` is the `start_frame`, and `ignored_signals` are those that
-/// this process was started to ignore. This process holds no reference to the env loader while it waits: what the setup
-/// modules left running writes to it.
+/// one asks, waits for it, and ends as that one ended. `frame` is the `start_frame`. `ignored_signals` are those that this
+/// process was started to ignore, as with `nohup`: none of them ends this process or keeps the teardown functions from
+/// running. This process holds no reference to the env loader while it waits: what the setup modules left running writes
+/// to it.
 #[optimize(size)]
 pub(crate) fn supervise(
     reporter: &CommandLineReporter,
@@ -1077,8 +1077,6 @@ pub(crate) fn supervise(
     let started = vm.run_with_api_lock(|| process.start(spawn));
     #[cfg(unix)]
     let passing_on = signals::install(ignored_signals);
-    #[cfg(not(unix))]
-    let _ = ignored_signals;
     let status = vm.run_with_api_lock(|| {
         if let Err(error) = started {
             let what = "failed to start the process that runs the test files";
@@ -1132,18 +1130,16 @@ pub(crate) fn supervise(
         }
         Some(Status::Err(_) | Status::Running) | None => exit_code.set(1),
     }
-    // A signal that reached this process too ends the run as it does without setup modules. A signal that reached that
-    // process alone, or a wait for it that failed, is a crash that it could not report.
+    let ends_this_process = |signal: u8| !ignored_signals.contains(&i32::from(signal));
+    // A signal that reached this process too ends the run as it does without setup modules, unless this process ignores
+    // it. Any other signal, or a wait for that process that failed, is a crash that it could not report.
     let crashed_alone = match &status {
         Some(Status::Signaled(signal)) => {
             #[cfg(unix)]
             let reached_this_process = signals::was_received((*signal).into());
             #[cfg(not(unix))]
-            let reached_this_process = {
-                let _ = signal;
-                false
-            };
-            !reached_this_process
+            let reached_this_process = false;
+            !(reached_this_process && ends_this_process(*signal))
         }
         Some(Status::Err(_)) => true,
         _ => false,
@@ -1172,7 +1168,10 @@ pub(crate) fn supervise(
             _ => None,
         };
         // One that came after the other process had ended is this one's.
-        of_child.or_else(|| signals::take_to_pass_on().next().map(|signal| signal as u8))
+        let came_late = || signals::take_to_pass_on().map(|signal| signal as u8);
+        of_child
+            .filter(|signal| ends_this_process(*signal))
+            .or_else(|| came_late().find(|signal| ends_this_process(*signal)))
     };
     #[cfg(windows)]
     let killed_by = {

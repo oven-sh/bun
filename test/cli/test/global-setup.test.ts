@@ -1221,6 +1221,51 @@ describe.concurrent("--global-setup", () => {
       },
     );
 
+    // A script without job control starts a background job with SIGINT ignored, and nohup ignores SIGHUP. The first
+    // process passes such a signal on, and it never ends that process or skips teardown.
+    test.each([
+      ["a test file that listens for it gets it", `process.once("SIGHUP", resolve);`, " 1 pass\n 0 fail", 0],
+      // Bun puts back the default action when the last listener goes, so the signal ends the test process.
+      [
+        "it ends a test process that stopped listening, and teardown runs",
+        `process.once("SIGHUP", resolve); process.off("SIGHUP", resolve);`,
+        "error: the process that runs the test files crashed: SIGHUP",
+        129,
+      ],
+    ] as [string, string, string, number][])(
+      "a signal that bun test was started to ignore is passed on: %s",
+      async (_, listens, message, code) => {
+        using dir = tempDir("global-setup-ignored-signal-passed-on", {
+          "setup.ts": setup,
+          "a.test.ts": `
+            import { test } from "bun:test";
+            test("gets SIGHUP", async () => {
+              const { promise, resolve } = Promise.withResolvers();
+              ${listens}
+              process.kill(process.ppid, "SIGHUP");
+              await promise;
+            });
+          `,
+        });
+        await using proc = Bun.spawn({
+          cmd: ["sh", "-c", `trap "" HUP; exec "$0" "$@"`, bunExe(), "test", "--global-setup", "./setup.ts"],
+          env: bunEnv,
+          cwd: String(dir),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+        expect(stderr).toContain(message);
+        expect({
+          log: readFileSync(join(String(dir), "log"), "utf8")
+            .trim()
+            .split("\n"),
+          exitCode,
+          signalCode: proc.signalCode,
+        }).toEqual({ log: ["module", "setup", "teardown"], exitCode: code, signalCode: null });
+      },
+    );
+
     // The signal names the first process alone, and each one that is passed on has a row here. What SIGQUIT does to a
     // process that does not handle it is a core file.
     test.each(["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"] as Signal[])(

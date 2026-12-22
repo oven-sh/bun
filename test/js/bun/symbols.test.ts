@@ -81,6 +81,14 @@ ${errors.join("\n")}
 To fix this, figure out which C math symbol is being used that causes it, and wrap it in workaround-missing-symbols.cpp.`);
     }
   });
+
+  // Only a step of CI has these, and scripts/runner.node.ts picks the Bun by them.
+  const { EXPECTED_PLATFORM_DISTRO: distro, EXPECTED_PLATFORM_PROFILE: profile = "release" } = process.env;
+
+  test.skipIf(!distro)("has debug information in CI, but for a release on Ubuntu", async () => {
+    const sections = await $`${Bun.which("objdump") || "llvm-objdump"} -h ${BUN_EXE}`.text();
+    expect(sections.includes(".debug_info")).toBe(distro !== "ubuntu" || profile !== "release");
+  });
 }
 
 if (process.platform === "win32") {

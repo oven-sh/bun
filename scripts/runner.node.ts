@@ -17,7 +17,6 @@ import {
   existsSync,
   constants as fs,
   linkSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -296,6 +295,10 @@ const strippedBuns = new Map<string, string>();
 const { promise: earlyBun, resolve: foundEarlyBun } = Promise.withResolvers<string | undefined>();
 // What the other archive of such a step holds: scripts/build/ci.ts strips a plain release only.
 const profileName = "bun-profile";
+// Both Buns ship. Ubuntu tests the stripped one, and Debian runs the same files on the other.
+const testsStrippedBun =
+  process.env.EXPECTED_PLATFORM_DISTRO === "ubuntu" &&
+  (process.env.EXPECTED_PLATFORM_PROFILE ?? "release") === "release";
 const buildsManyExecutables = (testPath: string) =>
   /^(?:aot\/|cli\/aot-|cli\/run\/run-aot\.|cli\/crash-if-interpreter-is-used\.|cli\/inspect\/compile-aot-|cli\/test\/test-aot\.|bundler\/bundler_compile_aot\.|bundler\/compile-(?:aot|trim)-|bundler\/trim-(?:by-use|runtime-icu)\/)/.test(
     testPath.replaceAll("\\", "/"),
@@ -3725,17 +3728,11 @@ async function getExecPathFromBuildkite(target: string, buildId?: string): Promi
   const releaseFiles = readdirSync(releasePath, { recursive: true, encoding: "utf-8" });
   for (const entry of releaseFiles) {
     const execPath = join(releasePath, entry);
-    // Not the link that getCombinedPath() of an earlier run has left.
-    if (/bun(?:-[a-z]+)?(?:\.exe)?$/i.test(entry) && lstatSync(execPath).isFile()) {
+    if (/bun(?:-[a-z]+)?(?:\.exe)?$/i.test(entry) && statSync(execPath).isFile()) {
       if (isLinux && strippedArchive && strippedFolder)
         layStrippedBun(join(strippedFolder, basename(strippedArchive, ".zip"), "bun"), execPath);
       if (isLinux && basename(execPath).includes("asan")) unpackDebugInformation(execPath);
-      // Both ship. Debian tests the one with debug information, the other distributions the one without.
-      if (!isLinux || !strippedArchive || linuxDistro === "debian") return execPath;
-      const stripped = strippedBuns.get(execPath);
-      if (!stripped)
-        throw new Error(`${basename(strippedArchive)} has no Bun that starts and is the one of ${execPath}`);
-      return stripped;
+      return (testsStrippedBun && strippedBuns.get(execPath)) || execPath;
     }
   }
 

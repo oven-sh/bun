@@ -1180,7 +1180,8 @@ static void us_quic_release_pending_port(struct us_loop_t *loop, int port) {
     }
 }
 
-/* One socket holds the packets of every connection of a Bun.serve listener or of fetch() while JavaScript runs. */
+/* One socket receives the packets of every connection of a Bun.serve listener, or of fetch(). What arrives before its
+ * thread reads again waits in this buffer, and the kernel drops what does not fit. As Chromium's kQuicSocketReceiveBufferSize. */
 static const int US_QUIC_RECV_BUFFER = 1 << 20;
 
 /* Best effort. It never lowers the buffer. */

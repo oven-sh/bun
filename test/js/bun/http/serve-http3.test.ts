@@ -3,7 +3,7 @@ import { socketFaultInjection } from "bun:internal-for-testing";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, createPrivateKey, randomBytes, X509Certificate } from "crypto";
 import { readFileSync } from "fs";
-import { bunEnv, bunExe, isASAN, isLinux, isMacOS, isWindows, tempDir, tls } from "harness";
+import { bunEnv, bunExe, compileFixture, isASAN, isLinux, isMacOS, isWindows, tempDir, tls } from "harness";
 import { once } from "node:events";
 import type { SocketAddress } from "node:net";
 import { connect, QuicEndpoint, type SessionOptions } from "node:quic";
@@ -12,7 +12,14 @@ import { getSystemErrorName } from "node:util";
 import { join } from "path";
 import { isRefused } from "../../../_util/until-refused";
 import { frames, tamperingRelay } from "../../node/quic/tampering-relay";
-import { getsockopt, receiveBufferSizes, SO_RCVBUF, SOL_SOCKET, udpSocketFd } from "../../node/quic/udp-socket-options";
+import {
+  getsockopt,
+  HTTP3_RECV_BUFFER,
+  receiveBufferSizes,
+  SO_RCVBUF,
+  SOL_SOCKET,
+  udpSocketFd,
+} from "../../node/quic/udp-socket-options";
 
 // Native HTTP/3 fetch wrapper. Every request in this file forces
 // `protocol: "http3"` so a regression that silently falls back to TCP
@@ -546,11 +553,62 @@ describe.concurrent("Bun.serve HTTP/3", () => {
   });
 
   // One socket holds the packets of every connection while a handler runs.
-  test.skipIf(isWindows)("the UDP socket has a receive buffer of 1 MiB when the OS allows it", () => {
-    using server = Bun.serve({ port: 0, tls, http3: true, fetch: () => new Response() });
-    const fd = udpSocketFd({ port: server.port! });
-    expect(getsockopt(fd, SOL_SOCKET, SO_RCVBUF)).toBe(receiveBufferSizes(1 << 20).raised);
-  });
+  test.skipIf(isWindows).each([undefined, "127.0.0.1"])(
+    "the UDP socket has a receive buffer of 1 MiB when the OS allows it (hostname: %p)",
+    hostname => {
+      using server = Bun.serve({ port: 0, hostname, tls, http3: true, fetch: () => new Response() });
+      const fd = udpSocketFd({ port: server.port! });
+      expect(getsockopt(fd, SOL_SOCKET, SO_RCVBUF)).toBe(receiveBufferSizes(HTTP3_RECV_BUFFER).raised);
+    },
+  );
+
+  // Linux applies min(request, net.core.rmem_max), also when net.core.rmem_default gave the socket more.
+  test.skipIf(!isLinux || !Bun.which("cc"))(
+    "the UDP socket keeps its receive buffer when the OS would give less for 1 MiB",
+    async () => {
+      using dir = tempDir("h3-rcvbuf", {
+        "shim.c": /* c */ `
+          #define _GNU_SOURCE
+          #include <stdio.h>
+          #include <sys/socket.h>
+          #include <sys/syscall.h>
+          #include <unistd.h>
+
+          // As a host whose net.core.rmem_max is 4096. The kernel reports twice that, which is less than any default.
+          int setsockopt(int fd, int level, int name, const void *value, socklen_t length) {
+            static const int max = 4096;
+            if (level == SOL_SOCKET && name == SO_RCVBUF) {
+              dprintf(2, "SO_RCVBUF\\n");
+              value = &max;
+              length = sizeof(max);
+            }
+            return syscall(SYS_setsockopt, fd, level, name, value, length);
+          }
+        `,
+        "serve.ts": /* ts */ `
+          import { getsockopt, receiveBufferSizes, SO_RCVBUF, SOL_SOCKET, udpSocketFd } from ${JSON.stringify(join(import.meta.dir, "../../node/quic/udp-socket-options"))};
+          const tls = ${JSON.stringify(tls)};
+          using server = Bun.serve({ port: 0, hostname: "127.0.0.1", tls, http3: true, fetch: () => new Response() });
+          const rcvbuf = getsockopt(udpSocketFd({ port: server.port }), SOL_SOCKET, SO_RCVBUF);
+          console.log(JSON.stringify({ kept: rcvbuf === receiveBufferSizes().initial }));
+        `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), join(String(dir), "serve.ts")],
+        env: { ...bunEnv, LD_PRELOAD: compileFixture(join(String(dir), "shim.c")) },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      // The one request is for a second socket, which shows what the OS gives.
+      const requests = stderr.split("\n").filter(line => line === "SO_RCVBUF").length;
+      expect({ stdout: stdout.trim(), requests, exitCode }).toEqual({
+        stdout: JSON.stringify({ kept: true }),
+        requests: 1,
+        exitCode: 0,
+      });
+    },
+  );
 
   test("a taken UDP port throws the error of the bind", async () => {
     const hostname = "127.0.0.1";

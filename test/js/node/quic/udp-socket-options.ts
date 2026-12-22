@@ -18,6 +18,10 @@ const openLibc = () =>
     getsockname: { args: [FFIType.int, FFIType.ptr, FFIType.ptr], returns: FFIType.int },
   });
 const libc = () => (lib ??= openLibc()).symbols;
+process.on("exit", () => lib?.close());
+
+/** What Bun.serve and fetch() ask for on an HTTP/3 socket: US_QUIC_RECV_BUFFER in quic.cpp. */
+export const HTTP3_RECV_BUFFER = 1 << 20;
 
 export function getsockopt(fd: number, level: number, option: number) {
   const value = new Int32Array(1);
@@ -40,14 +44,14 @@ export function udpSocketFd({ family, port }: { family?: string; port: number })
   throw new Error(`no ${family ?? ""} UDP socket is bound to port ${port}`);
 }
 
-// What SO_RCVBUF reports on a new UDP socket of this host, and on one whose buffer was raised to `size` if that is more.
+// What SO_RCVBUF reports on a new UDP socket of this host, and on one whose buffer was raised to `raiseTo` if that is more.
 // Linux clamps a request to net.core.rmem_max and reports twice the result.
-export function receiveBufferSizes(size: number) {
+export function receiveBufferSizes(raiseTo?: number) {
   const fd = libc().socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) throw new Error("socket() failed");
   try {
     const initial = getsockopt(fd, SOL_SOCKET, SO_RCVBUF)!;
-    libc().setsockopt(fd, SOL_SOCKET, SO_RCVBUF, ptr(new Int32Array([size])), 4);
+    if (raiseTo !== undefined) libc().setsockopt(fd, SOL_SOCKET, SO_RCVBUF, ptr(new Int32Array([raiseTo])), 4);
     return { initial, raised: Math.max(initial, getsockopt(fd, SOL_SOCKET, SO_RCVBUF)!) };
   } finally {
     libc().close(fd);

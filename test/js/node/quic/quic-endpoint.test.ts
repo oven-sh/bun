@@ -1340,7 +1340,7 @@ describe.skipIf(isWindows)("endpoint UDP socket options", () => {
   test("an endpoint without udpReceiveBufferSize keeps the receive buffer of the OS", async () => {
     await using server = await listen(() => {}, listenOptions);
     const fd = udpSocketFd(server.address!);
-    expect(getsockopt(fd, SOL_SOCKET, SO_RCVBUF)).toBe(receiveBufferSizes(1 << 20).initial);
+    expect(getsockopt(fd, SOL_SOCKET, SO_RCVBUF)).toBe(receiveBufferSizes().initial);
   });
 
   test("udpReceiveBufferSize, udpSendBufferSize and udpTTL are set on the socket", async () => {

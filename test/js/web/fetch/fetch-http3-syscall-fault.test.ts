@@ -116,6 +116,42 @@ const h3 = (port: number, init: RequestInit = {}, path = "/") =>
     tls: { rejectUnauthorized: false },
   } as RequestInit);
 
+// fetch() binds "0.0.0.0" when it cannot have a socket on "::".
+test.skipIf(skip)("the client's IPv4 socket has a receive buffer of 1 MiB when the OS allows it", async () => {
+  const options = join(import.meta.dir, "../../node/quic/udp-socket-options");
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      /* js */ `
+        import { socketFaultInjection as fault } from "bun:internal-for-testing";
+        import { getsockopt, HTTP3_RECV_BUFFER, receiveBufferSizes, SO_RCVBUF, SOL_SOCKET, udpSocketFd } from ${JSON.stringify(options)};
+        using server = Bun.serve({
+          port: 0, hostname: "127.0.0.1",
+          ...${JSON.stringify({ tls, http3: true })},
+          fetch: (req, server) => new Response(String(server.requestIP(req).port)),
+        });
+        const get = init => fetch("https://127.0.0.1:" + server.port, { ...init, tls: { rejectUnauthorized: false } });
+        // The HTTP thread starts here, with the polls of its own.
+        await (await get()).text();
+        fault.set({ syscall: "poll_start", action: "errno", errno: "ENOMEM", repeat: 1 });
+        const port = Number(await (await get({ protocol: "http3" })).text());
+        const rcvbuf = getsockopt(udpSocketFd({ family: "ipv4", port }), SOL_SOCKET, SO_RCVBUF);
+        console.log(JSON.stringify({ raised: rcvbuf === receiveBufferSizes(HTTP3_RECV_BUFFER).raised }));
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+    stdout: JSON.stringify({ raised: true }),
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 test.skipIf(skip)("EAGAIN on the coalesced handshake datagram is requeued and the fetch completes", async () => {
   await withServer(async port => {
     // Arm an EAGAIN on the second UDP send the client engine makes. The

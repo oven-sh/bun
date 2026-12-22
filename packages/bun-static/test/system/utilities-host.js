@@ -221,3 +221,8 @@ log(
   delays.max >= delays.mean,
   delays.mean > 1e6,
 );
+
+log(Bun.deepEquals({ a: 1 }, { a: 1 }, true, true));
+if (process.env.ENGINE_AT)
+  for (const skipsPrototypes of [true, false, 1])
+    log(Bun.deepEquals(new (class A {})(), new (class B {})(), true, skipsPrototypes));

@@ -1,8 +1,8 @@
 // Databases, files and data formats without the engine. The programs are like those of system.test.ts.
 
 import { describe, expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { totalmem } from "node:os";
+import { existsSync, readdirSync, readFileSync, statfsSync } from "node:fs";
+import { release, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 
@@ -41,7 +41,19 @@ async function expectOutput(text: string, stdout: string, variables = {}) {
 
 const testOfMemory = test.skipIf(isASAN || !!process.env.BUN_STATIC_TARGET);
 const testOfThreads = test.skipIf(!existsSync("/proc/thread-self/io"));
+const [EXT4, XFS] = [0xef53, 0x58465342];
+const testOfCache = test.skipIf(
+  !existsSync("/proc/thread-self/io") ||
+    ![EXT4, XFS].includes(statfsSync(tmpdir()).type) ||
+    !Bun.semver.satisfies(release().match(/^\d+\.\d+/) + ".0", ">=6.5") ||
+    /^Seccomp:\s*[12]/m.test(readFileSync("/proc/self/status", "utf8")),
+);
+/** Puts "file" where the loop of a server does not read it from the cache. */
+const IN_TMPFS = `const inTmpfs = "/dev/shm/bun-static-" + process.pid + Math.random();
+  fs.rmSync("file", { force: true }), fs.writeFileSync(inTmpfs, ""), fs.symlinkSync(inTmpfs, "file");
+  process.on("exit", () => fs.unlinkSync(inTmpfs));`;
 const READS_ON_LOOP = `import fs from "node:fs";
+  ${IN_TMPFS}
   const readByThisThread = () => parseInt(fs.readFileSync("/proc/thread-self/io", "utf8").slice("rchar:".length));
   async function readsOnLoop(read) {
     fs.writeFileSync("file", "x".repeat(2 ** 17));
@@ -275,6 +287,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         import fs from "node:fs";
         import http from "node:http";
         import net from "node:net";
+        ${IN_TMPFS}
         const bytes = Buffer.alloc(2 ** 18);
         function movedByThisThread() {
           const [read, written] = fs.readFileSync("/proc/thread-self/io", "utf8").match(/[0-9]+/g);
@@ -340,9 +353,53 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     expect(await run([output])).toMatchObject({ stdout: "false 131072\nENOENT\ntrue\n", stderr: "", exitCode: 0 });
   });
 
+  testOfCache.each(["inference", "parts", "closed,parts"])(
+    "a server without %s reads from the cache",
+    async without => {
+      using directory = tempDir("bun-static-storage", {
+        "main.mjs": `import fs from "node:fs";
+        const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+        const readByThisThread = () => parseInt(fs.readFileSync("/proc/thread-self/io", "utf8").slice("rchar:".length));
+        const text = "aé".repeat(2 ** 16);
+        async function place(path) {
+          const before = readByThisThread();
+          if ((await Bun.file(path).text()) !== text) return "wrong";
+          return readByThisThread() - before >= text.length ? "loop" : "thread";
+        }
+        // A slow call sends the next ones to threads.
+        async function lastPlace(path) {
+          let found = "thread";
+          for (const end = performance.now() + 30e3; found === "thread" && performance.now() < end; ) found = await place(path);
+          return found;
+        }
+        const shell = command => Bun.spawn(["sh", "-c", command]).exited;
+        fs.writeFileSync("file", text);
+        await shell("ln -s file link; mkfifo fifo");
+        console.log("cached", await lastPlace("file"), await lastPlace("link"));
+        for (const encoding of ["utf8", "latin1", "hex", "base64"])
+          if ((await fs.promises.readFile("file", encoding)) !== fs.readFileSync("file", encoding)) console.log(encoding);
+        console.log(await Bun.file("file").slice(0, 3).text(), (await Bun.file("file").slice(3).text()).length);
+        await shell("sync file; dd if=file iflag=nocache count=0 status=none");
+        console.log("evicted", await place("file"), await lastPlace("file"));
+        await shell("touch -a -d @1 file");
+        const [where, keepsTime] = [await place("file"), fs.statSync("file").atimeMs === 1000];
+        console.log("old", where === "thread" || keepsTime);
+        const writer = shell("echo piped > fifo");
+        console.log((await fs.promises.readFile("fifo", "utf8")).trim(), await writer);
+        server.stop();`,
+      });
+      const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+      const built = await run([bunExe(), cli, `${output}.mjs`, "-o", output, "--without", without]);
+      expect((built.stdout + built.stderr).includes("dynamic")).toBe(without !== "parts");
+      const stdout = "cached loop loop\naé 131070\nevicted thread loop\nold true\npiped 0\n";
+      expect(await run([output])).toMatchObject({ stdout, stderr: "", exitCode: 0 });
+    },
+  );
+
   testOfMemory("a closed server does not keep the files that it has read", async () => {
     using directory = tempDir("bun-static-storage", {
       "main.mjs": `import fs from "node:fs";
+        ${IN_TMPFS}
         const peak = () => parseInt(fs.readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1]) / 1024;
         const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
         fs.writeFileSync("file", "x".repeat(9e5));

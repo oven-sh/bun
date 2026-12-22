@@ -53,6 +53,14 @@ function readSmall(path) {
       return withFile(path, 0, "open", readAll);
   } catch {}
 }
+/** Undefined unless the kernel has all of it in memory. */
+function readCached(path) {
+  "use shared";
+  const fd = isPlainPath(path) ? $c_sys_open_cached(path) : -1;
+  if (fd < 0) return;
+  const bytes = $typed("Buffer", $min(sizeOfFile(fd), 2 ** 20) >>> 0);
+  if ($c_sys_read_cached(fd, bytes)) return bytes;
+}
 /** They would last until both collectors have run. */
 function freeBytesOfEngine(view) {
   const buffer = hostOnly(engine("get", view, "buffer"));
@@ -64,11 +72,12 @@ const reader = (isForText, convert) =>
     if (($runtimeOnly(), $is(this, "host") || !$is(this, "object"))) return forward(read, this);
     const file = this.$$file ?? badReceiver();
     // All the clients of a server would wait for a slow disk.
-    const needsThread = engineLeads && $c_host_is_serving();
-    const [promise, bytes] = [newPromise(), typeof file === "string" && !needsThread ? readSmall(file) : undefined];
+    const isServing = engineLeads && $c_host_is_serving();
+    const promise = newPromise();
+    const bytes = typeof file !== "string" ? undefined : isServing ? readCached(file) : readSmall(file);
     const take = x => {
       const copy = ownBytes(x, isForText);
-      if (needsThread && $is(copy, "typed") && copy.length >= 2 ** 16 && isPlainPath(file))
+      if (isServing && $is(copy, "typed") && copy.length >= 2 ** 16 && isPlainPath(file))
         freeBytesOfEngine(hostOnly(x));
       return convert(copy);
     };
@@ -76,7 +85,7 @@ const reader = (isForText, convert) =>
     if (
       typeof file === "string" &&
       !bytes &&
-      (needsThread || !isPlainPath(file) || $c_sys_status(-1, file, 1) !== ENOENT)
+      (isServing || !isPlainPath(file) || $c_sys_status(-1, file, 1) !== ENOENT)
     )
       return inEngine();
     const finish = () => {

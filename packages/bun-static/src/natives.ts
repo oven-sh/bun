@@ -189,6 +189,8 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   big_parse: native("si", OPTIONAL_STRING),
   sys_file: native("issii", T.INT32),
   sys_transfer: native("iitiid", T.INT32),
+  sys_open_cached: native("s", T.INT32),
+  sys_read_cached: native("it", T.make(T.BOOL)),
   sys_status: native("isi", T.INT32),
   sys_status_field: native("i", DOUBLE),
   sys_entries: native("i", OPTIONAL_STRING),

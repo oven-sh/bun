@@ -51,7 +51,7 @@ A trip to the engine costs 0.1 to 0.3 microseconds, so **a loop that makes one o
 - Timers, `process.nextTick`, BigInt, dates, `URL`, `Buffer`, the common decoders, the common formats of `Intl`, assertions that hold, `util.inspect`, `util.format`, `util.parseArgs`, hashes, random bytes, `EventEmitter`, `node:path`, the one-step functions of `node:zlib`, the common functions of `node:fs`, reading all of a `Bun.file` or `Bun.stdin`, `Bun.write`, and printing plain data.
 - Unless the program is closed: `node:stream`, `node:url`, `node:querystring`, `EventTarget`, `AbortController`, `structuredClone`, `util.promisify` and secret keys.
 
-Until the engine runs the event loop, the asynchronous ones of those **block**, and only answer later. After that most of them, the start of each timer, and printing objects go to the engine. Reading a small `Bun.file` only does while a server listens.
+Until the engine runs the event loop, the asynchronous ones of those **block**, and only answer later. After that most of them, the start of each timer, and printing objects go to the engine. Reading a small `Bun.file` only does while a server listens, and not if the kernel can give it without a wait.
 
 What `.json()`, `.bytes()`, `.arrayBuffer()`, `bun:sqlite` and Bun's parsers return arrives as static data. The chunks of the engine's streams do not, so each call of a method on one is a trip.
 A script that mostly uses file streams, `node:readline`, sockets or child processes is still inferred if it also seems to compute, or closed if it only uses them in a package or under a condition. It is then faster and smaller with `--without inference`, which gives it the system library.

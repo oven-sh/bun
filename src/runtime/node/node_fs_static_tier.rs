@@ -21,6 +21,7 @@ use super::types::{
 use crate::api::glob;
 use crate::generated_bindgen::glob::GlobScanOptions;
 use crate::webcore::blob::{self, copy_file::CopyFile, read_file::ReadFile};
+use crate::webcore::encoding::to_bun_string;
 
 unsafe extern "C" {
     safe fn Bun__StaticLoop__suspended() -> *mut *mut c_void;
@@ -612,6 +613,8 @@ fn run(request: &mut Request, reply: &Reply) -> Maybe<()> {
             let args = args::ReadFile { path: file(path), encoding: Encoding::Buffer, offset: a as u64, max_size: (b >= 0.0).then_some(b as u64), ..Default::default() };
             reply.contents(&args.path, fs.read_file(&args, SYNC)?)?;
         }
+        // The second half of "readFile". The encoding stands in the place of the path.
+        b"decode" => reply.text(&to_bun_string(other, Encoding::from(path.slice()).unwrap_or(Encoding::Utf8))),
         b"readlink" => reply.either(fs.readlink(&args::Readlink { path, encoding: encoding() }, SYNC)?),
         b"realpath" => reply.either(fs.realpath_non_native(&args::Realpath { path, encoding: encoding() }, SYNC)?),
         b"realpathNative" => reply.either(fs.realpath(&args::Realpath { path, encoding: encoding() }, SYNC)?),

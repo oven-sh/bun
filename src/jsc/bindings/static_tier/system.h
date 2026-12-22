@@ -51,6 +51,11 @@ static B read_exactly(int fd, P to, u64 size) {
   iovec pieces[] = { { to, size }, { &more, 1 } };
   return checked_call([&] { return preadv(fd, pieces, 2, 0); }) == (i64)size;
 }
+static i64 sys_open_cached(P name) {
+  size_t size;
+  return Natives::Files::openCached(Path(name), size);
+}
+static B sys_read_cached(i64 fd, P bytes) { return Natives::Files::readCached(fd, { (u8*)DATA(bytes), LEN(bytes) }); }
 INLINE B is_read_at_once(u64 size) { return size >= 16 && size < MAX_LENGTH && !lacks_pages_for(4 * size); }
 // Of a file in UTF-8, or null. ASCII is read into the string itself. Other bytes are freed once they are decoded, if they are many.
 static P sys_file_text(i64 fd, u64 size) {

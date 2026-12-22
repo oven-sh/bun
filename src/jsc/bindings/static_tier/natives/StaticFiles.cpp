@@ -6,10 +6,12 @@
 #include "headers-handwritten.h"
 #include <fcntl.h>
 #include <sys/inotify.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/uio.h>
 
 namespace Bun::StaticTier::Natives::Files {
 
@@ -76,6 +78,8 @@ struct Mounts {
     std::vector<dev_t> remote, generated;
     time_t expiry = 0;
     bool isKnown = false;
+    // Those that open a file without a wait, and take RWF_NOWAIT. On the second, a read sometimes stores its time.
+    std::vector<uint64_t> withoutAtime {}, withRelatime {};
 };
 static const Mounts& mounts()
 {
@@ -92,6 +96,8 @@ static const Mounts& mounts()
         close(fd);
     }
     found.get() = { {}, {}, now.tv_sec + 5, !table.empty() };
+    // A filter might kill for the calls of "openCached".
+    bool hasFilter = prctl(PR_GET_SECCOMP);
     for (char *rest = table.data(), *line; (line = strsep(&rest, "\n"));) {
         const char *type = strstr(line, " - "), *device = strchr(line, ':');
         if (!type || !device)
@@ -101,6 +107,14 @@ static const Mounts& mounts()
         char* colon;
         unsigned high = strtoul(device, &colon, 10);
         auto isOneOf = [&](std::string_view names) { return names.contains(std::string_view(type + 2, strcspn(type + 3, " ") + 2)); };
+        if (!hasFilter && isOneOf(" ext4 xfs btrfs f2fs ")) {
+            // A space in a path is escaped.
+            std::string_view options(line, type);
+            for (int field = 0; field < 5; field++)
+                options.remove_prefix(options.find(' ') + 1);
+            if (bool never = options.starts_with("ro") || options.contains(",noatime"); never || options.contains(",relatime"))
+                (never ? found->withoutAtime : found->withRelatime).push_back(strtoul(line, nullptr, 10));
+        }
         if (isOneOf(" ext2 ext3 ext4 xfs btrfs f2fs zfs bcachefs overlay tmpfs ramfs rootfs devtmpfs devpts squashfs erofs vfat "))
             continue;
         // Nearly every machine with systemd has this one, which only leads to binfmt_misc.
@@ -108,6 +122,72 @@ static const Mounts& mounts()
         (isGenerated ? found->generated : found->remote).push_back(makedev(high, strtoul(colon + 1, nullptr, 10)));
     }
     return found;
+}
+
+constexpr uint64_t onSameMount = 1, inCache = 0x20;
+static int find(int from, const char* name, uint64_t where, uint64_t flags = O_PATH | O_NOFOLLOW)
+{
+    constexpr long openat2 = 437;
+    uint64_t how[] = { flags | O_CLOEXEC, 0, where };
+    return checked([&] { return syscall(openat2, from, name, how, sizeof how); });
+}
+
+// That may wait for the journal, even with RWF_NOWAIT.
+static bool needsNewAtime(const struct statx& s)
+{
+    auto exact = [](statx_timestamp t) { return std::pair(t.tv_sec, t.tv_nsec); };
+    return exact(s.stx_atime) <= std::max(exact(s.stx_mtime), exact(s.stx_ctime)) || s.stx_atime.tv_sec < time(nullptr) - 24 * 3600 + 2;
+}
+// Kernels that have this call may start to read what is missing even with RWF_NOWAIT. Some refuse it unless the user owns or may write the file.
+static bool mayLackPages(int fd, uint64_t size)
+{
+    constexpr long cachestat = 451;
+    uint64_t range[] = { 0, size }, counts[5];
+    return syscall(cachestat, fd, range, counts, 0) ? errno != ENOSYS : counts[0] * getpagesize() < size;
+}
+int openCached(const char* path, size_t& size)
+{
+    auto& table = mounts();
+    if ((table.withoutAtime.empty() && table.withRelatime.empty()) || !Bun__StaticFiles__isOnlyOnDisk({ path, strlen(path) }))
+        return -1;
+    // Really opening a FIFO, a device or a remote file would have effects, or wait.
+    int fd = find(AT_FDCWD, path, inCache, O_PATH);
+    if (fd < 0)
+        return -1;
+    constexpr unsigned withMount = 0x1000;
+    struct statx s;
+    bool isSmall = !syscall(SYS_statx, fd, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_BASIC_STATS | withMount, &s)
+        && S_ISREG(s.stx_mode) && s.stx_size && s.stx_size <= 1 << 20;
+    // Older headers have no stx_mnt_id.
+    auto isOn = [&](const std::vector<uint64_t>& ids) { return std::ranges::count(ids, std::bit_cast<std::array<uint64_t, 32>>(s)[18]); };
+    bool fits = isSmall && (isOn(table.withoutAtime) || (isOn(table.withRelatime) && !needsNewAtime(s)));
+    // With O_NONBLOCK, it does not wait for the holder of a lease.
+    if (close(fd); !fits || (fd = find(AT_FDCWD, path, inCache, O_RDONLY | O_NONBLOCK | O_NOCTTY)) < 0)
+        return -1;
+    return mayLackPages(fd, size = s.stx_size) ? (close(fd), -1) : fd;
+}
+bool readCached(int fd, Bytes bytes)
+{
+    char more;
+    iovec pieces[] = { { bytes.data(), bytes.size() }, { &more, 1 } };
+    bool isWhole = syscall(SYS_preadv2, fd, pieces, 2, 0l, 0l, RWF_NOWAIT) == std::ssize(bytes);
+    return close(fd), isWhole;
+}
+// As fileJob, or nothing.
+static Value cachedContent(const Argument& file, const Argument& encoding)
+{
+    std::string path = file.utf8();
+    size_t size = 0;
+    int fd = path.contains('\0') ? -1 : openCached(path.c_str(), size);
+    if (fd < 0)
+        return {};
+    Buffer bytes(size);
+    if (!readCached(fd, bytes.mutableSpan()))
+        return {};
+    if (encoding.text != "buffer"_s)
+        return fileJob("decode", encoding, { 0, {}, bytes.mutableSpan() }, 0, 0, 0, 0);
+    List reply;
+    return reply.reserve(2), reply.emplace_back(std::move(bytes)), reply.emplace_back(0), std::move(reply);
 }
 
 // As in files.js.
@@ -146,11 +226,6 @@ static bool mayWait(const Argument& file, int use, bool onlyReads = false)
     if (mounts().remote.empty())
         return mayWaitAt(AT_FDCWD, path.c_str(), use);
     // A link can lead anywhere, so this asks the kernel's cache of names, which never waits. Nor does a search that stays on a local mount.
-    constexpr long openat2 = 437, onSameMount = 1, inCache = 0x20;
-    auto find = [](int from, const char* name, uint64_t where) -> int {
-        uint64_t how[] = { O_PATH | O_NOFOLLOW | O_CLOEXEC, 0, where };
-        return checked([&] { return syscall(openat2, from, name, how, sizeof how); });
-    };
     int fd = find(AT_FDCWD, path.c_str(), inCache);
     if (fd == -ENOENT && onlyReads)
         return false;
@@ -243,8 +318,15 @@ static Value fileTry(Arguments given)
     bool onlyReads = name == "stat"_s || name == "lstat"_s || name == "access"_s || name == "readdir"_s || name == "readlink"_s
         || ((name == "readFile"_s || name == "open"_s) && !(flags & O_CREAT));
     bool frees = flags & O_TRUNC || name == "unlink"_s || name == "rm"_s || name == "writeBlob"_s || name.endsWith("truncate"_s);
-    if (!inlineTime.begin(given[0].as<int>() & First, given[0].as<int>() & EvenInServers))
+    bool readsAll = name == "readFile"_s || (name == "readPart"_s && given.size() > 5 && given[5].number < 0);
+    bool triesCache = readsAll && !given[4].as<int64_t>() && !isDescriptor(given[2]) && Loop::isServing();
+    if (!inlineTime.begin(given[0].as<int>() & First, triesCache || given[0].as<int>() & EvenInServers))
         return {};
+    if (triesCache) {
+        Value reply = cachedContent(given[2], given[3]);
+        inlineTime.end();
+        return reply;
+    }
     // This can wait for the disk too, so its time counts either way.
     bool needsThread = mayWait(given[2], use | (frees ? Freeing : 0) | (name == "close"_s ? Closing : 0), onlyReads)
         || (use == TwoNames && mayWait(given[3], use | Freeing));

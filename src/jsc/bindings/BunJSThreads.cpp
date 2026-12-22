@@ -3,6 +3,7 @@
 
 #include "Bindgen/OwningThread.h"
 #include "BindingsOfThread.h"
+#include "BunCompiledModules.h"
 #include "EventLoopTask.h"
 #include "FFIPointerRoots.h"
 #include "InternalThreads.h"
@@ -520,6 +521,7 @@ class ThreadHost final : public ThreadScheduler::Client {
     {
         auto* clientData = WebCore::clientData(vm);
         Bun__JSThreads__willDestroyVM(clientData->bunVM);
+        destroySavedResolutions();
         destroyOtherContexts(clientData->defaultGlobalObject);
         leaveCellCage();
         clientData->threadState->context->globalObjectDestroyed();

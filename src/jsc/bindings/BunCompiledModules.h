@@ -115,6 +115,8 @@ std::optional<JSC::EncodedJSValue> takeSavedResolution(JSC::JSGlobalObject*, con
 void saveResolution(JSC::JSGlobalObject*, const BunString* space, const BunString* name, const BunString* importer, JSC::JSValue resultOrThrownValue, bool isThrown);
 bool hasSavedResolutions();
 void clearSavedResolutions(JSC::JSGlobalObject*);
+// Before this native thread's VM is destroyed: they hold Strong handles.
+void destroySavedResolutions();
 // False in an executable built without --compile-inspector: a debugger can reach what the compiler treated as unreachable.
 bool isDebuggerAdmitted();
 JSC::JSValue errorIfDebuggerIsRefused(JSC::JSGlobalObject*, ASCIILiteral builtin);

@@ -1,5 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
-import { bunExe, isASAN, isDebug, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, tempDir } from "harness";
+import { join } from "node:path";
 import { commandsIn, helpers, many } from "./compiled-modules";
 import { endOfCompiledTestRun } from "./compiled-test-run";
 
@@ -169,6 +170,52 @@ test.serial(
         throw new Error(exports.run);`,
     });
     expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot")).toMatchObject(endOfCompiledTestRun(1));
+  },
+  120_000,
+);
+
+test.serial.skipIf(!isASAN || !isLinux).each([
+  ["Thread", `new Thread(load).asyncJoin()`],
+  [
+    "Worker",
+    `new Promise((resolve, reject) => {
+      const worker = new Worker(new URL("./worker.js", import.meta.url));
+      let result;
+      worker.onmessage = event => (result = event.data);
+      worker.onerror = event => reject(event.message);
+      worker.addEventListener("close", () => resolve(result));
+    })`,
+  ],
+])(
+  "what plugins have resolved for a %s is freed with its VM",
+  async (_, start) => {
+    using tests = tempDir("threads-compiled-resolutions", {
+      // The import fails before it uses the answer for original.mjs, which stays in the table.
+      "load.js": `
+        const fail = build => void build.onLoad({ filter: /middle.mjs$/ }, () => { throw new Error("refused"); });
+        const redirect = () => (Bun.plugin({ setup: fail }), { path: require.resolve("./other.mjs") });
+        Bun.plugin({ setup: build => void build.onResolve({ filter: /original.mjs$/ }, redirect) });
+        export const load = () => import("./root.mjs").catch(error => error.message);`,
+      "worker.js": `import { load } from "./load.js"; postMessage(await load());`,
+      "main.test.js": `
+        import { expect, test } from "bun:test";
+        import { load } from "./load.js";
+        test("loads", async () => expect(await ${start}).toBe("refused"), 60_000);`,
+      "root.mjs": `import "./middle.mjs";`,
+      "middle.mjs": `import "./last.mjs";`,
+      "last.mjs": `import "./original.mjs";`,
+      "original.mjs": `export {};`,
+      "other.mjs": `export {};`,
+    });
+    const checkingLeaks = [
+      "env",
+      "Malloc=1",
+      "BUN_DESTRUCT_VM_ON_EXIT=1",
+      `ASAN_OPTIONS=${bunEnv.ASAN_OPTIONS}:detect_leaks=1`,
+      `LSAN_OPTIONS=print_suppressions=0:suppressions=${join(import.meta.dir, "../../../leaksan.supp")}`,
+    ];
+    const result = await run(...checkingLeaks, bunExe(), "test", `--cwd=${tests}`, "--aot");
+    expect(result, result.stderr).toMatchObject(endOfCompiledTestRun(1));
   },
   120_000,
 );

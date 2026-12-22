@@ -417,6 +417,11 @@ void clearSavedResolutions(JSGlobalObject* globalObject)
     });
 }
 
+void destroySavedResolutions()
+{
+    threadPluginResolutions() = {};
+}
+
 static void beginOrEndPluginResolutions(JSGlobalObject*, const ScopedLambda<bool(const String& importer)>* shouldCacheForLoader)
 {
     AnswersOfPlugins& answers = threadPluginResolutions();

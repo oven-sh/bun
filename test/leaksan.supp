@@ -153,5 +153,3 @@ leak:JSC::AOT::isExternalSpecifier
 # Global BitVectors, which store their pointer shifted.
 leak:StructureMemoryManager::tryMallocStructureBlockImpl
 leak:FFI::CallbackEntryPool::addBlock
-# One table for each native thread, in a thread_local that is never destroyed.
-leak:Bun::beginOrEndPluginResolutions

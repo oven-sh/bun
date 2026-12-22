@@ -2822,20 +2822,36 @@ fn delete_folder(
     Ok(())
 }
 
-/// Not by a lookup, because a volume that ignores case finds `react` under `React`.
-fn lists(dir: &Dir, name: &[u8]) -> bool {
-    let mut iter = sys::iterate_dir(dir.fd());
-    loop {
-        match iter.next() {
-            Ok(Some(entry)) if entry.name.slice_u8() != name => {}
-            Ok(None) => return false,
-            _ => return true,
+/// Returns true if `folder` was read to its end and has no entry that is spelled like `name`.
+fn lacks(folder: &[u8], name: &[u8]) -> bool {
+    Dir::open(folder).is_ok_and(|dir| {
+        let mut iter = sys::iterate_dir(dir.fd());
+        loop {
+            match iter.next() {
+                Ok(Some(entry)) if entry.name.slice_u8() != name => {}
+                Ok(None) => return true,
+                _ => return false,
+            }
         }
-    }
+    })
+}
+
+/// A volume that ignores case finds the dependency `react` under `React`.
+fn is_misspelled_dependency(lockfile: &Lockfile, alias: &[u8]) -> bool {
+    let buf = lockfile.buffers.string_bytes.as_slice();
+    (lockfile.buffers.dependencies.iter())
+        .any(|dep| dep.name.slice(buf).eq_ignore_ascii_case(alias))
+        && match strings::split_once_char(alias, b'/') {
+            Some((scope, name)) => lacks(ROOT_DIR, scope) || lacks(&join(ROOT_DIR, scope), name),
+            None => lacks(ROOT_DIR, alias),
+        }
 }
 
 /// Removes the package `alias` from the root `node_modules`, if it is there.
 pub(crate) fn remove_top_level(manager: &PackageManager, node_modules: &Dir, alias: &[u8]) {
+    if is_misspelled_dependency(&manager.lockfile, alias) {
+        return;
+    }
     let report = Report::Error(&manager.removals);
     // Don't go through a symlink at `@scope`.
     if let Some((scope, _)) = strings::split_once_char(alias, b'/') {
@@ -2844,11 +2860,7 @@ pub(crate) fn remove_top_level(manager: &PackageManager, node_modules: &Dir, ali
             return report.failed_to("remove", &path, &err);
         }
     }
-    let path = join(ROOT_DIR, alias);
-    let folder = bun_paths::dirname_or_root(&path);
-    if (report.opened(folder, Dir::open(folder)))
-        .is_some_and(|dir| lists(&dir, bun_paths::basename(alias)))
-    {
+    if !sys::lstatat(node_modules, &ZBox::from_bytes(alias)).is_err_and(|err| is_absent(&err)) {
         let result = delete_folder(manager, node_modules, ROOT_DIR, alias);
         report.is_gone(ROOT_DIR, alias, result);
     }
@@ -2934,7 +2946,7 @@ fn unlink_links(
                 }
             }
             EntryKind::Directory if name.first() == Some(&b'@') => {
-                let Ok(scope_dir) = dir.open_at(&name) else {
+                let Some(scope_dir) = report.opened(&join(path, &name), dir.open_at(&name)) else {
                     continue;
                 };
                 let mut unlinked_from_scope = false;
@@ -2996,13 +3008,15 @@ fn unlink_removed_dependencies(store: &Dir, report: Report) {
 
         // A dependency with the package's own name is linked inside the package.
         let (package, _) = split_store_key(&entry);
-        let Some(package_dir) = descend(&node_modules, &package) else {
+        let path = join(&path, &package);
+        let Some(package_dir) = report.opened(&path, try_descend(&node_modules, &package)) else {
             continue;
         };
-        let Some(nested) = open_real_subdir(&package_dir, b"node_modules") else {
+        let path = join(&path, b"node_modules");
+        let nested = try_open_real_subdir(&package_dir, b"node_modules");
+        let Some(nested) = report.opened(&path, nested) else {
             continue;
         };
-        let path = join(&join(&path, &package), b"node_modules");
         let unlinked = unlink_links(&nested, &path, report, &|dir, alias, name| {
             alias == &*package && is_dangling(dir, name)
         });

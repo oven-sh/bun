@@ -2336,6 +2336,26 @@ test.concurrent.skipIf(isWindows || isRoot).each([
   });
 });
 
+test.concurrent
+  .skipIf(isWindows || isRoot)
+  .each([
+    "node_modules/.bun/node_modules/@scope",
+    "node_modules/.bun/no-deps@1.0.0/node_modules/no-deps",
+    "node_modules/.bun/no-deps@1.0.0/node_modules/no-deps/node_modules",
+  ])("isolated: a folder that may have dead links and cannot be opened is an error: %s", async folder => {
+  const dir = await setupWithLinker("isolated", {
+    name: "foo",
+    dependencies: { "no-deps": "1.0.0" },
+    devDependencies: { "a-dep": "1.0.1" },
+  });
+  mkdirSync(join(dir, folder), { recursive: true });
+
+  expect(await pruneWithMode(dir, folder, 0o000, "--production")).toMatchObject({
+    stderr: `error: failed to open ${folder}: EACCES (Permission denied)`,
+    exitCode: 1,
+  });
+});
+
 test.concurrent.skipIf(isWindows || isRoot)(
   "a failed deletion is reported, the rest is removed, exit code 1",
   async () => {

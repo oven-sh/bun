@@ -748,17 +748,35 @@ it.concurrent("bun remove @scope/.. doesn't touch node_modules", async () => {
   expect(existsSync(join(String(dir), "node_modules", "@scope", "bar", "package.json"))).toBe(true);
 });
 
-// macOS and Windows find node_modules/foo under that name.
-it.concurrent("bun remove Foo keeps foo", async () => {
+// macOS and Windows find the installed package under the other name.
+it.concurrent.each([
+  ["remove bar Foo", "foo"],
+  ["remove bar @Scope/foo", "@scope/foo"],
+  ["remove bar @scope/Foo", "@scope/foo"],
+  ["add Foo@file:./bar --dev --omit=dev", "foo"],
+])("bun %s keeps %s", async (command, installed) => {
   using dir = tempDir("bun-remove-case", {
     ...local("foo"),
     ...local("bar"),
-    "package.json": JSON.stringify({ dependencies: { foo: "file:./foo", bar: "file:./bar" } }),
+    "package.json": JSON.stringify({ dependencies: { [installed]: "file:./foo", bar: "file:./bar" } }),
   });
   expect((await run(String(dir), "install")).exitCode).toBe(0);
 
-  expect(await remove(String(dir), "bar", "Foo")).toMatchObject({ exitCode: 0 });
-  expect(existsSync(join(String(dir), "node_modules", "foo", "package.json"))).toBe(true);
+  expect(await run(String(dir), ...command.split(" "))).toMatchObject({ exitCode: 0 });
+  expect(existsSync(join(String(dir), "node_modules", installed, "package.json"))).toBe(true);
+});
+
+// macOS and Windows put both packages into one folder, so one of the names is not spelled like its path.
+it.concurrent.each(["@Scope/foo", "@scope/bar"])("bun remove %s removes it next to another spelling", async name => {
+  using dir = tempDir("bun-remove-scope-case", {
+    ...local("foo"),
+    ...local("bar"),
+    "package.json": JSON.stringify({ dependencies: { "@Scope/foo": "file:./foo", "@scope/bar": "file:./bar" } }),
+  });
+  expect((await run(String(dir), "install", "--linker", "isolated")).exitCode).toBe(0);
+
+  expect(await run(String(dir), "remove", name, "--linker", "isolated")).toMatchObject({ exitCode: 0 });
+  expect(["@Scope/foo", "@scope/bar"].filter(it => !existsSync(join(String(dir), "node_modules", it)))).toEqual([name]);
 });
 
 it.concurrent("bun r is an alias of bun remove", async () => {

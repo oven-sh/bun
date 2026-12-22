@@ -17,8 +17,10 @@ type Handle = *mut c_void;
 type Status = i32;
 type Result<T> = std::result::Result<T, Status>;
 
+const ILLEGAL_ARGUMENT: Status = 1;
 const MISSING_RESOURCE: Status = 2;
 const MEMORY_ALLOCATION: Status = 7;
+const INDEX_OUT_OF_BOUNDS: Status = 8;
 const UNSUPPORTED: Status = 16;
 const BUFFER_OVERFLOW: Status = 15;
 const NOT_TERMINATED: Status = -124;
@@ -64,6 +66,8 @@ declare! {
     uloc_countAvailable() -> i32;
     uloc_getAvailable(i32) -> *const c_char;
     uloc_getDefault() -> *const c_char;
+    uloc_getName(*const c_char, *mut u8, i32, *mut Status) -> i32;
+    uloc_getVariant(*const c_char, *mut u8, i32, *mut Status) -> i32;
     uloc_openKeywords(*const c_char, *mut Status) -> Handle;
     uloc_setDefault(*const c_char, *mut Status);
     uloc_toLanguageTag(*const c_char, *mut u8, i32, i8, *mut Status) -> i32;
@@ -86,8 +90,13 @@ declare! {
     uplrules_selectFormatted(Handle, Handle, *mut u16, i32, *mut Status) -> i32;
     ures_close(Handle);
     ures_getByKey(Handle, *const c_char, Handle, *mut Status) -> Handle;
+    ures_getKey(Handle) -> *const c_char;
+    ures_getNextResource(Handle, Handle, *mut Status) -> Handle;
+    ures_getSize(Handle) -> i32;
     ures_getStringByKey(Handle, *const c_char, *mut i32, *mut Status) -> *const u16;
+    ures_hasNext(Handle) -> i8;
     ures_open(*const c_char, *const c_char, *mut Status) -> Handle;
+    ures_openDirect(*const c_char, *const c_char, *mut Status) -> Handle;
 }
 
 thread_local! {
@@ -370,6 +379,71 @@ fn language_tags() {
 }
 
 #[test]
+fn names_and_variants() {
+    for (id, name, variant) in [
+        (c"", "", ""),
+        (c"en_US", "en_US", ""),
+        (c"en_US_POSIX", "en_US_POSIX", "POSIX"),
+        (c"sl__ROZAJ_BISKE", "sl__ROZAJ_BISKE", "ROZAJ_BISKE"),
+        (c"und__ALALC97", "__ALALC97", "ALALC97"),
+        (c"sl-rozaj-biske", "sl__ROZAJ_BISKE", "ROZAJ_BISKE"),
+        (c"und_Latn_US_FONIPA", "_Latn_US_FONIPA", "FONIPA"),
+        (
+            c"ja_Latn_hepburn_heploc",
+            "ja_Latn__HEPBURN_HEPLOC",
+            "HEPBURN_HEPLOC",
+        ),
+        (
+            c"de_DE_1996_PHONEBK@collation=phonebook",
+            "de_DE_1996_PHONEBK@collation=phonebook",
+            "1996_PHONEBK",
+        ),
+        (
+            c"sr_Latn_RS_POLYTON@sd=cnbj",
+            "sr_Latn_RS_POLYTON@sd=cnbj",
+            "POLYTON",
+        ),
+        (
+            c"de_DE@collation=phonebook;calendar=gregorian",
+            "de_DE@calendar=gregorian;collation=phonebook",
+            "",
+        ),
+        // Only the name is that of the ID that the tag converts to.
+        (c"en-US-u-va-posix", "en_US_POSIX", "POSIX"),
+        (
+            c"en_US_VALENCIA-u-va-posix",
+            "en_US_VALENCIA@va=posix",
+            "VALENCIA_POSIX",
+        ),
+        // A separator at the end is a part of the variant.
+        (c"de__1996-", "de__1996-", "1996-"),
+        (c"en_US_POSIX@", "en_US_POSIX@", "POSIX@"),
+    ] {
+        let id = id.as_ptr();
+        // SAFETY: as above.
+        check([name, variant], || unsafe {
+            let name = written(|to, room, status| uloc_getName(id, to, room, status))?;
+            let variant = written(|to, room, status| uloc_getVariant(id, to, room, status))?;
+            Ok([name, variant].map(|it| it.into_iter().map(char::from).collect::<String>()))
+        });
+    }
+}
+
+#[test]
+fn a_variant_that_is_too_long_is_refused() {
+    set_up();
+    let id = std::ffi::CString::new(format!("en_US{}", "_ABCDEFGH".repeat(21))).unwrap();
+    let mut buffer = Vec::<u8>::with_capacity(256);
+    let (id, to) = (id.as_ptr(), buffer.as_mut_ptr());
+    // SAFETY: as above.
+    unsafe {
+        let name = with_status(|status| uloc_getName(id, to, 256, status));
+        let variant = with_status(|status| uloc_getVariant(id, to, 256, status));
+        assert_eq!([name, variant], [(0, ILLEGAL_ARGUMENT); 2]);
+    }
+}
+
+#[test]
 fn names_of_locales_stay() {
     set_up();
     // SAFETY: as above.
@@ -407,6 +481,100 @@ fn bundles() {
     for (name, decimal) in [(c"de", ","), (c"nomagic", "."), (c"zz", ".")] {
         check(decimal, || decimal_separator(name));
     }
+}
+
+/// Moves `row` to the next item of `rows`. A row is filled in place, and a call that fails returns the row that it was given.
+///
+/// SAFETY: `rows` is null or a bundle.
+unsafe fn next_row(rows: Handle, row: &mut Open) -> Result<()> {
+    // SAFETY: `row` is null or a bundle that this function has opened.
+    unsafe {
+        let key = ures_getKey(row.0);
+        let (next, status) = with_status(|status| ures_getNextResource(rows, row.0, status));
+        assert!(next == row.0 || (row.0.is_null() && status <= 0));
+        row.0 = next;
+        if status > 0 {
+            assert_eq!(ures_getKey(row.0), key);
+            return Err(status);
+        }
+    }
+    Ok(())
+}
+
+/// Returns the rows of a table of `metadata/alias`.
+fn replacements(table: &CStr) -> Result<String> {
+    // SAFETY: as above. A key is in the data, like a string.
+    unsafe {
+        let mut rows = open(ures_close, |status| {
+            ures_openDirect(null(), c"metadata".as_ptr(), status)
+        })?;
+        assert!(ures_getKey(rows.0).is_null());
+        for key in [c"alias", table] {
+            rows = open(ures_close, |status| {
+                ures_getByKey(rows.0, key.as_ptr(), null_mut(), status)
+            })?;
+        }
+        let (mut row, mut kept_rows) = (Open(null_mut(), ures_close), Vec::new());
+        while ures_hasNext(rows.0) != 0 {
+            next_row(rows.0, &mut row)?;
+            let mut length = 0;
+            let replacement = call(|status| {
+                ures_getStringByKey(row.0, c"replacement".as_ptr(), &raw mut length, status)
+            })?;
+            kept_rows.push((CStr::from_ptr(ures_getKey(row.0)), replacement, length));
+        }
+        assert_eq!(kept_rows.len() as i32, ures_getSize(rows.0));
+        assert!(kept_rows.iter().map(|it| it.0).is_sorted());
+
+        assert_eq!(next_row(rows.0, &mut row), Err(INDEX_OUT_OF_BOUNDS));
+        assert_eq!(
+            next_row(rows.0, &mut Open(null_mut(), ures_close)),
+            Err(INDEX_OUT_OF_BOUNDS)
+        );
+        assert_eq!(next_row(null_mut(), &mut row), Err(ILLEGAL_ARGUMENT));
+        let mut failure = UNSUPPORTED;
+        for status in [&raw mut failure, null_mut()] {
+            assert_eq!(ures_getNextResource(rows.0, row.0, status), row.0);
+        }
+        assert_eq!(failure, UNSUPPORTED);
+
+        drop((rows, row));
+        let texts = kept_rows.iter().map(|&(key, replacement, length)| {
+            format!("{}={}", key.to_str().unwrap(), kept(replacement, length))
+        });
+        Ok(texts.collect::<Vec<_>>().join(" "))
+    }
+}
+
+#[test]
+fn aliases() {
+    for (table, rows) in [
+        (c"language", "cmn=zh iw=he sh=sr_Latn"),
+        (c"script", "Qaai=Zinh"),
+        (c"territory", "UK=GB"),
+    ] {
+        check(rows, || replacements(table));
+    }
+}
+
+#[test]
+fn a_bundle_that_is_null_or_missing() {
+    set_up();
+    // SAFETY: as above.
+    unsafe {
+        assert_eq!(ures_getSize(null_mut()), 0);
+        assert_eq!(ures_hasNext(null_mut()), 0);
+        assert!(ures_getKey(null_mut()).is_null());
+    }
+    check((null_mut(), MISSING_RESOURCE), || {
+        // SAFETY: as above.
+        let opened =
+            unsafe { with_status(|status| ures_openDirect(null(), c"absent".as_ptr(), status)) };
+        match opened {
+            (_, MEMORY_ALLOCATION) => Err(MEMORY_ALLOCATION),
+            opened => Ok(opened),
+        }
+    });
 }
 
 /// Runs all tests again in a process that has `ICU_DATA`. There each call opens a bundle that none has opened.

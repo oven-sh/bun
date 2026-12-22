@@ -67,8 +67,9 @@ pub(crate) fn run_as_coordinator(
     ctx: Command::Context,
     coverage_opts: &mut CodeCoverageOptions,
 ) -> crate::Result<bool> {
-    // SAFETY: env loader is initialized before the test runner runs.
-    let env = unsafe { &mut *vm.transpiler.get().env };
+    // SAFETY: env loader is initialized before the test runner runs. The setup modules write to it, so no reference to
+    // it is used across them: it is taken again.
+    let mut env = unsafe { &mut *vm.transpiler.get().env };
     let n: u32 = u32::try_from(files.len()).unwrap();
     let k: u32 = ctx.test_options.parallel.min(n);
     let global_setup = &reporter.jest.global_setup;
@@ -82,18 +83,22 @@ pub(crate) fn run_as_coordinator(
         None => FileSystem::get().top_level_dir(),
     };
     // The process that ran the setup modules has decided that this one runs every file.
-    if k <= 1 || ctx.test_options.after_global_setup {
+    if k <= 1 || ctx.test_options.after_global_setup.is_some() {
         if has_global_setup {
             // No `ensure_debugger` here: the process that runs the tests gets the same flags and environment, and the
             // debugger is for it.
             // That process reads the env files itself, as it does without setup modules. If it cannot read one of them,
             // it gets what this process has read, as a worker does. This process decides, and tells it.
             let env_files = ctx.args.env_files.iter().map(|path| &**path);
-            let hands_on_env_files = global_setup::is_env_file_of_this_process_alone(env_files);
+            let hands_on_env_files =
+                global_setup::is_env_file_of_this_process_alone(env_files, env);
             let mut argv = Argv::of_same_run(ctx.test_options.seed, hands_on_env_files)?;
-            vm.run_with_api_lock(|| global_setup.run(vm, setup_modules, cwd, env));
+            vm.run_with_api_lock(|| global_setup.run(vm, setup_modules, cwd));
+            // SAFETY: as above. Nothing runs user code until `supervise`, which gets no reference to the loader.
+            let env = unsafe { &*vm.transpiler.get().env };
             let with_env_files = hands_on_env_files.then_some(&env.map);
             let environment = global_setup.environment_of_test_process(with_env_files);
+            let start = global_setup.start_frame(files, with_env_files);
             let spawn = SpawnContext {
                 vm,
                 // It reads `--cwd` again, from where this process read it.
@@ -106,7 +111,7 @@ pub(crate) fn run_as_coordinator(
                 #[cfg(windows)]
                 windows_job: None,
             };
-            global_setup::supervise(reporter, vm, &spawn, files, with_env_files);
+            global_setup::supervise(reporter, vm, &spawn, start);
         }
         // Jest sets JEST_WORKER_ID=1 even with --maxWorkers=1; match that so
         // tests can rely on the var whenever --parallel is passed.
@@ -122,7 +127,9 @@ pub(crate) fn run_as_coordinator(
     let mut environment_of_workers;
     let env_map = if has_global_setup {
         vm.ensure_debugger(false);
-        vm.run_with_api_lock(|| global_setup.run(vm, setup_modules, cwd, env));
+        vm.run_with_api_lock(|| global_setup.run(vm, setup_modules, cwd));
+        // SAFETY: as above.
+        env = unsafe { &mut *vm.transpiler.get().env };
         environment_of_workers = env.map.clone_with_allocator();
         &mut environment_of_workers
     } else {

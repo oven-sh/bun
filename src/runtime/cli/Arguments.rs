@@ -1399,7 +1399,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         let lists = args.options(b"--files-from");
         for list in lists
             .iter()
-            .filter(|_| !ctx.test_options.after_global_setup)
+            .filter(|_| ctx.test_options.after_global_setup.is_none())
         {
             append_test_files_from(list, &mut ctx.positionals);
         }
@@ -2573,17 +2573,16 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     // The process that ran the `--global-setup` modules has shuffled the files with this seed.
     if let Some(value) = args.option(b"--test-after-global-setup") {
         let mut words = strings::split(value, b",");
-        ctx.test_options.after_global_setup = true;
         ctx.test_options.seed =
             (words.next()).and_then(|seed| strings::parse_int::<u32>(seed, 10).ok());
+        let mut told = bun_options_types::context::AfterGlobalSetup::default();
         for word in words {
             match strings::parse_int::<u32>(word, 10) {
-                Ok(signal @ 1..32) => {
-                    ctx.test_options.signals_ignored_by_global_setup |= 1 << signal
-                }
-                _ => ctx.test_options.has_env_files_of_global_setup |= word == b"env",
+                Ok(signal @ 1..32) => told.ignored_signals |= 1 << signal,
+                _ => told.has_env_files |= word == b"env",
             }
         }
+        ctx.test_options.after_global_setup = Some(told);
     }
 }
 

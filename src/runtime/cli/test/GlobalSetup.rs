@@ -197,7 +197,7 @@ impl GlobalSetup {
         let link = self.supervisor.get_or_init(SupervisorLink::default);
         let start = vm.run_with_api_lock(|| {
             link.adopt(vm);
-            link.exchange(vm, None, frame::Kind::TestFiles)
+            link.exchange(vm, Wanted::TestFiles)
         });
         let start = start.unwrap_or_else(|| exit_without_supervisor());
         let mut rd = frame::Reader { p: &start };
@@ -223,7 +223,7 @@ impl GlobalSetup {
         let Some(link) = self.supervisor.get() else {
             return;
         };
-        let answer = link.exchange(vm, Some(frame::Kind::Ready), frame::Kind::Provided);
+        let answer = link.exchange(vm, Wanted::Provided);
         let answer = answer.unwrap_or_else(|| exit_without_supervisor());
         let errors = self.receive(&mut frame::Reader { p: &answer });
         // They fail this run, and its report is the one that says so.
@@ -233,14 +233,14 @@ impl GlobalSetup {
         }
     }
 
-    /// Supervisor: the first frame for the process that runs `files`. `with_env_files` is as for
+    /// The first frame for the process that `supervise` starts to run `files`. `with_env_files` is as for
     /// `environment_of_test_process`, which leaves out what this frame sets.
-    fn write_start(
+    pub(crate) fn start_frame(
         &self,
-        frame: &mut Frame,
         files: &[Interned],
         with_env_files: Option<&bun_dotenv::Map>,
-    ) {
+    ) -> Frame {
+        let mut frame = Frame::default();
         let changes = self.environment_changes.borrow();
         let deleted = || changes.iter().filter(|(_, value)| value.is_none());
         let flags_after_start: Option<&[u8]> = match with_env_files {
@@ -261,6 +261,7 @@ impl GlobalSetup {
         for file in files {
             frame.str(file.as_bytes());
         }
+        frame
     }
 
     /// Loads the modules and runs their setup functions. If one fails, no test file runs: the modules that did set up are torn
@@ -268,14 +269,10 @@ impl GlobalSetup {
     ///
     /// `cwd` is where `bun test` runs. If a setup function leaves the process in another directory, it is put back, so
     /// that the reports are written where they are without setup modules.
+    ///
+    /// The caller holds no reference to the env loader: the setup functions write to it.
     #[optimize(size)]
-    pub(crate) fn run(
-        &self,
-        vm: &VirtualMachine,
-        modules: &[Box<[u8]>],
-        cwd: &[u8],
-        env: &mut bun_dotenv::Loader,
-    ) {
+    pub(crate) fn run(&self, vm: &VirtualMachine, modules: &[Box<[u8]>], cwd: &[u8]) {
         self.runs_setup.set(true);
         vm.on_unhandled_rejection_ctx.set(None);
         vm.on_unhandled_rejection.set(on_unhandled_rejection);
@@ -295,6 +292,9 @@ impl GlobalSetup {
             let before = read_environment(global).map_err(of_environment)?;
             self.set_up(vm, modules, cwd)?;
             let after = read_environment(global).map_err(of_environment)?;
+            // Only now: a setup function that sets a variable of a proxy on `process.env` writes to the loader.
+            // SAFETY: the loader lives as long as the process, and nothing else borrows it here.
+            let env = unsafe { &mut *vm.transpiler.get().env };
             let mut changes = self.environment_changes.borrow_mut();
             for (name, value) in &after {
                 if before.get(name) != Some(value) {
@@ -529,6 +529,25 @@ fn exit_without_supervisor() -> ! {
     bun_core::Global::exit(1)
 }
 
+/// What the process that `supervise` started reads from its channel.
+#[derive(Clone, Copy)]
+enum Wanted {
+    /// The first frame. The other process sends it by itself.
+    TestFiles,
+    /// The answer to a `Ready`.
+    Provided,
+}
+
+impl Wanted {
+    /// The frame to send first, and the frame to wait for.
+    fn frames(self) -> (Option<frame::Kind>, frame::Kind) {
+        match self {
+            Wanted::TestFiles => (None, frame::Kind::TestFiles),
+            Wanted::Provided => (Some(frame::Kind::Ready), frame::Kind::Provided),
+        }
+    }
+}
+
 /// In the process that `supervise` started: its end of the channel to the process that ran the setup modules.
 ///
 /// It is read and written without the event loop. Between two test files nothing runs of what a test file left behind,
@@ -543,14 +562,9 @@ impl SupervisorLink {
 
     fn adopt(&self, _: &VirtualMachine) {}
 
-    /// Sends an empty frame of kind `send`, and returns the payload of the next frame of kind `want`. `None`: the channel
-    /// is gone.
-    fn exchange(
-        &self,
-        _: &VirtualMachine,
-        send: Option<frame::Kind>,
-        want: frame::Kind,
-    ) -> Option<Vec<u8>> {
+    /// Returns the payload of the next frame that is `wanted`, after it has asked for it. `None`: the channel is gone.
+    fn exchange(&self, _: &VirtualMachine, wanted: Wanted) -> Option<Vec<u8>> {
+        let (send, want) = wanted.frames();
         // A test file may have closed the descriptor, and what it opened next has the number.
         let is_socket = bun_sys::fstat(Self::END)
             .is_ok_and(|stat| stat.st_mode as u32 & libc::S_IFMT as u32 == libc::S_IFSOCK as u32);
@@ -613,12 +627,8 @@ impl SupervisorLink {
         }
     }
 
-    fn exchange(
-        &self,
-        vm: &VirtualMachine,
-        send: Option<frame::Kind>,
-        want: frame::Kind,
-    ) -> Option<Vec<u8>> {
+    fn exchange(&self, vm: &VirtualMachine, wanted: Wanted) -> Option<Vec<u8>> {
+        let (send, want) = wanted.frames();
         let channel = &self.0.channel;
         if let Some(kind) = send {
             self.0.emit(kind, |_| {});
@@ -873,28 +883,38 @@ fn has_flags(name: &[u8]) -> bool {
     is_same_name(name, BUN_OPTIONS)
 }
 
-/// Whether one of the `--env-file` values names what this process alone can read: a pipe, which can be read once, or a
-/// descriptor that the process it starts does not get. That process then gets the variables that this one has read.
-/// A value is a list, as the loader reads it, and a path that leads nowhere gives no variable to hand over.
+/// Whether one of the `--env-file` values names what this process alone can read: a pipe, which can be read once, a
+/// descriptor that the process it starts does not get, or a path that is gone since `env` read variables from it. That
+/// process then gets the variables that this one has read. A value is a list, as the loader reads it, and a path that
+/// never led anywhere gives no variable to hand over.
 pub(crate) fn is_env_file_of_this_process_alone<'p>(
     values: impl IntoIterator<Item = &'p [u8]>,
+    env: &bun_dotenv::Loader,
 ) -> bool {
     let names_descriptor = |path: &[u8]| {
         [&b"/dev/fd/"[..], b"/proc/self/fd/", b"/dev/std"]
             .iter()
             .any(|prefix| path.starts_with(prefix))
     };
+    #[cfg(unix)]
+    let gave_variable = |path: &[u8]| {
+        let path = bun_paths::Path::resolve(&[bun_core::top_level_dir(), path]).to_vec();
+        (env.map.map.keys().iter())
+            .flat_map(|name| env.files_of_variable(name).iter())
+            .any(|file| **file == *path)
+    };
     let is_read_once = |path: &[u8]| {
         #[cfg(unix)]
-        return bun_sys::stat(&bun_core::ZBox::from_bytes(path)).is_ok_and(|stat| {
-            !matches!(
+        return match bun_sys::stat(&bun_core::ZBox::from_bytes(path)) {
+            Ok(stat) => !matches!(
                 bun_sys::kind_from_mode(stat.st_mode as _),
                 bun_sys::FileKind::File | bun_sys::FileKind::Directory
-            )
-        });
+            ),
+            Err(_) => gave_variable(path),
+        };
         #[cfg(not(unix))]
         {
-            let _ = path;
+            let _ = (path, env);
             false
         }
     };
@@ -945,6 +965,11 @@ mod signals {
         }
         let _ = info;
         TO_PASS_ON[index].store(true, Ordering::SeqCst);
+        // It is passed on at once: the wait of `supervise` ends, as it does for a signal that has a listener.
+        if let Some(vm) = bun_jsc::virtual_machine::VirtualMachine::get_main_thread_vm() {
+            // SAFETY: the VM and its event loop live as long as the process. Waking the loop is one write to a descriptor.
+            unsafe { (*vm).event_loop() }.wakeup();
+        }
     }
 
     /// Puts back what was there before, when dropped.
@@ -1019,21 +1044,21 @@ pub(crate) fn ignore_signals(signals: u32) {
     let _ = signals;
 }
 
-/// How long `supervise` waits at most before it looks for a signal to pass on. A signal interrupts the wait only if the
-/// kernel delivers it to this thread.
+/// How long `supervise` waits at most before it looks for a signal to pass on, if the handler could not end the wait. A
+/// signal by itself does not end it: the poll retries on `EINTR`.
 const MS_BETWEEN_SIGNAL_CHECKS_OF_SUPERVISOR: i64 = 100;
 
 /// `--global-setup` where one process runs every test file: without `--parallel`, or where that has nothing to share out.
 /// This process has run the setup modules and has chosen `files`. It starts `bun test` again with the same arguments, on its
 /// own terminal, and that process runs the files and reports as it does without `--global-setup`. This one answers what that
-/// one asks, waits for it, and ends as that one ended. `with_env_files` is as for `environment_of_test_process`.
+/// one asks, waits for it, and ends as that one ended. `frame` is the `start_frame`. This process holds no reference to the
+/// env loader while it waits: what the setup modules left running writes to it.
 #[optimize(size)]
 pub(crate) fn supervise(
     reporter: &CommandLineReporter,
     vm: &VirtualMachine,
     spawn: &SpawnContext<'_>,
-    files: &[Interned],
-    with_env_files: Option<&bun_dotenv::Map>,
+    mut frame: Frame,
 ) -> ! {
     let global_setup = &reporter.jest.global_setup;
     let mut process = Worker::new(vm, 0);
@@ -1053,15 +1078,10 @@ pub(crate) fn supervise(
             Output::err(error, what, ());
             return None;
         }
-        let mut frame = Frame::default();
-        global_setup.write_start(&mut frame, files, with_env_files);
         process.ipc.send(frame.finish());
         loop {
             // Only while it has not been reaped: its pid may be another process's afterwards.
             if let Some(status) = process.process.as_ref().and_then(|child| child.status()) {
-                // A signal from before now was for the run, and that has ended by itself.
-                #[cfg(unix)]
-                signals::take_to_pass_on().for_each(drop);
                 break Some(status.clone());
             }
             #[cfg(unix)]
@@ -1104,6 +1124,28 @@ pub(crate) fn supervise(
             exit_code.set(bun_sys::SignalCode(*signal).to_exit_code());
         }
         Some(Status::Err(_) | Status::Running) | None => exit_code.set(1),
+    }
+    // A signal that reached this process too ends the run as it does without setup modules. Anything else ended that
+    // process alone, and it could not say so.
+    let was_stopped_from_outside = match &status {
+        Some(Status::Signaled(signal)) => {
+            #[cfg(unix)]
+            let reached_this_process = signals::was_received((*signal).into());
+            #[cfg(not(unix))]
+            let reached_this_process = {
+                let _ = signal;
+                false
+            };
+            reached_this_process
+        }
+        Some(Status::Err(_)) => false,
+        _ => true,
+    };
+    if let Some(status) = status.as_ref().filter(|_| !was_stopped_from_outside) {
+        bun_core::pretty_errorln!(
+            "<r><red>error<r>: the process that runs the test files crashed: {}",
+            super::parallel::coordinator::describe_status(status),
+        );
     }
     if process.ipc.corrupt_frame.get() {
         bun_core::pretty_errorln!(

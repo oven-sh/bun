@@ -61,13 +61,39 @@ async function run(files: Record<string, string>, args: string[], env: Record<st
   return await runIn(String(dir), args, env);
 }
 
-/** `event`, or an error with what the process printed if it exits first. */
-async function before<T>(proc: Bun.Subprocess<"ignore", "pipe" | "ignore", "pipe" | "ignore">, event: Promise<T>) {
+/** `event`, or an error with what the process printed if it exits first. A process on a terminal has no stderr to read. */
+async function before<T>(proc: Bun.Subprocess<any, any, any>, event: Promise<T>) {
   const exited = proc.exited.then(async code => {
-    const stderr = proc.stderr ? await proc.stderr.text() : "";
+    const stderr = proc.stderr instanceof ReadableStream ? await proc.stderr.text() : "";
     throw new Error(`bun test exited with ${code} before the event:\n${stderr}`);
   });
   return await Promise.race([event, exited]);
+}
+
+/** A server for a fixture that calls `fetch(process.env.ASK_URL)`. `asked` resolves with the first request. */
+function askServer() {
+  const { promise: asked, resolve: onAsked } = Promise.withResolvers<void>();
+  const server = Bun.serve({
+    port: 0,
+    fetch() {
+      onAsked();
+      return new Response("ok");
+    },
+  });
+  return { asked, url: server.url.href, [Symbol.asyncDispose]: () => server.stop(true) };
+}
+
+/** Resolves once no process has the pid. */
+async function untilGone(pid: number) {
+  const isAlive = () => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  while (isAlive()) await Bun.sleep(5);
 }
 
 /** The lines that test files print with `console.log("OUT=" + JSON.stringify(value))`. */
@@ -414,11 +440,11 @@ describe.concurrent("--global-setup", () => {
 
   // A pipe can be read once, and the first process has read it.
   describe.skipIf(!isPosix)("an env file that is a pipe", () => {
-    async function runWithPipe(files: Record<string, string>, list: string, args: string[]) {
+    async function runWithPipe(files: Record<string, string>, list: string, args: string[], then = "") {
       using dir = tempDir("global-setup-pipe", files);
       mkfifo(join(String(dir), "fifo"));
       await using writer = Bun.spawn({
-        cmd: ["sh", "-c", `printf '${list}' > fifo`],
+        cmd: ["sh", "-c", `printf '${list}' > fifo; ${then}`],
         cwd: String(dir),
         env: bunEnv,
         stdio: ["ignore", "ignore", "ignore"],
@@ -428,7 +454,12 @@ describe.concurrent("--global-setup", () => {
       return result;
     }
 
-    test.each(eachWay)("is read once, and the test files have its variables: %j", async flags => {
+    // Some writers remove the pipe once it is read.
+    test.each([
+      [[], ""],
+      [["--parallel=2"], ""],
+      [[], "rm fifo"],
+    ] as [string[], string][])("is read once, and the test files have its variables: %j %s", async (flags, then) => {
       const { out, exitCode } = await runWithPipe(
         {
           "setup.ts": `export default ({ provide }) => provide("seen by setup", process.env.FROM_PIPE);`,
@@ -440,6 +471,7 @@ describe.concurrent("--global-setup", () => {
         },
         "FROM_PIPE=from the pipe\\n",
         ["--env-file=fifo", "--global-setup", "./setup.ts", ...flags],
+        then,
       );
       expect({ printed: printed(out), exitCode }).toEqual({
         printed: [["from the pipe", "from the pipe"]],
@@ -889,6 +921,19 @@ describe.concurrent("--global-setup", () => {
       expect({ log, exitCode }).toEqual({ log: ["module", "setup", "teardown"], exitCode: code });
     });
 
+    // That process cannot say so itself.
+    test.skipIf(!isPosix)("the process that runs every test file is killed", async () => {
+      const { out, log, exitCode } = await run(
+        {
+          ...files,
+          "a.test.ts": `import { test } from "bun:test"; test("is killed", () => process.kill(process.pid, "SIGKILL"));`,
+        },
+        ["--global-setup", "./setup.ts"],
+      );
+      expect(out).toContain("error: the process that runs the test files crashed: SIGKILL");
+      expect({ log, exitCode }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 137 });
+    });
+
     // Linux refuses to start a process with a variable of 128 KB. Without --global-setup the run ends as it did.
     test.skipIf(!isLinux).each([
       [["--global-setup", "./too-large.ts"], "failed to start the process that runs the test files"],
@@ -1096,23 +1141,16 @@ describe.concurrent("--global-setup", () => {
     type Signal = "SIGTERM" | "SIGINT" | "SIGHUP" | "SIGQUIT";
     const numberOf = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGTERM: 15 };
     async function runUntilAsked(files: Record<string, string>, flags: string[], signal: Signal) {
-      const { promise: asked, resolve: onAsked } = Promise.withResolvers<void>();
-      await using server = Bun.serve({
-        port: 0,
-        fetch() {
-          onAsked();
-          return new Response("ok");
-        },
-      });
+      await using ask = askServer();
       using dir = tempDir("global-setup-signal", files);
       await using proc = Bun.spawn({
         cmd: [bunExe(), "test", "--global-setup", "./setup.ts", ...flags],
-        env: { ...bunEnv, ...allWorkersStart, ASK_URL: server.url.href },
+        env: { ...bunEnv, ...allWorkersStart, ASK_URL: ask.url },
         cwd: String(dir),
         stdout: "pipe",
         stderr: "pipe",
       });
-      await before(proc, asked);
+      await before(proc, ask.asked);
       proc.kill(signal);
       const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
       const log = readFileSync(join(String(dir), "log"), "utf8")
@@ -1179,14 +1217,7 @@ describe.concurrent("--global-setup", () => {
 
     // The kernel sends the hangup to the leader of the session alone, which is the first process.
     test.skipIf(!isLinux)("a terminal that closes ends a run that it started", async () => {
-      const { promise: asked, resolve: onAsked } = Promise.withResolvers<void>();
-      await using server = Bun.serve({
-        port: 0,
-        fetch() {
-          onAsked();
-          return new Response("ok");
-        },
-      });
+      await using ask = askServer();
       using dir = tempDir("global-setup-hangup", {
         "setup.ts": `
           ${defineLog}
@@ -1207,28 +1238,15 @@ describe.concurrent("--global-setup", () => {
       });
       await using proc = Bun.spawn({
         cmd: [bunExe(), "test", "--global-setup", "./setup.ts"],
-        env: { ...bunEnv, ASK_URL: server.url.href },
+        env: { ...bunEnv, ASK_URL: ask.url },
         cwd: String(dir),
         terminal: { cols: 80, rows: 24, data() {} },
       });
-      await Promise.race([
-        asked,
-        proc.exited.then(code => {
-          throw new Error(`bun test exited with ${code} before the event`);
-        }),
-      ]);
+      await before(proc, ask.asked);
       const pid = Number(readFileSync(join(String(dir), "pid"), "utf8"));
       proc.terminal!.close();
       await proc.exited;
-      const isAlive = () => {
-        try {
-          process.kill(pid, 0);
-          return true;
-        } catch {
-          return false;
-        }
-      };
-      while (isAlive()) await Bun.sleep(5);
+      await untilGone(pid);
       expect({
         log: readFileSync(join(String(dir), "log"), "utf8")
           .trim()
@@ -1239,14 +1257,7 @@ describe.concurrent("--global-setup", () => {
 
     // Linux ends it with the other process. Elsewhere it ends when it next asks that process.
     test("the process that runs the files does not outlive the one that ran the setup modules", async () => {
-      const { promise: asked, resolve: onAsked } = Promise.withResolvers<void>();
-      await using server = Bun.serve({
-        port: 0,
-        fetch() {
-          onAsked();
-          return new Response("ok");
-        },
-      });
+      await using ask = askServer();
       using dir = tempDir("global-setup-killed", {
         "setup.ts": setup,
         "a.test.ts": `
@@ -1262,26 +1273,18 @@ describe.concurrent("--global-setup", () => {
       });
       await using proc = Bun.spawn({
         cmd: [bunExe(), "test", "--global-setup", "./setup.ts"],
-        env: { ...bunEnv, ASK_URL: server.url.href },
+        env: { ...bunEnv, ASK_URL: ask.url },
         cwd: String(dir),
         stdout: "ignore",
         stderr: "ignore",
       });
-      await before(proc, asked);
+      await before(proc, ask.asked);
       const pid = Number(readFileSync(join(String(dir), "pid"), "utf8"));
       expect(pid).not.toBe(proc.pid);
       proc.kill("SIGKILL");
       await proc.exited;
       await Bun.write(join(String(dir), "go-on"), "");
-      const isAlive = () => {
-        try {
-          process.kill(pid, 0);
-          return true;
-        } catch {
-          return false;
-        }
-      };
-      while (isAlive()) await Bun.sleep(5);
+      await untilGone(pid);
       expect(
         readFileSync(join(String(dir), "log"), "utf8")
           .trim()

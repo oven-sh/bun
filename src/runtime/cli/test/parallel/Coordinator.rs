@@ -837,7 +837,7 @@ fn is_fatal_windows_exit_code(code: u32) -> bool {
     )
 }
 
-fn describe_status(status: &SpawnStatus) -> impl core::fmt::Display {
+pub(crate) fn describe_status(status: &SpawnStatus) -> impl core::fmt::Display {
     core::fmt::from_fn(move |f| match status {
         SpawnStatus::Exited(e) => {
             // Windows: report the untruncated code; NTSTATUS values print in

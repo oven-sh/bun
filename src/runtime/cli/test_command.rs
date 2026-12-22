@@ -2601,11 +2601,11 @@ impl TestCommand {
         );
 
         // Only the process that the command line started runs the `--global-setup` modules. A worker finds them in bunfig.toml too.
-        if ctx.test_options.test_worker || ctx.test_options.after_global_setup {
+        if ctx.test_options.test_worker || ctx.test_options.after_global_setup.is_some() {
             ctx.test_options.global_setup.clear();
         }
-        if ctx.test_options.after_global_setup {
-            GlobalSetup::ignore_signals(ctx.test_options.signals_ignored_by_global_setup);
+        if let Some(told) = ctx.test_options.after_global_setup {
+            GlobalSetup::ignore_signals(told.ignored_signals);
         }
         // The modules of test files load in other processes, so the one that runs the setup modules has nothing to watch.
         // A reload would also start the setup modules again without their teardown.
@@ -2622,7 +2622,7 @@ impl TestCommand {
         // The process that ran the `--global-setup` modules has printed it.
         if !ctx.test_options.test_worker
             && !run_compiled::is_second_process()
-            && !ctx.test_options.after_global_setup
+            && ctx.test_options.after_global_setup.is_none()
         {
             // print the version so you know its doing stuff if it takes a sec
             let w = Output::writer();
@@ -2761,7 +2761,7 @@ impl TestCommand {
         // The worker's environment already holds the coordinator's env file values, and `BUN_OPTIONS` in it can carry `--env-file`.
         // So does that of the process that the one with the `--global-setup` modules starts, if that one says so.
         if ctx.test_options.test_worker
-            || ctx.test_options.has_env_files_of_global_setup
+            || (ctx.test_options.after_global_setup).is_some_and(|told| told.has_env_files)
             || run_compiled::has_environment_of_first_process()
         {
             ctx.args.env_files.clear();
@@ -2824,7 +2824,7 @@ impl TestCommand {
 
         // The process that ran the `--global-setup` modules has chosen the test files, and the order of a shuffle. Ahead
         // of what reads the environment below: this takes out the variables that a setup function deleted.
-        let files_chosen_before_setup = ctx.test_options.after_global_setup.then(|| {
+        let files_chosen_before_setup = ctx.test_options.after_global_setup.map(|_| {
             ctx.test_options.changed = None;
             ctx.test_options.shard = None;
             reporter.jest.global_setup.adopt_supervisor(vm)
@@ -3168,7 +3168,7 @@ impl TestCommand {
 
         // After the file watcher is enabled: see `watching`. The process that ran the `--global-setup` modules has checked.
         let has_type_errors =
-            ctx.runtime_options.check && !ctx.test_options.after_global_setup && {
+            ctx.runtime_options.check && ctx.test_options.after_global_setup.is_none() && {
                 use crate::cli::check_command::{EntryPoint, check_before, watching};
                 let paths = test_files.iter().map(|path| EntryPoint::file(path));
                 !check_before(&ctx.args, &paths.collect::<Vec<_>>(), watching(vm))
@@ -3186,7 +3186,8 @@ impl TestCommand {
 
         if !test_files.is_empty() {
             // Randomize the order of test files if --randomize flag is set
-            if let Some(mut rand) = random_instance.filter(|_| !ctx.test_options.after_global_setup)
+            if let Some(mut rand) =
+                random_instance.filter(|_| ctx.test_options.after_global_setup.is_none())
             {
                 // `std.Random.shuffle` → Fisher–Yates over `DefaultPrng::next_u64`.
                 let n = test_files.len();

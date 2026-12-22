@@ -185,7 +185,7 @@ The resulting objects are immortal, but not immutable. A field or variable that 
 method lookups into direct calls.
 
 A dead one would still be a root, and the first node of a linked queue would keep all later ones. So the image lists its _pieces_: storage, and the objects that are not constants anywhere.
-Each time the heap has grown fourfold, a conservative search from all other roots clears the pieces that point at the heap and are not reached (`static_tier/mortal.h`).
+Each time the heap has grown fourfold, or at a full collection once allocation has paid for it, a conservative search from all other roots clears the pieces that point at the heap and are not reached (`static_tier/mortal.h`).
 It ends once it has reached them all, which mostly takes none of the heap. With `--check`, it runs often and clears any dead piece.
 A program that spells `WeakRef` or `FinalizationRegistry`, or has an addon or `bun:ffi`, has no pieces, since the image lacks the fields and variables that only the build uses.
 

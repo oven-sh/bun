@@ -35,7 +35,10 @@ struct ImageSearch {
   // A bit for each word of the pieces that have not been reached, and for each cell that has.
   u8* unreached = (u8*)Scratch::calloc(program.data_size / 32 + 1);
   u32 low = first_own(), size = page_top * PAGE - low;
-  u64* seen = (u64*)Scratch::calloc(size / GRANULE / 8) - low / GRANULE / 64;
+  // Most searches touch little of it.
+  std::span<char> room_of_seen { map_room(size / GRANULE / 8 + 8), size / GRANULE / 8 + 8 };
+  u64* seen = (u64*)room_of_seen.data() - low / GRANULE / 64;
+  ~ImageSearch() { munmap(room_of_seen.data(), room_of_seen.size()); }
   // The long ones come last, since the search makes resident what it reads, and may end without them.
   List<const ImagePiece*> pending, long_pending;
   R* top = mark_stack;
@@ -54,11 +57,13 @@ struct ImageSearch {
     if (has_bit(live_bits, cell) && !has_bit(seen, cell) && !has_no_references(*PAGE_OF(cell)) && !is_number(at)) put_bit(seen, cell, true), *top++ = cell;
   }
   [[gnu::noinline]] UNSANITIZED void scan(const void* from, const void* to) {
+    work += 64 + ((P)to - (P)from);
     for (P at = (P)(((u64)from + 3) & -4); at + 4 <= to; at += 4) reach(UNTYPED(R, at), at);
   }
   void scan_vector(const Vector& v) { scan(v.items, v.items + v.length); }
+  // About the time that it has taken, in cycles.
+  u64 work = program.data_size;
   // For "mark_bridge".
-  u64 work = 0;
   B is_inside(V v) { return V_is_ref(v); }
   void guess(R p) { reach(p); }
   void mark(V v) { if (V_is_ref(v)) reach(v); }
@@ -100,6 +105,8 @@ struct ImageSearch {
 OUTLINE void clear_dead_pieces(void) {
   // In pages, since a number of bytes could pass for an address.
   static u32 due;
+  // A cache that is replaced leaves the heap about twice as large, and no more. So allocation pays for a search too, more slowly while those are in vain.
+  static i64 paid_at, fruitless;
   u32 live = (marked_bytes + marked_bulk) / PAGE, next = live + i64_min(3 * live, (PAGE_LIMIT - FIRST_PAGE - state.used_pages) / 3);
   if (std::exchange(has_cleared_pieces, false)) due = std::min(due, next);
   // The build does not see an addon whose path is computed. See "hasPieces" in src/image.ts.
@@ -107,8 +114,14 @@ OUTLINE void clear_dead_pieces(void) {
   // A check then notices the use of any piece that the search has missed.
   B is_test = (STRESSING || program.inspects) && (collections < 4 || !(collections % 32));
   // The search makes the image resident. But the longer a queue gets until then, the likelier a stale word points at one of its nodes.
-  if (!is_test && (!was_full || live <= due || live * PAGE < (512 << 10) + i64_min(4 * program.data_size, 32 << 20))) return;
-  has_cleared_pieces = ImageSearch().run((P)__builtin_frame_address(0), is_test), due = next;
+  if (!is_test && (!was_full || (live <= due && state.allocated / (i64)PAGE < paid_at) || live * PAGE < (512 << 10) + i64_min(4 * program.data_size, 32 << 20))) return;
+  {
+    ImageSearch search;
+    has_cleared_pieces = search.run((P)__builtin_frame_address(0), is_test);
+    fruitless = has_cleared_pieces ? 0 : i64_min(fruitless + (live <= due), 3);
+    paid_at = (state.allocated + (128 << fruitless) * (i64)search.work) / (i64)PAGE;
+  }
+  if (is_test || live > due) due = next;
   Scratch::release();
   // A full collection frees what they have kept. If it came any later, the next queue would pass for live data, and each would get longer than the last.
   if (has_cleared_pieces) allowance -= std::exchange(until_collection, 0);

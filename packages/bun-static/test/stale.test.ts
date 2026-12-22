@@ -192,6 +192,21 @@ describe.concurrent.skipIf(!hasTier).each([
   }, 600_000);
 });
 
+test.concurrent.skipIf(!hasTier || isASAN).each(["--without=parts", "--without=closed,parts"])(
+  "a cache that the build has made is freed once it is replaced, %s",
+  async flag => {
+    using cwd = tempDir("bun-static-stale", {});
+    const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
+    const source = join(import.meta.dir, "stale/reload.mjs");
+    await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", "main", flag);
+    const runs = await Promise.all([1, 2, 3].map(() => run("./main", "128")));
+    const [total, peak] = runs.sort((a, b) => +a[1] - +b[1])[0];
+    expect(total).toBe("306");
+    expect(+peak).toBeLessThan(680);
+  },
+  600_000,
+);
+
 test.skipIf(!hasTier)(
   "a field or a variable that only the build uses keeps the target of a weak reference",
   async () => {

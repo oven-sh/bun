@@ -1,7 +1,7 @@
 import type { BunPlugin, OnResolveCallback } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, bunRun, isWindows, substDrive, tempDir } from "harness";
-import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { bunEnv, bunExe, bunRun, isWindows, substDrive, tempDir, unprivilegedSpawnOptions } from "harness";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, join, relative, sep } from "node:path";
 
 describe("bundler files option", () => {
@@ -1348,6 +1348,46 @@ describe("bundler files option", () => {
       expect(jsxImportSource(await build({ entrypoints: [join(root, "entry.js")], files }))).toEqual(optionsOfBuild);
     });
 
+    // The resolver finds a file in the listing of its directory, and reports a directory that it cannot list as
+    // an error of the build. The file can still be found by its path, so the key is not shown to the resolver.
+    // The child is not root, and Windows has no mode for this.
+    test.skipIf(isWindows)("a key over a file in a directory that cannot be listed builds in memory", async () => {
+      using dir = tempDir("files-key-unlistable", {
+        "locked/gen.js": `console.log("on disk");`,
+        "entry.js": `import "./locked/gen.js";`,
+        "build.js": `
+          const [entry, key] = process.argv.slice(2);
+          const result = await Bun.build({ entrypoints: [entry], files: { [key]: 'console.log("in memory");' }, target: "bun", throw: false });
+          const text = result.success ? await result.outputs[0].text() : "";
+          console.log(JSON.stringify({ logs: result.logs.map(log => log.message), inMemory: text.includes('"in memory"') }));
+        `,
+      });
+      const root = String(dir);
+      const key = join(root, "locked/gen.js");
+      using unprivileged = unprivilegedSpawnOptions(root);
+      chmodSync(join(root, "locked"), 0o311);
+      try {
+        for (const entry of [join(root, "entry.js"), key]) {
+          await using proc = Bun.spawn({
+            cmd: [bunExe(), join(root, "build.js"), entry, key],
+            env: bunEnv,
+            cwd: root,
+            stdout: "pipe",
+            stderr: "pipe",
+            ...unprivileged,
+          });
+          const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+          expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+            stdout: JSON.stringify({ logs: [], inMemory: true }),
+            stderr: "",
+            exitCode: 0,
+          });
+        }
+      } finally {
+        chmodSync(join(root, "locked"), 0o755);
+      }
+    });
+
     // With `preserveSymlinks` the resolver gives a link its own path, so the key of a link is the path of a file.
     // A symlink to a file needs a privilege on Windows.
     test.skipIf(isWindows)("a key that is a link to a file builds like the link when links are preserved", async () => {
@@ -1519,6 +1559,28 @@ describe("bundler files option", () => {
         });
         expect(withKey).toEqual(fromDisk);
       }
+    });
+
+    // On Windows the resolver spells the path with backslashes, and a callback can answer with either.
+    test("a key that onResolve names with forward slashes is the module of an import that spells it", async () => {
+      using dir = tempDir("files-key-named-with-slashes", {
+        "app/once.js": `console.log("once");`,
+        "entry.js": `import "the:once"; import "./app/once.js";`,
+      });
+      const root = String(dir);
+      const key = join(root, "app/once.js");
+      const names: BunPlugin = {
+        name: "names the key",
+        setup(build) {
+          build.onResolve({ filter: /^the:once$/ }, () => ({ path: key.replaceAll("\\", "/") }));
+        },
+      };
+      const config = { entrypoints: [join(root, "entry.js")], plugins: [names] };
+      const { logs, outputs } = await build({ ...config, files: { [key]: `console.log("once");` } });
+      expect({ logs, modules: outputs[0].text.match(/console\.log\("once"\)/g) }).toEqual({
+        logs: [],
+        modules: [`console.log("once")`],
+      });
     });
 
     test("build.resolve() gives the side effects of the package for either spelling of the key", async () => {

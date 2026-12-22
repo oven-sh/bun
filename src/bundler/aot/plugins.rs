@@ -234,7 +234,8 @@ pub(crate) struct PluginRequests {
     waiters: Guarded<WaiterPool>,
     deferred: Guarded<Vec<PendingDeferredLoad>>,
     drain_waiter: Box<PluginWaiter>,
-    // The bundler knows a file of `files` by its key as it is written, and that is what it tells plugins.
+    // The bundler knows a file of `files` by its key as it is written, and that is what it tells plugins. It knows
+    // one whose key is the path of a file on disk as it knows the file, and that one is not here.
     written_keys: FxHashMap<Vec<u8>, Box<[u8]>>,
     specifiers_matched: ShardedMap<Vec<u8>, bool>,
     files_matched: ShardedMap<Vec<u8>, bool>,
@@ -245,9 +246,11 @@ impl PluginRequests {
         // SAFETY: the caller owns the carrier, and no other thread has it yet.
         let carrier = unsafe { bundle.as_ref() };
         let working_directory = Fs::FileSystem::get().top_level_dir();
-        let in_memory_files = carrier.file_map.into_iter();
-        let in_memory_files =
-            in_memory_files.flat_map(|files| in_memory_files_by_path(files, working_directory));
+        let preserve_symlinks = carrier.transpiler.options.preserve_symlinks;
+        let in_memory_files = carrier.file_map.into_iter().flat_map(|files| {
+            (in_memory_files_by_path(files, working_directory).into_iter())
+                .filter(move |(_, (key, _))| !files.names_file_on_disk(key, preserve_symlinks))
+        });
         PluginRequests {
             plugins: SharedPlugins(carrier.plugins.expect("plugin requests need plugins")),
             completion: carrier.completion.expect("plugins come with one"),

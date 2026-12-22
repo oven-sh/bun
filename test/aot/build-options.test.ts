@@ -70,6 +70,13 @@ buildBothWays("compile/aot/options of Bun.build", {
     options: `files: { "./note.txt": "text", "./bytes.txt": new TextEncoder().encode("bytes"), "./blob.txt": new Blob(["blob"]), "./raw.bin": new Uint8Array([0, 255, 7]) }`,
     prints: "text bytes blob 0,255,7\n",
   },
+  // The path of the file, as for the file on disk: on Windows that is with backslashes, and a key has none.
+  "files: what plugins are told about a module in memory in place of a file": {
+    files: { "main.ts": `import { a } from "./lib.ts"; console.log(a);`, "lib.ts": `export const a: string = "disk";` },
+    options: `files: { [join(folder, "lib.ts")]: "export const a: string = 'memory';" }`,
+    plugins: [tellEverything],
+    prints: "memory\n",
+  },
   "files: what plugins are told about them": {
     files: { "main.ts": `import { a } from "./memory.ts"; import { b } from "./changed.ts"; console.log(a, b);` },
     options: `files: { "./memory.ts": "export const a = 'memory';", "./changed.ts": "export const b = 'memory';" }`,

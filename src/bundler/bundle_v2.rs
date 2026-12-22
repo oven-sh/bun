@@ -1019,8 +1019,9 @@ pub mod bv2_impl {
                     self.get_key_value(specifier).is_some()
                 }
                 /// Whether `key` is the path that the disk has for a regular file: fully qualified, and with no link
-                /// on the way, unless the build keeps the paths of links. The disk is asked once for each key, on any
-                /// thread.
+                /// on the way, unless the build keeps the paths of links. The directory of the file can be listed:
+                /// the resolver finds a file in the listing, and one that it cannot read is an error of the build.
+                /// The disk is asked once for each key, on any thread.
                 pub fn names_file_on_disk(&self, key: &[u8], preserve_symlinks: bool) -> bool {
                     if let Some(&known) = self.on_disk.lock().get(key) {
                         return known;
@@ -1034,7 +1035,7 @@ pub mod bv2_impl {
                         && !bun_core::strings::contains_char(&native, 0)
                         && {
                             let path = bun_paths::Path::from(&*native);
-                            match preserve_symlinks {
+                            let is_path_of_file = match preserve_symlinks {
                                 true => bun_sys::stat(&path).is_ok_and(is_file),
                                 false => {
                                     let mut buffer = bun_paths::path_buffer_pool::get();
@@ -1042,10 +1043,24 @@ pub mod bv2_impl {
                                         && bun_sys::realpath(&path, &mut buffer)
                                             .is_ok_and(|real| *Self::key(real) == *key)
                                 }
-                            }
+                            };
+                            let dir = bun_paths::Path::from(bun_paths::dirname_or_root(&native));
+                            is_path_of_file && bun_sys::access(&dir, bun_sys::posix::R_OK).is_ok()
                         };
                     self.on_disk.lock().put(key, found);
                     found
+                }
+                /// The path of the module of a file on disk that has a key, as the resolver spells it, if `path` is
+                /// that file in any spelling that finds the key. The answer of an `onResolve` callback is not shown
+                /// to the resolver, and it is to name the module that an import of the key makes.
+                pub(crate) fn resolved_spelling(
+                    &self,
+                    path: &[u8],
+                    preserve_symlinks: bool,
+                ) -> Option<std::borrow::Cow<'_, [u8]>> {
+                    let (key, _) = self.get_key_value(path)?;
+                    (self.names_file_on_disk(key, preserve_symlinks))
+                        .then(|| bun_paths::to_native(key))
                 }
                 /// What the key that an entry point or an import names is, or `None` if it names no key: see `key_named`.
                 ///
@@ -5019,8 +5034,17 @@ pub mod bv2_impl {
                     );
                 }
                 jsc_api::JSBundler::ResolveValue::Success(result) => {
-                    let mut path = Fs::Path::init(&result.path);
-                    if result.namespace.is_empty() || result.namespace.as_ref() == b"file" {
+                    let is_file =
+                        result.namespace.is_empty() || result.namespace.as_ref() == b"file";
+                    let key_on_disk = match this.file_map {
+                        Some(files) if is_file => files.resolved_spelling(
+                            &result.path,
+                            this.transpiler.options.preserve_symlinks,
+                        ),
+                        _ => None,
+                    };
+                    let mut path = Fs::Path::init(key_on_disk.as_deref().unwrap_or(&result.path));
+                    if is_file {
                         path.namespace = b"file";
                     } else {
                         path.namespace = &result.namespace;

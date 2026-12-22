@@ -111,14 +111,17 @@ class Load {
         errno: -9,
       });
     const most = isPlain && typeof fd === "number" && total >= MIN_SENDFILE ? 0 : MAX_READ_AT_ONCE;
+    const usesPosition = !isPlain && typeof fd === "number" && !range.isSlice && size > most;
+    const from = usesPosition ? Math.max($sys.fileSkip(fd, 0), 0) : 0;
     if (!compresses && !range.isSlice && (kind === FIFO || kind === SOCKET)) this.source = part.source();
-    else if (compresses || !(size > most))
+    else if (compresses || !(size - from > most))
       this.#takeContent(withTypeErrors(() => range.readNow(), typeof fd === "number" && { fd }));
     else {
       this.file = part;
       // By the time that it is sent, the path or the number may be that of another file.
       const own = this.#open(fd);
-      range.narrow(0, (this.size = range.sizeOnDisk() ?? size), true);
+      range.narrow(from, (this.size = Math.max((range.sizeOnDisk() ?? size) - from, 0)), true);
+      if (usesPosition) $sys.fileSkip(own, this.size);
       // Only for plain HTTP does Bun take a descriptor for each request.
       if (!isPlain && hasTooManyFiles()) ((this.origin = { target: fd, identity: identityOf(own) }), this.close());
     }

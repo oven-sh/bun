@@ -262,6 +262,11 @@ static int fileDuplicate(int fd)
 {
     return checked([&] { return fcntl(fd, F_DUPFD_CLOEXEC, 3); });
 }
+// Returns the new position.
+static int64_t fileSkip(int fd, size_t count)
+{
+    return checked([&] { return lseek(fd, count, SEEK_CUR); });
+}
 
 static int notifierOpen()
 {
@@ -275,7 +280,7 @@ static void notifierRemove(int fd, int watch) { inotify_rm_watch(fd, watch); }
 
 std::span<const Native> all()
 {
-    static constexpr Native natives[] = { STATIC_NATIVE(fileJob), STATIC_NATIVE(fileCall), STATIC_NATIVE(fileTry), STATIC_NATIVE(fileIsAtHand), STATIC_NATIVE(fileIsDone), STATIC_NATIVE(fileRefusesToWait), STATIC_NATIVE(fileDuplicate),
+    static constexpr Native natives[] = { STATIC_NATIVE(fileJob), STATIC_NATIVE(fileCall), STATIC_NATIVE(fileTry), STATIC_NATIVE(fileIsAtHand), STATIC_NATIVE(fileIsDone), STATIC_NATIVE(fileRefusesToWait), STATIC_NATIVE(fileDuplicate), STATIC_NATIVE(fileSkip),
         STATIC_NATIVE(notifierOpen), STATIC_NATIVE(notifierAdd), STATIC_NATIVE(notifierRemove) };
     return natives;
 }

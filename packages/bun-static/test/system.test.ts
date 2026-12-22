@@ -77,6 +77,32 @@ test.concurrent.skipIf(!hasTier)("more files can wait to be uploaded than there 
   });
 });
 
+test.concurrent.skipIf(!hasTier)("an upload over TLS takes the rest of a descriptor", async () => {
+  using directory = tempDir("bun-static-system", {
+    "main.js": `import fs from "node:fs";
+      fs.writeFileSync("file", new Uint32Array(1e6).map((_, n) => n));
+      for (const route of ["", "moved"])
+        for (const header of [0, 100, 3_999_000, 4e6]) {
+          const fd = fs.openSync("file");
+          fs.readSync(fd, Buffer.alloc(4e6), 0, header, null);
+          const sent = fetch(process.argv[2] + route, { method: "POST", body: Bun.file(fd), tls: { rejectUnauthorized: false } });
+          console.log(header, fs.readFileSync(fd).length, fs.closeSync(fd), await (await sent).text());
+        }`,
+  });
+  async function fetch(request: Request) {
+    const bytes = await request.bytes();
+    if (request.url.endsWith("moved")) return Response.redirect("/", 307);
+    return new Response(`${bytes.length} ${Bun.hash.crc32(bytes)}`);
+  }
+  using server = Bun.serve({ hostname: "127.0.0.1", port: 0, tls, fetch });
+  const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+  const built = await run([bunExe(), cli, `${output}.js`, "-o", output, "--without", "inference"]);
+  expect(built).toMatchObject({ exitCode: 0 });
+  const expected = await run([bunExe(), `${output}.js`, server.url.href]);
+  expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
+  expect(await run([output, server.url.href], { BUN_STATIC_STATS: "requests" })).toEqual(expected);
+});
+
 test.concurrent.skipIf(!hasTier)("the options of Bun hold without the engine", async () => {
   using directory = tempDir("bun-static-system", {});
   const [source, ours, theirs] = [join(PROGRAMS, "peers/options.js"), `${directory}/ours`, `${directory}/theirs`];

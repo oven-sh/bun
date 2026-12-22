@@ -149,6 +149,7 @@ class ModuleLinker {
   #links = new Map<File, Set<string>>();
   /** Of the files that have several, or that are data for both `import` and `require`. */
   #forms = new Map<File, File[]>();
+  #twins: Map<File, File>;
   #needed = new Set<Var>();
   /** The declarations that the bundler has shaken out, and the edits to make if one turns out to be needed. */
   #unneeded = new Map<Var, (() => void)[]>();
@@ -160,7 +161,9 @@ class ModuleLinker {
 
   constructor(private graph: Graph) {
     const { entry, files, host } = graph;
-    [this.#files, this.#features, this.#flat] = [files, featuresOf(graph), graph.findFlat()];
+    [this.#files, this.#features] = [files, featuresOf(graph)];
+    this.#twins = graph.findTwins(this.#features.requiresAnything);
+    this.#flat = graph.findFlat(this.#twins);
     this.#stepped = graph.findStepped();
     this.#partial = graph.findPartial();
     const redeclares =
@@ -651,6 +654,10 @@ class ModuleLinker {
     out.add(
       `function(${params.join(", ")}${this.#features.RELATIVES ? ", __thisModule" : ""}) {${file.isSloppy ? `"use sloppy";` : ""}\n`,
     );
+    for (const [module, twin] of this.#twins) {
+      const k = this.#numbers.get(module);
+      if (twin === file && this.#live.has(module)) out.add(`if (!__runsAs(${k}, ${n})) return __loadNow(${k});\n`);
+    }
     if (data && !isModule(file)) out.add(`module.exports = ${data}(${file.isOwn});`);
     else if (isModule(file)) {
       const { name } = this.#names.namespace(file);
@@ -826,7 +833,10 @@ class ModuleLinker {
       this.#files.some(file => isWrapped(file) || (isModule(file) && this.#required.has(file))) ||
       this.#shares;
     for (const [n, file] of hasRecords ? this.#files.entries() : []) {
-      const body = isWrapped(file) && names.nameFor(file, "init");
+      let body = isWrapped(file) && names.nameFor(file, "init");
+      const twin = this.#twins.get(file)!;
+      if (body && live.has(twin))
+        body = `() => void (__runsAs(${n}, ${n}) ? ${body}() : ${names.nameFor(twin, "require")}())`;
       const steps = [makes.get(file), linkOf(file)].map(text => (text ? `(__isGone) => {\n${text}\n}` : "void 0"));
       const run =
         body && file.awaits

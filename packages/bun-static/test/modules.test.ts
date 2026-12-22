@@ -51,6 +51,26 @@ const PROGRAMS: Record<string, Record<string, string>> = {
       for (var count = 0; count < 3; count++);
       export const [made] = [count];`,
   },
+  "a .cjs file without exports runs once for import and require": {
+    "main.mjs": `import "./first.mjs"; import "./stated.cjs"; import "setup/stated.cjs"; import load from "./load.cjs";
+      load();
+      await import("./required.cjs");
+      await import("setup/required.cjs");
+      await import("./failing.cjs").catch(error => console.log("import", error));`,
+    "package.json": "{}",
+    "first.mjs": `console.log("first");`,
+    "load.cjs": `module.exports = () => {
+        require("./view.mjs"), require("setup/stated.cjs"), require("./required.cjs"), require("setup/required.cjs");
+        try { require("./failing.cjs"); } catch (error) { console.log("require", error); }
+      };`,
+    "view.mjs": `import "./stated.cjs";`,
+    "stated.cjs": `console.log("stated");`,
+    "required.cjs": `console.log("required");`,
+    "failing.cjs": `throw "fails";`,
+    "node_modules/setup/package.json": `{ "name": "setup", "type": "module" }`,
+    "node_modules/setup/stated.cjs": `console.log("stated of a package");`,
+    "node_modules/setup/required.cjs": `console.log("required of a package");`,
+  },
   "CommonJS files run in the order of their imports": AT_SEVERAL_DEPTHS,
   "CommonJS files run in the order of their imports, beside a module on demand": {
     "main.mjs": `import "./app.mjs"; await import("./setup.mjs");`,

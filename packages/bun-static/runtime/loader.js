@@ -644,6 +644,12 @@ function __importedForm(n) {
   if (first[slot] < 0 || __modules[first[slot]].hasFailed) first[slot] = n;
   return first[slot];
 }
+/** A .cjs file without the marks of CommonJS is the ES module n for an import. It keeps the form in which it first runs. */
+var __firstForms = new Map();
+function __runsAs(n, form) {
+  if (!__firstForms.has(n)) __firstForms.set(n, form);
+  return __firstForms.get(n) === form;
+}
 function __importForm(n, gated) {
   if (FORMS) n = __importedForm(n);
   return __loadLater(n, gated).then(__namespaces.get(n));

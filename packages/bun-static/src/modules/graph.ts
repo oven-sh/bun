@@ -258,8 +258,19 @@ export class Graph {
     return stepped;
   }
 
+  /** For an unmarked file that may be loaded in both ways, the CommonJS form by that of an ES module. Only the first runs. */
+  findTwins(requiresAnything: boolean) {
+    const targets = new Set(this.files.flatMap(file => this.targetsOf(file, "statement", "require", "import")));
+    const twins = new Map<File, File>();
+    for (const file of this.files.filter(file => file.form === "import" && file.format === "esm")) {
+      const twin = this.files.find(it => it.format === "cjs" && it.path === file.path && it.query === file.query)!;
+      if (targets.has(twin) || (requiresAnything && twin.isOwn)) twins.set(file, twin);
+    }
+    return twins;
+  }
+
   /** The ES modules that always run in the same order at the start. Their statements can be the program's own. */
-  findFlat() {
+  findFlat(twins: Map<File, File>) {
     const { entry, files } = this;
     const order = inOrder([entry]).filter(file => file.format === "esm");
     const required = withDependencies(files.flatMap(file => this.targetsOf(file, "require")));
@@ -279,6 +290,6 @@ export class Graph {
         : order.findIndex((file, n) => isOvertaken(file, n) || (file.disposes && file !== entry)) >>> 0;
     for (let n = Math.min(end, order.length); n--;)
       if (order[n].dependencies.some(other => order.indexOf(other) >= end)) end = n;
-    return new Set(order.slice(0, end).filter(file => !required.has(file)));
+    return new Set(order.slice(0, end).filter(file => !required.has(file) && !twins.has(file)));
   }
 }

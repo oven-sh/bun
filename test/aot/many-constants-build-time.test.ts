@@ -1,3 +1,4 @@
+// Runs alone: it judges by the processor seconds of builds.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import { reads } from "./harness/reads";
@@ -55,4 +56,4 @@ test("build time is linear in the number of uses of a name that is defined as a 
   const withMany = await processorSecondsOfDefinedPaths(3 * many);
   reads("four times the uses", withMany / withFew, 8, "times the processor seconds");
   expect(withMany / withFew).toBeLessThan(8);
-}, 240_000);
+});

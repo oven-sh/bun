@@ -20,7 +20,17 @@ enum { QUOTES_ACCESS = 1, QUOTES_CALLEE, QUOTES_CALLER, QUOTES_CALLBACK, QUOTES_
 struct Quote { StringView text; u32 site; };
 // In the program's own source it has a span instead of its text, since that takes time to expand and many messages do without it.
 struct LazyQuote : Quote {
-  u32 from = 0, length = 0;
+  u32 from = 0, length = 0, pc_in_part = 0;
+  B is_of_system(void) const {
+    B is_so = false;
+    if (pc_in_part) each_frame(pc_in_part, [&](const Frame& f) {
+      const u8* at = f.file;
+      u32 size = next_number(at);
+      std::string_view file((const char*)at, size);
+      if (!(f.flags & OF_BUILTIN)) is_so = file.starts_with("node:") || file.starts_with("internal:");
+    });
+    return is_so;
+  }
   StringView read(void) const { return length ? source_view(from, from + length) : text; }
 };
 static Quote quote_of(const Evaluation&);
@@ -42,6 +52,7 @@ static LazyQuote current_quote(B is_in_callee) {
       static struct { u32 pc; CallSpan span; } last;
       if (last.pc != pc) use_note(pc), last = { pc, CallSpan::at(pc) };
       offer_span(last.span.from, last.span.length, last.span.site);
+      if (found) found->pc_in_part = pc;
     }
   }, [&](const Evaluation& e) { if (!found) offer(quote_of(e)); });
   return found.value_or(LazyQuote {});
@@ -74,7 +85,10 @@ static P worded(StringView form, StringView value, B is_instance, B quotes) {
   if (text.isEmpty() || (how == QUOTES_APPLIED && !is_applied)) return joined(start, rest);
   if (how == QUOTES_CALLEE || how == QUOTES_CALLBACK || (is_applied && !form[0])) {
     if (!(callee = callee_in(text))) return joined(start, rest, " (near '..."_s, text, "...')"_s);
-    return joined(callee, " is not a function. (In '"_s, text, "', '"_s, callee, "' is "_s, is_instance ? "an instance of "_s : ""_s, !is_instance && value.startsWith("Symbol("_s) ? "a Symbol"_s : value, ")"_s);
+    // Bun's own modules have the private names of "call" and "apply".
+    u32 at = (callee.endsWith(".call"_s) || callee.endsWith(".apply"_s)) && quote.is_of_system() ? callee.reverseFind('.') + 1 : 0;
+    StringView holder = callee.left(at), mark = at ? "@"_s : ""_s;
+    return joined(holder, mark, callee.substring(at), " is not a function. (In '"_s, holder, mark, text.substring(at), "', '"_s, holder, mark, callee.substring(at), "' is "_s, is_instance ? "an instance of "_s : ""_s, !is_instance && value.startsWith("Symbol("_s) ? "a Symbol"_s : value, ")"_s);
   }
   if (how == QUOTES_IN || how == QUOTES_CLASS) {
     StringView word = how == QUOTES_IN ? "in"_s : "instanceof"_s;

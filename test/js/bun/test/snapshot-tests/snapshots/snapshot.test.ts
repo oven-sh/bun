@@ -2965,6 +2965,23 @@ describe.concurrent("what script hands to the printer of snapshots", () => {
   );
 });
 
+test("the snapshots of a file are kept if a later file ends the process", async () => {
+  using dir = tempDir("test-snapshot-then-exit", {
+    "a.test.js": `test("a", () => expect(1).toMatchSnapshot());`,
+    "b.test.js": `test("b", () => process.exit(3));`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "./a.test.js", "./b.test.js"],
+    env: { ...bunEnv, CI: "false" },
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  const exitCode = await proc.exited;
+  expect(readFileSync(join(String(dir), "__snapshots__", "a.test.js.snap"), "utf8")).toContain("exports[`a 1`]");
+  expect(exitCode).toBe(3);
+});
+
 // Windows cannot create directories as deep as its path buffer is long.
 test.skipIf(isWindows)("snapshot file path longer than PATH_MAX fails the test instead of crashing", async () => {
   using dir = tempDir("snapshot-long-path", {});

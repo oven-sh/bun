@@ -1,6 +1,6 @@
 import { spawn } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
 
 describe("node:test", () => {
@@ -520,4 +520,86 @@ test("mock.property/mock.method survive a polluted Object.prototype", async () =
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout: stdout.trim(), stderr, exitCode }).toMatchObject({ stdout: "ok", exitCode: 0 });
+});
+
+test.concurrent("run() reports a failure whose error has no JSON or string form", async () => {
+  using dir = tempDir("node-test-run-odd-errors", {
+    "odd.test.mjs": `
+      import test from "node:test";
+      test("plain", () => { throw new Error("plain"); });
+      test("bigint code", () => { throw Object.assign(new Error("a"), { code: 7n }); });
+      test("cyclic code", () => { const code = {}; code.self = code; throw Object.assign(new Error("b"), { code }); });
+      test("object code", () => { throw Object.assign(new Error("c"), { code: { a: 1 } }); });
+      test("symbol code", () => { throw Object.assign(new Error("d"), { code: Symbol("s") }); });
+      test("cannot be inspected", () => {
+        throw Object.assign(new Error("e"), { code: { a: 1n, [Symbol.for("nodejs.util.inspect.custom")]() { throw 1; } } });
+      });
+      test("object message", () => { throw Object.assign(new Error(), { message: { toString: 1 } }); });
+      for (const field of ["message", "stack", "code", "failureType", "name", "cause"]) {
+        test("bigint " + field, async t => { await t.test("-", () => { throw Object.assign(new Error("f"), { [field]: 9n }); }); });
+        test("getter " + field, async t => {
+          await t.test("-", () => { throw Object.defineProperty(new Error("g"), field, { get() { throw 1; } }); });
+        });
+      }
+      test("bigint label", { expectFailure: { label: 8n } }, () => { throw new Error("h"); });
+      test("bigint name", async t => { await t.test(Object.defineProperty(() => {}, "name", { value: 1n })); });
+      test("no toString", () => { throw Object.create(null); });
+      test("parent", async t => { await t.test("child", () => { throw Object.create(null); }); });
+      test("mocks JSON", t => { for (const name of ["parse", "stringify"]) t.mock.method(JSON, name, () => { throw 1; }); });
+      test("passes", () => {});
+    `,
+    "main.mjs": `
+      import { run } from "node:test";
+      const seen = [];
+      for await (const { type, data } of run({ files: ["odd.test.mjs"] })) {
+        const error = data.details?.error;
+        if (type === "test:pass") seen.push(["pass", data.name, data.expectFailure ?? "-"]);
+        if (type !== "test:fail") continue;
+        if (data.name !== "-") seen.push(["fail", data.name, error.code ?? error.message]);
+        else seen.push([error.message, typeof error.stack, error.code, error.failureType, error.name, error.cause?.message].join());
+      }
+      console.log(JSON.stringify(seen));
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.mjs"],
+    cwd: String(dir),
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ seen: JSON.parse(stdout), stderr, exitCode }).toEqual({
+    seen: [
+      ["fail", "plain", "plain"],
+      ["fail", "bigint code", "7n"],
+      ["fail", "cyclic code", "<ref *1> { self: [Circular *1] }"],
+      ["fail", "object code", { a: 1 }],
+      ["fail", "symbol code", "Symbol(s)"],
+      ["fail", "cannot be inspected", "[object]"],
+      ["fail", "object message", "{ toString: 1 }"],
+      ...[
+        ["message", "9n,string,,,Error,", ",string,,,Error,"],
+        ["stack", "f,string,,,Error,", "g,undefined,,,Error,"],
+        ["code", "f,string,9n,,Error,", "g,string,,,Error,"],
+        ["failureType", "f,string,,9n,Error,", "g,string,,,Error,"],
+        ["name", "f,string,,,9n,", "g,string,,,Error,"],
+        ["cause", "f,string,,,Error,9", "g,string,,,Error,"],
+      ].flatMap(([field, bigint, getter]) => [
+        bigint,
+        ["fail", "bigint " + field, "ERR_TEST_FAILURE"],
+        getter,
+        ["fail", "getter " + field, "ERR_TEST_FAILURE"],
+      ]),
+      ["pass", "bigint label", "8n"],
+      ["pass", "1n", "-"],
+      ["pass", "bigint name", "-"],
+      ["fail", "no toString", "[Object: null prototype] {}"],
+      ["fail", "child", "[Object: null prototype] {}"],
+      ["fail", "parent", "ERR_TEST_FAILURE"],
+      ["pass", "mocks JSON", "-"],
+      ["pass", "passes", "-"],
+    ],
+    stderr: "",
+    exitCode: 0,
+  });
 });

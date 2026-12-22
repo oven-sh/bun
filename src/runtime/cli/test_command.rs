@@ -8,7 +8,7 @@ use crate::cli::test::changed_files_filter as ChangedFilesFilter;
 use crate::cli::test::parallel::runner as ParallelRunner;
 use crate::cli::test::scanner::{self, Scanner};
 use crate::cli::test::timings::Timings;
-use bun_collections::BoundedArray;
+use bun_collections::smallvec::SmallVec;
 use bun_core::UnwrapOrOom as _;
 use bun_core::{self as bun, Global, Output, env_var, fmt as bun_fmt};
 use bun_core::{EncodedSlice, strings};
@@ -819,10 +819,21 @@ pub(crate) struct TestFailure {
     pub(crate) uncaught: bool,
 }
 
+/// What reports are relative to. `process.chdir()` moves `top_level_dir()`.
+pub(crate) fn run_root() -> &'static [u8] {
+    bun_path::fs::FileSystem::instance().initial_top_level_dir()
+}
+
+pub(crate) fn path_of_report(path: &[u8]) -> Path {
+    let mut resolved = Path::resolve_as_os(run_root(), path);
+    resolved.copy_trailing_sep_from(path);
+    resolved
+}
+
 /// How a test file is named in the JUnit document: relative to the project
 /// root when inside it, else as given.
 pub(crate) fn junit_file_name(path: &[u8]) -> &[u8] {
-    bun_path::strip_prefix(path, FileSystem::get().top_level_dir()).unwrap_or(path)
+    bun_path::strip_prefix(path, run_root()).unwrap_or(path)
 }
 
 /// One finished test as structured reporters see it.
@@ -1067,7 +1078,7 @@ impl TestFailure {
             }
         }
         body.push(b'\n');
-        let dir = FileSystem::get().top_level_dir();
+        let dir = run_root();
         for frame in exception.stack.frames() {
             let source_url = frame.source_url.to_utf8();
             let file: &[u8] = &jsc::ZigStackFrame::relative_source_url(dir, source_url.slice());
@@ -1629,30 +1640,20 @@ impl JunitReporter {
             self.contents.extend_from_slice(b"</testsuites>\n");
         }
 
-        match File::make_open(
-            path,
+        File::make_open(
+            &path_of_report(path),
             bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC,
             0o664,
-        ) {
-            bun_sys::Result::Err(err) => {
-                Output::err(
-                    crate::Error::JUnitReportFailed,
-                    "Failed to write JUnit report to {}\n{}",
-                    (bstr::BStr::new(path), err),
-                );
-            }
-            bun_sys::Result::Ok(fd) => match File::write_all(&fd, &self.contents) {
-                bun_sys::Result::Ok(()) => {}
-                bun_sys::Result::Err(err) => {
-                    Output::err(
-                        crate::Error::JUnitReportFailed,
-                        "Failed to write JUnit report to {}\n{}",
-                        (bstr::BStr::new(path), err),
-                    );
-                }
-            },
-        }
-        Ok(())
+        )
+        .and_then(|file| file.write_all(&self.contents))
+        .map_err(|err| {
+            Output::err(
+                crate::Error::JUnitReportFailed,
+                "Failed to write JUnit report to {}\n{}",
+                (bstr::BStr::new(path), err),
+            );
+            crate::Error::JUnitReportFailed
+        })
     }
 }
 
@@ -1750,6 +1751,9 @@ pub(crate) struct CommandLineReporter {
     pub(crate) timings: Cell<Option<Box<Timings>>>,
     update_timings: bool,
     is_shard: bool,
+
+    /// A report or an inline snapshot could not be written, which fails the run. The error is already printed.
+    pub(crate) failed_to_write: Cell<bool>,
 }
 
 pub(crate) struct ReportersConfig {
@@ -1771,15 +1775,9 @@ impl CommandLineReporter {
         let attempts = (initial_retry_count - sequence.remaining_retry_count.get()) + 1;
         let initial_repeat_count = test_entry.repeat_count;
         let repeats = (initial_repeat_count - sequence.remaining_repeat_count.get()) + 1;
-        let mut scopes_stack: BoundedArray<&bun_test::DescribeScope, 64> = BoundedArray::default();
-
-        for scope in buntest.scopes_from(test_entry.base.parent) {
-            if scopes_stack.push(scope).is_err() {
-                break;
-            }
-        }
-
-        let scopes: &[&bun_test::DescribeScope] = scopes_stack.as_slice();
+        let scopes: SmallVec<[&bun_test::DescribeScope; 16]> =
+            buntest.scopes_from(test_entry.base.parent).collect();
+        let scopes: &[&bun_test::DescribeScope] = &scopes;
         let display_label: &[u8] = test_entry.base.name.as_deref().unwrap_or(b"(unnamed)");
 
         // Quieter output when claude code is in use.
@@ -1997,9 +1995,6 @@ impl CommandLineReporter {
         // Innermost first while walking up; reversed below.
         let mut scopes: Vec<(&'a [u8], u32)> = Vec::new();
         for scope in buntest.scopes_from(test_entry.base.parent) {
-            if scopes.len() == 64 {
-                break;
-            }
             if let Some(name) = scope.base.name.as_deref() {
                 scopes.push((name, scope.base.line_no));
             }
@@ -2242,13 +2237,48 @@ impl CommandLineReporter {
         vm.run_with_api_lock(|| vm.global_exit())
     }
 
+    #[optimize(size)]
+    fn write_snapshot_file(&self, test_file: &[u8]) {
+        let Err(err) = self.jest.with_snapshots(Snapshots::write_snapshot_file) else {
+            return;
+        };
+        let message = format!(
+            "Failed to write snapshots to {}: {}",
+            bun_fmt::quote(&err.path),
+            bstr::BStr::new(err.name())
+        );
+        self.jest.bun_test_root.on_before_print();
+        Output::err_generic("{}", (&message,));
+        (self.jest.unhandled_errors_between_tests).update(|errors| errors + 1);
+        if self.jest.reports_to_junit {
+            let failure = TestFailure {
+                message: message.into_bytes(),
+                ..Default::default()
+            };
+            self.record_unhandled_error(test_file, failure);
+        }
+    }
+
+    #[optimize(size)]
+    pub(crate) fn write_inline_snapshots(&self) {
+        let is_written = (self.jest.with_snapshots(Snapshots::write_inline_snapshots))
+            .unwrap_or_else(|err| {
+                Output::err(err, "Failed to update inline snapshots", ());
+                false
+            });
+        if !is_written {
+            self.failed_to_write.set(true);
+        }
+    }
+
     /// Like the JUnit report, called before every exit path (including bail) so measured durations aren't lost.
     #[optimize(size)]
     pub(crate) fn write_timings_if_needed(&self) {
         if self.update_timings
             && let Some(mut timings) = self.timings.take()
+            && timings.write(self.is_shard).is_err()
         {
-            timings.write(self.is_shard);
+            self.failed_to_write.set(true);
         }
     }
 
@@ -2259,7 +2289,9 @@ impl CommandLineReporter {
     pub(crate) fn write_junit_report_if_needed(&self) {
         if let Some(outfile) = self.reporter_outfile.as_deref() {
             self.with_junit(|junit| {
-                let _ = junit.write_to_file(outfile);
+                if junit.write_to_file(outfile).is_err() {
+                    self.failed_to_write.set(true);
+                }
             });
         }
     }
@@ -2310,7 +2342,7 @@ impl CommandLineReporter {
             if map.is_empty() {
                 return;
             }
-            let relative_dir = FileSystem::get().top_level_dir();
+            let relative_dir = run_root();
             let ignore_patterns: Vec<bun_glob::Prepared<&[u8]>> = (opts
                 .ignore_patterns
                 .iter()
@@ -2336,24 +2368,22 @@ impl CommandLineReporter {
         });
     }
 
-    /// Returns false if `lcov.info` could not be written.
     pub(crate) fn generate_code_coverage(
         &self,
         vm: &VirtualMachine,
         opts: &mut CodeCoverageOptions,
-    ) -> bool {
+    ) {
         let _trace = bun::perf::trace("TestCommand.printCodeCoverage");
         Self::add_compiled_files_to_coverage(vm);
         if ByteRangeMapping::with_map(|map| map.is_empty()) {
-            return true;
+            return;
         }
         let mut reports: Vec<CodeCoverageReport<'static>> = Vec::new();
         Self::for_each_coverage_report(vm, opts, |report| reports.push(report.into_owned()));
         if let Err(err) = print_coverage_reports(opts, &reports) {
             Output::err(err, "Failed to write lcov.info", ());
-            return false;
+            self.failed_to_write.set(true);
         }
-        true
     }
 }
 
@@ -2377,7 +2407,7 @@ fn print_coverage_reports_<const COLORS: bool>(
     opts: &mut CodeCoverageOptions,
     reports: &[CodeCoverageReport<'_>],
 ) -> bun_sys::Result<()> {
-    let relative_dir = FileSystem::get().top_level_dir();
+    let relative_dir = run_root();
     let thresholds = opts.fractions;
 
     let fractions: Vec<Fraction> = reports.iter().map(|r| r.fraction(&thresholds)).collect();
@@ -2731,6 +2761,7 @@ impl TestCommand {
             ),
             update_timings: ctx.test_options.update_timings,
             is_shard: ctx.test_options.shard.is_some(),
+            failed_to_write: Cell::new(false),
         }));
 
         // The worker's environment already holds the coordinator's env file values, and `BUN_OPTIONS` in it can carry `--env-file`.
@@ -3199,10 +3230,7 @@ impl TestCommand {
             }
         }
 
-        let runner = &reporter.jest;
-        let write_snapshots_success = runner.with_snapshots(Snapshots::write_inline_snapshots)?;
-        runner.with_snapshots(Snapshots::write_snapshot_file)?;
-        let mut write_coverage_success = true;
+        reporter.write_inline_snapshots();
         if reporter.summary().pass > 20
             && !Output::is_ai_agent()
             && !reporter.reporters.dots
@@ -3318,7 +3346,7 @@ impl TestCommand {
             pretty_error!("\n");
 
             if coverage_options.enabled && !ran_parallel {
-                write_coverage_success = reporter.generate_code_coverage(vm, &mut coverage_options);
+                reporter.generate_code_coverage(vm, &mut coverage_options);
             }
 
             let summary: Summary = reporter.summary();
@@ -3389,8 +3417,9 @@ impl TestCommand {
                 }
 
                 let mut print_expect_calls = summary.expectations > 0;
-                let (total, passed, failed, added) =
-                    runner.with_snapshots(|it| (it.total, it.passed, it.failed, it.added));
+                let (total, passed, failed, added) = reporter
+                    .jest
+                    .with_snapshots(|it| (it.total, it.passed, it.failed, it.added));
                 if total > 0 {
                     let mut first = true;
                     if print_expect_calls && added == 0 && failed == 0 {
@@ -3590,8 +3619,7 @@ impl TestCommand {
             || (coverage_options.enabled
                 && coverage_options.fractions.failing
                 && coverage_options.fail_on_low_coverage)
-            || !write_snapshots_success
-            || !write_coverage_success
+            || reporter.failed_to_write.get()
             || reporter.jest.unhandled_errors_between_tests.get() > 0
         {
             vm.exit_handler.exit_code.set(1);
@@ -3806,7 +3834,7 @@ impl TestCommand {
         vm.clear_entry_point()?;
         vm.enter_module_graph_for_test_isolation()?;
 
-        let file_title = Path::relative(FileSystem::get().top_level_dir(), file_path);
+        let file_title = Path::relative(run_root(), file_path);
         run_compiled::will_run_test_file(&file_title);
         let file = reporter.jest.get_or_put_file(file_path);
 
@@ -4002,8 +4030,7 @@ impl TestCommand {
                         )
                         .as_bytes(),
                     );
-                    let top_level_dir = FileSystem::get().top_level_dir();
-                    let title = Path::relative(top_level_dir, file_path);
+                    let title = Path::relative(run_root(), file_path);
                     let _ = writeln!(failures, " {}", bstr::BStr::new(title.as_bytes()));
                     reporter.failures_to_repeat_buf.set(failures);
                 }
@@ -4028,11 +4055,6 @@ impl TestCommand {
             // Must run after the cleanup above, so rejections from JS it runs are reported in this file.
             let _ = vm.global().handle_rejected_promises();
 
-            if Output::is_github_action() && reporter.worker.get().is_none() {
-                pretty_errorln!("<r>\n::endgroup::\n");
-                Output::flush();
-            }
-
             if !vm.test_isolation_enabled.get() {
                 // Ensure these never linger across files. Under --isolate this
                 // is done by swapGlobalForTestIsolation() (kill+clear) and we
@@ -4049,6 +4071,12 @@ impl TestCommand {
             // Tear down before `EnteredFile` drops, so an error it throws is reported in this file.
             if repeat_index == repeat_count {
                 environment.teardown(vm);
+                reporter.write_snapshot_file(file_path);
+            }
+
+            if Output::is_github_action() && reporter.worker.get().is_none() {
+                pretty_errorln!("<r>\n::endgroup::\n");
+                Output::flush();
             }
         }
         reporter.with_junit(|junit| {

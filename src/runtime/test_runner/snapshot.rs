@@ -208,6 +208,28 @@ pub(crate) struct File {
     may_hold_entries_of_bun: bool,
 }
 
+/// Puts `old` back if that fails. A file that is cut short no longer parses.
+#[optimize(size)]
+fn replace_contents(file: &bun_sys::File, old: &[u8], new: &[u8]) -> bun_sys::Result<()> {
+    if old == new {
+        return Ok(());
+    }
+    let mut written = file.pwrite_all(new, 0);
+    if written.is_ok() && new.len() < old.len() {
+        written = bun_sys::ftruncate(file.handle, new.len() as i64);
+    }
+    written.inspect_err(|_| {
+        let _ = bun_sys::ftruncate(file.handle, old.len() as i64);
+        let _ = file.pwrite_all(old, 0);
+    })
+}
+
+#[optimize(size)]
+fn replace_file(path: &[u8], new: &[u8]) -> bun_sys::Result<()> {
+    let file = bun_sys::File::make_open(path, bun_sys::O::RDWR | bun_sys::O::CREAT, 0o644)?;
+    replace_contents(&file, &file.read_to_end()?, new)
+}
+
 #[optimize(size)]
 fn snapshot_file_path(test_file: TestFile) -> Path {
     let mut path = Path::from(test_file.path);
@@ -307,7 +329,7 @@ impl Snapshots {
         if let Some(file) = self._current_file.as_ref().filter(|file| file.test_file.id == test_file.id) {
             return Ok(file.format);
         }
-        self.write_snapshot_file()?;
+        debug_assert!(self._current_file.is_none());
 
         let path: &[u8] = &snapshot_file_path(test_file);
         let contents = match bun_sys::File::read_from(bun_sys::Fd::cwd(), path) {
@@ -628,8 +650,7 @@ impl Snapshots {
             None => {}
         }
 
-        let flags = bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC;
-        match bun_sys::File::make_open(path, flags, 0o644).and_then(|file| file.write_all(received)) {
+        match replace_file(path, received) {
             Ok(()) => {
                 self.added += 1;
                 FileOutcome::Written
@@ -638,34 +659,29 @@ impl Snapshots {
         }
     }
 
+    /// When a test file ends.
     #[optimize(size)]
-    pub(crate) fn write_snapshot_file(&mut self) -> Result<(), Error> {
-        if let Some(file) = self._current_file.take() {
-            let result = if file.dirty { self.write_sorted(&file) } else { Ok(()) };
-            if let Some(file) = file.file {
-                file.write_all(&self.file_buf)
-                    .and_then(|()| bun_sys::ftruncate(file.handle, self.file_buf.len() as i64))
-                    .map_err(|_| crate::Error::FailedToWriteSnapshotFile)?;
-            }
-            self.file_buf.clear();
-            self.file_buf.shrink_to_fit();
-
-            self.values.clear();
-
-            self.counts.clear();
-            result?;
-        }
-        Ok(())
+    pub(crate) fn write_snapshot_file(&mut self) -> bun_sys::Result<()> {
+        let Some(file) = self._current_file.take() else { return Ok(()) };
+        let result = match &file.file {
+            Some(file) => file.read_to_end().and_then(|old| replace_contents(file, &old, &self.file_buf)),
+            None if file.dirty => self.write_sorted(&file),
+            None => Ok(()),
+        };
+        self.file_buf = Vec::new();
+        self.values.clear();
+        self.counts.clear();
+        result.map_err(|err| err.with_path(&snapshot_file_path(file.test_file)))
     }
 
     /// jest-snapshot's `saveSnapshotFile`.
     #[cold]
     #[optimize(size)]
-    fn write_sorted(&self, file: &File) -> Result<(), Error> {
+    fn write_sorted(&self, file: &File) -> bun_sys::Result<()> {
         let path: &ZStr = &snapshot_file_path(file.test_file);
         if self.values.is_empty() {
             return match bun_sys::unlink(path) {
-                Err(err) if err.get_errno() != bun_sys::Errno::ENOENT => Err(Error::FailedToWriteSnapshotFile),
+                Err(err) if err.get_errno() != bun_sys::Errno::ENOENT => Err(err),
                 _ => Ok(()),
             };
         }
@@ -688,9 +704,7 @@ impl Snapshots {
             write_backtick_string(&mut contents, &self.values.values()[i].value);
             contents.extend_from_slice(b";\n");
         }
-        bun_sys::File::make_open(path.as_bytes(), bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC, 0o644)
-            .and_then(|file| file.write_all(&contents))
-            .map_err(|_| Error::FailedToWriteSnapshotFile)
+        replace_file(path.as_bytes(), &contents)
     }
 
     pub(crate) fn add_inline_snapshot_to_write(
@@ -1052,19 +1066,7 @@ impl Snapshots {
             }
 
             // 4. write out result_text to the file
-            if let Err(e) = file.seek_to(0) {
-                log.add_error_fmt(
-                    &source,
-                    bun_ast::Loc { start: 0 },
-                    format_args!(
-                        "Failed to update inline snapshot: Seek file error: {}",
-                        bstr::BStr::new(e.name()),
-                    ),
-                );
-                continue;
-            }
-
-            if let Err(e) = file.write_all(&result_text) {
+            if let Err(e) = replace_contents(&file, &file_text, &result_text) {
                 log.add_error_fmt(
                     &source,
                     bun_ast::Loc { start: 0 },
@@ -1073,12 +1075,6 @@ impl Snapshots {
                         bstr::BStr::new(e.name()),
                     ),
                 );
-                continue;
-            }
-            if result_text.len() < file_text.len() {
-                if bun_sys::ftruncate(file.handle, result_text.len() as i64).is_err() {
-                    panic!("Failed to update inline snapshot: File was left in an invalid state");
-                }
             }
         }
         Ok(success.get())

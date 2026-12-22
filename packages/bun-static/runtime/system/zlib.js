@@ -1,13 +1,48 @@
-// The native half of node:zlib.
+// The native half of node:zlib, as node_zlib_binding.rs. Some packages use a stream's handle directly.
 
 const { tokenFor } = require("./compression");
 const { holdViews, releaseViews } = require("./attached");
 const realBinding = name => $engineNative(`node_zlib_binding.bind.ts:${name}`);
-const [DEFLATE, GZIP, DEFLATE_RAW, BROTLI_ENCODE, ZSTD_ENCODE] = [1, 3, 5, 9, 10];
+const [DEFLATE, GZIP, DEFLATE_RAW, BROTLI_DECODE, BROTLI_ENCODE, ZSTD_ENCODE] = [1, 3, 5, 8, 9, 10];
 const ENOMEM = -12;
 const NO_MEMORY = ["Out of memory", -4, "Z_MEM_ERROR"];
+const MAX_COUNT = 2 ** 32 - 1;
+const NOTHING = new Uint8Array(0);
+
+const refusal = (C, code, text) => require("./errors").codedError(C, code, text);
+const badValue = text => refusal(TypeError, "ERR_INVALID_ARG_VALUE", text);
+const badRange = text => refusal(RangeError, "ERR_OUT_OF_RANGE", text);
+const streamError = text => [text, -2, "Z_STREAM_ERROR"];
+const countOf = x => (x > 0 ? Math.trunc(x) : 0);
+/** A Uint8Array over the view or buffer, which may be the engine's. */
+function checkedBytes(name, view, from, count, isForLater) {
+  const isView = ArrayBuffer.isView(view);
+  if (!isView && !require("node:util/types").isAnyArrayBuffer(view))
+    throw refusal(TypeError, "ERR_INVALID_ARG_TYPE", `The "${name}" argument must be a TypedArray or DataView`);
+  let bytes = view;
+  if (!(view instanceof Uint8Array) || $prelude.isHost(view)) {
+    const buffer = isView ? view.buffer : view;
+    if (isForLater && buffer.resizable) throw resizableError(name);
+    if (!buffer.byteLength) bytes = NOTHING;
+    else if (!(view instanceof Uint8Array)) bytes = new Uint8Array(buffer, view.byteOffset, view.byteLength);
+  }
+  if (from + count > bytes.length)
+    throw badRange(`${name}_off + ${name}_len (${from + count}) exceeds ${name}put buffer length (${bytes.length})`);
+  return bytes;
+}
+function resizableError(name) {
+  const other = name === "out" ? " or a WebAssembly.Memory" : "";
+  return badValue(`The "${name}" argument must not be backed by a resizable ArrayBuffer${other}`);
+}
+const isOfWasm = bytes => $prelude.isWasmBuffer($prelude.knownBufferOf(bytes));
+function overlap(input, from, count, out, at, room) {
+  if (input !== out && ($prelude.knownBufferOf(input) ?? input) !== $prelude.knownBufferOf(out)) return false;
+  const distance = out.byteOffset + at - (input.byteOffset + from);
+  return count > 0 && room > 0 && distance < count && -distance < room;
+}
 
 class Handle {
+  /** 0 before "init", and once it is closed or has done all at once. */
   #id = 0;
   #token;
   #state;
@@ -15,6 +50,9 @@ class Handle {
   #context;
   #isBusy = false;
   #isClosed = false;
+  /** Until the write during which it was closed has called back. */
+  #isClosing = false;
+  #hasBegun = false;
   #fullSteps = 0;
   /** More input than this goes to a thread. */
   #quickLength;
@@ -27,50 +65,85 @@ class Handle {
     this.#quickLength =
       mode === BROTLI_ENCODE || mode === ZSTD_ENCODE ? -1 : [DEFLATE, GZIP, DEFLATE_RAW].includes(mode) ? 16384 : 65536;
   }
-  open(parameters, size, state, callback, dictionary) {
-    if (!(state instanceof Uint32Array)) throw $ERR_INVALID_ARG_TYPE("writeState", "Uint32Array", state);
+  /** "args" are those of "init", of which the last three begin at "at". */
+  open(args, at, areUsual, parameters, size) {
+    this.#checkIdle();
+    const [state, callback, dictionary] = [args[at], args[at + 1], args[at + 2]];
+    const bytes = $steadyBytes(dictionary) ?? $hugeBytes(dictionary);
+    if (
+      !(areUsual && state instanceof Uint32Array && state.length >= 2 && typeof callback === "function") ||
+      !(dictionary === undefined || bytes?.length <= MAX_COUNT)
+    )
+      refuse(this, args);
     this.#release();
-    [this.#state, this.#callback, this.#context] = [state, callback, $sys.context()];
-    this.#id = $sys.codecOpen(
-      this.mode,
-      $prelude.isHost(parameters) ? $readableBytes(parameters) : parameters,
-      size,
-      $steadyBytes(dictionary) ?? $hugeBytes(dictionary),
-    );
-    if (this.#id) this.#token = tokenFor(this.#id);
+    [this.#state, this.#callback, this.#context, this.#hasBegun] = [state, callback, $sys.context(), false];
+    const { mode } = this;
+    if (bytes?.length > 2 ** 30 && (mode === BROTLI_DECODE || mode === BROTLI_ENCODE)) {
+      const text = `Failed to ${mode === BROTLI_DECODE ? "attach" : "prepare"} brotli dictionary`;
+      return !!this.#succeeded([text, -1, "ERR_ZLIB_DICTIONARY_LOAD_FAILED"]);
+    }
+    this.#id = $sys.codecOpen(mode, $prelude.isHost(parameters) ? $readableBytes(parameters) : parameters, size, bytes);
+    this.#id ? (this.#token = tokenFor(this.#id)) : (this.#isClosed = true);
     return !!this.#id;
   }
   #release() {
     if (this.#id) [this.#token.release, this.#id] = [$sys.codecClose(this.#id), 0];
   }
   close() {
-    this.#isClosed = true;
+    [this.#isClosed, this.#isClosing] = [true, this.#isBusy];
     if (!this.#isBusy) this.#release();
   }
   #succeeded(result) {
-    if (typeof result !== "object")
-      throw $ERR_INVALID_STATE(this.#id ? "a range is out of bounds" : "zlib binding closed");
+    if (typeof result !== "object") throw $ERR_INVALID_STATE("a range is out of bounds");
     return result.length === 2 || void this.onerror?.(...result);
   }
   #record(result) {
     // Only a step that has filled its buffer counts.
     if (result?.[0] === 0 && ++this.#fullSteps > 8 && $prelude.isHeapNearlyFull()) result = NO_MEMORY;
-    return this.#succeeded(result) && (this.#state.set(result), true);
+    if (!this.#succeeded(result)) return false;
+    if (this.#state) ((this.#state[0] = result[0]), (this.#state[1] = Math.min(result[1], MAX_COUNT)));
+    return true;
   }
-  /** "result" is what "native" returned if that was quick. */
-  #answer(use, input, isQuick, result, native, ...args) {
-    const call = input && holdViews({ views: input, place: 0 });
+  /** What the state has no room for. */
+  #uncountedIn(result) {
+    return result[1] > MAX_COUNT ? result[1] - MAX_COUNT : undefined;
+  }
+  #callBack(result) {
+    if (this.#record(result)) this.#callback?.(this.#uncountedIn(result));
+  }
+  /** "result" is what "native" returned if that was quick. The two views stay attached meanwhile. */
+  #answer(use, input, out, isQuick, result, native, ...args) {
+    const call = holdViews({ views: [input, out], place: 0 });
     const finish = result => {
+      releaseViews(call);
       ((this.#isBusy = false), $sys.setContext(this.#context));
-      if (call) releaseViews(call);
       if (this.#isClosed) this.#release();
       use(result);
+      if (!this.#isBusy) this.#isClosing = false;
     };
     this.#isBusy = true;
     isQuick ? $prelude.soon(finish, result) : require("./loop").inThread(finish, native, this.#id, ...args);
   }
   #checkIdle() {
-    if (this.#isBusy) throw $ERR_INVALID_STATE("Write already in progress");
+    if (!this.#isBusy && !this.#isClosed) return;
+    const text = this.#isBusy ? "Write already in progress" : this.#isClosing ? "Pending close" : "zlib binding closed";
+    throw refusal(Error, "ERR_INVALID_STATE", text);
+  }
+  /** Returns the bytes of the output. */
+  #beginWrite(isForLater, flush, input, from, count, out, at, room) {
+    if (flush === undefined) throw badValue("flush value is required");
+    if (flush >= (this.mode < BROTLI_DECODE ? 6 : this.mode < ZSTD_ENCODE ? 4 : 3))
+      throw badValue("Invalid flush value");
+    const source = input === null ? NOTHING : checkedBytes("in", input, from, count, isForLater);
+    const target = checkedBytes("out", out, at, room, isForLater);
+    if (room > MAX_COUNT) throw badRange(`out_len must be <= ${MAX_COUNT}`);
+    if (isForLater && isOfWasm(target)) throw resizableError("out");
+    if (overlap(source, from, count, target, at, room)) throw badValue(`The "in" and "out" ranges must not overlap`);
+    return (this.#checkIdle(), (this.#hasBegun = true), target);
+  }
+  #stepWithoutCodec(count, room) {
+    if (this.mode < BROTLI_DECODE) return streamError("Zlib error");
+    return this.mode === BROTLI_ENCODE ? ["Compression failed", -1, "ERR_BROTLI_COMPRESSION_FAILED"] : [room, count];
   }
   #isHuge(input) {
     return $prelude.isHost(input) && (this.#rest?.[0] === input || $hugeBytes(input));
@@ -89,46 +162,77 @@ class Handle {
       [at, room] = [at + room - roomLeft, roomLeft];
     }
   }
+  /** The same for any input and output. One of the engine's is filled through a static buffer. */
+  *#steps(flush, input, from, count, out, at, room) {
+    if (!$prelude.isHost(out)) return yield* this.#inPieces(flush, input, from, count, out, at, room);
+    const [isHuge, spare] = [this.#isHuge(input), new Uint8Array(Math.min(room, 2 ** 24))];
+    for (;;) {
+      const size = Math.min(room, spare.length);
+      const args = [flush, input, from, count, spare, 0, size];
+      const result = isHuge ? yield* this.#inPieces(...args) : yield args;
+      if (result?.length !== 2) return result;
+      const made = size - result[0];
+      if (made && at + made <= out.length) out.set(spare.subarray(0, made), at);
+      [at, room, from, count] = [at + made, room - made, from + count - result[1], result[1]];
+      if (result[0] || !room || this.#isClosed) return [room, count];
+    }
+  }
   writeSync(flush, input, from, count, out, at, room) {
-    this.#checkIdle();
-    if (this.#isHuge(input)) {
-      const steps = this.#inPieces(flush, input, from, count, out, at, room);
+    [from, count] = input === null ? [0, 0] : [countOf(from), countOf(count)];
+    [at, room] = [countOf(at), countOf(room)];
+    out = this.#beginWrite(false, flush, input, from, count, out, at, room);
+    const isHuge = this.#isHuge(input);
+    const bytes = isHuge ? input : this.#unfinished?.[0] === input && input ? this.#unfinished[1] : $steadyBytes(input);
+    let result;
+    if (!this.#id) result = this.#stepWithoutCodec(count, room);
+    else if (isHuge || $prelude.isHost(out)) {
+      const steps = this.#steps(flush, bytes, from, count, out, at, room);
       let step = steps.next();
       while (!step.done) step = steps.next($sys.codecStep(this.#id, ...step.value));
-      return void this.#record(step.value);
-    }
-    const bytes = this.#unfinished?.[0] === input && input ? this.#unfinished[1] : $steadyBytes(input);
-    const result = $sys.codecStep(this.#id, flush, bytes, from, count, out, at, room);
+      result = step.value;
+    } else result = $sys.codecStep(this.#id, flush, bytes, from, count, out, at, room);
     this.#unfinished = bytes !== input && result?.[0] === 0 ? [input, bytes] : undefined;
-    this.#record(result);
+    if (this.#record(result)) return this.#uncountedIn(result);
   }
   write(flush, input, from, count, out, at, room) {
-    this.#checkIdle();
-    if (this.#isHuge(input)) return this.#goOn(this.#inPieces(flush, input, from, count, out, at, room));
-    const bytes = $steadyBytes(input);
+    [from, count] = input === null ? [0, 0] : [countOf(from), countOf(count)];
+    [at, room] = [countOf(at), countOf(room)];
+    out = this.#beginWrite(true, flush, input, from, count, out, at, room);
+    const use = result => this.#callBack(result);
+    if (!this.#id) return this.#answer(use, out, out, true, this.#stepWithoutCodec(count, room));
+    const isHuge = this.#isHuge(input);
+    const bytes = isHuge ? input : lastingBytes(input);
     // The next step need not copy them again.
     if (this.buffer === input) this.buffer = bytes;
     const args = [flush, bytes, from, count, out, at, room];
+    if (isHuge || $prelude.isHost(out)) return this.#goOn(this.#steps(...args), bytes, out);
     const isQuick = count <= this.#quickLength && room <= 2 ** 20;
-    const use = result => this.#record(result) && this.#callback();
-    this.#answer(use, bytes, isQuick, isQuick && $sys.codecStep(this.#id, ...args), $sys.codecStep, ...args);
+    this.#answer(use, bytes, out, isQuick, isQuick && $sys.codecStep(this.#id, ...args), $sys.codecStep, ...args);
   }
-  #goOn(steps, result) {
+  #goOn(steps, input, out, result) {
     const { done, value } = steps.next(result);
-    if (!done) this.#answer(next => this.#goOn(steps, next), undefined, false, undefined, $sys.codecStep, ...value);
-    else if (this.#record(value)) this.#callback();
+    if (done) return this.#callBack(value);
+    const use = next => this.#goOn(steps, input, out, next);
+    this.#answer(use, input, out, false, undefined, $sys.codecStep, ...value);
+  }
+  /** Whether an encoder may have to stop early. */
+  #mayExceed(bytes, most) {
+    return this.#quickLength < 65536 && 1.25 * bytes.length + 1024 > most;
   }
   writeAllSync(input, most) {
-    const isHuge = typeof input === "string" ? $isHugeText(input) : $hugeBytes(input);
-    const result =
-      !isHuge && $sys.codecWhole(this.#id, typeof input === "string" ? Buffer.from(input) : $steadyBytes(input), most);
+    this.#checkIdle();
+    if (this.#hasBegun) return;
+    const bytes = typeof input === "string" ? !$isHugeText(input) && Buffer.from(input) : $steadyBytes(input);
+    const result = bytes && !this.#mayExceed(bytes, most) && $sys.codecWhole(this.#id, bytes, most);
     this.#release();
     this.#context = undefined;
     if (typeof result === "object" && result[0].length <= most) return result[0];
   }
   writeAll(input, limit, callback) {
-    if ($hugeBytes(input)) return false;
-    const bytes = $steadyBytes(input);
+    this.#checkIdle();
+    if (this.#hasBegun || $hugeBytes(input)) return false;
+    const bytes = lastingBytes(input);
+    if (this.#mayExceed(bytes, limit)) return false;
     const isQuick = bytes.length <= this.#quickLength;
     const most = Math.min(limit, isQuick ? 2 ** 20 : Infinity);
     const use = result => {
@@ -136,20 +240,31 @@ class Handle {
       this.buffer = bytes;
       result === ENOMEM ? this.#record(NO_MEMORY) : callback.call(this, result?.[0], bytes.length - result?.[1]);
     };
-    this.#answer(use, bytes, isQuick, isQuick && $sys.codecWhole(this.#id, bytes, most), $sys.codecWhole, bytes, most);
-    return true;
+    const result = isQuick && $sys.codecWhole(this.#id, bytes, most);
+    this.#answer(use, bytes, bytes, isQuick, result, $sys.codecWhole, bytes, most);
+    return (this.#hasBegun = true);
   }
   reset() {
     if (this.#isBusy) throw new Error("Cannot reset zlib stream while a write is in progress");
     if (this.#id) this.#succeeded($sys.codecReset(this.#id));
+    else if (!this.#isClosed && this.mode < BROTLI_DECODE) this.#succeeded(streamError("Failed to reset stream"));
   }
   params(level, strategy) {
+    if (this.mode >= BROTLI_DECODE) return;
     this.#checkIdle();
-    this.#succeeded($sys.codecChange(this.#id, level, strategy));
+    if (this.#id) this.#succeeded($sys.codecChange(this.#id, level, strategy));
+    else if (this.mode === DEFLATE || this.mode === DEFLATE_RAW)
+      this.#succeeded(streamError("Failed to set parameters"));
   }
 }
+/** A memory of WebAssembly detaches its buffer when it grows. */
+function lastingBytes(input) {
+  const bytes =
+    input === null || ($prelude.isHost(input) && !(input.buffer ?? input).byteLength) ? NOTHING : $steadyBytes(input);
+  return bytes.length && isOfWasm(bytes) ? new Uint8Array(bytes) : bytes;
+}
 /** The engine words the error. */
-function refuse(handle, ...args) {
+function refuse(handle, args) {
   new (realBinding(handle.constructor.name))(handle.mode).init(
     ...args.map(x => (typeof x === "function" ? Object : x)),
   );
@@ -157,19 +272,21 @@ function refuse(handle, ...args) {
 }
 class NativeZlib extends Handle {
   init(...args) {
-    const [numbers, rest] = [args.slice(0, 4), args.slice(4)];
-    if (!numbers.every(Number.isInteger) || !this.open(new Int32Array(numbers), -1, ...rest)) refuse(this, ...args);
+    const numbers = args.slice(0, 4);
+    const areUsual = numbers.every(x => typeof x === "number" && x === (x | 0));
+    this.open(args, 4, areUsual, areUsual && new Int32Array(numbers), -1);
   }
 }
 class NativeBrotli extends Handle {
-  init(parameters, ...rest) {
-    return this.open(parameters, -1, ...rest);
+  init(...args) {
+    return this.open(args, 1, args[0] instanceof Uint32Array, args[0], -1);
   }
 }
 class NativeZstd extends Handle {
-  init(parameters, size, ...rest) {
+  init(...args) {
+    const [parameters, size] = args;
     const isValid = size === undefined || (Number.isSafeInteger(size) && size >= 0);
-    if (!isValid || !this.open(parameters, size ?? -1, ...rest)) refuse(this, parameters, size, ...rest);
+    if (!this.open(args, 2, isValid && parameters instanceof Uint32Array, parameters, size ?? -1)) refuse(this, args);
   }
 }
 $provide("node_zlib_binding.bind.ts:NativeZlib", NativeZlib);

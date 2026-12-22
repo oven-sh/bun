@@ -1,8 +1,8 @@
 // CompressionStream and DecompressionStream, as JSCompressionStreamShared.cpp. The coder is Bun's.
 // Spelled: (C|Dec)ompressionStream
 
-const { constructInEngine, anyBytesIn, piecesOf, encodeText, codedTypeError } = require("./interfaces");
-const { ERRORED, Deferred, strategyOf } = require("./readable");
+const { nothing, constructInEngine, anyBytesIn, piecesOf, encodeText, codedTypeError } = require("./interfaces");
+const { ERRORED, Deferred, react, strategyOf } = require("./readable");
 const { Transformer, asPair } = require("./writable");
 
 const FORMATS = ["deflate", "deflate-raw", "gzip", "brotli", "zstd"];
@@ -35,6 +35,7 @@ class Coder extends Transformer {
   #pending;
   #usesThread = false;
   #isBusy = false;
+  #watchesEnd = false;
   constructor(id) {
     const steps = {
       transform: chunk => this.#transform(chunk),
@@ -84,12 +85,18 @@ class Coder extends Transformer {
     try {
       if (typeof output !== "object") throw errorOf(output, more);
       if (output.length) this.enqueue(new Uint8Array(output.buffer));
+      if (this.blocked && !this.#watchesEnd) this.#watchEnd();
       if (more) return !!this.#pending && !this.blocked;
       this.#pending?.resolve();
     } catch (error) {
       (this.#pending?.reject(error), this.#close());
     }
     return ((this.#pending = undefined), false);
+  }
+  /** Node's addAbortSignal() fails the readable side alone, and then no pull would come. */
+  #watchEnd() {
+    this.#watchesEnd = true;
+    react(this.source.ending.promise, nothing, () => (this.abandon(), this.unblock()));
   }
   proceed() {
     if (this.#pending && !this.#isBusy) this.#run(NOTHING, false);

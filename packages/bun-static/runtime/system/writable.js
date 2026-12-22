@@ -447,7 +447,7 @@ class Transformer {
       inward,
     ).start(started.promise));
     const source = (this.source = new Source(
-      () => (this.#unblock(), (this.pulled = new Deferred()), this.proceed(), this.pulled.promise),
+      () => (this.unblock(), (this.pulled = new Deferred()), this.proceed(), this.pulled.promise),
       reason => (
         this.abandon(),
         finish(
@@ -466,11 +466,11 @@ class Transformer {
   // These two are for a chunk whose output comes in pieces.
   proceed() {}
   abandon() {}
-  #unblock() {
+  unblock() {
     this.blocked = this.blocked?.resolve();
   }
   stop(error) {
-    ((this.hasStopped = true), this.sink.fail(error), this.#unblock());
+    ((this.hasStopped = true), this.sink.fail(error), this.unblock());
   }
   fail(error) {
     (this.source.fail(error), this.stop(error));

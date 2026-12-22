@@ -207,6 +207,8 @@ Object.assign(SYSTEM, {
   firstKey: set => onTable(TABLE_FIRST, WEAK_SET_TABLE, set),
   newSharedBuffer: length => newSharedBuffer(length),
   sizeOfBuffer: o => ($is(o, "object") && $hasOwn(o, "$$bytes") ? o.$$bytes.length : undefined),
+  /** A view has none until something asks for it. */
+  knownBufferOf: view => ($is(view, "typed") ? view.$$buffer : undefined),
   isWasmBuffer: o => __mentions.wasm && $is(o, "object") && $hasOwn(o, "$$latestOfMemory"),
   isWasmInstance: o => __mentions.wasm && $is(o, "object") && $hasOwn(o, "$$wasmExports"),
   /** For bytes of a WebAssembly.Memory, a function that gives them again, though its growth has detached them. */

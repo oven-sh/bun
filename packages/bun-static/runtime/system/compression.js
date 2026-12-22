@@ -54,6 +54,10 @@ class Decompressor {
     this.#rest = this.hasMore ? input.subarray(input.length - left) : NOTHING;
     return chunks.length === 1 ? chunks[0] : require("./interfaces").joinBytes(chunks);
   }
+  /** At the end of the input. Throws if that is one byte, too few to tell the kind of "deflate", and of the reserved type. */
+  checkRest() {
+    if (!this.#id && (this.#rest[0] & 6) === 6) throw new Error("invalid block type");
+  }
   /** Whether the input so far is a whole stream. */
   get isFinished() {
     const finish = this.#mode < BROTLI_DECODE ? 4 : 2;
@@ -67,7 +71,7 @@ class Decompressor {
 // The engine gets unusual options and bad data.
 
 const isBetween = (x, least, most) => x === undefined || (Number.isInteger(x) && x >= least && x <= most);
-function openWith(mode, options = {}, size) {
+function openWith(mode, options = {}, input) {
   if (typeof options !== "object" || !options) return 0;
   // Bun ignores it when it compresses.
   if (
@@ -78,7 +82,7 @@ function openWith(mode, options = {}, size) {
   if (library !== "zlib" && library !== "libdeflate") return 0;
   if (mode === ZSTD_ENCODE)
     return isBetween(level, 1, 22)
-      ? $sys.codecOpen(mode, new Int32Array(101).fill(-1).fill(level ?? -1, 100), size)
+      ? $sys.codecOpen(mode, new Int32Array(101).fill(-1).fill(level ?? -1, 100), input.length)
       : 0;
   if (mode !== GZIP && mode !== DEFLATE_RAW) return openDecoder(mode);
   const isUsual =
@@ -96,7 +100,7 @@ function atOnce(name, mode) {
     const input = typeof data === "string" ? !$isHugeText(data) && Buffer.from(data) : $steadyBytes(data);
     const packed = input && withLibdeflate(mode, input, rest[0]);
     if (packed) return new Uint8Array(packed.buffer);
-    const id = input ? openWith(mode, rest[0], input.length) : 0;
+    const id = input ? openWith(mode, rest[0], input) : 0;
     if (!id) return $inEngine(`Bun.${name}`)(data, ...rest);
     const finish = result => {
       $sys.codecClose(id);

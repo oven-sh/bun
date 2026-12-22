@@ -339,8 +339,14 @@ pub(crate) fn refuse_move(from: (FD, &[u8]), to: (FD, &[u8])) -> Option<sys::Err
 
 /// Whether the disk has `name`, for a program that may find in the executable what it does not have.
 pub(crate) fn is_on_disk_at(cwd: FD, name: &[u8]) -> bool {
-    compiled_program_graph().is_none()
-        || sys::lstatat(cwd, &bun_core::ZBox::from_bytes(name)).is_ok()
+    why_not_on_disk_at(cwd, name).is_none()
+}
+
+/// Why the disk does not have `name`: ENOENT where nothing is at the path, ENOTDIR where the path lies below a file.
+fn why_not_on_disk_at(cwd: FD, name: &[u8]) -> Option<E> {
+    compiled_program_graph()?;
+    let found = sys::lstatat(cwd, &bun_core::ZBox::from_bytes(name));
+    found.err().map(|err| err.get_errno())
 }
 
 /// `Bun.write()` would make the folder of an embedded file that the disk does not have. The program is refused instead.
@@ -6975,12 +6981,16 @@ impl NodeFS {
 
     pub(crate) fn rm(&mut self, args: &args::Rm, flavor: Flavor) -> Maybe<ret::Rm> {
         let path = args.path.slice();
-        let was_there = !args.force || is_on_disk_at(FD::cwd(), path);
+        let why_not_there = match args.force {
+            true => why_not_on_disk_at(FD::cwd(), path),
+            false => None,
+        };
         let result = self.rm_on_disk(args, flavor);
-        match (&result, was_there) {
-            (Ok(()), true) => forget_in_executable(args.path.slice()),
-            (Ok(()), false) => forget_unasked_files(args.path.slice()),
-            (Err(_), _) => {}
+        match (&result, why_not_there) {
+            (Ok(()), None) => forget_in_executable(path),
+            (Ok(()), Some(E::ENOENT)) => forget_unasked_files(path),
+            // The path lies below a file of the disk. Nothing was there to remove, so the executable forgets nothing.
+            (Ok(()), Some(_)) | (Err(_), _) => {}
         }
         result
     }
@@ -8329,7 +8339,8 @@ impl ReaddirEntry for Box<[u8]> {
 // There are two distinct error→errno tables: rmdir-recursive and
 // rm-recursive. An earlier draft collapsed them into one, which silently
 // mapped AccessDenied→EPERM for `rm` (Node returns EACCES there). Split back
-// out per call site. A non-recursive `rm` reports the errno of `unlink` as it is.
+// out per call site. Both still report EFAULT for an errno that `dt_err` does
+// not name. A non-recursive `rm` has no table: it reports the errno of `unlink`.
 fn map_anyerror_to_errno(err: &crate::Error) -> E {
     match err.name() {
         "AccessDenied" => E::EPERM,
@@ -8384,8 +8395,11 @@ fn map_anyerror_to_errno_rm_tree(err: &crate::Error) -> E {
 #[cold]
 fn rm_failed(path: &ZStr, args: &args::Rm, flavor: Flavor, errno: E) -> Maybe<ret::Rm> {
     let from_rm = || Err(sys::Error::from_code(errno, sys::Tag::rm).with_path(args.path.slice()));
-    // The errors of a path lookup: for every other one, `lstat` finds the path.
-    if !matches!(errno, E::ENOTDIR | E::ELOOP | E::ENAMETOOLONG | E::EACCES) {
+    // With these, the removal can fail before the kernel has looked for the last name of the path.
+    if !matches!(
+        errno,
+        E::ENOTDIR | E::ELOOP | E::ENAMETOOLONG | E::EACCES | E::EROFS
+    ) {
         return from_rm();
     }
     let Err(lstat_err) = sys::lstat(path) else {

@@ -595,6 +595,55 @@ ${ways
   }, 120_000);
 
   test.skipIf(isWindows)(
+    "rmSync with force of a path below a file of the disk leaves the file in the executable",
+    async () => {
+      using dir = tempDir("aot-rm-below-a-file", {
+        "app/package.json": `{ "name": "server" }`,
+        "app/main.mjs": `import fs from "node:fs";
+import path from "node:path";
+import keeper from "keeper";
+${say}
+const inExecutable = name => path.join(import.meta.dirname, "node_modules/keeper", name);
+for (const [name, below] of [["a.txt", "/"], ["b.txt", "/."], ["c.txt", "/child"]]) {
+  say(name + below, () => {
+    fs.rmSync(keeper.at(name) + below, { recursive: true, force: true });
+    return fs.readFileSync(keeper.at(name), "utf8") + " " + fs.readFileSync(inExecutable(name), "utf8");
+  });
+}
+`,
+        "app/node_modules/keeper/package.json": `{ "name": "keeper", "main": "index.cjs" }`,
+        "app/node_modules/keeper/index.cjs": `const path = require("node:path");
+exports.at = name => path.join(__dirname, name);
+`,
+        "app/node_modules/keeper/a.txt": "first",
+        "app/node_modules/keeper/b.txt": "first",
+        "app/node_modules/keeper/c.txt": "first",
+      });
+      const cwd = join(String(dir), "app");
+      const built = await run(cwd, [
+        bunExe(),
+        "build",
+        "--compile",
+        "--aot",
+        "./main.mjs",
+        "--outfile",
+        "../built.exe",
+      ]);
+      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+        stderr: "",
+        exitCode: 0,
+      });
+      const compiled = await run(String(dir), ["./built.exe"], { ...bunEnv, BUN_JSC_crashIfInterpreterIsUsed: "1" });
+      expect(compiled).toEqual({
+        stdout: "a.txt/ first first\nb.txt/. first first\nc.txt/child first first\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+    120_000,
+  );
+
+  test.skipIf(isWindows)(
     "a file that nobody named is gone where something else removed it beside the sources",
     async () => {
       const at = (name: string) => `path.join(__dirname, ${JSON.stringify(name)})`;

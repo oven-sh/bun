@@ -95,7 +95,8 @@ static void start_parts(void) {
   close(fd);
 }
 // The top-level code of a part, or undefined behind the last one.
-static V dyn_start(u64 n) { return ((R*)R_P(parts.starts))[n]; }
+static void verify_end(u32 module);
+static V dyn_start(u64 n) { return verify_end(0), ((R*)R_P(parts.starts))[n]; }
 
 // Notes and exceptions
 
@@ -412,7 +413,7 @@ static V run_module(V n) {
   // Nearly all have begun and not failed.
   const Progress* all = &PROGRESS(0);
   EACH_IMPORT(other, n) if (UNLIKELY(std::bit_cast<u32>(all[other]) - 1 >= ALL_STEPS) && (run_module(other), *throwing)) break;
-  if (!*throwing && (PROGRESS(n).steps = *module ? 2 : ALL_STEPS, *module)) note_start(n), generated<V>(*module), part_initialized(n);
+  if (!*throwing && (PROGRESS(n).steps = *module ? 2 : ALL_STEPS, *module)) note_start(n), generated<V>(*module), part_initialized(n), verify_end(n);
   if (!*throwing) return 0;
   if (!module_errors) module_errors = new_list(0);
   resize(V_P(module_errors), i64_max(LEN(module_errors), n + 1));

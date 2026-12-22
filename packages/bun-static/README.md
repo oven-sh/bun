@@ -218,7 +218,7 @@ A few differences give no error in any build:
 The modules of a cycle of imports may be evaluated in another order, so their declarations must not depend on that either.
 
 Breaking the rule gives a wrong value and no error. A build with `--verify-prebuilt` evaluates everything at run time, and exits with 70 at
-a declaration whose value differs from that of the build, or appends to the file that `BUN_STATIC_MISMATCHES` names. Run the tests
+a declaration whose value differs from that of the build or that only throws or exits at run time, or appends to the file that `BUN_STATIC_MISMATCHES` names. Run the tests
 against one. It does not compare prototypes, symbols, or what a declaration stores in the object of an earlier one. `assumed.txt` lists the objects that declarations of other modules have used. A function that says `"use run time"`
 leaves each declaration that calls it to run time.
 

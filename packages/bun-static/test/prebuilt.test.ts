@@ -565,6 +565,50 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
     }
     expect(warning).toContain("warning: the recording has lost its .mismatches file");
   });
+
+  test("verifying finds a check that only fails at run time", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `
+        import { check, load } from "./settings.js";
+        export const loaded = load(), early = check("top", () => JSON.parse("{"));
+        if (process.env.ENGINE) require("node:vm").runInNewContext(process.env.ENGINE);
+        try { console.log({ ...require("./late.js") }); } catch (error) { console.log(error.name); }`,
+      "settings.js": `${SETTINGS}
+        export function check(color, fail) { if (settings.get("color") === color) fail(); return color; }`,
+      "late.js": `
+        import { check } from "./settings.js";
+        export const tool = check("red", () => JSON.parse("{")), gate = check("exit", () => process.exit(3));
+        export const caught = (() => { try { return check("caught", () => JSON.parse("{")); } catch { return "caught"; } })();
+        export const box = Object.create(null);
+        box.member = check("member", () => JSON.parse("{"));
+        if (process.env.COLOR === "left") JSON.parse("{");`,
+    });
+    const [exe, profile] = [`${directory}/main`, `${directory}/profile`];
+    const failing = [
+      [{ COLOR: "red" }, "tool did not throw"],
+      [{ COLOR: "member" }, "init_late did not throw"],
+      [{ COLOR: "exit" }, "gate did not throw or exit"],
+      [{ COLOR: "exit", ENGINE: "1" }, "gate did not throw or exit"],
+      [{ COLOR: "top" }, "early did not throw or exit"],
+    ] as const;
+    const inBun = (env: {}) => run([bunExe(), exe + ".js"], env);
+    await build(directory, ...CARELESS, "--verify-prebuilt");
+    for (const COLOR of ["", "caught", "left"]) expect(await run([exe], { COLOR })).toEqual(await inBun({ COLOR }));
+    for (const [env, text] of failing)
+      expect(await run([exe], env)).toEqual({
+        stdout: "",
+        stderr: expect.stringContaining(`fatal: ${text} during the build\n`),
+        exitCode: 70,
+      });
+
+    for (const flag of ["--record", "--profile"]) {
+      await build(directory, ...CARELESS, flag, profile);
+      for (const [env] of failing) {
+        const { stdout, exitCode } = await inBun(env);
+        expect(await run([exe], env)).toMatchObject({ stdout, exitCode });
+      }
+    }
+  });
 });
 
 test.concurrent.skipIf(!hasTier)("patterns that the profile has seen being made", async () => {

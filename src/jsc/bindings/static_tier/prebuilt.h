@@ -115,12 +115,14 @@ struct Prebuild {
   // A fork takes as long as a try, so the next child is made meanwhile. It catches up with its parent, and then waits for its turn.
   struct Child { pid_t id; int socket; } spare;
   u64 failed;
-  // The variables that a recorded run has given another value than its build.
+  // The variables that a recorded run has given another value than its build, and the steps that it has not finished.
   HashSet<R> unsteady;
   // For a build that verifies.
   B lists_digests;
   Digests seen;
   HashMap<R, std::pair<u64, const char*>> expected;
+  // By the number of a module plus 1, the name of the step that it is in, if the build has run that.
+  HashMap<u32, const char*> running;
   // For one that records: the initializers and variables that are still to be guessed at, and all that another build will evaluate.
   B is_guessing;
   std::span<std::pair<u32, u32>> guesses;
@@ -474,6 +476,7 @@ static void end_step(void) {
       }
     if (changed) leave_step("changes", changed);
     if (b.kind == EFFECT) leave_step("effect", 0);
+    if (b.unsteady.contains(b.step)) leave_step("differs", b.step);
   } else if (b.step < CODE) {
     auto& step = b.history.last();
     step.has_run = true, step.uses = b.uses.map([](auto& use) { return use.at; });
@@ -506,13 +509,30 @@ static B begin_step(u32 step, u32 kind, u32 module) {
   if (zones) zones->begin_step(step);
   return b.step = step, b.kind = kind, b.module = module, b.pages = state.used_pages, true;
 }
+RARE void report_mismatch(const char* name, const char* how) {
+  std::string path = parts.profile ? std::string(R_P(parts.profile)) + ".mismatches" : getenv("BUN_STATIC_MISMATCHES") ?: "";
+  int fd = path.size() ? open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600) : 2;
+  dprintf(fd, "fatal: %s %s during the build\n", name, how);
+  fd == 2 ? _exit(70) : (void)close(fd);
+}
+// The step of a module has ended, and "next" begins unless that is 0.
+RARE void verify_step(u32 module, u32 next) {
+  if (const char* name = prebuild->running.take(module + 1); name && *throwing) report_mismatch(name, "did not throw");
+  if (const char* name = next ? prebuild->expected.get(next).second : nullptr) prebuild->running.add(module + 1, name);
+}
+static void verify_end(u32 module) { if (UNLIKELY(program.prebuilt == VERIFIES)) verify_step(module, 0); }
+// This also finds a throw at the top level of the bundle.
+static void verify_exit(void) {
+  if (UNLIKELY(program.prebuilt == VERIFIES)) for (const char* name : prebuild->running.values()) report_mismatch(name, "did not throw or exit");
+}
 // Whether a statement has to run. "at" is a variable that says if the build has run it.
 static V part_step(V at, V kind, V module) {
   if (UNLIKELY(is_prebuilding)) return UNTYPED(V, at) = boolean(begin_step(at, kind, module));
+  if (UNLIKELY(program.prebuilt == VERIFIES)) verify_step(module, at);
   return note_start(at), boolean(UNTYPED(V, at) != boolean(true));
 }
 // Between two steps, a module may import another.
-static V part_end_step(V module) { return UNLIKELY(is_prebuilding) && (end_step(), prebuild->modules[module].has_code = true); }
+static V part_end_step(V module) { return verify_end(module), UNLIKELY(is_prebuilding) && (end_step(), prebuild->modules[module].has_code = true); }
 
 static void note_variable(R at, const Prebuild::Variable& variable, B is_own) {
   auto& b = *prebuild;
@@ -569,12 +589,7 @@ RARE void note_declaration(R at, u32 module, B is_lazy) {
     if (b.lists_digests && !b.is_trying && module != NO_MODULE) {
       program.prebuilt = VERIFIES, dprintf(2, "digest %u %lu\n", at, digest_of(value, b.seen)), program.prebuilt = PREBUILDS;
     }
-  } else if (auto [digest, name] = b.expected.get(at); name && digest != digest_of(value, b.seen)) {
-    std::string path = parts.profile ? std::string(R_P(parts.profile)) + ".mismatches" : getenv("BUN_STATIC_MISMATCHES") ?: "";
-    int fd = path.size() ? open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600) : 2;
-    dprintf(fd, "fatal: %s had another value during the build\n", name);
-    fd == 2 ? _exit(70) : (void)close(fd);
-  }
+  } else if (auto [digest, name] = b.expected.get(at); name && digest != digest_of(value, b.seen)) report_mismatch(name, "had another value");
 }
 // Sets a variable that nothing else assigns. "owner" is twice its module, plus 1 if it is lazy.
 static V part_declare(V at, V value, V owner) {
@@ -692,6 +707,8 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
   for (auto [subject, then] : plan) if (subject < CODE) prebuild_module(subject);
   // The other steps only make values.
   if (!b.is_trying) drop_spare(), check_finals();
+  if (b.lists_digests && !b.is_trying)
+    for (auto& step : b.history) if (step.has_run && UNTYPED(V, R_P(step.at)) == boolean(true)) dprintf(2, "digest %u 0\n", step.at);
   if (parts.lane) {
     if (b.is_trying || b.shared->starts_over) _exit(0);
     for (auto& step : b.history) if (step.has_run && UNTYPED(V, R_P(step.at)) == boolean(true)) dprintf(2, "built %u\n", step.at);
@@ -752,6 +769,8 @@ static void start_from_build(void) {
       if (!at[12]) prebuild->built.add(+UNTYPED(R, at));
       else prebuild->expected.add(+UNTYPED(R, at), std::pair { +UNTYPED(u64, at + 4), (P)at + 12 });
     }
+  // The engine has its own way out.
+  if (program.prebuilt == VERIFIES) (ASAN_ENABLED ? atexit : at_quick_exit)(verify_exit);
   if (program.prebuilt != RESTORES) return start_builtins();
   for (Stretch s; memcpy(&s, at, sizeof s), s.size; at += sizeof s + s.size) {
     if (R_P(s.address) == NEW_SYMBOLS && mprotect(NEW_SYMBOLS, (s.size + SEGMENT - 1) & -SEGMENT, PROT_READ | PROT_WRITE)) die("out of memory");

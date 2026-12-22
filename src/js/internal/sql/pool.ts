@@ -117,7 +117,7 @@ class PooledConnection<ConnectionHandle extends NativeConnection = any> {
   /// Connect failures (ERR_*_CONNECTION_FAILED) mean the server accepted the TCP connection but closed it before
   /// the handshake completed, typically because it is still starting up or an intermediary (like a container port
   /// proxy) is up before the database is. Those are retried until connectionTimeout elapses, as long as queries
-  /// are waiting on the pool. Refused connections (ERR_*_CONNECTION_REFUSED) fail fast: nothing is listening, and
+  /// are waiting on the pool. Refused connections (ERR_*_CONNECTION_REFUSED) fail fast: nothing was reached, and
   /// probes/healthchecks rely on the immediate error. Real server errors (authentication, errors during the
   /// handshake) and closes of established connections are not retried here.
   #isConnectFailure(err: Error | null): boolean {
@@ -551,8 +551,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
   /// For an error that native code has just made: its `stack` follows the message until it is first read.
   public withAddress<T>(err: T): T {
     if (err instanceof this.ErrorClass && (err as any).code === this.codePrefix + "CONNECTION_REFUSED") {
-      const cause = err.message.slice("Failed to connect".length);
-      err.message = `Failed to connect to ${describeAddress(this.connectionInfo)}${cause}`;
+      err.message = `Failed to connect to ${describeAddress(this.connectionInfo)}: ${err.message}`;
     }
     return err;
   }

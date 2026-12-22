@@ -580,6 +580,7 @@ void *us_socket_group_connect(struct us_socket_group_t *group, unsigned char kin
                 *has_dns_resolved = 1;
                 struct us_socket_t *s = us_socket_group_connect_resolved_dns(group, kind, ssl_ctx, &a, local_addr, options, socket_ext_size);
                 if (s == NULL) {
+                    us_keep_last_error_t keep;
                     Bun__addrinfo_freeRequest(ai_req, 1);
                     return NULL;
                 }

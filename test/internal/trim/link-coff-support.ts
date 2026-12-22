@@ -14,6 +14,7 @@ import { arm64Trap, expectFunctionTableWithout, readPe, x64Trap, type PeFile, ty
 import {
   baseSources,
   cleanExit,
+  compileOnce,
   cxxFlags,
   embedderSource,
   Extra,
@@ -92,8 +93,10 @@ function compile(
   const isCxx = existsSync(join(folder, `${name}.cpp`));
   const languageFlags = [...(isCxx ? cxxFlags : []), ...(isFreestanding ? freestandingCompileFlags : [])];
   const flags = ["-O1", "-ffunction-sections", "-fdata-sections", ...languageFlags, ...(compileFlags[name] ?? [])];
-  return run(
-    [tools.clang!, ...targetFlags(machine), ...flags, "-c", `${name}.${isCxx ? "cpp" : "c"}`, "-o", `${name}.obj`],
+  return compileOnce(
+    [tools.clang!, ...targetFlags(machine), ...flags],
+    `${name}.${isCxx ? "cpp" : "c"}`,
+    `${name}.obj`,
     folder,
   );
 }

@@ -11,7 +11,7 @@ const ask = (server, text, between, done) => {
       setTimeout(() => {
         done();
         s.destroy();
-        server.close();
+        server.close(() => process.exit(0));
         server.closeAllConnections();
       }, 60);
     }, 40);

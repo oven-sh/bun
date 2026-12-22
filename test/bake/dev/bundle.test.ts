@@ -4,7 +4,9 @@ import { MAX_PATH_BYTES } from "harness";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { Client, Dev, devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
+import { casesAtOnce, Client, Dev, devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
+
+casesAtOnce(3);
 
 devTest("import identifier doesnt get renamed", {
   framework: minimalFramework,

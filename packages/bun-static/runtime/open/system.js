@@ -493,15 +493,16 @@ function removeTimeout(timer) {
 }
 const noteNewDue = timer => (removeTimeout(timer), addTimeout(timer));
 function callTimer(timer) {
-  const due = timer.$$due;
   if (timerHas(timer, TimerIs.SENT) && timer.$$delay >= 0) {
+    // Not further up: it would stay on the stack during the callback, and half of it may spell an address.
+    const due = timer.$$due;
     const now = $c_sys_clock(1);
     // Once for all that are due, or input could start timers faster than they end.
     if ($max(due, timer.$$nextDue ?? 0) > dueUntil) ((dueUntil = now), catchUp(true), restInEngine(false));
     if (timerHas(timer, TimerIs.REPEATING)) timer.$$nextDue = now + timer.$$delay;
+    if (timer.$$due !== due) return;
   }
-  if (timer.$$callback && timer.$$due === due)
-    runReporting(() => void ($c_dyn_enter(timer.$$timerContext), $call(timer.$$callback, timer)));
+  if (timer.$$callback) runReporting(() => void ($c_dyn_enter(timer.$$timerContext), $call(timer.$$callback, timer)));
 }
 function newTimer(run, delay, repeats) {
   "use shared";

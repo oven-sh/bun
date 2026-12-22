@@ -12,6 +12,7 @@ bundler/transpiler/runtime-transpiler.test.ts
 bundler/transpiler/template-literal.test.ts
 bundler/transpiler/transpiler-stack-overflow.test.ts
 bundler/transpiler/transpiler.test.js
+cli/check/differential-cases-8.test.ts
 cli/env/bun-options.test.ts
 cli/hot/watch-many-dirs.test.ts
 cli/inspect/bun-inspector-protocol.test.ts

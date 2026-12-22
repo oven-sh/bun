@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 bf22e1b3988e01c8e089e11402b1d05d5fe439f3a0e69b946d93fdb4aa0b2c3c.
+// Written against that file with the SHA-256 8d22ce22113cbe4dc38a9f93d4836a1290415bdae47e5bd7994e5aae3310303f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -451,7 +451,7 @@ function contentLengthToKeepTo(response: $Node.ServerResponse, hadHeader: boolea
     !response.hasHeader("transfer-encoding")
   ) {
     if (typeof contentLength !== "number") {
-      contentLength = +contentLength;
+      contentLength = +($isObject(contentLength) ? String(contentLength) : contentLength);
       if (NumberIsNaN(contentLength)) {
         return;
       }
@@ -604,15 +604,11 @@ function secureConnectionListener(this: $Node.HttpServer, socket: $Node.HttpServ
 function staysWithNativeParser(socket: $Node.HttpServerSocket) {
   if (socket[kHandle] === undefined || socket[kHandedOff]) return false;
   if (!tookReadsFromParser(socket)) return true;
-  leaveNativeParser(socket);
-  return false;
-}
-
-function leaveNativeParser(socket: $Node.HttpServerSocket) {
-  socket[kHandle]!.detachParser(false);
+  socket[kHandle].detachParser(false);
   detachFromHttp(socket, undefined);
   connectionState(socket);
   startNextResponse(socket);
+  return false;
 }
 
 // https://github.com/nodejs/node/blob/v26.3.0/lib/https.js#L103-L106
@@ -3937,7 +3933,11 @@ function nativeSocketOnData(this: any, chunk: Buffer) {
   if (!this?.parser?._consumed || this[kHandle] === undefined || this[kHandedOff] || this.destroyed) return;
   if (this.bytesRead !== 0 || readOption(this, "encrypted")) return;
   const { server, timeout } = this;
-  leaveNativeParser(this);
+  // leaveNativeParser() of the other text.
+  this[kHandle].detachParser(false);
+  detachFromHttp(this, undefined);
+  connectionState(this);
+  startNextResponse(this);
   connectionListenerInternal(server, this);
   if (this.timeout !== timeout) this.setTimeout(timeout ?? 0);
   this.emit("data", chunk);
@@ -4174,6 +4174,17 @@ function destroyNow(socket: $Node.HttpServerSocket) {
   if (!http.closed) setImmediate(closeHandle, http);
 }
 
+// renderNativeHeaders() writes an object by its toString(). _storeHeader() uses `+`, which prefers valueOf().
+function isSentAsChunked(response: $Node.ServerResponse, value: $Node.HttpHeaderValue) {
+  if (!$isObject(value) || response[kHandle]) return chunkExpression.test(String(value));
+  if (!$isArray(value)) return chunkExpression.test("" + value);
+  if (response[kUniqueHeaders]?.$has("transfer-encoding")) return chunkExpression.test("" + value.join("; "));
+  for (let i = 0; i < value.length; i++) {
+    if (chunkExpression.test("" + value[i])) return true;
+  }
+  return false;
+}
+
 // Node validates the `Trailer` header inside _storeHeader, after the body framing has
 // been decided, so `this.chunkedEncoding` is already set. Bun frames the body in uWS
 // and never sets `response.chunkedEncoding`, so reproduce Node's decision here.
@@ -4185,7 +4196,7 @@ function willBeChunked(response: $Node.ServerResponse) {
   const outHeaders = response[kOutHeaders];
   const te = outHeaders !== null ? outHeaders["transfer-encoding"] : undefined;
   if (te !== undefined) {
-    return chunkExpression.test(String(te[1]));
+    return isSentAsChunked(response, te[1]);
   }
   if (outHeaders !== null && outHeaders["content-length"] !== undefined) return false;
   if (response._hasBody === false) return false;
@@ -4200,7 +4211,7 @@ function bodyEndsAtClose(response: $Node.ServerResponse) {
   if (outHeaders !== null) {
     if (outHeaders["content-length"] !== undefined) return false;
     const te = outHeaders["transfer-encoding"];
-    if (te !== undefined) return !chunkExpression.test(String(te[1]));
+    if (te !== undefined) return !isSentAsChunked(response, te[1]);
     if (outHeaders["trailer"] !== undefined) return response._removedTE;
   }
   return response._removedTE && (response._removedContLen || typeof response._contentLength !== "number");
@@ -5332,12 +5343,6 @@ function flushWrittenOutput(res: $Node.ServerResponse) {
   if (handle?.keepWrites() && !res[kSocket]?.writableCorked) handle.flushWritten();
 }
 
-// From such a write on, Node keeps a chunked response, head and all, from the socket until uncork() or the next tick.
-// https://github.com/nodejs/node/blob/v26.12.1/lib/_http_outgoing.js (write_)
-function startsChunkBuffer(res: $Node.ServerResponse, chunk: $Node.HttpChunk | null | undefined) {
-  return !res._headerSent && !!chunk?.length && !res[kSocket]?.writableCorked;
-}
-
 // The native handle bypasses socket.write(). If the user replaced that method, drop the handle and write through the socket, as Node does.
 function resolveWriteHandle(res: $Node.ServerResponse) {
   const handle = res[kHandle];
@@ -5494,6 +5499,7 @@ ServerResponse.prototype.writeEarlyHints = function (
 
 function processInformationHeader(name: string, value: $Node.HttpHeaderValue) {
   validateHeaderName(name);
+  if ($isObject(value)) value = `${value}`;
   validateHeaderValue(name, value);
   return `${name}: ${value}\r\n`;
 }
@@ -6410,7 +6416,8 @@ ServerResponse.prototype.write = function (
     return true;
   }
 
-  const startsBuffer = !!callback && startsChunkBuffer(this, chunk);
+  // startsChunkBuffer() of the other text.
+  const startsBuffer = !!callback && !this._headerSent && !!chunk?.length && !this[kSocket]?.writableCorked;
   if (this[kAccountingFlushScheduled]) handle.joinNextChunk();
   const result = writeToHandle(this, exchange, handle, chunk, encoding, strictContentLength(this, hadHeader, false));
 
@@ -7277,7 +7284,8 @@ function writeInFullBehindHead(
     return true;
   }
 
-  const startsBuffer = !!callback && startsChunkBuffer(res, chunk);
+  // startsChunkBuffer() of the other text.
+  const startsBuffer = !!callback && !res._headerSent && !!chunk?.length && !res[kSocket]?.writableCorked;
   if (res[kAccountingFlushScheduled]) handle.joinNextChunk();
   const result = writeToHandle(res, exchange, handle, chunk, encoding, strictContentLength(res, hadHeader, false));
 

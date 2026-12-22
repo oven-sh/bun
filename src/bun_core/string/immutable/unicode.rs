@@ -6,7 +6,7 @@ use bun_alloc::AllocError;
 use core::mem::MaybeUninit;
 
 use crate::string::immutable::CodePoint; // i32
-use bun_simdutf_sys::simdutf::{self, WithUtf16Len};
+use bun_simdutf_sys::simdutf;
 
 crate::declare_scope!(strings, hidden);
 
@@ -254,7 +254,6 @@ fn convert_utf8_bytes_into_utf16_with_length(
     len: U3Fast,
     remaining_len: usize,
 ) -> UTF16Replacement {
-    debug_assert!(sequence[0] > 127);
     match len {
         2 => {
             debug_assert!(sequence[0] >= 0xC0);
@@ -364,7 +363,6 @@ pub(super) fn convert_utf8_bytes_into_utf16(bytes: &[u8]) -> UTF16Replacement {
         [a, b, c] => [a, b, c, 0],
         [a, b, c, d, ..] => [a, b, c, d],
     };
-    debug_assert!(sequence[0] > 127);
     let sequence_length = non_ascii_sequence_length(sequence[0]);
     convert_utf8_bytes_into_utf16_with_length(sequence, sequence_length, bytes.len())
 }
@@ -613,7 +611,6 @@ pub enum DecodedUtf8 {
 /// `None` unless `bytes` is valid UTF-8 without a code point above U+00FF, and there is memory for the result.
 #[inline(always)]
 pub(crate) fn utf8_to_latin1(bytes: &[u8], first_non_ascii_idx: usize) -> Option<Vec<u8>> {
-    debug_assert!(bytes[..first_non_ascii_idx].is_ascii());
     match bytes.get(first_non_ascii_idx) {
         // `None` if the caller has cut the lead byte off.
         None | Some(0xC2 | 0xC3) => non_ascii_utf8_to_latin1(bytes, first_non_ascii_idx),
@@ -665,14 +662,13 @@ fn non_ascii_utf8_to_latin1(bytes: &[u8], first_non_ascii_idx: usize) -> Option<
         out.extend_from_slice(&decoded[..len]);
         return Some(out);
     }
-    let input = WithUtf16Len::utf8(rest);
-    out.try_reserve_exact(ascii.len() + input.utf16_len())
+    out.try_reserve_exact(ascii.len() + simdutf::length::utf16::from::utf8(rest))
         .ok()?;
     out.extend_from_slice(ascii);
     crate::vec::append_with(&mut out, usize::MAX, |out| {
-        simdutf::convert::utf8::to::latin1_with_errors(input, out)
+        simdutf::convert::utf8::to::latin1(rest, out)
     })
-    .is_successful()
+    .is_empty()
     .then_some(out)
 }
 
@@ -714,85 +710,7 @@ pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH
         return Ok((DecodedUtf8::Latin1(latin1), buffered, buffered_len));
     }
 
-    let mut output: Vec<u16> = if crate::FeatureFlags::USE_SIMDUTF {
-        'output: {
-            let input = WithUtf16Len::utf8(bytes);
-            let out_length = input.utf16_len();
-
-            if out_length == 0 {
-                break 'output Vec::new();
-            }
-
-            let mut out: Vec<u16> = Vec::new();
-            out.try_reserve_exact(out_length)
-                .map_err(|_| ToUTF16Error::OutOfMemory)?;
-            let res = crate::vec::append_with(&mut out, usize::MAX, |out| {
-                simdutf::convert::utf8::to::utf16::with_errors::le(input, out)
-            });
-            if res.is_successful() {
-                crate::scoped_log!(
-                    strings,
-                    "toUTF16 {} UTF8 -> {} UTF16",
-                    bytes.len(),
-                    out_length
-                );
-                return Ok((DecodedUtf8::Utf16(out), buffered, buffered_len));
-            }
-
-            // SAFETY: simdutf converts sequentially and the first error is at or
-            // after the first non-ASCII byte, so the leading `first_non_ascii_idx`
-            // code units (one per ASCII prefix byte, `<= out_length`) are
-            // initialised; keep exactly those.
-            unsafe { out.set_len(first_non_ascii_idx) };
-            break 'output out;
-        }
-    } else {
-        Vec::new()
-    };
-    // errdefer output.deinit(allocator) — Vec drops on `?`
-
-    let start = if !output.is_empty() {
-        first_non_ascii_idx
-    } else {
-        0
-    };
-    let mut remaining = &bytes[start..];
-    // The replacement decode emits at most one code unit per consumed byte, so
-    // `remaining.len()` bounds the tail's growth (the bound `to_utf16_alloc`'s
-    // slow path reserves too); the appends below stay inside this reservation.
-    output
-        .try_reserve(remaining.len())
-        .map_err(|_| ToUTF16Error::OutOfMemory)?;
-
-    let mut non_ascii = first_non_ascii(remaining);
-    while let Some(i) = non_ascii {
-        let i = i as usize;
-        {
-            append_u8_as_u16(&mut output, &remaining[..i]);
-            remaining = &remaining[i..];
-        }
-
-        let converted = convert_utf8_bytes_into_utf16(remaining);
-
-        if FAIL_IF_INVALID {
-            if converted.failed() {
-                debug_assert!(converted.code_point == unicode_replacement);
-                return Err(ToUTF16Error::InvalidByteSequence);
-            }
-        }
-
-        remaining = &remaining[(converted.len as usize).max(1)..];
-
-        // #define U16_LENGTH(c) ((uint32_t)(c)<=0xffff ? 1 : 2)
-        push_codepoint_utf16(&mut output, converted.code_point);
-
-        non_ascii = first_non_ascii(remaining);
-    }
-
-    if !remaining.is_empty() {
-        append_u8_as_u16(&mut output, remaining);
-    }
-
+    let output = super::non_ascii_to_utf16_alloc(bytes, FAIL_IF_INVALID, false)?;
     crate::scoped_log!(
         strings,
         "toUTF16 {} UTF8 -> {} UTF16",
@@ -883,8 +801,6 @@ pub fn utf16_codepoint(input: &[u16]) -> UTF16Replacement {
         }
     }
 }
-
-pub(super) use crate::strings_impl::push_codepoint_utf16;
 
 // `unreachable_pub`: these are re-exported externally via the parent's
 // `pub use unicode_draft::{… u16_is_lead, u16_is_trail …}`; the lint does not

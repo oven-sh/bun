@@ -55,7 +55,6 @@ const seenCodeEntries = [
   "%NodeVMBinding%.countContexts",
   "%NodeVMBinding%.createContext",
   "%NodeVMBinding%.isContext",
-  "%NodeVMBinding%.isModuleNamespaceObject",
   "%PrivateGlobals%.createFIFO",
   "Bun.Transpiler",
   "Worker",

@@ -79,6 +79,7 @@ function onCreateConnection(this: any, err, socket) {
   }
 }
 
+const RegExpPrototypeExec = RegExp.prototype.exec;
 const INVALID_PATH_REGEX = /[^\u0021-\u00ff]/;
 let perRequestCheckServerIdentityIndex = 0;
 const kPath = Symbol("kPath");
@@ -566,13 +567,13 @@ function ClientRequest(input?, options?, cb?): void {
       }
 
       rewriteForProxiedHttp(this, optsWithoutSignal, proxyAuthority, userHostHeader);
-      this._storeHeader(this.method + " " + this.path + " HTTP/1.1\r\n", this[kOutHeaders]);
+      this._storeHeader(requestLine(this), this[kOutHeaders]);
     } else {
       rewriteForProxiedHttp(this, optsWithoutSignal, proxyAuthority, userHostHeader);
     }
   } else {
     rewriteForProxiedHttp(this, optsWithoutSignal, proxyAuthority, undefined, optionsHeaders);
-    this._storeHeader(this.method + " " + this.path + " HTTP/1.1\r\n", optionsHeaders);
+    this._storeHeader(requestLine(this), optionsHeaders);
   }
 
   this[kUniqueHeaders] = parseUniqueHeadersOption(options.uniqueHeaders);
@@ -663,11 +664,20 @@ ClientRequest.prototype._finish = function _finish() {
   }
 };
 
+// The method and the path can have changed since the constructor checked them.
+function requestLine(req) {
+  const method = "" + req.method;
+  if (!checkIsHttpToken(method)) throw $ERR_INVALID_HTTP_TOKEN("Method", method);
+  const path = "" + req.path;
+  if (RegExpPrototypeExec.$call(INVALID_PATH_REGEX, path) !== null) throw $ERR_UNESCAPED_CHARACTERS("Request path");
+  return method + " " + path + " HTTP/1.1\r\n";
+}
+
 ClientRequest.prototype._implicitHeader = function _implicitHeader() {
   if (this._header) {
     throw $ERR_HTTP_HEADERS_SENT("render");
   }
-  this._storeHeader(this.method + " " + this.path + " HTTP/1.1\r\n", this[kOutHeaders]);
+  this._storeHeader(requestLine(this), this[kOutHeaders]);
 };
 
 ClientRequest.prototype.abort = function abort() {

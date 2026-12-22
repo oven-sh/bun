@@ -148,7 +148,6 @@ export default b.declarations(
     isContext: answering(b.bool),
     countContexts: answering(b.f64),
     compileFunction: undeclaredFunction,
-    isModuleNamespaceObject: answering(b.bool),
     kLinked: b.property(b.f64),
     kEvaluated: b.property(b.f64),
     kErrored: b.property(b.f64),

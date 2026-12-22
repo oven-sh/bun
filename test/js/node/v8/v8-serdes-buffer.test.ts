@@ -330,3 +330,13 @@ describe("V8's wire format", () => {
     expect(() => v8.deserialize(Buffer.from(hex, "hex"))).toThrow("Unable to deserialize cloned data.");
   });
 });
+
+test("deserialize() reads a UTF-8 string", () => {
+  const read = (bytes: number[]) => v8.deserialize(Buffer.from([0xff, 15, 0x53, bytes.length, ...bytes]));
+  expect([[0x61], [0xc3, 0xa9], [0xe6, 0x97, 0xa5], [0x61, 0xff, 0x62]].map(read)).toEqual([
+    "a",
+    "é",
+    "日",
+    "a\ufffdb",
+  ]);
+});

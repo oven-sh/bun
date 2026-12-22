@@ -7,6 +7,7 @@ use core::mem::MaybeUninit;
 use core::ops::Range;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
+use std::borrow::Cow;
 
 use bun_core::Environment;
 use bun_core::strings::CodeUnits;
@@ -1303,34 +1304,20 @@ impl<'a> JsBytes<'a> {
         self.value.to_js()
     }
 
-    /// `shared: "copied"` for `string: "asIs"`. Like [`get`](Self::get), but copies the bytes of a shared buffer into `copy` and returns those.
+    /// [`get`](Self::get) for a parser that reads a byte more than once: a buffer can be shared, mapped or filled by a pending read.
     #[inline]
-    pub fn get_or_copy_if_shared<'heap>(
+    pub fn get_or_copy_if_buffer<'heap>(
         self,
         heap: &'heap JsHeap<'a>,
-        copy: &'heap mut Vec<u8>,
-    ) -> crate::JsResult<&'heap [u8]> {
-        if let Some(bytes) = self.stable {
-            return Ok(bytes);
-        }
-        let mut is_shared = false;
-        let bytes = extern_types::Bun__Bindgen__bytesOfBlobOrBufferAndIsShared(
-            self.value.0,
-            &mut is_shared,
-        );
-        if !is_shared {
-            // SAFETY: as in `get`.
-            return Ok(unsafe { bytes.get(heap) });
-        }
+    ) -> crate::JsResult<Cow<'heap, [u8]>> {
         let global = heap.global_object();
-        let buffer = self.value.0.as_array_buffer(global);
-        match buffer.and_then(|buffer| buffer.try_copy_bytes()) {
-            Some(bytes) => {
-                *copy = bytes;
-                Ok(copy)
-            }
-            None => Err(global.throw_out_of_memory()),
+        if self.stable.is_none()
+            && let Some(buffer) = self.value.0.as_array_buffer(global)
+        {
+            let copy = buffer.try_copy_bytes().map(Cow::Owned);
+            return copy.ok_or_else(|| global.throw_out_of_memory());
         }
+        Ok(Cow::Borrowed(self.get(heap)))
     }
 }
 

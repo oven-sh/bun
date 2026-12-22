@@ -66,6 +66,8 @@ inline ASCIILiteral importPhaseName(JSC::ModulePhase phase)
     return "evaluation"_s;
 }
 bool isContext(JSC::JSGlobalObject* globalObject, JSValue);
+// Whether `realm` is a context's and `function` is not of that context.
+bool isOutsideOfContext(JSC::JSGlobalObject* realm, JSObject* function);
 // Returns false for an invalid `contextArg`. `contextifiedObject` is null for vm.constants.DONT_CONTEXTIFY.
 bool getContextArg(JSC::JSGlobalObject* globalObject, JSValue contextArg, JSObject*& contextifiedObject);
 bool isUseMainContextDefaultLoaderConstant(JSC::JSGlobalObject* globalObject, JSValue value);
@@ -114,6 +116,7 @@ public:
     bool ownMicrotaskQueue = false;
     String name;
     String origin;
+    bool isShadowRealm = false;
 
     // An own queue counts, since it is what makes `timeout` apply to microtasks.
     void addRestrictionsOf(const NodeVMContextOptions& other)
@@ -150,6 +153,7 @@ public:
     // The object vm.createContext() returns for this context.
     JSObject* contextObject() const { return m_sandbox ? m_sandbox.get() : globalThis(); }
     const NodeVMContextOptions& contextOptions() const { return m_contextOptions; }
+    bool isShadowRealm() const { return m_contextOptions.isShadowRealm; }
     bool hasOwnMicrotaskQueue() const { return m_contextOptions.ownMicrotaskQueue; }
     // Performs a microtask checkpoint on this context's own queue
     // (microtaskMode: "afterEvaluate" contexts only; no-op otherwise).
@@ -158,6 +162,7 @@ public:
     String nameForInspector() const;
     const String& originForInspector() const { return m_contextOptions.origin; }
     JSValue dynamicImportCallback() const { return m_dynamicImportCallback.get(); }
+    Structure* callSiteStructure() const { return m_callSiteStructure.getInitializedOnMainThread(this); }
 
     // Override property access to delegate to contextified object
     static bool getOwnPropertySlot(JSObject*, JSGlobalObject*, JSC::PropertyName, JSC::PropertySlot&);
@@ -168,11 +173,15 @@ public:
     static bool deleteProperty(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, JSC::DeletePropertySlot& slot);
     static bool setPrototype(JSObject*, JSGlobalObject*, JSValue prototype, bool shouldThrowIfCantSet);
     static JSC::JSPromise* moduleLoaderImportModule(JSGlobalObject*, JSC::JSModuleLoader*, JSC::JSString* moduleNameValue, RefPtr<JSC::ScriptFetchParameters> parameters, const JSC::SourceOrigin&, JSC::ModulePhase);
+#if !defined(BUN_DISABLE_SHADOW_REALM)
+    static JSGlobalObject* deriveShadowRealmGlobalObject(JSGlobalObject*);
+#endif
 
 private:
     // The contextified object that acts as the global proxy
     WriteBarrier<JSObject> m_sandbox;
     WriteBarrier<Unknown> m_dynamicImportCallback;
+    LazyClassStructure m_callSiteStructure;
     NodeVMContextOptions m_contextOptions {};
     unsigned m_inspectorIdentifier;
     unsigned m_defaultNameIndex;

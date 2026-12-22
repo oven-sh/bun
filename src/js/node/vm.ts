@@ -37,7 +37,6 @@ const vm: {
   isContext(value: object): boolean;
   countContexts(): number;
   compileFunction(code: string, parameters?: string[], options?: object): (...args: unknown[]) => unknown;
-  isModuleNamespaceObject(value: unknown): boolean;
   kLinked: number;
   kEvaluated: number;
   kErrored: number;
@@ -133,7 +132,6 @@ const {
   isContext,
   countContexts,
   compileFunction,
-  isModuleNamespaceObject,
   kLinked,
   kEvaluated,
   kErrored,
@@ -312,7 +310,7 @@ class Module {
         options.cachedData,
         options.initializeImportMeta,
         this,
-        options.importModuleDynamically ? importModuleDynamicallyWrap(options.importModuleDynamically) : undefined,
+        options.importModuleDynamically,
       );
     } else {
       $assert(syntheticEvaluationSteps);
@@ -714,44 +712,6 @@ const constants = {
 
 function isModule(object: unknown): object is Module {
   return typeof object === "object" && object !== null && ObjectPrototypeHasOwnProperty.$call(object, kNative);
-}
-
-function importModuleDynamicallyWrap(this: unknown, importModuleDynamically: ImportModuleDynamically) {
-  const importModuleDynamicallyWrapper = async (
-    specifier: string,
-    referrer: unknown,
-    attributes: object,
-    phase?: string,
-  ) => {
-    // The 4th argument is the name of the phase: "source" for `import.source()`, "defer" for `import.defer()`, "evaluation" for `import()`.
-    const m: unknown = await importModuleDynamically.$call(
-      this,
-      specifier,
-      referrer,
-      attributes,
-      phase ?? "evaluation",
-    );
-    const isSourcePhase = phase === "source";
-    if (isModuleNamespaceObject(m)) {
-      // Only a module has a source, and a namespace does not say which module it is of.
-      if (isSourcePhase) {
-        throw $ERR_VM_MODULE_NOT_MODULE();
-      }
-      return m;
-    }
-    if (!isModule(m)) {
-      throw $ERR_VM_MODULE_NOT_MODULE();
-    }
-    if (m.status === "errored") {
-      throw m.error;
-    }
-    if (isSourcePhase) {
-      // Neither a SourceTextModule nor a SyntheticModule has a module source object.
-      throw $ERR_SOURCE_PHASE_NOT_DEFINED(`Source phase import object is not defined for module '${m.identifier}'`);
-    }
-    return m.namespace;
-  };
-  return importModuleDynamicallyWrapper;
 }
 
 function getConstructorOf(obj: object | null): { name: string } | undefined {

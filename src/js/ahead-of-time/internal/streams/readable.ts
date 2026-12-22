@@ -852,89 +852,54 @@ const finishRead = IS_COMPILED_AHEAD_OF_TIME
     }
   : undefined;
 
-// read(state, NaN) for the steady state of pipe(), 'data' and `for await`: a whole chunk is waiting.
-function readFirstChunk(this: $Node.Readable, state: ReadableState) {
-  const bits = (state[kState] &= ~(Flag.EmittedReadable | Flag.EofReadablePending));
-  const objectMode = bits & Flag.ObjectMode;
-  const n = objectMode !== 0 ? 1 : firstChunkLength(state);
-
-  const doRead =
-    (bits & (Flag.Reading | Flag.Destroyed | Flag.Errored | Flag.Constructed)) === Flag.Constructed &&
-    ((bits & Flag.NeedReadable) !== 0 || state.length - n < state.highWaterMark);
-  if (doRead) {
-    state[kState] = bits | Flag.Reading | Flag.Sync;
-    try {
-      this._read(state.highWaterMark);
-    } catch (err) {
-      errorOrDestroy(this, err as Error);
-    }
-    state[kState] &= ~Flag.Sync;
-  }
-
-  const { buffer, bufferIndex, length } = state;
-  // _read() may have done anything to the stream.
-  if (
-    n > 0 &&
-    n < length &&
-    bufferIndex + 1 < buffer.length &&
-    bufferIndex < kMaxBufferIndex &&
-    (state[kState] & (Flag.ObjectMode | Flag.Decoder | Flag.MultiAwaitDrain)) === objectMode
-  ) {
-    const chunk = buffer[bufferIndex];
-    if (objectMode !== 0 || chunk.length === n) {
-      buffer[bufferIndex] = null;
-      state.bufferIndex = bufferIndex + 1;
-      state.length = length - n;
-      state.awaitDrainWriters = null;
-      return chunk;
-    }
-  }
-  return takeFromBuffer(
-    this,
-    state,
-    doRead && (state[kState] & Flag.Reading) === 0 ? howMuchToRead(NaN, state) : n,
-    NaN,
-  );
-}
-
-function takeFromBuffer(stream: $Node.Readable, state: ReadableState, n: number, nOrig: number) {
-  let ret;
-  if (n > 0) ret = fromList(n, state);
-  else ret = null;
-
-  if (ret === null) {
-    state[kState] |= state.length <= state.highWaterMark ? Flag.NeedReadable : 0;
-    n = 0;
-  } else {
-    state.length -= n;
-    if ((state[kState] & Flag.MultiAwaitDrain) !== 0) {
-      ("unlikely");
-      (state.awaitDrainWriters as Set<$Node.AnyStream>).clear();
-    } else {
-      state.awaitDrainWriters = null;
-    }
-  }
-
-  if (state.length === 0) {
-    // If we have nothing in the buffer, then we want to know
-    // as soon as we *do* get something into the buffer.
-    if ((state[kState] & Flag.Ended) === 0) state[kState] |= Flag.NeedReadable;
-
-    // If we tried to read() past the EOF, then emit end on the next tick.
-    if (nOrig !== n && (state[kState] & Flag.Ended) !== 0) endReadable(stream);
-  }
-
-  return ret;
-}
-
 function read(this: $Node.Readable, state: ReadableState, n: number) {
+  // readFirstChunk() of the other text. In the steady state of pipe(), 'data' and `for await`, a whole chunk is waiting.
   if (n !== n && state.length > 0 && (state[kState] & (Flag.Decoder | Flag.Ended)) === 0) {
-    const chunk = readFirstChunk.$call(this, state);
-    if (chunk !== null && (state[kState] & (Flag.ErrorEmitted | Flag.CloseEmitted)) === 0) {
-      state[kState] |= Flag.DataEmitted;
-      emitData(this, chunk);
+    const bits = (state[kState] &= ~(Flag.EmittedReadable | Flag.EofReadablePending));
+    const objectMode = bits & Flag.ObjectMode;
+    const amount = objectMode !== 0 ? 1 : firstChunkLength(state);
+
+    const doRead =
+      (bits & (Flag.Reading | Flag.Destroyed | Flag.Errored | Flag.Constructed)) === Flag.Constructed &&
+      ((bits & Flag.NeedReadable) !== 0 || state.length - amount < state.highWaterMark);
+    if (doRead) {
+      state[kState] = bits | Flag.Reading | Flag.Sync;
+      try {
+        this._read(state.highWaterMark);
+      } catch (err) {
+        errorOrDestroy(this, err as Error);
+      }
+      state[kState] &= ~Flag.Sync;
     }
-    return chunk;
+
+    const { buffer, bufferIndex, length } = state;
+    // _read() may have done anything to the stream.
+    if (
+      amount > 0 &&
+      amount < length &&
+      bufferIndex + 1 < buffer.length &&
+      bufferIndex < kMaxBufferIndex &&
+      (state[kState] & (Flag.ObjectMode | Flag.Decoder | Flag.MultiAwaitDrain)) === objectMode
+    ) {
+      const chunk = buffer[bufferIndex];
+      if (objectMode !== 0 || chunk.length === amount) {
+        buffer[bufferIndex] = null;
+        state.bufferIndex = bufferIndex + 1;
+        state.length = length - amount;
+        state.awaitDrainWriters = null;
+        if (chunk !== null && (state[kState] & (Flag.ErrorEmitted | Flag.CloseEmitted)) === 0) {
+          state[kState] |= Flag.DataEmitted;
+          emitData(this, chunk);
+        }
+        return chunk;
+      }
+    }
+    return finishRead!(
+      this,
+      state,
+      NaN,
+      doRead && (state[kState] & Flag.Reading) === 0 ? howMuchToRead(NaN, state) : amount,
+    );
   }
 
   if (IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(Number, "isNaN") && internals.isPlainReadableState!(state)) {
@@ -1116,7 +1081,31 @@ function read(this: $Node.Readable, state: ReadableState, n: number) {
     if ((state[kState] & Flag.Reading) === 0) n = howMuchToRead(nOrig, state);
   }
 
-  const ret = takeFromBuffer(this, state, n, nOrig);
+  let ret;
+  if (n > 0) ret = fromList(n, state);
+  else ret = null;
+
+  if (ret === null) {
+    state[kState] |= state.length <= state.highWaterMark ? Flag.NeedReadable : 0;
+    n = 0;
+  } else {
+    state.length -= n;
+    if ((state[kState] & Flag.MultiAwaitDrain) !== 0) {
+      ("unlikely");
+      (state.awaitDrainWriters as Set<$Node.AnyStream>).clear();
+    } else {
+      state.awaitDrainWriters = null;
+    }
+  }
+
+  if (state.length === 0) {
+    // If we have nothing in the buffer, then we want to know
+    // as soon as we *do* get something into the buffer.
+    if ((state[kState] & Flag.Ended) === 0) state[kState] |= Flag.NeedReadable;
+
+    // If we tried to read() past the EOF, then emit end on the next tick.
+    if (nOrig !== n && (state[kState] & Flag.Ended) !== 0) endReadable(this);
+  }
 
   if (ret !== null && (state[kState] & (Flag.ErrorEmitted | Flag.CloseEmitted)) === 0) {
     state[kState] |= Flag.DataEmitted;

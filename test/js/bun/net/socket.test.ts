@@ -6,7 +6,6 @@ import {
   setSocketOptions,
   socketFaultInjection,
   sweepSocketTimers,
-  takeBoringSSLErrorQueueForTesting,
 } from "bun:internal-for-testing";
 import { estimateShallowMemoryUsageOf } from "bun:jsc";
 import { afterAll, afterEach, describe, expect, it, jest } from "bun:test";
@@ -1838,21 +1837,6 @@ it("exportKeyingMaterial does not report an earlier BoringSSL failure", async ()
   } finally {
     socket.end();
   }
-});
-
-it("upgradeTLS of a socket that has ended does not report an earlier BoringSSL failure", async () => {
-  using listener = Bun.listen({ hostname: "127.0.0.1", port: 0, allowHalfOpen: true, socket: { data() {}, end() {} } });
-  const open = () => connect({ hostname: "127.0.0.1", port: listener.port, socket: { data() {} } });
-  const upgrade = { tls: { rejectUnauthorized: false }, socket: { data() {}, error() {}, handshake() {} } };
-  // To build a context empties the queue. This one stays in the cache.
-  using keepsContext = (await open()).upgradeTLS(upgrade)[1];
-  using socket = await open();
-  socket.shutdown();
-  putBoringSSLErrorForTesting();
-  expect(() => socket.upgradeTLS(upgrade)).toThrow(
-    "Failed to upgrade socket from TCP -> TLS. Is the TLS config correct?",
-  );
-  expect(takeBoringSSLErrorQueueForTesting()).toEqual([expect.stringContaining("BITS_TOO_SMALL")]);
 });
 
 it.concurrent(

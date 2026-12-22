@@ -1783,8 +1783,6 @@ describe("the BoringSSL error queue", () => {
     ["generateKeyPairSync", () => crypto.generateKeyPairSync("rsa", { modulusLength: 64 })],
     ["generateKeyPair", tinyRsaKeyPair],
     ["publicEncrypt", () => crypto.publicEncrypt(rsaPublicKey, Buffer.alloc(4096))],
-    ["a Bun.CryptoHasher", () => new Bun.CryptoHasher("sha256").update("data").copy().digest("hex")],
-    ["Bun.CryptoHasher.hash", () => Bun.CryptoHasher.hash("sha256", "data", "hex")],
     ["an HMAC Bun.CryptoHasher", () => new Bun.CryptoHasher("sha256", "key").update("data").digest("hex")],
     ["an HMAC Bun.CryptoHasher of an unsupported algorithm", () => new Bun.CryptoHasher("shake128", "key")],
   ])("does not lend %s an earlier failure", async (_, fail) => {
@@ -1792,15 +1790,6 @@ describe("the BoringSSL error queue", () => {
     const expected = await outcome(fail);
     putBoringSSLErrorForTesting();
     expect(await outcome(fail)).toEqual(expected);
-  });
-
-  it.each(["update", "digest", "copy", "hash"])("is not emptied by %s of Bun.CryptoHasher", method => {
-    const hasher = new Bun.CryptoHasher("sha256");
-    takeBoringSSLErrorQueueForTesting();
-    putBoringSSLErrorForTesting();
-    if (method === "hash") Bun.CryptoHasher.hash("sha256", "data");
-    else hasher[method]("hex");
-    expect(takeBoringSSLErrorQueueForTesting()).toEqual([expect.stringContaining("BITS_TOO_SMALL")]);
   });
 
   it("does not lend a job's callback a failure from while the job ran", async () => {

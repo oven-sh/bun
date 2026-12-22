@@ -19,7 +19,7 @@ use zig_crypto_algos::{Blake2s256, Sha3_224, Sha3_256, Sha3_384, Sha3_512, Shake
 
 const EVP_MAX_MD_SIZE_USIZE: usize = boring_ssl::EVP_MAX_MD_SIZE as usize;
 
-/// `code` is from BoringSSL's error queue.
+/// `code` is from `ERR_get_error`.
 #[cold]
 fn crypto_error<'a>(heap: &JsHeap<'a>, code: u32) -> bindgen::Error<'a> {
     // SAFETY: makes an `Error`.
@@ -234,11 +234,19 @@ impl CryptoHasher {
             CryptoHasher::Evp(evp) => evp.update(input),
             CryptoHasher::Hmac(hmac) => {
                 let hmac = hmac.as_mut().ok_or_else(|| Self::hmac_consumed(heap))?;
-                hmac.update(input);
+                if hmac.update(input) {
+                    return Ok(());
+                }
             }
-            CryptoHasher::Zig(zig) => zig.update(input),
+            CryptoHasher::Zig(zig) => {
+                zig.update(input);
+                return Ok(());
+            }
         }
-        Ok(())
+        match boring_ssl::ERR_get_error() {
+            0 => Ok(()),
+            code => Err(crypto_error(heap, code)),
+        }
     }
 }
 
@@ -398,9 +406,9 @@ impl CryptoHasher {
     ) -> bindgen::Result<'a, JsLocal<'a>> {
         let algorithm = &*algorithm.to_utf8();
         let mut digest: evp::Digest = [0; EVP_MAX_MD_SIZE_USIZE];
-        let length = if let Some((_, md)) = EVP::md_by_name(algorithm) {
-            let Some(length) = EVP::hash(md, input, &mut digest) else {
-                return Err(crypto_error(heap, boring_ssl::ERR_peek_last_error()));
+        let length = if let Some(mut evp) = EVP::by_name(algorithm) {
+            let Some(length) = evp.hash(input, &mut digest) else {
+                return Err(crypto_error(heap, boring_ssl::ERR_get_error()));
             };
             length as usize
         } else if let Some(length) = CryptoHasherZig::hash_by_name(algorithm, input, &mut digest) {

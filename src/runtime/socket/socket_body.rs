@@ -3398,6 +3398,10 @@ impl TCPSocket {
             verify.request_cert,
             verify.reject_unauthorized,
         ) else {
+            let err = boringssl_sys::ERR_get_error();
+            if err != 0 {
+                return Err(global.throw_value(boringssl_err_to_js(global, err)));
+            }
             return Err(global.throw(format_args!(
                 "Failed to upgrade socket from TCP -> TLS. Is the TLS config correct?",
             )));

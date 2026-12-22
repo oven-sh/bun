@@ -681,7 +681,13 @@ impl FetchHeaders {
         size_of::<Self>() + self.list.borrow().memory_cost()
     }
 
-    fn write_to(&self, response: AnyResponse, is_allowed: impl Fn(HTTPHeaderName) -> bool) {
+    /// `note_other` sees each name that is no [`HTTPHeaderName`] before its field is written.
+    fn write_to(
+        &self,
+        response: AnyResponse,
+        is_allowed: impl Fn(HTTPHeaderName) -> bool,
+        mut note_other: impl FnMut(&[u8]),
+    ) {
         let write = |name: &[u8], value: &WTFString| {
             with_bytes(value.to_encoded_slice(), |it| {
                 response.write_header(name, it)
@@ -695,29 +701,48 @@ impl FetchHeaders {
             write(name.in_response(), value);
         }
         for (name, value) in &list.others {
-            with_bytes(name.to_encoded_slice(), |name| write(name, value));
+            with_bytes(name.to_encoded_slice(), |name| {
+                note_other(name);
+                write(name, value)
+            });
         }
     }
 
     pub fn to_uws_response(&self, response: AnyResponse) {
-        self.write_to(response, |_| true);
+        self.write_to(response, |_| true, |_| {});
+    }
+
+    /// As [`to_uws_response`](Self::to_uws_response). Returns whether it wrote a field with
+    /// `name`, which is no [`HTTPHeaderName`].
+    pub fn to_uws_response_noting(&self, response: AnyResponse, name: &[u8]) -> bool {
+        let mut wrote = false;
+        self.write_to(
+            response,
+            |_| true,
+            |it| wrote |= it.eq_ignore_ascii_case(name),
+        );
+        wrote
     }
 
     /// Without the fields of the handshake, which `Response::upgrade` writes: RFC 6455 §4.2.2.
     pub fn to_uws_response_for_websocket_upgrade(&self, response: AnyResponse) {
         use HTTPHeaderName::*;
-        self.write_to(response, |name| {
-            !matches!(
-                name,
-                Upgrade
-                    | Connection
-                    | SecWebSocketAccept
-                    | SecWebSocketKey
-                    | SecWebSocketVersion
-                    | SecWebSocketProtocol
-                    | SecWebSocketExtensions
-            )
-        });
+        self.write_to(
+            response,
+            |name| {
+                !matches!(
+                    name,
+                    Upgrade
+                        | Connection
+                        | SecWebSocketAccept
+                        | SecWebSocketKey
+                        | SecWebSocketVersion
+                        | SecWebSocketProtocol
+                        | SecWebSocketExtensions
+                )
+            },
+            |_| {},
+        );
     }
 
     /// How many fields there are, and how many bytes their names and values have.

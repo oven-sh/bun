@@ -3401,6 +3401,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             get_content_type(response.get_init_headers(), blob);
         let mut has_content_disposition = false;
         let mut has_content_range = false;
+        // Advertises the QUIC endpoint on H1/H2 responses (RFC 7838), unless
+        // the application's headers have an `alt-svc` of their own.
+        let mut alt_svc = match resp {
+            uws::AnyResponse::H3(_) => None,
+            _ => self.server().h3_alt_svc(),
+        };
         if let Some(headers_) = response.swap_init_headers() {
             has_content_disposition = headers_.fast_has(jsc::HTTPHeaderName::ContentDisposition);
             has_content_range = headers_.fast_has(jsc::HTTPHeaderName::ContentRange);
@@ -3413,7 +3419,11 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             }
 
             self.do_write_status(status);
-            self.do_write_headers(&headers_);
+            if alt_svc.is_none() {
+                self.do_write_headers(&headers_);
+            } else if headers_.to_uws_response_noting(resp, b"alt-svc") {
+                alt_svc = None;
+            }
         } else if needs_content_range {
             status = 206;
             self.do_write_status(status);
@@ -3446,13 +3456,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             resp.write_header(b"content-type", &content_type.value);
         }
 
-        // Advertise the QUIC endpoint on H1/H2 responses so browsers can
-        // discover it (RFC 7838). Multiple Alt-Svc fields are valid, so a
-        // user-supplied one composes rather than conflicts.
-        if !matches!(resp, uws::AnyResponse::H3(_)) {
-            if let Some(alt) = self.server().h3_alt_svc() {
-                resp.write_header(b"alt-svc", alt);
-            }
+        if let Some(alt_svc) = alt_svc {
+            resp.write_header(b"alt-svc", alt_svc);
         }
 
         // automatically include the filename when:

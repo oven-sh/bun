@@ -1489,38 +1489,41 @@ impl FFI {
 
         throw_if_disabled(global)?;
         let dylib: bun_sys::DynLib = 'brk: {
-            // SAFETY: none to give. Whoever calls `dlopen` of `bun:ffi` answers for the library.
-            let open = |path: &[u8]| unsafe { bun_sys::DynLib::open(path) };
+            let open = |path: &[u8]| {
+                // SAFETY: none to give. Whoever calls `dlopen` of `bun:ffi` answers for the library.
+                unsafe { bun_sys::DynLib::open(path) }.map_err(|errno| match errno {
+                    bun_sys::E::ENAMETOOLONG => Box::from(&b"File name too long"[..]),
+                    _ => get_dl_error(),
+                })
+            };
             // First try using the name directly
-            match open(name) {
+            let reason = match open(name) {
                 Ok(d) => break 'brk d,
-                Err(_) => {
-                    // if that fails, try resolving the filepath relative to the current working directory
-                    let cwd = Fs::FileSystem::get().top_level_dir();
-                    match open(&bun_resolver::resolve_keeping_sep(&[cwd, name])) {
-                        Ok(d) => break 'brk d,
-                        Err(_) => {
-                            // Then, if that fails, report an error with the library name and system error
-                            let dlerror_msg = get_dl_error();
+                Err(reason) => reason,
+            };
+            // if that fails, try resolving the filepath relative to the current working directory
+            let cwd = Fs::FileSystem::get().top_level_dir();
+            let path = bun_resolver::resolve_keeping_sep(&[cwd, name]);
+            let reason_in_cwd = match open(&path) {
+                Ok(d) => break 'brk d,
+                Err(reason) => reason,
+            };
 
-                            let mut msg = Vec::new();
-                            let _ = write!(
-                                &mut msg,
-                                "Failed to open library \"{}\": {}",
-                                BStr::new(name),
-                                BStr::new(&dlerror_msg)
-                            );
-                            let system_error = SystemError {
-                                code: bun_core::String::clone_utf8(b"ERR_DLOPEN_FAILED"),
-                                message: bun_core::String::clone_utf8(&msg),
-                                syscall: bun_core::String::clone_utf8(b"dlopen"),
-                                ..Default::default()
-                            };
-                            return Ok(system_error.to_error_instance(global));
-                        }
-                    }
-                }
+            let describe = |library: &[u8], reason: &[u8]| {
+                let (library, reason) = (BStr::new(library), BStr::new(reason));
+                format!("Failed to open library \"{library}\": {reason}")
+            };
+            let mut msg = describe(name, &reason);
+            if reason_in_cwd != reason {
+                msg = msg + "\n" + &describe(&path, &reason_in_cwd);
             }
+            let system_error = SystemError {
+                code: bun_core::String::clone_utf8(b"ERR_DLOPEN_FAILED"),
+                message: bun_core::String::clone_utf8(msg.as_bytes()),
+                syscall: bun_core::String::clone_utf8(b"dlopen"),
+                ..Default::default()
+            };
+            return Ok(system_error.to_error_instance(global));
         };
 
         let mut size = symbols.values().len();

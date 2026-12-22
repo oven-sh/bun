@@ -1,6 +1,7 @@
 import { CString, dlopen, linkSymbols, ptr, toArrayBuffer, toBuffer } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isMusl } from "harness";
+import { bunEnv, bunExe, isLinux, isMusl, isWindows, tempDir } from "harness";
+import { delimiter, join } from "node:path";
 
 // Not `toThrow()`: it also accepts an Error that the function returns, which is
 // what `toBuffer()` and `toArrayBuffer()` did with their TypeError before they
@@ -124,16 +125,72 @@ describe("FFI error messages", () => {
         try {
           dlopen(name, { f: { args: [], returns: "void" } });
         } catch (e) {
-          console.log(e.code, e.message.slice(0, 22));
+          console.log(e.code, e.message.slice(0, 22), e.message.slice(-18));
         }`,
       ],
       env: bunEnv,
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout, stderr }).toEqual({ stdout: "ERR_DLOPEN_FAILED Failed to open library\n", stderr: "" });
-    expect(exitCode).toBe(0);
+    expect(stdout).toStartWith("ERR_DLOPEN_FAILED Failed to open library");
+    // Windows takes a name of a few kilobytes to the loader.
+    if (!isWindows || length === 100_000) expect(stdout).toEndWith(" File name too long\n");
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
   });
+
+  const missing = isWindows ? "error code 126" : "No such file or directory";
+  const broken = isWindows ? "error code 193" : isMusl ? "Exec format error" : "file too short";
+  const places: [string, string[], string, string][] = [["on the search path", ["lib/libtext.so"], broken, missing]];
+  // Windows searches the working directory itself, so both tries end alike.
+  if (!isWindows) {
+    places.push(
+      ["in the working directory", ["libtext.so"], missing, broken],
+      ["that has the name of a folder", ["lib/libtext.so", "libtext.so/a"], broken, "Is a directory"],
+      ["that is nowhere", [], missing, missing],
+    );
+  }
+  // The other loaders have other texts.
+  test.concurrent.skipIf(!isLinux && !isWindows).each(places)(
+    "dlopen says why each try failed for a library %s",
+    async (_, files, byName, inCwd) => {
+      using dir = tempDir("ffi-dlopen-reasons", Object.fromEntries(files.map(file => [file, "not a library"])));
+      const [cwd, lib] = [String(dir), join(String(dir), "lib")];
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `import { dlopen } from "bun:ffi";
+          import { resolve } from "node:path";
+          for (const name of ["libtext.so", resolve("libtext.so")]) {
+            try {
+              dlopen(name, { f: {} });
+            } catch (e) {
+              console.log(e.message);
+            }
+          }`,
+        ],
+        env: { ...bunEnv, LD_LIBRARY_PATH: lib, PATH: lib + delimiter + bunEnv.PATH },
+        cwd,
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const tries = stdout
+        .trimEnd()
+        .split("\n")
+        .map(line => line.split(": "))
+        .map(parts => [parts[0], parts.at(-1)]);
+      expect({ tries, stderr, exitCode }).toEqual({
+        tries: [
+          [`Failed to open library "libtext.so"`, byName],
+          [`Failed to open library "${join(cwd, "libtext.so")}"`, inCwd],
+          // An absolute path fails the same way twice.
+          [`Failed to open library "${join(cwd, "libtext.so")}"`, inCwd],
+        ],
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
 
   test("dlopen shows which symbol is missing when symbol not found", () => {
     // Use appropriate system library for the platform

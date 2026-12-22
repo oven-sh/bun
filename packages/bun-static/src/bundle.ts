@@ -124,7 +124,7 @@ function revealImports(path: string, source: string, workers: string[], entry: s
   const holders = new Set<number>();
   const isHolder = (n: Node) => n.init && holders.has(n.start);
   const edits: Edit[] = [];
-  const all: Node[] = [];
+  const [all, checks]: Node[][] = [[], []];
   const starts: number[] = [];
   const collect = (n: Node) => {
     const first = n.source ?? n.arguments?.[0];
@@ -139,6 +139,8 @@ function revealImports(path: string, source: string, workers: string[], entry: s
           /req/i.test((n.callee.callee ?? n.callee.property ?? n.callee).name)))
     )
       all.push(n);
+    if (n.type === "ExpressionStatement" && n.expression.callee?.property?.name === "resolve")
+      checks.push(n.expression);
     children(n).forEach(collect);
   };
   const exports: Node[] = [];
@@ -212,6 +214,18 @@ function revealImports(path: string, source: string, workers: string[], entry: s
     else if (importsRequire && n.callee?.name === "__require" && /^[\w@]/.test(first.value ?? ""))
       edits.push([n.callee.start, n.callee.end, "require"]);
     else if (makesRequire(n)) edits.push([n.start, n.end, "require"]);
+  }
+  // A package may make sure that another one is installed before it loads it.
+  for (const {
+    callee,
+    arguments: [first, options],
+    start,
+    end,
+  } of packageOf(path) ? checks : []) {
+    const name = text(callee.object);
+    if (!requires.has(name) || options || !namesCode(first?.value) || isShadowed(callee.object)) continue;
+    if (source.includes(name + "(" + text(first)) && resolveName(first.value, path, true))
+      edits.push([start, end, source.slice(start, end).replace(/./g, " ").replace(" ", "0")]);
   }
   // These would all mean the file's own variable of that name.
   const edited = applyEdits(source, edits);

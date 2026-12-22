@@ -295,6 +295,15 @@ console.log(old === require, old.main.require("os").EOL);`,
       ],
     ]),
   ),
+  "a package checks for an optional one": [
+    {
+      "main.mjs": `import "asking";`,
+      "node_modules/asking/index.mjs": `import { createRequire } from "module"; var __require = createRequire(import.meta.url);
+      try { __require.resolve("peer"); console.log(__require("peer")); } catch (error) { console.log(error.code); }
+      try { __require.resolve("absent"); console.log("found"); __require("absent"); } catch (error) { console.log(error.code); }`,
+      "node_modules/peer/index.js": `module.exports = 1;`,
+    },
+  ],
   "the program has another name for createRequire": [
     {
       "main.mjs": `import { createRequire as make } from "node:module";

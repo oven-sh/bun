@@ -889,6 +889,21 @@ server.listen(0, '127.0.0.1', () => {
     },
   );
 
+  test.concurrent("sending a stub that has every method throws ERR_INVALID_HANDLE_TYPE", async () => {
+    using dir = tempDir("ipc-handle-stub", {
+      "parent.js": `
+const child = require('node:child_process').fork('child.js');
+const stub = new Proxy({}, { get: () => () => ({}) });
+try { child.send('stub', stub); } catch (err) { console.log(err.code); }
+child.kill();
+`,
+      "child.js": `process.on('message', () => {});`,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "parent.js"], env: bunEnv, cwd: String(dir), stderr: "inherit" });
+    expect(await proc.stdout.text()).toBe("ERR_INVALID_HANDLE_TYPE\n");
+    expect(await proc.exited).toBe(0);
+  });
+
   // An http.Server and an https.Server listen through Bun.serve and have no handle to pass.
   test.concurrent.each([
     ["http", "require('node:http').createServer((req, res) => res.end('ok'))"],

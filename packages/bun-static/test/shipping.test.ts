@@ -520,6 +520,23 @@ test.skipIf(!hasTier)("a program with no engine keeps the libraries that the run
   expect(await run(cwd, "./static")).toEqual(await run(cwd, bunExe(), "main.js"));
 });
 
+test.concurrent.skipIf(!hasTier).each(["parts", "inference"])("imported databases, without %s", async without => {
+  using directory = tempDir("bun-static-shipping", {
+    "make.js": `for (const name of ["in", "out"]) new (require("bun:sqlite").Database)(name + ".db").run("create table t(a)");`,
+    "main.js": `import inner from "./in.db" with { type: "sqlite", embed: "true" };
+      import outer from "./out.db" with { type: "sqlite" }; import { same } from "./other.js";
+      console.log(...[inner, outer].map(db => db.run("insert into t values (1)").lastInsertRowid), same(outer));`,
+    "other.js": `import { db } from "./out.db" with { type: "sqlite" }; export const same = other => db === other;`,
+  });
+  const [cwd, cli] = [`${directory}`, join(import.meta.dir, "../cli.ts")];
+  await run(cwd, bunExe(), "make.js");
+  expect(await run(cwd, bunExe(), cli, "main.js", "-o", "static", "--without", without)).toMatchObject({ exitCode: 0 });
+  rmSync(join(cwd, "in.db"));
+  for (const n of [1, 2]) expect(await run(cwd, "./static")).toMatchObject({ stdout: `1 ${n} true\n`, exitCode: 0 });
+  rmSync(join(cwd, "out.db"));
+  expect(await run(cwd, "./static")).toMatchObject({ stdout: "", exitCode: 1 });
+});
+
 describe.concurrent.skipIf(!hasTier)("without the sources", () => {
   test.each(Object.entries(PROGRAMS))("%s", async (_, [files, ...flags]) => {
     using directory = tempDir("bun-static-shipping", { app: files });

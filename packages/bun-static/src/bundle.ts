@@ -739,10 +739,32 @@ async function transpileAlone(entry: string, open: boolean) {
   return needsBundler ? undefined : load({ source: alone, workers: [], assets: [], origins }, entry, isScript);
 }
 
+const EMBEDDED_DATABASE = /\bimport\.meta\.require\(("\/\$bunfs\/[^"]*"), \{ type: "sqlite" \}\)\.db\b/g;
+const IMPORTED_DATABASE = /\bimport [\w$\s,*{}]+ from "[./][^"]*" with \{ type: "sqlite" \};/g;
+/** As in AOT, an embedded database is read into memory, and another is found from the working directory. */
+function openDatabases(source: string) {
+  if (!source.includes('{ type: "sqlite" }')) return source;
+  const open = (args: string) => `new (__module("bun:sqlite").Database)(${args})`;
+  const [edits, opened] = [[] as Edit[], new Map<string, string>()];
+  for (const { 0: found, 1: path, index } of findInCode(source, EMBEDDED_DATABASE))
+    edits.push([index, index + found.length, open(`__module("node:fs").readFileSync(${path})`)]);
+  for (const { 0: found, index } of findInCode(source, IMPORTED_DATABASE)) {
+    const { specifiers, source: from } = statementsOf(found).next().value;
+    const [path, list] = [join(from.value), [] as string[]];
+    const db = opened.get(path) ?? `__importedDatabase${opened.size}`;
+    if (!opened.has(path)) list.push(`${db} = ${open(`${JSON.stringify(from.value)}, { readwrite: true }`)}`);
+    opened.set(path, db);
+    for (const { type, local } of specifiers)
+      list.push(`${local.name} = ${type === "ImportNamespaceSpecifier" ? `{ db: ${db}, default: ${db} }` : db}`);
+    edits.push([index, index + found.length, list.map(text => `var ${text};`).join(" ") + found.replace(/.+/g, "")]);
+  }
+  return applyEdits(source, edits);
+}
+
 const REFUSED_REQUIRE = /\(\(\)=>\{throw new Error\("Cannot require module "\+("[^"]*")\);\}\)\(\)/g;
 function load(bundle: Bundle, entry: string, isScript = false) {
   useNames(bundle.origins.names());
-  let source = emulateLoader(bundle, entry, isScript);
+  let source = openDatabases(emulateLoader(bundle, entry, isScript));
   // The later stages know the bundler's spelling.
   source = source.replace(/^var \{require\}=import\.meta;/, "var require = import.meta.require;");
   source = applyEdits(

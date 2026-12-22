@@ -19,6 +19,7 @@
 #include <netinet/tcp.h>
 #include <openssl/pool.h>
 #include <openssl/rand.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/sendfile.h>
 #include <wtf/CryptographicallyRandomNumber.h>
@@ -125,6 +126,13 @@ static int socketAdopt(int fd, bool listens)
     int flags = fcntl(fd, F_GETFL);
     return flags < 0 || (listens && listen(fd, 512)) || fcntl(fd, F_SETFL, flags | O_NONBLOCK) ? -errno : fd;
 }
+// The clients whose protocol shows both sides if a transfer is cut short. See StaticClients.h.
+static BitVector* framed;
+static void markFramed(int fd, bool isFramed)
+{
+    if (framed && fd >= 0 && std::cmp_less(fd, framed->size()))
+        framed->quickSet(fd, isFramed);
+}
 static int socketAccept(int listener)
 {
     int fd = checked([&] { return accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK); });
@@ -133,8 +141,9 @@ static int socketAccept(int listener)
     fd = aboveStdio(fd);
     bsd_socket_nodelay(fd, 1);
     if (!std::exchange(hasAccepted, true))
-        accepted = new BitVector;
+        accepted = new BitVector, framed = new BitVector;
     accepted->ensureSize(std::bit_ceil(fd + 1u)), accepted->quickSet(fd);
+    framed->ensureSize(accepted->size()), framed->quickClear(fd);
     return fd;
 }
 static bool socketHasInput(int fd)
@@ -634,6 +643,7 @@ std::span<const Native> all()
         STATIC_NATIVE(socketAdopt),
         STATIC_NATIVE(socketAccept),
         STATIC_NATIVE(disownClient),
+        STATIC_NATIVE(markFramed),
         STATIC_NATIVE(mayResetClients),
         STATIC_NATIVE(socketUnlink),
         STATIC_NATIVE(socketShutDown),

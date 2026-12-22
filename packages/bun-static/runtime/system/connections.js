@@ -87,7 +87,11 @@ class NodeHTTPServerSocket {
     handle.channel = channel.owner = this;
     [this.#socket.watch.context, this.#socket.drainsOnReset] = [undefined, false];
     this.#parser = $sys.requestParser(require("./http").defaultHeaderSize());
-    (channel.hold(false), this.updateHold(), corkable.add(this));
+    (channel.hold(false), this.updateHold(), corkable.add(this), $sys.markFramed(channel.fd, true));
+  }
+  /** From now on, the end of the connection may pass for that of a transfer. So a full heap spares it if it is a Unix socket. */
+  loseFraming() {
+    $sys.markFramed(this.fd, false);
   }
 
   // TLS
@@ -220,6 +224,8 @@ class NodeHTTPServerSocket {
     const hasBody = !isConnect && !!(hasLength || hasEncoding);
     this.#since ||= $prelude.clock(1);
     this.#isTunnel ||= isConnect;
+    // A lenient parser may read such a body until the end of the input.
+    if (isConnect || (hasEncoding && this.#server.leniency)) this.loseFraming();
     [this.#hasHead, this.#hasPartialHead, this.#hasPartialBody, this.#isIdle] = [true, false, hasLength, false];
 
     const awaitsDrain = !!this.#current?.awaitsDrain;
@@ -425,6 +431,7 @@ class NodeHTTPServerSocket {
   }
   write(bytes) {
     if (this.closed || (this.#isShutDown && bytes.length)) return this.closed ? EBADF : EPIPE;
+    if (bytes.length) this.loseFraming();
     if (!this.#hasEnded) (this.uncork(), this.#transmit(bytes, true));
     this.#hasLongWrite ||= !!this.#hasPartialBody && bytes.length > 0 && this.unsent > 0;
     return !this.unsent;
@@ -561,6 +568,7 @@ class NodeHTTPServerSocket {
     return (this.#isStopped = !this.closed && !!(this.#hasPartialHead || this.#hasPartialBody));
   }
   detachParser(hasTakenRest) {
+    this.loseFraming();
     this.#isStopped = this.#passesReads = this.#isDetached = true;
     this.#isTunnel ||= hasTakenRest;
     this.#pause(FOR_BODY | FOR_FLOOD, false);
@@ -573,9 +581,11 @@ class NodeHTTPServerSocket {
     else this.detachParser(false);
   }
   leaveHttpAfterBody() {
+    this.loseFraming();
     [this.#passesReads, this.#leavesAfterBody] = [false, true];
   }
   leaveHttp() {
+    this.loseFraming();
     const [handle, channel] = [this.#handle, this.#channel];
     if ((this.uncork(), this.closed || this.#hasEnded)) return false;
     for (const response of this.#release()) response.release();

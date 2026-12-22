@@ -96,7 +96,7 @@ class Served extends Peer {
     super(owner, handlers);
     [this.#handle, this.#channel, this.context] = [handle, handle.channel, undefined];
     [handle.channel, this.#channel.owner] = [new Bypass(this, this.#channel), this];
-    (this.#channel.pause(false), this.#channel.hold(true));
+    (this.#channel.pause(false), this.#channel.hold(true), $sys.markFramed(this.#channel.fd, true));
   }
   onData(bytes) {
     const { corkable } = require("./connections");

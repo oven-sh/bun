@@ -678,3 +678,12 @@ __attribute__((callback (corker, ctx)))
 
 #pragma clang attribute pop
 }
+
+// Whether it is an HTTP/1 connection whose latest response has neither a length nor chunks.
+extern "C" bool uws_socket_ends_body_by_closing(us_socket_t *socket)
+{
+  auto check = []<typename Data>(Data *data) { return (data->state & Data::HTTP_BODY_MASK) == Data::HTTP_BODY_UNTIL_CLOSE; };
+  if (us_socket_kind(socket) == US_SOCKET_KIND_UWS_HTTP_TLS)
+    return check(((uWS::HttpResponse<true> *)socket)->getHttpResponseData());
+  return us_socket_kind(socket) == US_SOCKET_KIND_UWS_HTTP && check(((uWS::HttpResponse<false> *)socket)->getHttpResponseData());
+}

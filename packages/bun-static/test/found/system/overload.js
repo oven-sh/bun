@@ -6,13 +6,22 @@ import fs from "node:fs";
 import http from "node:http";
 import http2 from "node:http2";
 import net from "node:net";
+import { Readable } from "node:stream";
 import { Worker } from "node:worker_threads";
 
 const MB = 1e6;
 const nothing = () => {};
 const all = [];
 const requests = (count = 1) => "GET /work HTTP/1.1\r\nHost: a\r\n\r\n".repeat(count);
-const portOf = async server => (await once(server.listen(0, "127.0.0.1"), "listening"), server.address().port);
+/** In a case of Unix sockets, a port stands for a name. */
+const isLocal = /local/.test(process.argv[2]);
+let lastPort = process.pid * 10;
+const pathOf = port => "\0bun-static-overload-" + port;
+const addressOf = port => (isLocal ? { path: pathOf(port || ++lastPort) } : { port, host: "127.0.0.1" });
+const portOf = async server => (
+  await once(server.listen(addressOf(0)), "listening"),
+  server.address().port ?? lastPort
+);
 const answering = work => (request, response) => (request.url === "/" ? response.end("ok") : work(response, request));
 const viaHttp = work => () => {
   const server = http.createServer(answering(work));
@@ -24,6 +33,7 @@ const viaNet = work => () => {
 };
 const viaServe = work => () => {
   const fetch = request => new Response(request.url.endsWith("/") ? "ok" : work());
+  if (isLocal) return (Bun.serve({ unix: pathOf(++lastPort), idleTimeout: 0, fetch }), lastPort);
   return Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, fetch }).port;
 };
 const pieces = () => Array.from({ length: 20 }, () => Buffer.alloc(MB));
@@ -54,6 +64,8 @@ const CASES = {
 };
 // These take the parser that allowHTTP1 also has.
 for (const key of ["uploads", "pipelined", "deferred", "files", "unanswered"]) CASES[key + " emitted"] = CASES[key];
+CASES["uploads local"] = CASES.uploads;
+CASES["piped local"] = [viaHttp(response => Readable.from(pieces()).pipe(response)), 100, requests];
 
 /** It is never touched. */
 const ballast = (globalThis.ballast = []);
@@ -64,7 +76,7 @@ function leave(megabytes) {
   ballast.length -= megabytes / 20;
   Bun.gc(true);
 }
-const connect = port => net.connect(port, "127.0.0.1").on("error", nothing);
+const connect = port => net.connect(addressOf(port)).on("error", nothing);
 const session = port => http2.connect("http://127.0.0.1:" + port).on("error", nothing);
 const isAnswered = stream =>
   new Promise(resolve => stream.on("data", x => resolve(x.includes("ok"))).on("close", () => resolve(false)));
@@ -78,7 +90,7 @@ async function echoes(socket) {
 }
 
 const [name, role] = process.argv.slice(2);
-if (!name) console.log([...Object.keys(CASES), "steady", "gaps", "others"].join());
+if (!name) console.log([...Object.keys(CASES), "steady", "gaps", "others", "unframed local"].join());
 else if (name === "steady") {
   // The program needs that memory for itself, and its clients add nothing that stays.
   leave(200);
@@ -115,6 +127,38 @@ else if (name === "steady") {
   for (const own = clients.pop(); !own.destroyed;) await echoes(own).catch(nothing);
   await Promise.all(clients.map(echoes));
   (console.log("goes on"), process.exit());
+} else if (name === "unframed local") {
+  // If these were cut, their clients could take them for complete.
+  const [first, { promise: isOver, resolve }] = [Buffer.alloc(MB), Promise.withResolvers()];
+  const send = target => (target.write(first), isOver.then(() => target.end("last")));
+  const start = x => void send({ write: y => x.enqueue(y), end: y => (x.enqueue(y), x.close()) }).catch(nothing);
+  const [ofHttp, ofServe] = [await viaHttp(send)(), viaServe(() => new ReadableStream({ start }))()];
+  const takeOver = (_, socket) => send(socket);
+  const ofTunnels = await portOf(http.createServer().on("upgrade", takeOver).on("connect", takeOver));
+  async function begin(port, request) {
+    const client = connect(port);
+    return (client.write(request), await once(client, "readable"), client);
+  }
+  const spared = [
+    await begin(ofHttp, "GET /work HTTP/1.0\r\n\r\n"),
+    await begin(ofServe, "GET /work HTTP/1.0\r\nHost: a\r\n\r\n"),
+    await begin(await viaHttp(x => (x.removeHeader("transfer-encoding"), send(x)))(), requests()),
+    await begin(await viaHttp(x => send(x.socket))(), requests()),
+    await begin(ofTunnels, "GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: x\r\n\r\n"),
+    await begin(ofTunnels, "CONNECT a:1 HTTP/1.1\r\nHost: a\r\n\r\n"),
+    await begin(await viaNet(send)(), requests()),
+  ];
+  const cut = [await begin(ofHttp, requests()), await begin(ofServe, requests())];
+  const endsWith = end => async client =>
+    Buffer.concat(await client.toArray())
+      .toString()
+      .endsWith(end);
+  leave(60);
+  const looksWhole = await Promise.all(cut.map(endsWith("0\r\n\r\n")));
+  resolve();
+  const isWhole = await Promise.all(spared.map(endsWith("last")));
+  console.log(looksWhole.includes(true) || isWhole.includes(false) ? [looksWhole, isWhole] : "goes on");
+  process.exit();
 } else if (role) {
   fs.writeFileSync("body", Buffer.alloc(MB));
   leave(name.startsWith("unanswered") ? 1200 : 600);
@@ -128,11 +172,13 @@ else if (name === "steady") {
   function newClient() {
     const client = input ? connect(port) : session(port).request({ ":path": "/work" }).on("error", nothing);
     if (input) client.pause().write(bytes);
+    // One that does not read hears nothing of an ordinary end.
+    if (isLocal) setInterval(() => client.write("\r\n"), 100);
     return new Promise(resolve => client.on("close", resolve));
   }
   await Promise.any(Array.from({ length: count }, newClient));
   while (!(await (input ? ask(connect(port)) : isAnswered(session(port).request().on("error", nothing)))));
   // In these, the kernel cannot tell it from the others.
-  const isSpared = /sessions|greetings|together/.test(name) || !idle.destroyed;
+  const isSpared = /sessions|greetings|together|uploads local/.test(name) || !idle.destroyed;
   (console.log(isSpared ? "goes on" : "an idle client was reset"), child.kill(), process.exit());
 }

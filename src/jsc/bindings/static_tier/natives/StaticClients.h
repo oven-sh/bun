@@ -1,16 +1,22 @@
 // The part of StaticNetwork.cpp for shedding.h.
 #pragma once
 
+extern "C" bool uws_socket_ends_body_by_closing(us_socket_t*);
+
+struct Client {
+    int fd;
+    bool isFramed;
+};
 // Only this thread closes them. Those of the engine, of workers and of addons are not among them.
-static Vector<int> ownClients()
+static Vector<Client> ownClients()
 {
-    Vector<int> found;
+    Vector<Client> found;
     for (size_t fd = 0; accepted && fd < accepted->size(); fd++)
         if (accepted->get(fd))
-            found.append(fd);
+            found.append({ static_cast<int>(fd), framed->get(fd) });
     for (auto* group = serving ? serving->data.head : nullptr; group; group = group->next)
         for (auto* socket = group->head_sockets; socket; socket = socket->next)
-            found.append(us_socket_get_fd(socket));
+            found.append({ us_socket_get_fd(socket), !uws_socket_ends_body_by_closing(socket) });
     return found;
 }
 // As tcp_info of the kernel. That of an older libc ends before these.
@@ -34,17 +40,33 @@ static bool hasUnreadInput(int fd)
     int count;
     return !ioctl(fd, FIONREAD, &count) && count;
 }
+// A Unix socket has no reset, so both sides see an ordinary end. Nor does the kernel count its input. Returns whether it was cut.
+static bool cutIfLocal(int fd, Clients which)
+{
+    int family, unread;
+    socklen_t size = sizeof family;
+    pollfd ended { fd, 0, 0 };
+    if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &family, &size) || family != AF_UNIX || poll(&ended, 1, 0) || ioctl(fd, TIOCOUTQ, &unread))
+        return false;
+    if (!(unread >= 32 << 10 || which == Clients::All || (which == Clients::Busy && hasUnreadInput(fd))) || shutdown(fd, SHUT_RDWR))
+        return false;
+    // As after a reset, no further request is served.
+    for (char input[4096]; recv(fd, input, sizeof input, MSG_DONTWAIT) > 0;) {
+    }
+    return true;
+}
 
 void resetClients(Clients which)
 {
     auto sockets = ownClients();
     uint64_t much = which == Clients::All ? 0 : 16 << 10;
-    for (int fd : sockets)
+    for (auto [fd, isFramed] : sockets)
         if (auto traffic = which == Clients::Heaviest ? trafficOf(fd) : std::nullopt)
             much = std::max(much, traffic->received / 4);
     unsigned count = 0;
-    for (int fd : sockets) {
+    for (auto [fd, isFramed] : sockets) {
         auto traffic = trafficOf(fd);
+        count += !traffic && isFramed && cutIfLocal(fd, which);
         if (!traffic || !(traffic->unsent || traffic->received >= much || (which == Clients::Busy && hasUnreadInput(fd))))
             continue;
         // The descriptor stays open. To its owner, the two calls look like a reset from the peer.

@@ -1050,7 +1050,8 @@ pub(super) fn finalize_bundle(
 
     if dev.graphs.bundling_failures.is_empty() {
         if current_bundle!().had_reload_event {
-            let clear_terminal = !bun_output::scope_is_visible!(DevServer)
+            let clear_terminal = !bun_watcher::has_warned()
+                && !bun_output::scope_is_visible!(DevServer)
                 && !dev
                     .vm()
                     .env_loader()

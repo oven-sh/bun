@@ -4708,35 +4708,11 @@ pub mod bv2_impl {
                     parse_task.contents_or_fd = parse_task::ContentsOrFd::Contents(source_code);
                     this.graph.pool().schedule(parse_task);
 
-                    if let Some(bun_watcher) = &this.bun_watcher {
-                        'add_watchers: {
-                            if !this.should_add_watcher_plugin(path.namespace, path.text) {
-                                break 'add_watchers;
-                            }
-
-                            // TODO: support explicit watchFiles array. this is not done
-                            // right now because DevServer requires a table to map
-                            // watched files and dirs to their respective dependants.
-                            let file = if bun_watcher::REQUIRES_FILE_DESCRIPTORS {
-                                match bun_sys::File::open(
-                                    &bun_paths::Path::from(path.text),
-                                    bun_watcher::WATCH_OPEN_FLAGS,
-                                    0,
-                                ) {
-                                    bun_sys::Result::Ok(file) => Some(file),
-                                    bun_sys::Result::Err(_) => break 'add_watchers,
-                                }
-                            } else {
-                                None
-                            };
-
-                            // Failures to watch are intentionally ignored.
-                            let _ = bun_watcher.add_file(
-                                file,
-                                path.text,
-                                bun_wyhash::hash(path.text) as u32,
-                            );
-                        }
+                    // TODO: a `watchFiles` array. DevServer needs a table from watched paths to their dependants.
+                    if let Some(bun_watcher) = &this.bun_watcher
+                        && this.should_add_watcher_plugin(path.namespace, path.text)
+                    {
+                        let _ = bun_watcher.add_file_by_path_slow(path.text);
                     }
                 }
                 jsc_api::JSBundler::LoadValue::Err(msg) => {

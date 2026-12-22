@@ -295,6 +295,13 @@ console.log(old === require, old.main.require("os").EOL);`,
       ],
     ]),
   ),
+  "a listed directory has the name of a built-in module": [
+    {
+      "main.cjs": `console.log(typeof require("events")); if (process.argv[9]) require(__dirname);
+      for (const name of require("fs").readdirSync(__dirname + "/events")) console.log(require("./events/" + name));`,
+      "events/ready.cjs": `module.exports = "ready";`,
+    },
+  ],
   "a package checks for an optional one": [
     {
       "main.mjs": `import "asking";`,

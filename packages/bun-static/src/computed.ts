@@ -380,7 +380,7 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
   // As in AOT, what a computed name finds can also be listed, and read if it is data.
   if (reads && LISTS.test(source) && uses.some(({ kind }) => kind === "require" || kind === "import"))
     for (const file of found)
-      if (packageOf(file) === packageOf(path) && existsSync(file) && file !== entry)
+      if (packageOf(file) === packageOf(path) && existsSync(file) && statSync(file).isFile() && file !== entry)
         embed(file, !(hasMeta ? /\.[cm]?[jt]sx?$/ : COMMENTED).test(file));
   for (const [n, file] of located) {
     const url = JSON.stringify(metaOf(virtualPath(file, entry)).url);

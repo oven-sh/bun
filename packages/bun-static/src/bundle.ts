@@ -414,7 +414,10 @@ class Revealer {
         return drivers.filter(name => name !== packageOf(path) && present.has(resolveName(name, path, isRequired)!));
       },
       isSpelled: word => (this.wishes.add(word), !!this.lessons.words?.has(word)),
-      found: this.lessons.contents?.get(path)?.flatMap(i => (i.kind === "import-statement" ? [] : i.file)) ?? [],
+      found:
+        this.lessons.contents
+          ?.get(path)
+          ?.flatMap(i => (i.kind === "import-statement" || isBuiltin(i.name) ? [] : i.file)) ?? [],
     });
   }
 }

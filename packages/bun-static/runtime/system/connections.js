@@ -586,6 +586,13 @@ class NodeHTTPServerSocket {
   }
 }
 
+/** As resetIfOverloaded, for a connection that the module parses itself: one of allowHTTP1, or of emit("connection"). */
+function isQueueOverloaded(state) {
+  const [count, sheddings] = [state.outgoing.length, $prelude.shedLoad()];
+  if (count <= 2) state.sheddings = sheddings;
+  return (sheddings !== state.sheddings || count > MAX_WAITING) && $sys.mayResetClients();
+}
+
 const isolated = callback => error => {
   try {
     callback(error);
@@ -603,4 +610,4 @@ function isolateCallbacks(socket) {
   };
 }
 
-module.exports = { NodeHTTPServerSocket, corkable, isolateCallbacks };
+module.exports = { NodeHTTPServerSocket, corkable, isQueueOverloaded, isolateCallbacks };

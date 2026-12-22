@@ -14,7 +14,10 @@ const all = [];
 const requests = (count = 1) => "GET /work HTTP/1.1\r\nHost: a\r\n\r\n".repeat(count);
 const portOf = async server => (await once(server.listen(0, "127.0.0.1"), "listening"), server.address().port);
 const answering = work => (request, response) => (request.url === "/" ? response.end("ok") : work(response, request));
-const viaHttp = work => () => portOf(http.createServer(answering(work)));
+const viaHttp = work => () => {
+  const server = http.createServer(answering(work));
+  return portOf(name.endsWith("emitted") ? net.createServer(x => server.emit("connection", x)) : server);
+};
 const viaNet = work => () => {
   const serve = socket => data => (data.includes("/work") ? work(socket) : socket.end("ok"));
   return portOf(net.createServer(socket => socket.on("error", nothing).once("data", serve(socket))));
@@ -49,6 +52,8 @@ const CASES = {
   files: [viaHttp(async response => response.end(await fs.promises.readFile("body"))), 1, () => requests(1000)],
   unanswered: [viaHttp(nothing), 1, () => requests(1e6)],
 };
+// These take the parser that allowHTTP1 also has.
+for (const key of ["uploads", "pipelined", "deferred", "files", "unanswered"]) CASES[key + " emitted"] = CASES[key];
 
 /** It is never touched. */
 const ballast = (globalThis.ballast = []);
@@ -112,7 +117,7 @@ else if (name === "steady") {
   (console.log("goes on"), process.exit());
 } else if (role) {
   fs.writeFileSync("body", Buffer.alloc(MB));
-  leave(name === "unanswered" ? 1200 : 600);
+  leave(name.startsWith("unanswered") ? 1200 : 600);
   console.log(await CASES[name][0]());
 } else {
   const [, count, input] = CASES[name];

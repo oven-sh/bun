@@ -33,6 +33,8 @@ const forEngine = (name: string, key: string, value: string) =>
 const onlyForEngine = (name: string, key: string, value: string) =>
   atEnd(`$prelude.showToEngine(${name}.prototype, Symbol.for("::bunStatic${key}::"), ${value});`);
 const LEAVE_HTTP = `function (socket, request) { this[kLeaveHttp]?.(socket, request); if (this[kLeaveHttp] && socket.encrypted && socket._handle) require("./connections").isolateCallbacks(socket); }`;
+/** Until they are aborted, the responses that wait would take more output. */
+const CLOSE_IF_OVERLOADED = `if (state.outgoing.length && require("./connections").isQueueOverloaded(state)) socket.destroy(), process.nextTick(abortOutgoing, state.outgoing);`;
 /** The engine's node:http2 and ws connect through these, and a program may replace them to restrict that. */
 const mirrors = (module: string, ...keys: string[]) =>
   atEnd(`$prelude.mirror(module.exports, "node:${module}", ${JSON.stringify(keys)});`);
@@ -125,6 +127,11 @@ export const patches: Area["patches"] = {
     [/\$newArrayWithSize\(/g, "new Array("],
     [/\$putByValDirect\((\w+), (\w+), /g, "($1[$2] = "],
     [/defineProperty\(server, "\w+", \{|function assignablePeerMember.*\s*return \{/g, "$& __proto__: null,"],
+    // A handle takes a read of its "fd" for the program's, and is then never reset.
+    ["socket._handle?.fd >= 0", "(socket._handle?.channel ?? socket._handle)?.fd >= 0"],
+    [/^function parserOnIncoming\(.*/m, `$&${CLOSE_IF_OVERLOADED}`],
+    // Connections with the native parser also get here, and have no "sheddings".
+    ["state.outgoingData += delta;", `$& if (delta > 0 && state.sheddings !== undefined) ${CLOSE_IF_OVERLOADED}`],
     // An https.Server is no http.Server.
     onlyForEngine(`require("node:events")`, "LeaveHttp", LEAVE_HTTP),
   ],

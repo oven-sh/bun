@@ -6274,7 +6274,7 @@ describe.concurrent("a chain of unused import aliases takes linear time", () => 
       exitCode: 0,
     });
     // Windows counts in ticks of 15.6 ms.
-    return Number(proc.resourceUsage().cpuTime.total) + (isWindows ? 4 * 15_600 : 0);
+    return Number(proc.resourceUsage().cpuTime.total) + (isWindows ? 2 * 15_600 : 0);
   }
 
   it.each([

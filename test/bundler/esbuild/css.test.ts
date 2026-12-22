@@ -422,7 +422,13 @@ describe("bundler", () => {
       ],
       "/file.css": ['The name "x" never appears in "file.css"'],
     },
-    backend: "cli",
+    bundleWarnings: {
+      "/styles.module.css": [
+        // TODO: renable when we support :local and :global
+        // 'The global name "y" is defined in file.module.css. Use the ":local" selector to change "y" into a local name.',
+        // 'The global name "x" is defined in file.css. Use the "local-css" loader for "file.css" to enable local names.',
+      ],
+    },
   });
 
   itBundled("css/ImportCSSFromJSComposesFromNotCSS", {
@@ -2166,7 +2172,8 @@ c {
     onAfterBundle(api) {
       for (const file of files) {
         console.log("Checking snapshot:", file);
-        expect(withoutCharset(api.readFile(`/out${file}`))).toMatchSnapshot(`/out${file}`);
+        const css = api.readFile(`/out${file}`);
+        expect(file.startsWith("/at-charset/") ? withoutCharset(css) : css).toMatchSnapshot(`/out${file}`);
       }
     },
   });

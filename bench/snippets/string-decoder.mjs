@@ -31,7 +31,7 @@ for (const [name, encoding, fill] of [
   ["latin1", "utf8", Buffer.from("déjà vu, café ")],
   ["japanese", "utf8", Buffer.from("吾輩は猫である。")],
   ["one invalid byte", "utf8", Buffer.concat([Buffer.of(0xff), Buffer.alloc(60_000, "猫")])],
-  ["windows-1252", "utf8", Buffer.from("Hello World! ".repeat(10) + "café", "latin1")],
+  ["windows-1252", "utf8", Buffer.from("café " + "Hello World! ".repeat(10), "latin1")],
   ["emoji", "utf16le", Buffer.from("Hello 💕", "utf16le")],
   ["bytes", "base64", short],
   ["bytes", "hex", short],

@@ -1,3 +1,4 @@
+import { isRope } from "bun:jsc";
 import { describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, withoutAggressiveGC } from "harness";
 import vm from "node:vm";
@@ -599,7 +600,7 @@ describe("the encoding argument", () => {
     const spellings = [
       name.toUpperCase(),
       [...name].reduce((rope, character) => rope + character),
-      `  ${name}  `.slice(2, -2),
+      Buffer.from(`  ${name}  `).toString().slice(2, -2),
       Buffer.from(name, "utf16le").toString("utf16le"),
     ];
     expect(spellings.map(spelling => new RealStringDecoder(spelling).encoding)).toEqual([name, name, name, name]);
@@ -631,6 +632,7 @@ describe("the receiver", () => {
 
   it.each(["write", "end", "text"])("is checked before the arguments of %s()", method => {
     const decoder = new RealStringDecoder();
+    // Node takes a proxy of a decoder, and an object that inherits from one.
     const proxies = [new Proxy(decoder, {}), new Proxy(new FakeStringDecoderCall(), {})];
     for (const receiver of [undefined, null, 1, "a", {}, Object.create(decoder), ...proxies]) {
       expect(thrownBy(() => decoder[method].call(receiver))).toEqual(
@@ -666,6 +668,7 @@ describe("the receiver", () => {
       RealStringDecoder.call(decoder, "hex");
       return `${decoder.encoding} ${decoder.end(fromHex("ac"))}`;
     });
+    // In Node a real decoder starts over too.
     expect(results).toEqual(["hex ac", "hex €"]);
   });
 
@@ -880,7 +883,7 @@ describe("agrees with a model built on Buffer#toString", () => {
   });
 
   describe.each(["a", "é", "あ", "😀"])("utf8: a run of %s", fill => {
-    it.each([4, 16, 32, 64, 256, 1024, 4096])("of about %d bytes, with something else in it", size => {
+    it.each([4, 16, 32, 64, 256, 1024, 4096, 16_384, 40_000])("of about %d bytes, with something else in it", size => {
       const calls = [];
       for (const length of [size, size + 1]) {
         for (const other of ["", "c3bf", "c480", "f09f9880", "80", "c3", "eda080"]) {
@@ -891,6 +894,16 @@ describe("agrees with a model built on Buffer#toString", () => {
           }
         }
       }
+      expectSame("utf8", calls);
+    });
+
+    // Above 16 KiB the units go into a buffer that can grow.
+    it.each([96, 18_000])("of %d bytes, with something ill-formed at its end", size => {
+      const text = Buffer.concat([fromHex("a9"), Buffer.from("abĀ"), Buffer.alloc(size, fill)]);
+      const calls = ["", "c3", "e381", "f09f98", "f08080", "80", "ff61", "80e381"].flatMap(last => [
+        ["write", fromHex("c3")],
+        ["end", Buffer.concat([text, fromHex(last)])],
+      ]);
       expectSame("utf8", calls);
     });
   });
@@ -908,22 +921,33 @@ describe("agrees with a model built on Buffer#toString", () => {
     expectSame("utf8", calls);
   });
 
-  it.each(["utf8", "utf16le", "base64"])("%s: a chunk of more than 16 MiB", encoding => {
+  it.each([
+    ...["utf8", "utf16le", "base64"].map(encoding => [encoding, "write"]),
+    ...allEncodings.map(encoding => [encoding, "end"]),
+  ])("%s: %s() of a chunk of more than 16 MiB", (encoding, method) => {
     const bytes = Buffer.alloc(2 ** 24 + 3, "a");
     bytes.write("a9", "hex");
     bytes.write("3dd8", bytes.length - 2, "hex");
-    for (const method of ["write", "end"]) {
-      const [actual, expected] = [new RealStringDecoder(encoding), new Model(encoding)].map(decoder => {
-        decoder.write(fromHex("c3"));
-        const text = decoder[method](bytes);
-        return [text.length, text.slice(0, 4), text.slice(-4), stateOf(decoder)];
-      });
-      expect(actual).toEqual(expected);
-    }
+    const [actual, expected] = [new RealStringDecoder(encoding), new Model(encoding)].map(decoder => {
+      decoder.write(fromHex("c3"));
+      const text = decoder[method](bytes);
+      return { text, summary: [text.length, text.slice(0, 4), text.slice(-4), stateOf(decoder)] };
+    });
+    expect(actual.summary).toEqual(expected.summary);
+    expect(actual.text === expected.text).toBe(true);
   });
 });
 
-it.each([1, 20, 100, 5000])("Latin-1 text stays 8-bit behind a split character: %d more", count => {
+it("a split character makes a rope only in a chunk of more than 16 MiB", () => {
+  const ropes = [8, 1024, 2 ** 24, 2 ** 24 + 1].map(size => {
+    const decoder = new RealStringDecoder();
+    decoder.write(fromHex("c3"));
+    return isRope(decoder.write(Buffer.alloc(size, "a").fill(0xa9, 0, 1)));
+  });
+  expect(ropes).toEqual([false, false, false, true]);
+});
+
+it.each([1, 20, 100, 5000, 10_000])("Latin-1 text stays 8-bit behind a split character: %d more", count => {
   for (const fill of ["aa", "é"]) {
     const rest = Buffer.alloc(2 * count, fill);
     const decoder = new RealStringDecoder();
@@ -968,37 +992,39 @@ it("a chunk that is too long for a string is consumed all the same", async () =>
 });
 
 // Windows has no Bun.mmap.
-describe.skipIf(isWindows)("the last byte of a mapped file can change during write()", () => {
+describe.skipIf(isWindows)("a byte of a mapped file can change during write()", () => {
   it.concurrent.each([
     // A byte that changes after the scan for ASCII is copied as it is.
-    ["utf8", /^[a\ufffd]?a{127}[a\ufffd\xe3\xff]?$/],
-    ["ascii", /^a{127}[ac\x7f]$/],
-  ])("%s", async (encoding, expected) => {
+    ["utf8", "the last", 127, /^[a\ufffd]?a{127}[a\ufffd\xe3\xff]?$/],
+    ["ascii", "the last", 127, /^a{127}[ac\x7f]$/],
+    ["ascii", "the one before a 0xff", 126, /^a{126}[ac\x7f]\x7f$/],
+  ])("%s: %s", async (encoding, _, at, expected) => {
     const fixture = `
       import { StringDecoder } from "node:string_decoder";
       const bytes = Bun.mmap("bytes");
-      const last = bytes.length - 1;
       if (!Bun.isMainThread) {
         postMessage("ready");
-        for (let i = 0; ; i++) Atomics.store(bytes, last, i & 1 ? 0xe3 : i & 2 ? 0xff : 0x61);
+        for (let i = 0; ; i++) Atomics.store(bytes, ${at}, i & 1 ? 0xe3 : i & 2 ? 0xff : 0x61);
       }
       await new Promise((onmessage, onerror) => Object.assign(new Worker(import.meta.url), { onmessage, onerror }));
       const decoder = new StringDecoder("${encoding}");
       // The threads may seldom run at the same time, hence the deadline.
       const deadline = performance.now() + 1000;
-      for (let changes = 0, seen = bytes[last]; changes === 0 || (changes < 5000 && performance.now() < deadline); ) {
+      for (let changes = 0, seen = bytes[${at}]; changes === 0 || (changes < 5000 && performance.now() < deadline); ) {
         const text = decoder.write(bytes);
         if (!${expected}.test(text)) throw new Error("got " + JSON.stringify(text));
-        const now = Atomics.load(bytes, last);
+        const now = Atomics.load(bytes, ${at});
         if (now !== seen) changes++;
         seen = now;
+        if (changes === 0 && performance.now() > deadline + 2000) throw new Error("the byte never changed");
         const { lastNeed, lastTotal } = decoder;
         if (lastNeed > lastTotal || lastTotal > 4) throw new Error("needs " + lastNeed + " of " + lastTotal);
       }
       console.log("done");
       process.exit(0);
     `;
-    using dir = tempDir("string-decoder-changing", { "fixture.mjs": fixture, "bytes": Buffer.alloc(128, "a") });
+    const bytes = Buffer.alloc(128, "a").fill(0xff, at + 1);
+    using dir = tempDir("string-decoder-changing", { "fixture.mjs": fixture, bytes });
     await using proc = Bun.spawn({ cmd: [bunExe(), "fixture.mjs"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });

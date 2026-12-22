@@ -626,7 +626,7 @@ impl<'a> JsLocal<'a, JSObject> {
         JSC__JSObject__putDirectByBuiltinName(self, heap, key, value.as_value(), enumerable);
     }
 
-    /// As [`define`](Self::define), with `[[DefineOwnProperty]]`: a proxy is asked, and an object that refuses throws.
+    /// As [`define`](Self::define), with `[[DefineOwnProperty]]`: an object that refuses throws, but a proxy ignores a private name.
     pub fn define_or_throw<T>(
         self,
         cx: &mut JsScope<'a>,

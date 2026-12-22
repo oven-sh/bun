@@ -66,7 +66,7 @@ impl Splitter {
             match *chunk {
                 [] if incomplete == Incomplete::Hold => return (Head::default(), chunk),
                 [byte, ref rest @ ..]
-                    if self.encoding != Encoding::Utf8 || is_continuation(byte) =>
+                    if self.encoding != Encoding::Utf8 || !strings::is_utf8_char_boundary(byte) =>
                 {
                     self.hold(byte);
                     chunk = rest;
@@ -139,8 +139,4 @@ impl Tail {
         };
         Some(Self { len, total })
     }
-}
-
-fn is_continuation(byte: u8) -> bool {
-    byte & 0xC0 == 0x80
 }

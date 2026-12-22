@@ -13,9 +13,7 @@ use bun_jsc::bindgen::{BufferSource, JsHeap, JsLocal, JsPayload, JsScope, JsWrap
 use bun_jsc::js_object::Enumerable;
 use bun_jsc::{BuiltinName, ErrorCode, JSArrayBufferView, JSObject, JSString};
 
-use crate::generated_bindgen::string_decoder::{
-    StringDecoderEncoding as EncodingName, js_StringDecoder,
-};
+use crate::generated_bindgen::string_decoder::js_StringDecoder;
 use crate::node::types::{ENCODING_MAP, Encoding as BufferEncoding};
 use splitter::Splitter;
 
@@ -50,6 +48,18 @@ impl Encoding {
             BufferEncoding::Hex => Self::Hex,
         })
     }
+
+    fn for_buffer(self) -> BufferEncoding {
+        match self {
+            Self::Utf8 => BufferEncoding::Utf8,
+            Self::Utf16le => BufferEncoding::Utf16le,
+            Self::Latin1 => BufferEncoding::Latin1,
+            Self::Ascii => BufferEncoding::Ascii,
+            Self::Base64 => BufferEncoding::Base64,
+            Self::Base64url => BufferEncoding::Base64url,
+            Self::Hex => BufferEncoding::Hex,
+        }
+    }
 }
 
 /// A longer chunk is left to what `Buffer#toString` uses, which owns the errors for a string that is too long.
@@ -65,7 +75,7 @@ pub(crate) struct StringDecoder {
     splitter: Cell<Splitter>,
 }
 
-// The object stays in the 32-byte size class, which it would not with the four bytes of an `EncodingName`.
+// The object stays in the 32-byte size class.
 const _: () = assert!(size_of::<StringDecoder>() == 8);
 
 impl StringDecoder {
@@ -88,7 +98,7 @@ impl StringDecoder {
         encoding: JsLocal<'a>,
     ) -> Result<'a, JsLocal<'a, JSObject>> {
         let decoder = Self::constructor(cx, encoding)?;
-        let encoding = decoder.get_encoding().to_js_string(&cx.heap);
+        let encoding = decoder.get_encoding(&cx.heap);
         let decoder = decoder.into_js(&cx.heap).as_value();
         let constructor = js_StringDecoder::get_constructor(cx.global());
         match this.downcast::<JSObject>() {
@@ -116,16 +126,8 @@ impl StringDecoder {
         self.splitter.get().total()
     }
 
-    pub(crate) fn get_encoding(&self) -> EncodingName {
-        match self.splitter.get().encoding() {
-            Encoding::Utf8 => EncodingName::Utf8,
-            Encoding::Utf16le => EncodingName::Utf16le,
-            Encoding::Latin1 => EncodingName::Latin1,
-            Encoding::Ascii => EncodingName::Ascii,
-            Encoding::Base64 => EncodingName::Base64,
-            Encoding::Base64url => EncodingName::Base64url,
-            Encoding::Hex => EncodingName::Hex,
-        }
+    pub(crate) fn get_encoding<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
+        self.splitter.get().encoding().for_buffer().to_js(heap)
     }
 
     #[inline]
@@ -256,7 +258,7 @@ impl StringDecoder {
         let mut splitter = self.splitter.get();
         let (head, body) = splitter.split(chunk, incomplete);
         self.splitter.set(splitter);
-        transcode::to_js(heap, splitter.encoding(), &head, body)
+        transcode::to_js(heap, splitter.encoding(), &head, body, incomplete)
             .map_err(|_| heap.memory_allocation_failed())
     }
 
@@ -271,15 +273,7 @@ impl StringDecoder {
         let (head, body) = splitter.split(chunk, Incomplete::Hold);
         let (tail, _) = splitter.split(&[], incomplete);
         self.splitter.set(splitter);
-        let encoding = match splitter.encoding() {
-            Encoding::Utf8 => BufferEncoding::Utf8,
-            Encoding::Utf16le => BufferEncoding::Utf16le,
-            Encoding::Latin1 => BufferEncoding::Latin1,
-            Encoding::Ascii => BufferEncoding::Ascii,
-            Encoding::Base64 => BufferEncoding::Base64,
-            Encoding::Base64url => BufferEncoding::Base64url,
-            Encoding::Hex => BufferEncoding::Hex,
-        };
+        let encoding = splitter.encoding().for_buffer();
         let text =
             |bytes| heap.create_string(crate::webcore::encoding::to_bun_string(bytes, encoding));
         Ok(heap.concat_strings([text(&head)?, text(body)?, text(&tail)?])?)

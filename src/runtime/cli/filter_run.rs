@@ -92,7 +92,9 @@ impl PrintBuf {
 }
 
 fn write_to_stdout(bytes: &[u8]) {
-    let _ = bun_sys::File::borrow(&bun_sys::Fd::stdout()).write_all(bytes);
+    let _ = bun_sys::write_all_to_stdio_or_give_up(bun_sys::Fd::stdout(), bytes, || {
+        SHOULD_ABORT.load(Ordering::SeqCst)
+    });
 }
 
 /// Where both readers of a script deliver.

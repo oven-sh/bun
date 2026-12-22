@@ -44,6 +44,8 @@ function readGnuBuildId(path: string) {
   expect(at).toBeGreaterThan(0);
   return file.subarray(at + 16, at + 36).toString("hex");
 }
+// Every write to /dev/full fails with ENOSPC, as on a full disk.
+const toFullDisk = ["sh", "-c", 'exec "$0" "$@" > /dev/full'];
 const main = `console.log("ran");\n`;
 const crashes = (name: string) =>
   `import { read } from "bun:ffi";\nfunction ${name}() { return read.u8(8, 0); }\nconsole.log(${name}());\n`;
@@ -65,6 +67,21 @@ describe.concurrent("where it shows", () => {
     expect(await asked(app, folder)).toEqual({ stdout: id + "\n", stderr: "", exitCode: 0 });
     expect(readFromFile(app)).toEqual([id]);
     expect(await run([app], folder)).toEqual({ stdout: "ran\n", stderr: "", exitCode: 0 });
+  });
+  test.skipIf(!isLinux)("what is asked for fails if it cannot be printed", async () => {
+    const { folder, app } = await ran();
+    using out = tempDir("aot-build-id-explained", {});
+    for (const { stderr, exitCode } of await Promise.all([
+      run(
+        [...toFullDisk, bunExe(), "compile", "--explain=json", "main.js", "--outfile", join(String(out), "app")],
+        folder,
+      ),
+      run([...toFullDisk, app], folder, { BUN_OPTIONS: "--aot-build-id" }),
+      run([...toFullDisk, bunExe(), "build", "--aot-stored-strings", app], folder, { BUN_OPTIONS: undefined }),
+    ])) {
+      expect(stderr).toEndWith("error: Cannot write standard output: ENOSPC: No space left on device\n");
+      expect(exitCode).toBe(2);
+    }
   });
   test.skipIf(isASAN)("a crash report has it in a line of its own", async () => {
     const { id, folder, app } = await peeks();
@@ -122,6 +139,14 @@ describe.concurrent.skipIf(isASAN)("the link of a crash report", () => {
       stdout: "",
       stderr: `error: --aot-decode-crash-report: the report is from the build whose ID starts with ${one.id.slice(0, 16)}, but this executable's build ID starts with ${two.id.slice(0, 16)}. Only the build that crashed can decode its report\n`,
       exitCode: 1,
+    });
+  });
+  test.skipIf(!isLinux)("reading it fails if the frames cannot be printed", async () => {
+    const { folder, app, link } = await crash(peeks);
+    expect(await run([...toFullDisk, app], folder, { BUN_OPTIONS: "--aot-decode-crash-report=" + link })).toEqual({
+      stdout: "",
+      stderr: "error: Cannot write standard output: ENOSPC: No space left on device\n",
+      exitCode: 2,
     });
   });
   test("a link that names no build is refused", async () => {

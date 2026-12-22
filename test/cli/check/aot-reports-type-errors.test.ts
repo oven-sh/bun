@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, tempDir } from "harness";
 import { endChildren, longLimit, spawn } from "../children";
 
 afterAll(endChildren);
@@ -50,6 +50,29 @@ test.concurrent.each(["--threads=1", "--threads=4"])(
       exitCode: 1,
     });
     expect(await check(String(dir), threads, "--aot", "app.ts")).toEqual(plain);
+  },
+  longLimit,
+);
+
+// Every write to /dev/full fails with ENOSPC, as on a full disk.
+test.concurrent.skipIf(!isLinux).each([
+  ["--no-pretty", "label.ts"],
+  ["--pretty", "label.ts"],
+  ["--explain=json", "evaluates.ts"],
+])(
+  "bun check --aot %s exits 2 with an error when stdout can't be written",
+  async (flag, entry) => {
+    using dir = tempDir("check-aot-full-stdout", { ...files, "evaluates.ts": `export const one = eval("1");\n` });
+    await using proc = spawn({
+      cmd: ["sh", "-c", 'exec "$0" "$@" > /dev/full', bunExe(), "check", "--aot", entry, flag],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain("error: Cannot write standard output: ENOSPC: ");
+    expect(exitCode).toBe(2);
   },
   longLimit,
 );

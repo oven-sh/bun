@@ -869,6 +869,56 @@ pub fn flush_guard() -> FlushGuard {
     FlushGuard(())
 }
 
+/// What stdout is to the running command.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StdoutRole {
+    Log,
+    Result,
+    LostResult { errno: i32 },
+}
+
+/// -1, 0, or the errno.
+static STDOUT_ROLE: AtomicI32 = AtomicI32::new(-1);
+
+pub fn stdout_role() -> StdoutRole {
+    match STDOUT_ROLE.load(Ordering::SeqCst) {
+        -1 => StdoutRole::Log,
+        0 => StdoutRole::Result,
+        errno => StdoutRole::LostResult { errno },
+    }
+}
+
+/// For a command that is run for what it prints: `Global::exit` fails if that doesn't get through from here on.
+pub fn stdout_is_the_result() {
+    let _ = STDOUT_ROLE.compare_exchange(-1, 0, Ordering::SeqCst, Ordering::SeqCst);
+}
+
+pub fn note_lost_result(errno: i32) {
+    let _ = STDOUT_ROLE.compare_exchange(0, errno, Ordering::SeqCst, Ordering::SeqCst);
+}
+
+/// Prints the error once. Returns whether there is one.
+pub fn report_lost_result() -> bool {
+    static IS_REPORTED: AtomicBool = AtomicBool::new(false);
+    if stdout_role() == StdoutRole::Result {
+        crate::__bun_sys_finish_writes_to_stdout();
+    }
+    let StdoutRole::LostResult { errno } = stdout_role() else {
+        return false;
+    };
+    if !IS_REPORTED.swap(true, Ordering::SeqCst) {
+        let message = format!(
+            "{}Cannot write standard output: {}: {}\n",
+            crate::pretty_str!(stderr, "<r><red>error<r><d>:<r> "),
+            crate::system_errno_name(errno).unwrap_or("UNKNOWN"),
+            crate::coreutils_error_map::get(errno).unwrap_or("unknown error"),
+        );
+        // Any thread can end the process, also one that has no `Source`.
+        File::stderr().write_all(message.as_bytes());
+    }
+    true
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // ElapsedFormatter
 // ──────────────────────────────────────────────────────────────────────────

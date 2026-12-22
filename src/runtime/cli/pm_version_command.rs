@@ -354,6 +354,7 @@ impl PmVersionCommand {
 
         run_script(b"postversion")?;
 
+        Output::stdout_is_the_result();
         Output::print(format_args!("v{}\n", BStr::new(&new_version_str)));
         Output::flush();
         Ok(())
@@ -415,6 +416,7 @@ impl PmVersionCommand {
     }
 
     fn show_help(ctx: &command::ContextData, pm: &PackageManager, cwd: &[u8]) {
+        Output::stdout_is_the_result();
         let _current_version = Self::get_current_version(ctx, cwd);
         let current_version: &[u8] = _current_version.as_deref().unwrap_or(b"1.0.0");
 

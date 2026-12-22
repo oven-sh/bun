@@ -144,6 +144,7 @@ pub(super) fn write(plan: &FixPlan, outcome: Option<&FixOutcome>, dry_run: bool)
     }
     out.extend_from_slice(b"]}\n");
 
+    Output::stdout_is_the_result();
     Output::writer().write_all(&out);
     Output::flush();
 }

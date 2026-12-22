@@ -10000,6 +10000,26 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
       },
     );
 
+    test.skipIf(!isLinux)("--output-file does not depend on what a plugin logs to standard output", async () => {
+      using dir = tempDir("bun-lint", {
+        "eslint.config.js": `
+          const logs = { create: () => (process.on("exit", () => console.log("done")), {}) };
+          export default [{ plugins: { own: { rules: { logs } } }, rules: { "own/logs": "error" } }];
+        `,
+        "a.js": "export {};\n",
+      });
+      await using proc = spawn({
+        cmd: ["sh", "-c", 'exec "$0" "$@" > /dev/full', ...command, "-f", "json", "-o", "report.json", "a.js"],
+        env,
+        cwd: String(dir),
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toEqual({ stderr: expect.not.stringContaining("error"), exitCode: 0 });
+    });
+
     test("an unknown format exits with code 2", async () => {
       const { stderr, exitCode } = await lint(files, ["-f", "nothing"]);
       expect(stderr).toContain('Unknown format "nothing"\n');

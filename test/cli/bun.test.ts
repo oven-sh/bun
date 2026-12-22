@@ -1,10 +1,22 @@
 import { spawnSync } from "bun";
 import { dlopen, FFIType } from "bun:ffi";
-import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isDebug, isMusl, isWindows, tempDir } from "harness";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import {
+  bunEnv,
+  bunExe,
+  compileFixture,
+  isDebug,
+  isLinux,
+  isMusl,
+  isWindows,
+  tempDir,
+  tempDirWithFiles,
+} from "harness";
+import { mkfifo } from "mkfifo";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { installEnv, TestRegistry, toml } from "registry";
 
 describe("bun", () => {
   describe("NO_COLOR", () => {
@@ -175,6 +187,201 @@ describe("bun", () => {
       );
     });
   });
+  // Needs sh and a FIFO. The tests of `bun fmt` and `bun lint` close a pipe early on Windows too.
+  describe.skipIf(isWindows).concurrent("standard output that cannot be written", () => {
+    const registry = new TestRegistry();
+    let installed: string;
+
+    beforeAll(async () => {
+      registry.start();
+      registry.advisories.add("no-deps", { vulnerable_versions: "<1.0.1" });
+      installed = tempDirWithFiles("lost-stdout-installed", {
+        "bunfig.toml": await registry.authBunfig("someone"),
+        "package.json": JSON.stringify({
+          name: "root",
+          version: "1.0.0",
+          workspaces: ["app"],
+          dependencies: { "app": "workspace:*", "lifecycle-postinstall": "1.0.0", "no-deps": "1.0.0" },
+          scripts: { go: "true" },
+        }),
+        "app/package.json": JSON.stringify({ name: "app", version: "1.0.0", scripts: { go: "echo go" } }),
+        "index.js": `console.log("hello");`,
+        "a.test.js": `test("logs", () => console.log("hello"));`,
+        "b.test.js": `test("logs", () => console.log("hello"));`,
+        "README.md": "# hello",
+        "scanner.js": `export const scanner = { version: "1", scan: () => [] };`,
+        "scans.toml": toml({ install: { security: { scanner: "./scanner.js" } } }),
+        "dry.toml": toml({ install: { dryRun: true } }),
+      });
+      fs.copyFileSync(
+        join(import.meta.dir, "install/fixtures/workspace-name-dist-tag.lockb"),
+        join(installed, "a.lockb"),
+      );
+      // `bun completions` installs bunx unless it finds one.
+      fs.symlinkSync(bunExe(), join(installed, isDebug ? "bunx-debug" : "bunx"));
+      await using install = Bun.spawn({
+        cmd: [bunExe(), "install"],
+        env: installEnv(installed),
+        cwd: installed,
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      expect({ stderr: await install.stderr.text(), exitCode: await install.exited }).toMatchObject({ exitCode: 0 });
+    });
+    afterAll(() => registry.stop());
+    afterAll(() => fs.rmSync(installed, { recursive: true, force: true }));
+
+    /** `"$0" "$@"` in `script` is the command. */
+    function inShell(script: string, args: string[]) {
+      const dir = tempDir("lost-stdout", {});
+      const cwd = String(dir);
+      fs.cpSync(installed, cwd, { recursive: true, verbatimSymlinks: true });
+      mkfifo(join(cwd, "fifo"));
+      const proc = Bun.spawn({
+        cmd: ["sh", "-c", script, bunExe(), ...args],
+        env: { ...installEnv(cwd), HOME: cwd, BUN_INSTALL: cwd, SHELL: "zsh", PATH: `${cwd}:${bunEnv.PATH}` },
+        cwd,
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      return {
+        proc,
+        async [Symbol.asyncDispose]() {
+          await proc[Symbol.asyncDispose]();
+          dir[Symbol.dispose]();
+        },
+      };
+    }
+
+    async function outcome(script: string, args: string[]) {
+      await using shell = inShell(script, args);
+      const [stderr, exitCode] = await Promise.all([shell.proc.stderr.text(), shell.proc.exited]);
+      return { errors: stderr.match(/^error: .*/gm) ?? [], exitCode };
+    }
+
+    // With the exit code of each when the output gets through.
+    const results: [string[], number][] = [
+      [["--version"], 0],
+      [["--revision"], 0],
+      [["README.md"], 0],
+      [["a.lockb"], 0],
+      [["a.lockb", "--hash"], 0],
+      [["add", "no-deps@2.0.0", "--dry-run"], 0],
+      [["audit"], 1],
+      [["audit", "--json"], 1],
+      [["audit", "fix", "--json"], 0],
+      [["build", "index.js"], 0],
+      [["completions"], 0],
+      [["dedupe", "--check"], 0],
+      [["getcompletes"], 0],
+      [["info", "no-deps"], 0],
+      [["install", "--dry-run"], 0],
+      [["outdated"], 0],
+      [["prune", "--check"], 0],
+      [["publish", "--dry-run"], 0],
+      [["why", "no-deps"], 0],
+      [["pm", "bin"], 0],
+      [["pm", "cache"], 0],
+      [["pm", "default-trusted"], 0],
+      [["pm", "diff", "no-deps"], 0],
+      [["pm", "hash"], 0],
+      [["pm", "hash-print"], 0],
+      [["pm", "hash-string"], 0],
+      [["pm", "licenses", "--json"], 0],
+      [["pm", "ls"], 0],
+      [["pm", "pack", "--dry-run"], 0],
+      [["pm", "pack", "--quiet"], 0],
+      [["pm", "pkg", "get"], 0],
+      [["pm", "pkg", "set", "a=b", "--dry-run"], 0],
+      [["pm", "pkg", "set", "a=b", "--config=dry.toml"], 0],
+      [["pm", "scan", "--config=scans.toml"], 0],
+      [["pm", "untrusted"], 0],
+      [["pm", "version"], 0],
+      [["pm", "version", "patch", "--no-git-tag-version"], 0],
+      [["pm", "whoami"], 0],
+    ];
+
+    // Every write to /dev/full fails with ENOSPC, as on a full disk.
+    const toFullDisk = `exec "$0" "$@" > /dev/full`;
+
+    test.skipIf(!isLinux).each(results)("fails a command that is run for its output: %j", async args => {
+      expect(await outcome(toFullDisk, args)).toEqual({
+        errors: ["error: Cannot write standard output: ENOSPC: No space left on device"],
+        exitCode: 2,
+      });
+    });
+
+    test.each(results)("is no error if the reader is gone: %j", async (args, exitCode) => {
+      expect(await outcome(`exec 3<> fifo > fifo 3<&-; exec "$0" "$@"`, args)).toEqual({ errors: [], exitCode });
+    });
+
+    test
+      .skipIf(!isLinux)
+      .each([
+        [["--help"]],
+        [["install"]],
+        [["build", "index.js", "--outdir=out"]],
+        [["pm", "pack"]],
+        [["--filter=app", "go"]],
+        [["run", "--parallel", "go", "go"]],
+        [["index.js"]],
+        [["--config=dry.toml", "--install=force", "-e", "try { require('missing') } catch {} console.log(1)"]],
+        [["-p", "1"]],
+        [["test"]],
+        [["test", "--parallel=2"]],
+      ])("does not fail a command that is run for something else: %j", async args => {
+      expect(await outcome(toFullDisk, args)).toEqual({ errors: [], exitCode: 0 });
+    });
+
+    test.skipIf(!isLinux)("is reported under --watch", async () => {
+      await using shell = inShell(toFullDisk, ["build", "index.js", "--watch"]);
+      let stderr = "";
+      for await (const chunk of shell.proc.stderr) {
+        if ((stderr += Buffer.from(chunk)).endsWith("\n")) break;
+      }
+      expect(stderr).toBe("error: Cannot write standard output: ENOSPC: No space left on device\n");
+    });
+
+    test("is an error if it is open for reading", async () => {
+      expect(await outcome(`exec "$0" "$@" 1< index.js`, ["build", "index.js"])).toEqual({
+        errors: ["error: Cannot write standard output: EBADF: Bad file descriptor"],
+        exitCode: 2,
+      });
+    });
+
+    // As on NFS. bun-musl is statically linked: LD_PRELOAD cannot load the shim.
+    test.skipIf(!isLinux || isMusl || !Bun.which("cc"))(
+      "is an error if that only shows when it is closed",
+      async () => {
+        using dir = tempDir("lost-stdout-close", {
+          "shim.c": /* c */ `
+          #define _GNU_SOURCE
+          #include <errno.h>
+          #include <sys/stat.h>
+          #include <sys/syscall.h>
+          #include <unistd.h>
+
+          int close(int fd) {
+            struct stat it, out;
+            int is_stdout = !fstat(fd, &it) && !fstat(1, &out) && it.st_dev == out.st_dev && it.st_ino == out.st_ino;
+            int result = syscall(SYS_close, fd);
+            if (is_stdout) errno = EDQUOT;
+            return is_stdout ? -1 : result;
+          }`,
+        });
+        const preload = [compileFixture(join(String(dir), "shim.c")), bunEnv.LD_PRELOAD].filter(Boolean).join(":");
+        expect(await outcome(`LD_PRELOAD='${preload}' exec "$0" "$@" > out`, ["--version"])).toEqual({
+          errors: ["error: Cannot write standard output: EDQUOT: Disk quota exceeded"],
+          exitCode: 2,
+        });
+      },
+    );
+
+    test("is no error if it is closed", async () => {
+      expect(await outcome(`exec "$0" "$@" >&-`, ["build", "index.js"])).toEqual({ errors: [], exitCode: 0 });
+    });
+  });
+
   describe("getcompletes", () => {
     test("getcompletes should not panic and should not be empty", () => {
       const { stdout, exitCode } = spawnSync({

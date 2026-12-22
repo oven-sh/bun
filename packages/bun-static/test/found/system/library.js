@@ -35,6 +35,10 @@ async function served(response, head = "GET / HTTP/1.1") {
 }
 
 const CASES = {
+  async namesInTraces() {
+    for (const f of [() => new Request("bad"), () => new TextDecoder("bad"), () => fetch("bad")])
+      log((await outcome(f, "stack")).split("\n")[0]);
+  },
   listenersOfEngine() {
     const [heard, key] = [[], Symbol()];
     const listen = (0, eval)("/* bun:jsc */ name => process.on(name, list => list.push('engine'))");

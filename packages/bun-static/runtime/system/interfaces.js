@@ -103,7 +103,7 @@ const prototypes = { __proto__: null };
 function codedError(C, code, message) {
   const key = C.name + code;
   if (!prototypes[key])
-    hide((prototypes[key] = { __proto__: C.prototype, code }), "toString", function toString() {
+    hide((prototypes[key] = { __proto__: C.prototype, name: C.name, code }), "toString", function toString() {
       return `${this.name} [${this.code}]: ${this.message}`;
     });
   return Object.setPrototypeOf(new C(message), prototypes[key]);

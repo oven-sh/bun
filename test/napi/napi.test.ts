@@ -560,11 +560,13 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
 
     // The name fits in one allocation, and the string made from it does not.
     const maxAllocation = 8 * 1024 * 1024;
+    // The decoder first tries the length of valid input, which does not count continuation bytes.
+    const invalid = Array(32).fill(0x80);
     it.skipIf(!isASAN).each([
       ["ASCII", "test_napi_names_with_length", [maxAllocation - 8], 9],
       ["valid", "test_napi_names_with_length", [maxAllocation / 2, 0xc3, 0xa9], 9],
-      ["invalid", "test_napi_names_with_length", [maxAllocation / 2 + 1, 0xff], 9],
-      ["invalid and fits in the decoder's buffer", "test_napi_names_with_length", [maxAllocation / 2, 0xff], 9],
+      ["invalid", "test_napi_names_with_length", [maxAllocation / 2 + 1, ...invalid], 9],
+      ["invalid and fits in the decoder's buffer", "test_napi_names_with_length", [maxAllocation / 2, ...invalid], 9],
       ["the name of an accessor's function", "test_napi_accessors_with_longest_name", [maxAllocation - 8], 2],
     ])("returns napi_generic_failure when the allocation fails (%s)", async (_, test, args, calls) => {
       await using proc = spawn({

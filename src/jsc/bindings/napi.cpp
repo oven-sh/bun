@@ -169,10 +169,14 @@ extern "C" void NapiUngatedScope__destruct(void* storage)
         }                                                 \
     } while (0)
 
+// https://github.com/nodejs/node/blob/v26.12.1/deps/v8/include/v8-primitive.h#L126
+static constexpr size_t v8MaxStringLength = (1 << 29) - 24;
+
 // Node's CHECK_NEW_FROM_UTF8_LEN. Declares `_result` in the enclosing scope.
-#define NAPI_CHECK_NEW_FROM_UTF8_LEN(_env, _result, _utf8, _length)                                            \
-    NAPI_RETURN_EARLY_IF_FALSE(_env, (_length) == NAPI_AUTO_LENGTH || (_length) <= INT_MAX, napi_invalid_arg); \
-    WTF::String _result = stringFromUtf8(_utf8, _length);                                                      \
+#define NAPI_CHECK_NEW_FROM_UTF8_LEN(_env, _result, _utf8, _length)                                                          \
+    NAPI_RETURN_EARLY_IF_FALSE(_env, (_length) == NAPI_AUTO_LENGTH || (_length) <= INT_MAX, napi_invalid_arg);               \
+    NAPI_RETURN_EARLY_IF_FALSE(_env, (_length) == NAPI_AUTO_LENGTH || (_length) <= v8MaxStringLength, napi_generic_failure); \
+    WTF::String _result = stringFromUtf8(_utf8, _length);                                                                    \
     NAPI_RETURN_EARLY_IF_FALSE(_env, !_result.isNull(), napi_generic_failure)
 
 // Node's CHECK_TO_OBJECT: ToObject coerces primitives and throws on
@@ -349,35 +353,22 @@ void NAPICallFrame::extract(size_t* argc, napi_value* argv, napi_value* this_arg
 // WTF's functions are faster for short strings, and they crash if the allocation fails.
 static constexpr size_t minFallibleLength = 64 * 1024;
 
-static bool isTooLongForString(size_t length)
-{
-    // https://github.com/nodejs/node/blob/v26.12.1/deps/v8/include/v8-primitive.h#L126
-    constexpr size_t v8MaxLength = (1 << 29) - 24;
-    return length > v8MaxLength || Bun::exceedsStringLimit(length);
-}
-
-static NEVER_INLINE WTF::String stringFromUtf8Slow(const char* utf8, size_t length)
-{
-    if (isTooLongForString(length))
-        return {};
-    return Zig::convertUTF8ToString({ reinterpret_cast<const unsigned char*>(utf8), length });
-}
-
 // Null if the string is too long.
 static WTF::String stringFromUtf8(const char* utf8, size_t length = NAPI_AUTO_LENGTH)
 {
     if (length == NAPI_AUTO_LENGTH)
         length = strlen(utf8);
-    if (length < minFallibleLength) [[likely]] {
-        if (auto valid = WTF::String::fromUTF8({ utf8, length }); !valid.isNull()) [[likely]]
-            return valid;
-    }
-    return stringFromUtf8Slow(utf8, length);
+    std::span bytes { reinterpret_cast<const unsigned char*>(utf8), length };
+    if (length < minFallibleLength) [[likely]]
+        return WTF::String::fromUTF8ReplacingInvalidSequences(bytes);
+    if (Bun::exceedsStringLimit(length))
+        return {};
+    return Zig::convertUTF8ToString(bytes);
 }
 
 static NEVER_INLINE JSC::Identifier identifierFromAsciiSlow(JSC::VM& vm, std::span<const Latin1Character> characters)
 {
-    if (isTooLongForString(characters.size()))
+    if (Bun::exceedsStringLimit(characters.size()))
         return {};
     Ref borrowed = WTF::StringImpl::createWithoutCopying(characters);
     if (RefPtr atom = WTF::AtomStringImpl::lookUp(borrowed.ptr()))

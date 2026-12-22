@@ -2518,8 +2518,6 @@ const noGitTooling = {
   GIT_SSH: undefined,
   GIT_SSH_COMMAND: undefined,
   GIT_CONFIG_COUNT: undefined,
-  GIT_CONFIG_KEY_0: undefined,
-  GIT_CONFIG_VALUE_0: undefined,
   GIT_CONFIG_GLOBAL: undefined,
   SSH_AUTH_SOCK: undefined,
   XDG_CONFIG_HOME: undefined,

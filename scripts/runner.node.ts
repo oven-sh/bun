@@ -282,6 +282,11 @@ const cwd = import.meta.dirname ? dirname(import.meta.dirname) : process.cwd();
 const testsPath = join(cwd, "test");
 const ciRemapServerPath = join(cwd, "scripts", "ci-remap-server");
 
+// What .buildkite/ci.ts tells the git of the checkout is not for the git of a test.
+for (const name of isBuildkite ? Object.keys(process.env) : []) {
+  if (/^GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+)$/.test(name)) delete process.env[name];
+}
+
 const runnerStartedAt = Date.now();
 const jobBudgetMs = () => {
   const minutes = parseInt(process.env.BUILDKITE_TIMEOUT || "", 10);

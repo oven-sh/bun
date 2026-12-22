@@ -406,7 +406,9 @@ static V part_next_pair(V steps, V n) {
   }
   TAIL part_next(steps, n);
 }
-COUNTED(taken, V taker, V) {
+COUNTED(taken, V taker, V n) {
+  // At a hole. A default or a target of the pattern may have made the array irregular.
+  if (SHORT_TAG(taker) == ARRAY_TAG) return is_regular(taker) ? 0 : dyn_get(taker, f64_V(n));
   if (UNLIKELY(!has_shape(taker, shapes.taker))) return helper(TAKEN, taker);
   if (FIELD(taker, TAKER_HAS_MORE) != boolean(true)) return 0;
   // An iterator that throws is not closed.
@@ -415,7 +417,10 @@ COUNTED(taken, V taker, V) {
   return *throwing || value == HOLE ? 0 : (FIELD(taker, TAKER_HAS_MORE) = boolean(true), value);
 }
 static V part_taken(V taker, V n) {
-  if (LIKELY(SHORT_TAG(taker) == ARRAY_TAG)) return n < LEN(taker) ? element_or_undefined(taker, n) : 0;
+  if (LIKELY(SHORT_TAG(taker) == ARRAY_TAG)) {
+    if (n >= LEN(taker)) return 0;
+    if (LIKELY(ELEMENT(taker, n) != HOLE)) return ELEMENT(taker, n);
+  }
   TAIL counted<taken_counted>(taker, n);
 }
 // Only a loop passes "done", and only a loop has a typed array for its steps.

@@ -1048,10 +1048,13 @@ export class PartLowering extends OpenLowering {
     if (p.type !== "ArrayPattern") return super.bind(p, value, declaring);
     const taker = this.quoting(p, () => this.runtime("take", value));
     this.placer.holdAt(this.node, p.start);
+    const isName = (e: Node) => !e || (declaring && e.type === "Identifier");
     const take = (e: Node, n: number) => {
       if (e?.type === "RestElement") return this.helper("takeRest", taker, this.const(n));
       const ofAny = () => (e ? this.runtime("taken", taker, this.word(n)) : this.helper("takeNothing", taker));
-      const element = () => (e ? this.emit("element", [taker], n) : this.const(undefined));
+      // Once code has run, a hole may stand for an element that has attributes or is inherited.
+      const isAsTaken = () => p.elements.slice(0, n).every(isName) && (e.left ?? e).type !== "MemberExpression";
+      const element = () => (!e ? this.const(undefined) : isAsTaken() ? this.emit("element", [taker], n) : ofAny());
       if (n + 1 === p.elements.length || !this.mayLengthen(p, n))
         return e ? ofAny() : this.if(this.emit("listed", [taker]), element, ofAny);
       // What is added to an array comes too late once the pattern has passed its end.
@@ -1062,7 +1065,7 @@ export class PartLowering extends OpenLowering {
       p.elements.forEach((e: Node, n: number) =>
         e ? this.bindPart(e.type === "RestElement" ? e.argument : e, () => take(e, n), declaring) : take(e, n),
       );
-    if (p.elements.every((e: Node) => !e || (declaring && e.type === "Identifier"))) bindAll();
+    if (p.elements.every(isName)) bindAll();
     else this.#closing(taker, {}, bindAll);
     return this.runtime("close", taker);
   }

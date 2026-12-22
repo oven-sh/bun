@@ -359,6 +359,26 @@ for (const [mode, flags] of Object.entries(MODES))
     900_000,
   );
 
+for (const flags of [["--without", "inference"], SEALED])
+  check(
+    "a pattern reads an array that becomes irregular meanwhile, " + flags.at(-1),
+    `const changes = [
+      list => Object.defineProperty(list, 1, { get: () => "got" }),
+      list => Object.defineProperties(list, { 0: { value: 5, writable: false }, 1: { writable: false } }),
+      list => Object.defineProperty(list, 1, { get() { throw "thrown"; } }),
+      list => (delete list[1], Object.setPrototypeOf(list, [0, "inherited", 0, "behind the end"])),
+    ];
+    const patterns = [
+      (list, change) => { const [a = change(list), b] = list; return b; },
+      (list, change) => { const [a = change(list), b = change.length, c, d] = list; return [b, c, d]; },
+      (list, change, o = {}) => (([o[(change(list), "a")], o.b, o.c] = list), o),
+    ];
+    for (const pattern of patterns)
+      for (const change of changes)
+        try { console.log(pattern([undefined, 7 + zero, 8], change)); } catch (error) { console.log(error); }`,
+    flags,
+  );
+
 for (const [mode, flags] of Object.entries(MODES))
   check(
     "Buffer.from refuses a length that it cannot have, " + mode,

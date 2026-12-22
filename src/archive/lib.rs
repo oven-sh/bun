@@ -443,6 +443,9 @@ pub trait ArchiveAppender {
     /// See [`tar::Reader::skipped_header`].
     fn on_skipped_header(&mut self) {}
 
+    /// It can still be skipped.
+    fn on_symlink(&mut self, _path: &[OSPathChar]) {}
+
     fn on_skipped_symlink(&mut self, _path: &[OSPathChar], _target: &[u8]) {}
 }
 
@@ -654,6 +657,7 @@ impl Archiver {
                             appender.on_skipped_symlink(path_slice, link_target);
                             continue;
                         }
+                        appender.on_symlink(path_slice);
                         deferred_symlinks.push(DeferredSymlink::new(path_slice, link_target));
                     }
                     #[cfg(not(unix))]

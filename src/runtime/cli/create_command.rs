@@ -310,18 +310,39 @@ fn local_template_conflicts(
     Ok(conflicts)
 }
 
-struct WarnAboutSkippedLinks<'a>(&'a Progress);
+struct TemplateLinks<'a> {
+    progress: &'a Progress,
+    paths: &'a mut Vec<Path>,
+}
 
-impl bun_archive::ArchiveAppender for WarnAboutSkippedLinks<'_> {
+impl bun_archive::ArchiveAppender for TemplateLinks<'_> {
+    fn on_symlink(&mut self, path: &[bun_paths::OSPathChar]) {
+        self.paths.push(Path::from(path));
+    }
+
     fn on_skipped_symlink(&mut self, path: &[bun_paths::OSPathChar], target: &[u8]) {
-        self.0.end();
-        self.0.refresh();
+        self.progress.end();
+        self.progress.refresh();
         bun_core::warn!(
             "could not create the link {} -\\> {}",
             bun_core::fmt::escape_control_chars(&Path::from(path)),
             bun_core::fmt::escape_control_chars(target),
         );
     }
+}
+
+fn has_link_to(dir: &bun_sys::Dir, links: &[Path], name: &bun_core::ZStr) -> bool {
+    let identity = |path: &bun_core::ZStr| {
+        let stat = bun_sys::lstatat(dir, path).ok()?;
+        Some((stat.st_dev, stat.st_ino))
+    };
+    let mut buf = bun_paths::path_buffer_pool::get();
+    identity(name).is_some_and(|file| {
+        links.iter().any(|link| {
+            bun_sys::readlinkat(dir, link, &mut buf[..])
+                .is_ok_and(|len| identity(&Path::join(&[link, b"..", &buf[..len]])) == Some(file))
+        })
+    })
 }
 
 fn exit_with_conflicts<'a>(obstacles: &Obstacles<'_>, paths: impl Iterator<Item = &'a [u8]>) -> ! {
@@ -439,6 +460,7 @@ impl CreateCommand {
                 Err(_) => (false, false, false, false),
             };
         let mut template_has_dot_gitignore = false;
+        let mut links: Vec<Path> = Vec::new();
 
         if example_tag != ExampleTag::LocalFolder && create_options.verbose {
             pretty_errorln!("Downloading as {}\n", <&'static str>::from(example_tag),);
@@ -588,7 +610,10 @@ impl CreateCommand {
                     &tarball_buf_list,
                     destination,
                     Some(&mut archive_context),
-                    &mut WarnAboutSkippedLinks(&progress),
+                    &mut TemplateLinks {
+                        progress: &progress,
+                        paths: &mut links,
+                    },
                     archiver::ExtractOptions {
                         depth_to_skip: 1,
                         symlinks_replace_files: create_options.overwrite,
@@ -720,7 +745,12 @@ impl CreateCommand {
 
         {
             let parent_dir = bun_sys::Dir::open(destination)?;
+            // First, since either of the two can be a link to the other.
+            if !had_npmignore && !has_link_to(&parent_dir, &links, bun_core::zstr!(".npmignore")) {
+                let _ = bun_sys::unlinkat(&parent_dir, bun_core::zstr!(".npmignore"));
+            }
             if !had_gitignore {
+                let is_linked = has_link_to(&parent_dir, &links, bun_core::zstr!("gitignore"));
                 // The template's `gitignore` does not replace a `.gitignore` that the template also
                 // ships. It only replaces the user's existing `.gitignore` with `--force`.
                 let replaces_the_users =
@@ -731,13 +761,23 @@ impl CreateCommand {
                         Ok(bun_sys::ExistsAtType::File)
                     )
                 {
-                    let _ = bun_sys::unlinkat(&parent_dir, bun_core::zstr!("gitignore"));
+                    if !is_linked {
+                        let _ = bun_sys::unlinkat(&parent_dir, bun_core::zstr!("gitignore"));
+                    }
                 } else if let Err(err) = bun_sys::renameat(
                     &parent_dir,
                     bun_core::zstr!("gitignore"),
                     &parent_dir,
                     bun_core::zstr!(".gitignore"),
-                ) && err.get_errno() != bun_sys::E::ENOENT
+                )
+                .and_then(|()| match is_linked {
+                    true => bun_sys::symlinkat(
+                        bun_core::zstr!(".gitignore"),
+                        &parent_dir,
+                        bun_core::zstr!("gitignore"),
+                    ),
+                    false => Ok(()),
+                }) && err.get_errno() != bun_sys::E::ENOENT
                 {
                     pretty_errorln!(
                         "<r><red>error<r><d>:<r> could not rename gitignore to .gitignore: {}",
@@ -745,9 +785,6 @@ impl CreateCommand {
                     );
                     Global::exit(1);
                 }
-            }
-            if !had_npmignore {
-                let _ = bun_sys::unlinkat(&parent_dir, bun_core::zstr!(".npmignore"));
             }
         }
 

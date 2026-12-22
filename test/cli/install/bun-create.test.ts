@@ -1383,6 +1383,25 @@ describe.concurrent("a link in a GitHub template", () => {
     return await create(cwd, ["dylan-conway/create-test", "dest", "--no-git", "--no-install", ...args], github.env);
   }
 
+  async function createWithLinks(links: Record<string, string>, file: string, mine: Record<string, string>) {
+    const entries = Object.entries(links).map(([name, target]) => tarEntry(`pkg/${name}`, Buffer.alloc(0), target));
+    using github = await serveGithub(
+      gzipSync(Buffer.concat([tarEntry(`pkg/${file}`, Buffer.from("template")), ...entries, Buffer.alloc(1024)])),
+    );
+    using dir = tempDir("create-link-to-ignore-file", mine);
+    const dest = join(String(dir), "dest");
+    const { exitCode } = await create(String(dir), ["a/b", "dest", "--no-git", "--no-install", "--force"], github.env);
+    const names = readdirSync(dest, { recursive: true }).filter(name => name !== "sub") as string[];
+    const read = (name: string) =>
+      Bun.file(join(dest, name))
+        .text()
+        .catch(err => err.code);
+    return {
+      files: Object.fromEntries(await Promise.all(names.map(async name => [name, await read(name)]))),
+      exitCode,
+    };
+  }
+
   it.skipIf(!isPosix).each([
     ["a file", "link", [], ["To overwrite them, use --force"]],
     ["a directory", "link/mine.txt", [], [otherKindHint, "  link"]],
@@ -1448,6 +1467,24 @@ describe.concurrent("a link in a GitHub template", () => {
       expect(err).toMatch(/^error: could not write the template into .*dest: EFBIG$/m);
       expect(await Bun.file(join(String(dir), "dest", "link")).text()).toBe("mine");
       expect(exitCode).toBe(1);
+    });
+  });
+
+  describe.skipIf(!isPosix).each([
+    [{ ".gitignore": "gitignore" }, "gitignore", [".gitignore", "gitignore"]],
+    [{ ".gitignore": "./.npmignore" }, ".npmignore", [".gitignore", ".npmignore"]],
+    [{ ".gitignore": "gitignore", "gitignore": ".npmignore" }, ".npmignore", [".gitignore", ".npmignore", "gitignore"]],
+    [{ ".dockerignore": ".npmignore" }, ".npmignore", [".dockerignore", ".npmignore"]],
+    [{ "sub/.gitignore": "../gitignore" }, "gitignore", ["sub/.gitignore", ".gitignore", "gitignore"]],
+    [{ "gitignore": ".npmignore" }, ".npmignore", [".gitignore", ".npmignore"]],
+    [{ ".npmignore": "gitignore" }, "gitignore", [".gitignore"]],
+    [{ ".npmignore": ".gitignore" }, ".gitignore", [".gitignore"]],
+  ])("%j", (links, file, left) => {
+    it.each([[{}], [{ [`dest/${left[0]}`]: "mine" }]])("leaves no link that leads nowhere over %j", async mine => {
+      expect(await createWithLinks(links, file, mine)).toEqual({
+        files: Object.fromEntries(left.map(name => [name, "template"])),
+        exitCode: 0,
+      });
     });
   });
 

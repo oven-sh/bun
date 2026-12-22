@@ -340,7 +340,7 @@ export class Lowering {
     this.bindThis();
     if (this.#holds && fn.free.values().some(v => !this.isGlobal(v) && isHeld(v, this.addressings)))
       this.holdValue(this.self, true);
-    for (const v of fn.shared ?? EMPTY) if (!this.isGlobal(v)) this.holdValue(this.holder(v.record ?? v), true);
+    for (const v of fn.shared ? this.captures(fn, fn.shared) : EMPTY) this.holdValue(this.holder(v), true);
     const body = () => this.scoped(fn.scope.parent!, () => this.scoped(fn.scope, run));
     const run = () => {
       if (!fn.parent) this.topLevel();
@@ -1375,9 +1375,9 @@ export class Lowering {
       this.emit("set", [this.receiver, key, value], m.value ? "define" : "declare");
     }
   }
-  /** What a closure of `fn` has for fields. */
-  captures(fn: Fn): Var[] {
-    return [...new Set([...fn.free].flatMap(v => (this.isGlobal(v) ? [] : (v.record ?? v))))];
+  /** What a closure of `fn` has for fields, or only for those variables. */
+  captures(fn: Fn, vars: Iterable<Var> = fn.free): Var[] {
+    return [...new Set([...vars].flatMap(v => (this.isGlobal(v) ? [] : (v.record ?? v))))];
   }
   closure(n: Node): Reg {
     const captures = this.captures(n.fn);

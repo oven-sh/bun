@@ -423,6 +423,8 @@ const dnsResultOrderRows = [
   "main thread: ipv4first",
   "Worker without execArgv: ipv4first",
   "Worker with an empty execArgv: verbatim",
+  "Worker with an env of its own: ipv4first",
+  "Worker with an env of its own and an empty execArgv: verbatim",
   "Worker that calls setDefaultResultOrder('ipv6first'): ipv6first",
   "main thread after that Worker: ipv4first",
   "Worker without execArgv of such a Worker: ipv4first",

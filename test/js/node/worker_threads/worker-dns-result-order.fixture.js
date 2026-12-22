@@ -21,6 +21,8 @@ async function main() {
   row("main thread", dns.getDefaultResultOrder());
   row("Worker without execArgv", await inWorker({}));
   row("Worker with an empty execArgv", await inWorker({}, { execArgv: [] }));
+  row("Worker with an env of its own", await inWorker({}, { env: { FOO: "1" } }));
+  row("Worker with an env of its own and an empty execArgv", await inWorker({}, { env: { FOO: "1" }, execArgv: [] }));
   row("Worker that calls setDefaultResultOrder('ipv6first')", await inWorker({ set: "ipv6first" }));
   row("main thread after that Worker", dns.getDefaultResultOrder());
   row("Worker without execArgv of such a Worker", await inWorker({ set: "ipv6first", asksItsOwnWorker: true }));

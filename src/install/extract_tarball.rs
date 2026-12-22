@@ -529,8 +529,7 @@ impl ExtractTarball {
                 && !self.resolution.tag.is_git()
                 && let Some(scope_len) = strings::index_of_char(folder_name, b'/')
             {
-                let _ =
-                    bun_sys::make_path::make_path(cache_dir, &folder_name[..scope_len as usize]);
+                bun_sys::make_path::make_path(cache_dir, &folder_name[..scope_len as usize])?;
             }
 
             // Read it in the staging folder, so that a package.json that fails the install never

@@ -2586,7 +2586,7 @@ impl<'a> Installer<'a> {
                 sys::Errno::EEXIST => is_new = false,
                 sys::Errno::ENOENT => {
                     if let Some(parent) = dest.dirname() {
-                        let _ = Fd::cwd().make_path(parent);
+                        Fd::cwd().make_path(parent)?;
                     }
                     return do_symlink(&dest, &target_abs).map(|()| is_new);
                 }

@@ -87,7 +87,7 @@ impl Hardlinker {
                                 let Some(dest_parent) = dest.dirname() else {
                                     return Err(link_err1);
                                 };
-                                let _ = sys::make_path::make_path(&sys::Dir::cwd(), dest_parent);
+                                sys::make_path::make_path(&sys::Dir::cwd(), dest_parent)?;
                             }
                             _ => return Err(link_err1),
                         }
@@ -120,7 +120,7 @@ impl Hardlinker {
                                 let Some(dest_parent) = dest.dirname() else {
                                     return Err(link_err1);
                                 };
-                                let _ = Fd::cwd().make_path(dest_parent);
+                                Fd::cwd().make_path(dest_parent)?;
                             }
                             _ => return Err(link_err1),
                         }

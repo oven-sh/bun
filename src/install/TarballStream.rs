@@ -731,7 +731,8 @@ fn open_output_file(
                     let Some(dir) = bun_paths::dirname(path_slice) else {
                         return Err(e.to_zig_err().into());
                     };
-                    let _ = bun_sys::make_path::make_path(Dir::borrow(&dest_fd), dir);
+                    bun_sys::make_path::make_path(Dir::borrow(&dest_fd), dir)
+                        .map_err(|e| e.to_zig_err())?;
                     break 'brk bun_sys::openat_windows(dest_fd, path, flags, 0)
                         .map_err(|e| e.to_zig_err().into());
                 }
@@ -748,7 +749,7 @@ fn open_output_file(
                     let Some(dir) = bun_paths::dirname(path_slice) else {
                         return Err(e.to_zig_err().into());
                     };
-                    let _ = dest_fd.make_path(dir);
+                    dest_fd.make_path(dir).map_err(|e| e.to_zig_err())?;
                     break 'brk bun_sys::openat(dest_fd, path, flags, mode)
                         .map_err(|e| e.to_zig_err().into());
                 }

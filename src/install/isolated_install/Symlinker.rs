@@ -80,7 +80,7 @@ impl Symlinker<'_> {
                         let Some(dest_parent) = bun_paths::dirname(self.dest) else {
                             return Err(symlink_err1);
                         };
-                        let _ = Fd::cwd().make_path(dest_parent);
+                        Fd::cwd().make_path(dest_parent)?;
                     }
                     Errno::EEXIST if !self.is_behind_link => {
                         let _ = Fd::cwd().delete_tree(self.dest);
@@ -105,7 +105,7 @@ impl Symlinker<'_> {
                                     .is_err_and(|err| err.get_errno() == Errno::ENOENT)
                                     && let Some(dest_parent) = bun_paths::dirname(self.dest)
                                 {
-                                    let _ = Fd::cwd().make_path(dest_parent);
+                                    Fd::cwd().make_path(dest_parent)?;
                                     linked = self.symlink();
                                 }
                                 match linked {

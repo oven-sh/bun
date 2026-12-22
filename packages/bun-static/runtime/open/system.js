@@ -107,13 +107,14 @@ function importModule(name, options) {
   if (__mentions.abortController && name === "abort-controller") loadInEngine(name);
   if (!module) return engine("import", name, options);
   const id = textOnly(name).replace("node:", "");
-  if (!IS_IMPORTED[id])
+  const isFirst = !IS_IMPORTED[id];
+  if (isFirst)
     [IS_IMPORTED[id], module.$$imports] = [true, SYSTEM_MODULES[name] ? presentExports(objectOnly(module)) : undefined];
-  return Promise.resolve(namespaceOf(name));
+  return Promise.resolve(namespaceOf(name, isFirst));
 }
 /** The compiler fills in the names that Bun's modules export. */
 const EXPORTS = Object.create(null);
-function namespaceOf(name) {
+function namespaceOf(name, isFirst = false) {
   "use shared";
   const [module, id] = [knownModule(name), textOnly(name).replace("node:", "")];
   if (NAMESPACES[id]) return NAMESPACES[id];
@@ -123,6 +124,10 @@ function namespaceOf(name) {
     : [...$c_dyn_keys(objectOnly(module), WITH_NAMES), "default"].sort();
   // The names are those of the build, which is no worker.
   if (id === "cluster" && module.isWorker && !keys.includes("worker")) (keys.push("worker"), keys.sort());
+  if (isFirst && module === process) {
+    for (const key of $c_dyn_keys(objectOnly(module), WITH_NAMES)) if (!keys.includes(key)) $push(keys, key);
+    keys.sort();
+  }
   for (const key of keys) {
     // Reading a member may load more of the library, or start the engine.
     const get = () => {

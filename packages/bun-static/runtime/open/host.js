@@ -658,10 +658,11 @@ const ENVIRONMENT_HANDLER = {
   __proto__: null,
   set(variables, name, value, receiver = environment) {
     if (isHeir(receiver)) return Reflect.set(variables, name, value, receiver);
+    if (name === "") return true;
     return (tellEngine("environment", `${name}`, (variables[name] = `${value}`)), true);
   },
   defineProperty: (variables, name, d) =>
-    d.writable && d.enumerable && d.configurable
+    d.writable && d.enumerable && d.configurable && "value" in d
       ? ENVIRONMENT_HANDLER.set(variables, name, d.value)
       : inEngine("defineProperty", engine("get", process, "env"), name, d),
   deleteProperty: (variables, name) =>

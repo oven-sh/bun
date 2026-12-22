@@ -26,6 +26,7 @@ function replaceList(given, list) {
   const name = typeof given === "symbol" ? given : `${given}`;
   if (events.has(name) === list.length > 0) return void (list.length && events.set(name, list));
   list.length ? events.set(name, list) : events.delete(name);
+  if (SIGNALS[name]) signalContexts.set(name, list.length ? $sys.context() : undefined);
   if (forwarders) forward(name);
   else if (SIGNALS[name]) watchSignal(SIGNALS[name]);
   else if (name === "memoryPressure") require("./facts").watchPressure(list.length > 0 && emit);
@@ -112,7 +113,7 @@ function forward(name) {
   const forwarder = (...args) => {
     if (name === "exit") emitExit(args[0]);
     else if (name === "uncaughtException" || name === "uncaughtExceptionMonitor") whileHandling(name, ...args);
-    else emit(name, ...args);
+    else (SIGNALS[name] ? emitSignal : emit)(name, ...args);
   };
   (forwarders.set(name, forwarder), $leaveToEngine("process.on", name, forwarder));
 }
@@ -134,6 +135,7 @@ hooks.handOver = () => {
   if (forwarders) return;
   forwarders = new Map();
   if (events.has("memoryPressure")) require("./facts").watchPressure(false);
+  if (hasWarningOptions()) printerOfEngine = $leaveToEngine("process.listeners", "warning")[0];
   $leaveToEngine("process.removeAllListeners", "warning");
   for (const name of [...events.keys()]) forward(name);
 };
@@ -156,6 +158,12 @@ $provideAccessor(
 // Signals
 
 const namesOf = number => Object.keys(SIGNALS).filter(name => SIGNALS[name] === number && events.has(name));
+/** The listeners of a signal run in the asynchronous context that the first was added in. */
+const signalContexts = new Map();
+function emitSignal(name, ...args) {
+  const outer = $sys.context();
+  ($sys.setContext(signalContexts.get(name)), emit(name, ...args), $sys.setContext(outer));
+}
 let signalWatch;
 function watchSignal(number) {
   if (!signalWatch) {
@@ -163,7 +171,7 @@ function watchSignal(number) {
     const fd = $sys.signalPipe();
     if (fd < 0) throw require("./errors").systemError(fd, "pipe");
     const deliver = number =>
-      namesOf(number).forEach(name => (name === "SIGWINCH" && $prelude.hurry(), emit(name, name, number)));
+      namesOf(number).forEach(name => (name === "SIGWINCH" && $prelude.hurry(), emitSignal(name, name, number)));
     signalWatch = new Watch(fd, () => $sys.readSome(fd).forEach?.(number => $prelude.soon(deliver, number)));
     signalWatch.context = undefined;
     hooks.takeSignals = signalWatch.callback;
@@ -291,11 +299,17 @@ $provide("process.emitWarning", function emitWarning(warning, ...rest) {
   if (isDeprecation && process.noDeprecation) return;
   process.nextTick(isDeprecation && process.throwDeprecation ? uncaught : () => emit("warning", warning), warning);
 });
-let printWarning;
+/** Only the engine's listener follows these. */
+const hasWarningOptions = () =>
+  $sys.startupVariable("NODE_REDIRECT_WARNINGS") ||
+  $sys.startupOptions().some(word => /^--(disable-warning|redirect-warnings|trace-(warnings|deprecation))/.test(word));
+let printWarning, printerOfEngine;
 function onWarning(warning) {
+  if (hasWarningOptions()) return void ($inEngine("process.pid"), printerOfEngine?.call(process, warning));
   (printWarning ??= require("builtins/ProcessObjectInternals").createOnWarning(process))(warning);
 }
-if ($sys.startupVariable("NODE_NO_WARNINGS") !== "1") events.set("warning", [{ listener: onWarning, isOnce: false }]);
+if ($sys.startupVariable("NODE_NO_WARNINGS") !== "1" && !hooks.isQuiet())
+  events.set("warning", [{ listener: onWarning, isOnce: false }]);
 
 module.exports = { SIGNALS, uncaught, openChannel };
 if ($prelude.engineLeads()) hooks.handOver();

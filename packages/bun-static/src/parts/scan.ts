@@ -233,7 +233,7 @@ export function scan(source: string, from: number, to: number, impostors: string
           for (const d of n.declarations) for (const { name } of boundNames(d.id)) declare(name, "var", d);
         break;
       case "ImportExpression":
-        if (isMostlyStatic(n.source.value)) modules.add(n.source.value);
+        if (isMostlyStatic(n.source.value) || /^(node:)?process$/.test(n.source.value)) modules.add(n.source.value);
         break;
       case "NewExpression":
         if (n.callee.name === "RegExp") guesser.guess(n, around);

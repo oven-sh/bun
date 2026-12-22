@@ -85,12 +85,19 @@ addMembers("process", {
 });
 provide("process", {
   hrtime(since) {
-    if (since !== undefined && !(isArray(since) && since.length === 2)) refuse("node:process", "hrtime", since);
+    if (since !== undefined && !(isArray(since) && since.length === 2)) refuseTime(since);
     const time = nanoseconds() - (since === undefined ? 0 : since[0] * 1e9 + +since[1]);
     return [Math.floor(time / 1e9), time - Math.floor(time / 1e9) * 1e9];
   },
   "hrtime.bigint": () => bigintOfInteger(nanoseconds()),
 });
+Object.defineProperty(HOST.process, "exitCode", { configurable: false });
+function refuseTime(time) {
+  "use rare";
+  if (!isArray(time)) refuse("node:process", "hrtime", time);
+  const message = `The value of "time" is out of range. It must be 2. Received ${numberOnly(time.length)}`;
+  throw new CodedRangeError(message, "ERR_OUT_OF_RANGE");
+}
 HOST.Bun = {
   get env() {
     return readEnvironment();

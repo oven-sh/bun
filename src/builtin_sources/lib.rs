@@ -332,26 +332,12 @@ impl Archive {
             }
         }
     }
-
-    pub fn has(name: &[u8]) -> bool {
-        records()
-            .binary_search_by(|record| name_of(record).cmp(name))
-            .is_ok()
-    }
-
-    /// Sorted.
-    pub fn names_that_begin_with(prefix: &[u8]) -> impl Iterator<Item = &'static [u8]> {
-        let records = records();
-        let first = records.partition_point(|record| name_of(record) < prefix);
-        let names = records[first..].iter().map(name_of);
-        names.take_while(move |name| name.starts_with(prefix))
-    }
 }
 
 /// The archive holds the packages that declare Bun's types as an install lays them out: `@types/bun`, `bun-types` and what
 /// they refer to. Their paths begin with this one, which no disk has.
 pub const TYPE_PACKAGES: &[u8] = b"/$bun/packages/node_modules/";
-pub const TYPE_PACKAGES_IN_ARCHIVE: &[u8] = b"types/";
+const TYPE_PACKAGES_IN_ARCHIVE: &[u8] = b"types/";
 /// The type root that has `@types/bun`.
 pub const TYPE_ROOT: &[u8] = b"/$bun/packages/node_modules/@types";
 
@@ -461,7 +447,7 @@ fn frame_of(record: &[u8; RECORD_LEN]) -> (&'static [u8], usize) {
 }
 
 fn u32_at(bytes: &[u8]) -> usize {
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize
+    u32::from_le_bytes(bun_core::bytes_at(bytes, 0)) as usize
 }
 
 fn records() -> &'static [[u8; RECORD_LEN]] {
@@ -724,7 +710,8 @@ mod tests {
             );
             assert_eq!(entries(nothing), (vec![], vec![]));
         }
-        let names = Archive::names_that_begin_with(TYPE_PACKAGES_IN_ARCHIVE);
+        let names = records().iter().map(name_of);
+        let names = names.filter(|name| name.starts_with(TYPE_PACKAGES_IN_ARCHIVE));
         let all: Vec<(Vec<u8>, Vec<u8>)> = read_all().collect();
         assert_eq!(all.len(), names.count());
         let bun = path("@types/bun/index.d.ts");

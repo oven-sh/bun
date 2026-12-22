@@ -68,7 +68,7 @@ integers! {
     u32 = "unsigned long",
 }
 
-/// A `BufferSource`. No other thread can write it, and its length can only change to zero.
+/// A `BufferSource` whose length can only change to zero.
 #[derive(Clone, Copy)]
 pub(super) struct Buffer<'a>(JsLocal<'a, BufferSource>);
 
@@ -124,6 +124,7 @@ impl<'a> Buffer<'a> {
         Operation.unless(self.len() <= MAX_INPUT_LEN, TOO_LARGE)
     }
 
+    /// Not for what reads a byte twice: the buffer can be mapped, or filled by a pending read.
     pub(super) fn with_bytes<R>(self, heap: &JsHeap<'a>, f: impl FnOnce(&[u8]) -> R) -> R {
         self.0.with_bytes(heap, f)
     }
@@ -224,9 +225,25 @@ impl<'a> Dictionary<'a> {
     }
 }
 
+fn bit_of(usage: KeyUsage) -> Usages {
+    match usage {
+        KeyUsage::Encrypt => Usages::ENCRYPT,
+        KeyUsage::Decrypt => Usages::DECRYPT,
+        KeyUsage::Sign => Usages::SIGN,
+        KeyUsage::Verify => Usages::VERIFY,
+        KeyUsage::DeriveKey => Usages::DERIVE_KEY,
+        KeyUsage::DeriveBits => Usages::DERIVE_BITS,
+        KeyUsage::WrapKey => Usages::WRAP_KEY,
+        KeyUsage::UnwrapKey => Usages::UNWRAP_KEY,
+        KeyUsage::EncapsulateKey => Usages::ENCAPSULATE_KEY,
+        KeyUsage::EncapsulateBits => Usages::ENCAPSULATE_BITS,
+        KeyUsage::DecapsulateKey => Usages::DECAPSULATE_KEY,
+        KeyUsage::DecapsulateBits => Usages::DECAPSULATE_BITS,
+    }
+}
+
 fn each_usage() -> impl Iterator<Item = (Usages, KeyUsage, &'static str)> {
-    (KeyUsage::SPELLINGS.iter())
-        .map(|&(usage, [name])| (Usages::from_bits_retain(1 << usage as u8), usage, name))
+    (KeyUsage::SPELLINGS.iter()).map(|&(usage, [name])| (bit_of(usage), usage, name))
 }
 
 pub(super) fn usage_named(name: EncodedSlice<'_>) -> Option<Usages> {

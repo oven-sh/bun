@@ -4,7 +4,7 @@
 use bun_webcrypto::{Algorithm, ImportParams};
 
 use super::convert::Convert as _;
-use super::normalize::Identifier;
+use super::normalize::{Identifier, MAX_NAME_LEN};
 use super::settle::{Fallible, ignore};
 use crate::ErrorCode;
 use crate::bindgen::{JsLocal, JsScope, Result};
@@ -26,7 +26,8 @@ pub(crate) fn supports<'a>(
             .error_with_code(ErrorCode::ERR_INVALID_THIS, message));
     }
     let algorithm = algorithm.ok_or_else(|| cx.heap.not_enough_arguments())?;
-    let operation = operation.to_js().to_utf8(cx.global())?;
+    let operation = operation.to_js().to_bun_string(cx.global())?;
+    let operation = operation.trunc(MAX_NAME_LEN).to_utf8();
     let algorithm = Identifier::convert(cx, algorithm)?;
     let third = third.unwrap_or(JsLocal::NULL);
 

@@ -111,7 +111,7 @@ pub(super) enum Outcome<'a> {
 pub(super) enum Work {
     Digest(Hash, Vec<u8>),
     Cipher(Cipher, Option<UnexposedBuffer>),
-    /// The plaintext stays out of the memory of `ArrayBuffer`s.
+    /// Its buffer never becomes an `ArrayBuffer`.
     CipherOfKey(Cipher, Option<Secret>),
     Sign(Signing),
     Verify(Verification),
@@ -197,8 +197,13 @@ impl JobContext for Pending {
             if WeakDomContext::of_realm(&cx.heap).is_js_execution_forbidden() {
                 return Ok(());
             }
-            let result = work.into_js(cx, this.import.as_ref());
-            settle(cx, this.promise.value(), &this.caller, result)
+            match work.into_js(cx, this.import.as_ref()) {
+                // With no promise to reject, what the conversion of a JWK throws is uncaught.
+                Err(Failure::Js(error)) if this.import.is_some() && this.caller.is_stopped() => {
+                    Err(error.into_js_error(cx.global()))
+                }
+                result => settle(cx, this.promise.value(), &this.caller, result),
+            }
         })
     }
 }
@@ -210,21 +215,32 @@ fn settle<'a>(
     caller: &WeakDomContext,
     result: Fallible<'a, JsLocal<'a>>,
 ) -> JsResult<()> {
-    let is_awaited = !caller.is_stopped() && !caller.is_js_execution_forbidden();
-    let Some(promise) = promise.as_promise().filter(|_| is_awaited) else {
+    let is_awaited = || !caller.is_stopped() && !caller.is_js_execution_forbidden();
+    let Some(promise) = promise.as_promise().filter(|_| is_awaited()) else {
         return ignore(cx, result).map(drop);
     };
     let reason = match result {
-        Ok(value) => return promise.resolve(cx.global(), value.to_js()),
-        Err(Failure::Js(error)) => Err(error.into_js_error(cx.global())),
+        Ok(value) => return promise.resolve_for_running_script(cx.global(), value.to_js()),
+        Err(Failure::Js(error)) => {
+            let error = error.into_js_error(cx.global());
+            let thrown = cx.global().take_error(error);
+            if thrown.is_termination_exception() {
+                return Err(error);
+            }
+            thrown
+        }
         Err(Failure::Crypto(mut error)) => {
             if error.message.is_empty() {
                 error.message = usual_message(error.kind).into();
             }
-            error_to_js(cx, &error).map(JsLocal::to_js)
+            error_to_js(cx, &error)?.to_js()
         }
     };
-    promise.reject(cx.global(), reason)
+    // Making a `cause` calls the setters that errors inherit.
+    if !is_awaited() {
+        return Ok(());
+    }
+    promise.reject_for_running_script(cx.global(), reason)
 }
 
 /// `None` for any failure but a termination.

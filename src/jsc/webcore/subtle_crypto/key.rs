@@ -33,6 +33,10 @@ impl CryptoKey {
         &self.0
     }
 
+    pub(crate) fn estimated_size(&self) -> usize {
+        self.0.estimated_size()
+    }
+
     pub(crate) fn get_type(&self) -> KeyTypeName {
         match self.0.kind() {
             KeyType::Public => KeyTypeName::Public,

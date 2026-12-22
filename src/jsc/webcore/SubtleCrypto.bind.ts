@@ -4,7 +4,7 @@ export default b.module({ rustPath: "crate::webcore::subtle_crypto" });
 
 const js = { capability: "js", throws: true } as const;
 
-/** In the order of the bits of `bun_webcrypto::Usages`. */
+/** In the order in which a key lists them. */
 export const KeyUsage = b.enumeration(
   [
     "encrypt",
@@ -43,6 +43,7 @@ export const CryptoKey = b.class({
   rustPath: "crate::webcore::CryptoKey",
   webIDL: true,
   outlivesFeature: true,
+  estimatedSize: true,
   construct: "illegal",
   proto: {
     type: { getter: KeyTypeName },

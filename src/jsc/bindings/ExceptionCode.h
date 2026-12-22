@@ -70,11 +70,7 @@ enum ExceptionCode : uint8_t {
     StackOverflowError,
     OutOfMemoryError,
 
-    // Used to indicate to the bindings that a JS exception was thrown below and it should be propagated.
-    ExistingExceptionError,
-
     // Node errors
-    InvalidThisError,
     CryptoOperationFailedError,
 };
 
@@ -121,8 +117,6 @@ template<> struct EnumTraits<WebCore::ExceptionCode> {
         WebCore::ExceptionCode::TypeError,
         WebCore::ExceptionCode::JSSyntaxError,
         WebCore::ExceptionCode::StackOverflowError,
-        WebCore::ExceptionCode::ExistingExceptionError,
-        WebCore::ExceptionCode::InvalidThisError,
         WebCore::ExceptionCode::CryptoOperationFailedError>;
 };
 

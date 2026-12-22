@@ -119,8 +119,15 @@ impl Verification {
             (Scheme::Hmac, Material::Hmac(hash, key)) => {
                 hmac(hash.md(), key, data).map(|it| constant_time_eq(&it, signature))
             }
+            (Scheme::Rsa(padding), Material::Rsa(..)) if padding.is_salt_too_long() => Some(false),
             (Scheme::Rsa(padding), Material::Rsa(hash, key)) => {
                 key.rsa_verify(*padding, hash.md(), signature, &hash.digest(data)?)
+            }
+            // BoringSSL refuses it too, but by then the data has been hashed.
+            (Scheme::Ecdsa(_), Material::Ec(curve, _))
+                if signature.len() != 2 * curve.byte_len() =>
+            {
+                Some(false)
             }
             (Scheme::Ecdsa(hash), Material::Ec(_, key)) => {
                 key.ecdsa_verify(signature, &hash.digest(data)?)

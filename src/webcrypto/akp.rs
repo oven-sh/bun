@@ -9,9 +9,25 @@ use crate::jwk::Member as _;
 use crate::key::Material;
 use crate::okp::parse;
 use crate::{
-    Attributes, Cause, Error, Exported, ExportedJwk, Format, ImportedJwk, Key, KeyData, KeyType,
-    PKey, Result, Secret,
+    Algorithm, Attributes, Cause, Error, Exported, ExportedJwk, Format, ImportedJwk, Key, KeyData,
+    KeyType, PKey, Result, Secret, Source,
 };
+
+/// About that of `MLDSA44_public_key` and its like: BoringSSL keeps a key expanded.
+pub(crate) fn estimated_size(algorithm: Algorithm, kind: KeyType) -> usize {
+    let (public_kib, private_kib) = match algorithm {
+        Algorithm::MlDsa44 => (4, 16),
+        Algorithm::MlDsa65 => (6, 23),
+        Algorithm::MlDsa87 => (8, 31),
+        Algorithm::MlKem768 => (6, 8),
+        Algorithm::MlKem1024 => (10, 12),
+        _ => return 0,
+    };
+    match kind {
+        KeyType::Public => public_kib * 1024,
+        _ => private_kib * 1024,
+    }
+}
 
 fn key_type_in(format: Format) -> Option<KeyType> {
     match format {
@@ -114,8 +130,8 @@ pub fn encapsulate(key: &Key) -> Result<Encapsulated> {
     half(key, KeyType::Public)?.encapsulate().or_fail()
 }
 
-pub fn decapsulate(key: &Key, ciphertext: &[u8]) -> Result<Secret> {
+pub fn decapsulate(key: &Key, ciphertext: impl Source) -> Result<Secret> {
     half(key, KeyType::Private)?
-        .decapsulate(ciphertext)
+        .decapsulate(&ciphertext.copy()?)
         .or_fail()
 }

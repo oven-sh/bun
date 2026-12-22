@@ -13,6 +13,7 @@ const end = Number(first) + Number(cases);
 const tally = {};
 let next = Number(first);
 let differences = 0;
+if (!(next < end)) throw new Error(`nothing to run for "${cases}" cases from seed "${first}": give plain numbers`);
 
 async function trace(bun, seed, count) {
   const child = Bun.spawn([bun, join(import.meta.dirname, "trace.mjs"), `${seed}`, `${count}`], {

@@ -19,7 +19,7 @@ use crate::bindgen::{JsLocal, JsScope, Result};
 use crate::{ErrorCode, JSObject, JSString};
 
 /// A longer one is not worth transcoding.
-const MAX_NAME_LEN: usize = 32;
+pub(super) const MAX_NAME_LEN: usize = 32;
 
 /// `AlgorithmIdentifier`.
 #[derive(Clone, Copy)]

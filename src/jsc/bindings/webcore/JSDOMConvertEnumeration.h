@@ -82,14 +82,4 @@ template<typename T> struct Converter<IDLEnumeration<T>> : DefaultConverter<IDLE
     }
 };
 
-template<typename T> struct JSConverter<IDLEnumeration<T>> {
-    static constexpr bool needsState = true;
-    static constexpr bool needsGlobalObject = false;
-
-    static JSC::JSValue convert(JSC::JSGlobalObject& lexicalGlobalObject, T value)
-    {
-        return convertEnumerationToJS(lexicalGlobalObject, value);
-    }
-};
-
 } // namespace WebCore

@@ -31,6 +31,8 @@ pub struct Key {
     pub(crate) attributes: Attributes,
     pub(crate) kind: KeyType,
     pub(crate) material: Material,
+    /// Stored, so that the garbage collector does not call BoringSSL, which `--trim` can remove.
+    material_size: usize,
 }
 
 pub enum GenerateParams {
@@ -109,10 +111,18 @@ impl KeyData<'_> {
 
 impl Attributes {
     pub(crate) fn key(self, kind: KeyType, material: Material) -> Key {
+        let material_size = match &material {
+            Material::Bytes(it) | Material::Hmac(_, it) | Material::Okp(_, it) => it.len(),
+            Material::Rsa(_, key) => key.rsa_numbers_len().unwrap_or(0),
+            // x, y and d.
+            Material::Ec(curve, _) => 3 * curve.byte_len(),
+            Material::Akp(_) => akp::estimated_size(self.algorithm, kind),
+        };
         Key {
             attributes: self,
             kind,
             material,
+            material_size,
         }
     }
 
@@ -184,6 +194,10 @@ impl Key {
 
     pub fn kind(&self) -> KeyType {
         self.kind
+    }
+
+    pub fn estimated_size(&self) -> usize {
+        size_of::<Self>() + self.material_size
     }
 
     pub fn hash(&self) -> Option<Hash> {

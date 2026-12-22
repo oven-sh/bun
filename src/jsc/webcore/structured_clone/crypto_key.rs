@@ -9,7 +9,6 @@ use super::format::{self, Reader, Text, Writer};
 use super::{Failure, Result};
 use crate::bindgen::{JsHeap, JsLocal};
 use crate::js_string::TextEncoding;
-use crate::virtual_machine::VirtualMachine;
 use crate::webcore::CryptoKey;
 
 const KEY_FORMAT_VERSION: u32 = 2;
@@ -242,7 +241,5 @@ pub(super) fn read<'a>(heap: &JsHeap<'a>, record: RacyBytes<'_>) -> Result<JsLoc
         usages,
     };
     let key = Key::from_stored(attributes, stored).ok_or(Failure::Invalid)?;
-    // A `CryptoKey` reports no memory when it is marked.
-    (VirtualMachine::get().jsc_vm()).deprecated_report_extra_memory(record.len());
     Ok(CryptoKey::create(heap, key))
 }

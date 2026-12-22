@@ -425,7 +425,13 @@ fn import_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
         let import = NewKey::of(cx, new_key)?.normalize(cx)?;
         data.check_len()?;
         let import = import.in_format(format)?;
-        data.with_bytes(&cx.heap, |it| import.key(KeyData::Bytes(import.format, it)))
+        let key_of = |bytes: &[u8]| import.key(KeyData::Bytes(import.format, bytes));
+        // A secret key is not parsed, only copied.
+        if import.attributes.algorithm.has_key_pairs() {
+            key_of(&Secret::from(webcrypto::Source::copy(data)?))
+        } else {
+            data.with_bytes(&cx.heap, key_of)
+        }
     };
     Ok(Outcome::Now(CryptoKey::create(&cx.heap, key?)))
 }
@@ -563,7 +569,7 @@ fn decapsulate_bits<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
         algorithm,
         Usages::DECAPSULATE_BITS,
     )?;
-    let shared_key = ciphertext.with_bytes(&cx.heap, |it| webcrypto::decapsulate(&key, it))?;
+    let shared_key = webcrypto::decapsulate(&key, ciphertext)?;
     Ok(Outcome::Now(array_buffer(&cx.heap, &shared_key)?))
 }
 
@@ -578,6 +584,6 @@ fn decapsulate_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let import = new_key.normalize(cx)?;
     ciphertext.check_len()?;
     call.authorize_kem("decapsulationKey", &key, algorithm, Usages::DECAPSULATE_KEY)?;
-    let shared_key = ciphertext.with_bytes(&cx.heap, |it| webcrypto::decapsulate(&key, it))?;
+    let shared_key = webcrypto::decapsulate(&key, ciphertext)?;
     import.finish(cx, &shared_key).map(Outcome::Now)
 }

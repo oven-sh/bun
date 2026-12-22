@@ -14,26 +14,32 @@ use super::settle::Fallible;
 use crate::bindgen::{JsHeap, JsLocal, JsScope, Result};
 use crate::webcore::webidl::{for_each_in_sequence, sort_by_name, try_push};
 
+fn sort_finds_duplicate(names: &mut [WTFString]) -> bool {
+    sort_by_name(names, |it| it.to_encoded_slice());
+    !names.is_sorted_by(|a, b| (a.to_encoded_slice().cmp_code_units(b.to_encoded_slice())).is_lt())
+}
+
 impl<'a> Convert<'a> for KeyOps {
     const NAME: &'static str = "sequence<DOMString>";
     fn convert(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, Self> {
         let (mut usages, mut has_duplicates, mut others) = (Usages::empty(), false, BabyVec::new());
         for_each_in_sequence(cx, value, size_of::<WTFString>(), |cx, item| {
             let name = item.to_wtf_string(cx)?;
-            let Some(usage) = usage_named(name.to_encoded_slice()) else {
-                return try_push(&mut others, name).map_err(|_| type_error(&cx.heap));
-            };
-            has_duplicates |= usages.contains(usage);
-            usages |= usage;
+            if let Some(usage) = usage_named(name.to_encoded_slice()) {
+                has_duplicates |= usages.contains(usage);
+                usages |= usage;
+            } else if !has_duplicates {
+                try_push(&mut others, name).map_err(|_| type_error(&cx.heap))?;
+                // A sort aborts if it gets no memory, so a list that repeats itself is kept short.
+                if others.len().is_power_of_two() {
+                    has_duplicates = sort_finds_duplicate(&mut others);
+                }
+            }
             Ok(())
         })?;
-        sort_by_name(&mut others, |it| it.to_encoded_slice());
-        has_duplicates |= !others.is_sorted_by(|a, b| {
-            (a.to_encoded_slice().cmp_code_units(b.to_encoded_slice())).is_lt()
-        });
         Ok(Self {
             usages,
-            has_duplicates,
+            has_duplicates: has_duplicates || sort_finds_duplicate(&mut others),
         })
     }
 }

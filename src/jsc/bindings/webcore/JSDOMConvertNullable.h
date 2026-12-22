@@ -26,7 +26,6 @@
 #pragma once
 
 #include "IDLTypes.h"
-#include "JSDOMConvertAny.h"
 #include "JSDOMConvertInterface.h"
 #include "JSDOMConvertNumbers.h"
 #include "JSDOMConvertStrings.h"
@@ -34,30 +33,8 @@
 
 namespace WebCore {
 
-namespace Detail {
-
-template<typename IDLType>
-struct NullableConversionType;
-
-template<typename IDLType>
-struct NullableConversionType {
-    using Type = typename IDLNullable<IDLType>::ImplementationType;
-};
-
-template<typename T>
-struct NullableConversionType<IDLInterface<T>> {
-    using Type = typename Converter<IDLInterface<T>>::ReturnType;
-};
-
-template<>
-struct NullableConversionType<IDLAny> {
-    using Type = typename Converter<IDLAny>::ReturnType;
-};
-
-}
-
 template<typename T> struct Converter<IDLNullable<T>> : DefaultConverter<IDLNullable<T>> {
-    using ReturnType = typename Detail::NullableConversionType<T>::Type;
+    using ReturnType = typename IDLNullable<T>::ImplementationType;
 
     static constexpr bool conversionHasSideEffects = WebCore::Converter<T>::conversionHasSideEffects;
 

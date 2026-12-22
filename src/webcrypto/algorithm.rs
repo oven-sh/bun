@@ -87,7 +87,7 @@ named! {
 }
 
 bitflags::bitflags! {
-    /// In the order in which a key lists them. A structured clone stores the number of each bit.
+    /// A structured clone stores the number of each bit.
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub struct Usages: u16 {
         const ENCRYPT = 1 << 0;

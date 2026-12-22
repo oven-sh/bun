@@ -362,6 +362,13 @@ pub enum RsaPadding {
     Pss { salt_len: u32 },
 }
 
+impl RsaPadding {
+    /// Then an operation with it fails.
+    pub fn is_salt_too_long(self) -> bool {
+        matches!(self, Self::Pss { salt_len } if c_int::try_from(salt_len).is_err())
+    }
+}
+
 pub struct RsaPrivate<T> {
     pub d: T,
     pub p: T,
@@ -407,9 +414,13 @@ impl Bignum {
         BN_num_bits(self)
     }
 
+    fn byte_len(&self) -> usize {
+        self.bits().div_ceil(8) as usize
+    }
+
     /// Big-endian. Zero has no bytes.
     pub fn to_bytes(&self) -> Option<Secret> {
-        self.to_padded_bytes(self.bits().div_ceil(8) as usize)
+        self.to_padded_bytes(self.byte_len())
     }
 
     pub fn to_padded_bytes(&self, len: usize) -> Option<Secret> {
@@ -594,6 +605,22 @@ impl PKey {
         numbers.try_map(|it| it.to_bytes())
     }
 
+    /// In bytes, of all of them together.
+    pub fn rsa_numbers_len(&self) -> Option<usize> {
+        let rsa = EVP_PKEY_get0_RSA(self)?;
+        let numbers = [
+            RSA_get0_n(rsa),
+            RSA_get0_e(rsa),
+            RSA_get0_d(rsa),
+            RSA_get0_p(rsa),
+            RSA_get0_q(rsa),
+            RSA_get0_dmp1(rsa),
+            RSA_get0_dmq1(rsa),
+            RSA_get0_iqmp(rsa),
+        ];
+        Some(numbers.into_iter().flatten().map(Bignum::byte_len).sum())
+    }
+
     fn rsa_signature_context(
         &self,
         role: Role,
@@ -640,9 +667,6 @@ impl PKey {
         signature: &[u8],
         digest: &[u8],
     ) -> Option<bool> {
-        if matches!(padding, RsaPadding::Pss { salt_len } if c_int::try_from(salt_len).is_err()) {
-            return Some(false);
-        }
         let ctx = self.rsa_signature_context(Role::Verifier, padding, md)?;
         // SAFETY: slices.
         Some(unsafe {

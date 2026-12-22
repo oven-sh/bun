@@ -368,7 +368,13 @@ impl UnexposedBuffer {
         heap: &JsHeap<'a>,
         length: usize,
     ) -> Option<Buffer<'a>> {
-        bun_alloc::secure_zero(self.bytes().get_mut(length..)?);
+        /// The padding or the tag of a cipher. The garbage collector counts only `length` bytes.
+        const MAX_UNUSED_LENGTH: usize = 16;
+        let (used, unused) = self.bytes().split_at_mut_checked(length)?;
+        if unused.len() > MAX_UNUSED_LENGTH {
+            return heap.try_create_array_buffer((&*used).into());
+        }
+        bun_alloc::secure_zero(unused);
         // SAFETY: it has that many, and C++ takes over the allocation whether or not it fails.
         unsafe { JSC__JSArrayBuffer__tryAdoptData(heap, ManuallyDrop::new(self).0.cast(), length) }
             .get()

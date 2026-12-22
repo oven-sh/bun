@@ -6324,7 +6324,8 @@ pub mod bv2_impl {
                 };
 
                 // A key of `files` answers before the resolver.
-                let files_key = match self.file_map {
+                let files = self.file_map;
+                let files_key = match files {
                     Some(file_map) if !matches!(ctx.plugin_answer, PluginAnswer::Path(_)) => {
                         file_map.module(
                             &mut self.transpiler_for_target(target).resolver,
@@ -6446,6 +6447,7 @@ pub mod bv2_impl {
                             let options = &self.transpiler_for_target(target).options;
                             crate::resolve_import::load_required_program_as_javascript(
                                 options,
+                                files,
                                 import_record,
                                 on_disk,
                             );
@@ -6453,6 +6455,7 @@ pub mod bv2_impl {
                         }
                         (_, None) => crate::resolve_import::resolve_import(
                             self.transpiler_for_target(target),
+                            files,
                             heap,
                             source_dir,
                             import_record,

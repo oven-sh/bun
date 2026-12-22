@@ -1442,6 +1442,28 @@ describe("bundler files option", () => {
       },
     );
 
+    // Whether a program without an extension is JavaScript or an asset is read from the text that is compiled.
+    test.each([
+      ["what is not JavaScript, over a program", `module.exports = "program";`, `not a program {{{`],
+      ["a program, over what is not JavaScript", `not a program {{{`, `module.exports = "program";`],
+    ])(
+      "require() of a key without an extension in node_modules with %s builds like a file with that text",
+      async (_, onDisk, inKey) => {
+        using dir = tempDir("files-key-program-text", {
+          "entry.js": `console.log(require("./node_modules/pkg/program"), require("pkg/program"));`,
+          "node_modules/pkg/package.json": JSON.stringify({ name: "pkg" }),
+          "node_modules/pkg/program": inKey,
+        });
+        const root = String(dir);
+        const program = join(root, "node_modules/pkg/program");
+        const config = { entrypoints: [join(root, "entry.js")], target: "bun" } as const;
+        const fromDisk = await build(config);
+        expect(fromDisk.logs).toEqual([]);
+        writeFileSync(program, onDisk);
+        expect(await build({ ...config, files: { [program]: inKey } })).toEqual(fromDisk);
+      },
+    );
+
     // Like a file that onResolve names with no key for it: see "plugin/file that onResolve names is compiled
     // with the options of the build" in bundler_plugin.test.ts.
     test("a key that onResolve names is compiled with the options of the build", async () => {

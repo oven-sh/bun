@@ -313,7 +313,7 @@ Everything is in the low 4 GB, so a stored reference is 32 bits, and the image n
 
 | Address      | Contents                                                            |
 | ------------ | ------------------------------------------------------------------- |
-| `0x2fbb0000` | The runtime's large tables                                          |
+| `0x2f8e0000` | The runtime's large tables                                          |
 | `0x30000000` | The snapshot's heap, copied on write                                |
 | `0x38000000` | Machine code, and somewhere behind it the desk                      |
 | `0x45800000` | The cards of a program that traces                                  |

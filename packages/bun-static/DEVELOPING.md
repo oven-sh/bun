@@ -6,18 +6,22 @@ Read [DESIGN.md](DESIGN.md) first. [README.md](README.md) has the results and th
 
 It is on a branch of the same name in two repositories.
 
-| Repository     | Branched from | Changes                                                                                                                   |
-| -------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| oven-sh/bun    | `a82a8977d`   | This package. The runtime: `src/jsc/bindings/static_tier` and `BunStaticTier*`. Startup: `src/runtime/cli/static_tier.rs` |
-| oven-sh/WebKit | `06e6416e92`  | `Source/JavaScriptCore/aot/image/AOTStatic{Code,Function}.{h,cpp}`, and `t_followsCConvention` in `aot/machine`           |
+| Repository     | Changes                                                                                                                   |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| oven-sh/bun    | This package. The runtime: `src/jsc/bindings/static_tier` and `BunStaticTier*`. Startup: `src/runtime/cli/static_tier.rs` |
+| oven-sh/WebKit | `Source/JavaScriptCore/aot/image/AOTStatic{Code,Function}.{h,cpp}`, and `t_followsCConvention` in `aot/machine`           |
 
-These changes are visible to programs that do not use the tier. The first two could land alone.
+These changes are visible to programs that do not use the tier. The first two could land alone. The lists of this section are not complete.
 
 - Wider array checks in `child_process`, `util`, `fs.writev` and `Bun.Archive`.
 - WebKit: `apply` and `for...in` on a subclass of `JSArray`, and a debug assertion in BigInt arithmetic.
 - `Bun.Image` shrinks an image in its own buffer, unless the system does the resizing on macOS.
 - TLS does not parse a certificate in `ca` to validate it if it has the bytes of a bundled root.
 - Bun has the flag `--static-tier`, and `Bun.Transpiler` the undocumented option `staticTierSourceMap`.
+- `bun compile` has `--aot-testing=InputsOnly`, and reads `BUN_STATIC_KEEPS_RUNTIME` and `BUN_STATIC_KEEPS_CHECKS`. `Bun.embeddedFiles` leaves out `.static-wasm/`.
+- An AOT build inside a running program leaves the engine's signal handlers in place, where the crash handler replaced them.
+- `new Intl.Segmenter()` without a locale does not list the available ones.
+- A trimmable link on Linux has another layout: `clusters.ts`, `group-order.ts` and `packing.ts` in `scripts/build/trim`.
 - The executable is larger by the runtime, and by what that calls: entries into the code for files, spawning, terminals, compression, images, the HTTP parser and the queue of ticks. The runtime is the removable feature `StaticTier`, which an executable of `bun compile` only keeps if this package builds it.
 
 These add a test to a path that such programs take, and are not meant to change a result:
@@ -28,7 +32,7 @@ These add a test to a path that such programs take, and are not meant to change 
 | Does this proxy, error or derived array stand for a static object? | `console`, `Bun.inspect`, `util.inspect` and `util.format`, the printers of errors and of `bun:test`, messages about arguments, deep equality, native `JSON.stringify`, the serializer, and the search for buffers of IPC and `v8.serialize` |
 | Is this proxy a wrapper?                                           | The lookup of options; the parameters of `Bun.SQL`; reads, stores and `delete` on the global object of `node:vm`; and `JSValue::is_function`, which `expect` and `validate_object` now use                                                   |
 | Is this agent or server the system library's?                      | `ws`, by two registered symbols                                                                                                                                                                                                              |
-| Is a static program running?                                       | The options of the engine, for the size of heap at which it first collects; deep equality                                                                                                                                                    |
+| Is a static program running?                                       | The options of the engine, for the size of heap at which it first collects; deep equality; sending a handle by IPC, which then reads a registered symbol of it                                                                               |
 | Has the thread static frames?                                      | Formatting a stack, and parsing one to print an error                                                                                                                                                                                        |
 
 Node-API also tells the tier when an addon wraps or tags an object, adds a finalizer to it or holds it weakly. That does nothing in other programs.
@@ -39,7 +43,7 @@ The queue of immediates may have entries that stand for those of static code (`Q
 
 ## Build
 
-The pinned WebKit is the preview build of oven-sh/WebKit#1199, so `bun bd` and `bun run build:release` have the tier on Linux with glibc. Its runtime adds about 3.4 MB to a release build on x64, and 3.3 MB on ARM64. **A hardened build, or one whose WebKit lacks `AOTStaticCode.h`, has no static tier, and every test that needs it is skipped.**
+The pinned WebKit is the preview build of oven-sh/WebKit#1199, so `bun bd` and `bun run build:release` have the tier on Linux with glibc. Its runtime adds about 5.9 MB to a release build on x64, and 5.5 MB on ARM64. An untrimmed executable of `bun build --compile` grows by 7.7 MB on x64, since its file also has the runtime's `.bss`. **A hardened build, or one whose WebKit lacks `AOTStaticCode.h`, has no static tier, and every test that needs it is skipped.**
 
 To change WebKit too, use a `-local` profile:
 
@@ -119,6 +123,8 @@ All but the first compare with plain Bun only. Times are for 16 cores.
 | `TEST262=<WebKit>/JSTests/test262 bun test/test262.ts out.json 0`      | An eighth of test262. With `SLOPPY=1`, its sloppy tests                         | 25 minutes             |
 
 - After a change to `runtime/system`, give `test/conformance/run.ts` a `--base <checkout> --base-bun <executable>`. It then lists only the tests that newly fail, start the engine or are far slower. It needs `bwrap` 0.11, and `bun install` in `test`.
+  With `--no-sandbox` it needs no `bwrap`, but is only for tests that start no process, take no fixed port and write to temporary directories. `conformance.test.ts` runs a few of those.
+- `constants.test.ts` compares the numbers that this package has copied from the runtime's headers. Give a copy the name that it has there, and list its file in that test.
 - A test that needs the engine to evaluate a text puts `/* bun:jsc */` into it.
 - `bun test/harden/run.ts 1 180` takes a seed, and runs the fuzzers that check invariants for that many seconds each. It exits with 1 for a finding, and with 2 if it could not check.
   What they and the reviews beside them found is in `test/harden-*.test.ts`.
@@ -281,7 +287,7 @@ In parts, a seed also moves cells between jobs. A large program skips most chanc
 Numbers cause false alarms, so only count the places that two seeds list with different values. `test/moving.test.ts` does that. What is left in other programs has been text, hashes, or the place in the image through which a value class is returned.
 Set `LD_BIND_NOW=1` too. Lazy binding saves the vector registers, which are full of references that were once copied, on the engine's stack. From there they get into the unused bytes of Bun's structures.
 
-Not listed are the parts of foreign pointers, which may be packed, and the hashes and links in the cells of the engine. It is made to clear the secrets of its free lists.
+Not listed are the parts of foreign pointers, which may be packed, the halves of what may be a time, the names of shapes, and the hashes and links in the cells of the engine. It is made to clear the secrets of its free lists.
 
 The sanitizer's frames pin objects that those of a release would not. For that, build a release with `CCC_OVERRIDE_OPTIONS=+-DSTATIC_TIER_STRESS=1` and make it the target.
 With a seed that is a multiple of 3, its heap starts just below 2^31.

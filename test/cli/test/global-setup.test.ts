@@ -500,17 +500,25 @@ describe.concurrent("--global-setup", () => {
   });
 
   test.each(eachWay)(
-    "the test files run and the reports are written where bun test was started, wherever setup leaves the process: %j",
+    "the test files run and the reports are written where bun test was started, and teardown runs where setup left the process: %j",
     async flags => {
       using dir = tempDir("global-setup-chdir", {
-        "setup.ts": `export default () => { process.chdir("elsewhere"); };`,
+        // The log is a relative path.
+        "setup.ts": `
+          ${defineLog}
+          export default () => {
+            process.chdir("elsewhere");
+            process.on("exit", () => log("exit listener"));
+            return () => log("teardown, and keep is " + (require("node:fs").existsSync("keep") ? "found" : "missing"));
+          };
+        `,
         "elsewhere/keep": "",
         "preload.ts": `globalThis.preloaded = true;`,
         "a.test.ts": `console.log("OUT=" + JSON.stringify([require("node:path").basename(process.cwd()) === "elsewhere", globalThis.preloaded]));`,
         "b.test.ts": passes,
       });
       const report = ["--reporter=junit", "--reporter-outfile=junit.xml"];
-      const { out, exitCode } = await runIn(
+      const { out, log, exitCode } = await runIn(
         String(dir),
         [
           "--global-setup",
@@ -524,8 +532,17 @@ describe.concurrent("--global-setup", () => {
         ],
         allWorkersStart,
       );
-      expect({ printed: printed(out), exitCode, hasReport: existsSync(join(String(dir), "junit.xml")) }).toEqual({
+      const logOfTeardown = join(String(dir), "elsewhere", "log");
+      expect({
+        printed: printed(out),
+        log,
+        logWhereSetupLeft: existsSync(logOfTeardown) ? readFileSync(logOfTeardown, "utf8").trim().split("\n") : [],
+        exitCode,
+        hasReport: existsSync(join(String(dir), "junit.xml")),
+      }).toEqual({
         printed: [[false, true]],
+        log: [],
+        logWhereSetupLeft: ["teardown, and keep is found", "exit listener"],
         exitCode: 0,
         hasReport: true,
       });
@@ -1195,7 +1212,8 @@ describe.concurrent("--global-setup", () => {
           "a.test.ts": `
             import { test } from "bun:test";
             test("gets SIGHUP", async () => {
-              // A terminal that closes sends it to the first process, which passes it on if it does not ignore it.
+              // The first process was started to ignore it and passes it on all the same. This process ignores it,
+              // from wherever it comes, because no test file listens for it.
               process.kill(process.ppid, "SIGHUP");
               process.kill(process.pid, "SIGHUP");
               await Bun.sleep(1);
@@ -1265,6 +1283,37 @@ describe.concurrent("--global-setup", () => {
         }).toEqual({ log: ["module", "setup", "teardown"], exitCode: code, signalCode: null });
       },
     );
+
+    // The process that runs the files starts with the default action for every signal, and ignores this one only once
+    // it has read its arguments. The timer of setup fires as soon as the first process waits for that one.
+    test("a signal that bun test was started to ignore does not end a test process that is starting", async () => {
+      using dir = tempDir("global-setup-ignored-signal-at-start", {
+        "setup.ts": setup
+          .replace("async function setup", "function setup")
+          .replace("await Bun.sleep(1);", "")
+          .replace(
+            `project.provide("sample", "provided");`,
+            `setTimeout(() => process.kill(process.pid, "SIGHUP"), 0);`,
+          ),
+        "a.test.ts": passes,
+      });
+      await using proc = Bun.spawn({
+        cmd: ["sh", "-c", `trap "" HUP; exec "$0" "$@"`, bunExe(), "test", "--global-setup", "./setup.ts"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr).toContain(" 1 pass\n 0 fail");
+      expect({
+        log: readFileSync(join(String(dir), "log"), "utf8")
+          .trim()
+          .split("\n"),
+        exitCode,
+        signalCode: proc.signalCode,
+      }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 0, signalCode: null });
+    });
 
     // The signal names the first process alone, and each one that is passed on has a row here. What SIGQUIT does to a
     // process that does not handle it is a core file.
@@ -1497,6 +1546,46 @@ describe.concurrent("--global-setup", () => {
     // The report has it, also where another process writes the report.
     expect(out).toContain(" 2 pass\n 0 fail\n 1 error\n");
     expect(exitCode).toBe(1);
+  });
+
+  // As while a test from "vitest" runs: a listener takes the error, and it does not fail the run.
+  test.each(eachWay)("an error in what setup left running goes to the listeners of setup first: %j", async flags => {
+    const { out, log, exitCode } = await run(
+      {
+        "setup.ts": `
+          ${defineLog}
+          export default function ({ provide }) {
+            process.on("uncaughtException", error => log("uncaughtException: " + error.message));
+            process.on("unhandledRejection", reason => log("unhandledRejection: " + reason.message));
+            const server = Bun.serve({
+              port: 0,
+              fetch(request) {
+                if (request.url.endsWith("/throws")) queueMicrotask(() => { throw new Error("thrown on purpose"); });
+                else Promise.reject(new Error("rejected on purpose"));
+                return new Response("ok");
+              },
+            });
+            provide("url", server.url.href);
+            return () => server.stop(true);
+          }
+        `,
+        "a.test.ts": `
+          import { inject, test } from "vitest";
+          test("a", async () => {
+            await fetch(inject("url") + "throws");
+            await fetch(inject("url") + "rejects");
+          });
+        `,
+        "b.test.ts": passes,
+      },
+      ["--global-setup", "./setup.ts", ...flags],
+    );
+    expect(out).toContain(" 2 pass\n 0 fail\n");
+    expect(out).not.toContain("on purpose");
+    expect({ log, exitCode }).toEqual({
+      log: ["uncaughtException: thrown on purpose", "unhandledRejection: rejected on purpose"],
+      exitCode: 0,
+    });
   });
 
   test.each([

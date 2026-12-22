@@ -58,6 +58,8 @@ pub(crate) struct GlobalSetup {
     supervisor: OnceCell<SupervisorLink>,
     /// In that process: how many of the errors in what the setup modules left running are counted here.
     errors_counted: Cell<u32>,
+    /// Where the setup functions left the process, if not where `bun test` runs. The teardown functions run there.
+    directory_of_setup: RefCell<Option<Box<[u8]>>>,
 }
 
 /// How a run with setup modules ended, for `GlobalSetup::finish`.
@@ -268,7 +270,7 @@ impl GlobalSetup {
     /// down and the process exits.
     ///
     /// `cwd` is where `bun test` runs. If a setup function leaves the process in another directory, it is put back, so
-    /// that the reports are written where they are without setup modules.
+    /// that the reports are written where they are without setup modules. `finish` returns to that directory.
     ///
     /// The caller holds no reference to the env loader: the setup functions write to it.
     #[optimize(size)]
@@ -276,6 +278,9 @@ impl GlobalSetup {
         self.runs_setup.set(true);
         vm.on_unhandled_rejection_ctx.set(None);
         vm.on_unhandled_rejection.set(on_unhandled_rejection);
+        // The contract of the modules is Vitest's: an error that nothing handles goes to their `process.on()` listeners
+        // first, as it does while a test from "vitest" runs. No test ever runs here that would change this.
+        vm.is_running_vitest_entry.set(true);
         // No main module ever loads here. What the setup modules import loads as the imports of one do: a file of an
         // unknown type is a file, not a script.
         if !vm.transpiler.get().options.disable_transpilation {
@@ -322,7 +327,9 @@ impl GlobalSetup {
             vm.exit_handler.exit_code.set(1);
             self.finish(vm, Ending::Complete);
         }
-        if FileSystem::get().top_level_dir() != cwd {
+        let left_in = FileSystem::get().top_level_dir();
+        if left_in != cwd {
+            self.directory_of_setup.replace(Some(left_in.into()));
             let _ = vm.set_process_cwd(&bun_core::ZBox::from_bytes(cwd));
         }
     }
@@ -458,8 +465,14 @@ impl GlobalSetup {
     /// The exit code is `vm.exit_handler.exit_code`, which the setup and teardown functions can set as `process.exitCode`.
     /// They cannot make a run that failed pass. A teardown function that fails, or an error in what the setup modules left
     /// running, makes a run that passed fail. The `process.on("exit")` listeners of the setup modules run.
+    ///
+    /// The teardown functions and those listeners run in the directory in which the setup functions left the process:
+    /// a path that is relative to it still leads to what setup started.
     pub(crate) fn finish(&self, vm: &VirtualMachine, ending: Ending) -> ! {
         self.code_of_run.set(Some(vm.exit_handler.exit_code.get()));
+        if let Some(directory) = self.directory_of_setup.take() {
+            let _ = vm.set_process_cwd(&bun_core::ZBox::from_bytes(&directory));
+        }
         if let Ending::Complete = ending {
             vm.run_with_api_lock(|| self.tear_down(vm));
         }
@@ -1034,8 +1047,9 @@ pub(crate) fn ignored_signals() -> impl Iterator<Item = i32> {
     core::iter::empty()
 }
 
-/// In the process that `supervise` started: ignores the signals that the process with the setup modules ignores. With
-/// `nohup`, a run without setup modules goes on when the terminal closes, and so does this one.
+/// In the process that `supervise` started: ignores the signals that the process with the setup modules was started to
+/// ignore. With `nohup`, a run without setup modules goes on when the terminal closes, and so does this one. That
+/// process passes such a signal on all the same, and it has an effect here only if a test file listens for it.
 pub(crate) fn ignore_signals(signals: u32) {
     #[cfg(unix)]
     for signal in (1..32).filter(|signal| signals & (1 << signal) != 0) {
@@ -1084,6 +1098,10 @@ pub(crate) fn supervise(
             return None;
         }
         process.ipc.send(frame.finish());
+        // That process starts with the default action for every signal, and ignores those of `ignored_signals` once it
+        // has read its arguments. It has when it asks for the first time, and one of them that comes earlier waits.
+        #[cfg(unix)]
+        let (mut has_asked, mut held_back) = (false, Vec::new());
         loop {
             // Only while it has not been reaped: its pid may be another process's afterwards.
             if let Some(status) = process.process.as_ref().and_then(|child| child.status()) {
@@ -1091,7 +1109,9 @@ pub(crate) fn supervise(
             }
             #[cfg(unix)]
             for signal in signals::take_to_pass_on() {
-                if let Some(child) = &process.process {
+                if !has_asked && ignored_signals.contains(&signal) {
+                    held_back.push(signal);
+                } else if let Some(child) = &process.process {
                     let _ = child.kill(signal as u8);
                 }
             }
@@ -1100,9 +1120,19 @@ pub(crate) fn supervise(
                 while let Some((kind, _)) = incoming.next_frame() {
                     if kind == frame::Kind::Ready {
                         global_setup.send_to(&process, &mut frame, true);
+                        #[cfg(unix)]
+                        {
+                            has_asked = true;
+                        }
                     }
                 }
                 process.ipc.restore_incoming(incoming);
+            }
+            #[cfg(unix)]
+            if has_asked && let Some(child) = &process.process {
+                for signal in held_back.drain(..) {
+                    let _ = child.kill(signal as u8);
+                }
             }
             // Something in that process wrote to descriptor 3. It would wait for an answer that cannot come.
             if process.ipc.kill_pending.take()
